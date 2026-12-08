@@ -11,7 +11,7 @@ import { extractMatchCenteredSnippetWithMeta, normalizeWorktreePathForMatch } fr
 // A native read delivers at most 46 KB and Fast at most 8.8 KB. Allow JSON
 // escaping and host metadata. An oversized/malformed record breaks call pairing.
 const MAX_RECORD = 1024 * 1024;
-async function* transcriptSteps(file, size) {
+async function* transcriptSteps(handle, size) {
   if (!size) return;
   const parts = [];
   let length = 0;
@@ -24,7 +24,7 @@ async function* transcriptSteps(file, size) {
     }
     catch { return null; }
   };
-  for await (const buf of fs.createReadStream(file, { end: size - 1 })) {
+  for await (const buf of handle.createReadStream({ start: 0, end: size - 1, autoClose: false })) {
     for (let start = 0; start < buf.length;) {
       const newline = buf.indexOf(10, start);
       const end = newline === -1 ? buf.length : newline;
@@ -189,6 +189,32 @@ function ownedLog(dir, location) {
   const parts = locations[location];
   const file = resolveConversationOwnedFile(dir, parts);
   return file && !path.relative(path.join(dir.dir, ...parts), file.path) ? file : null;
+}
+
+// Resolve ownership on both sides of open. Some Windows path-based stat
+// implementations report dev=0 while the handle returns the volume serial.
+// Both the indexed identity and every byte read come from the verified handle.
+async function* openedLogs(dir, entries) {
+  for (const entry of entries) {
+    const file = ownedLog(dir, entry.location);
+    if (!file) continue;
+    let handle;
+    try {
+      handle = await fs.promises.open(file.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      const stat = await handle.stat();
+      const verified = ownedLog(dir, entry.location);
+      if (!stat.isFile() || verified?.path !== file.path || file.stat.dev !== verified.stat.dev ||
+          [file.stat, verified.stat].some(s => s.ino !== stat.ino || s.birthtimeMs !== stat.birthtimeMs ||
+            (s.dev !== stat.dev && !(process.platform === "win32" && s.dev === 0)))) continue;
+      yield { entry, handle, stat, pathStat: verified.stat };
+    } catch { /* A rotated or inaccessible host artifact supplies no evidence. */ }
+    finally { if (handle) await handle.close(); }
+  }
+}
+
+function matchesSnapshot(log, stat) {
+  return stat.dev === log.dev && stat.ino === log.ino && stat.birthtimeMs === log.birthtimeMs &&
+    (stat.size > log.size || (stat.size === log.size && stat.mtimeMs === log.mtimeMs));
 }
 
 function launchedChild(call, result, conversationId) {
@@ -371,16 +397,16 @@ export async function prepareReadHistory(store, { conversationId, cwd, brainRoot
   const files = [];
   let latestCheckpointTime = 0;
   const ignore = loadAntigravityIgnore(cwd);
-  for (let location = 0; dir && location < locations.length; location++) {
-    const file = ownedLog(dir, location);
-    if (!file) continue;
-    const { dev, ino, birthtimeMs, size, mtimeMs } = file.stat;
+  const entries = locations.map((_, location) => ({ location }));
+  for await (const { entry: { location }, handle, stat } of openedLogs(dir, entries)) {
+    const { dev, ino, birthtimeMs, size, mtimeMs } = stat;
     const log = { location, dev, ino, birthtimeMs, size, mtimeMs, boundary: -1, boundaryTime: 0, pairs: [] };
     const turns = [];
     const launches = new Map();
     let planner = null;
     let pending = [];
-    for await (const record of transcriptSteps(file.path, size)) {
+    let fileCheckpointTime = 0;
+    for await (const record of transcriptSteps(handle, size)) {
       const step = record?.step;
       if (!ownedStep(step, conversationId)) { pending = []; continue; }
       if (typeof step.cwd === "string" && path.isAbsolute(step.cwd) && path.relative(cwd, step.cwd)) ambiguousWorkspace = true;
@@ -398,7 +424,7 @@ export async function prepareReadHistory(store, { conversationId, cwd, brainRoot
         turns.length = 0;
         log.boundary = record.offset;
         log.boundaryTime = Date.parse(step.created_at) || 0;
-        latestCheckpointTime = Math.max(latestCheckpointTime, log.boundaryTime);
+        fileCheckpointTime = Math.max(fileCheckpointTime, log.boundaryTime);
       }
       if (step.type === "PLANNER_RESPONSE") {
         const turn = measuredTurn(step, record.offset);
@@ -447,8 +473,10 @@ export async function prepareReadHistory(store, { conversationId, cwd, brainRoot
     if (measured) {
       log.boundary = measured.offset;
       log.boundaryTime = Date.parse(measured.created_at) || 0;
-      latestCheckpointTime = Math.max(latestCheckpointTime, log.boundaryTime);
+      fileCheckpointTime = Math.max(fileCheckpointTime, log.boundaryTime);
     }
+    if (!matchesSnapshot(log, await handle.stat())) continue;
+    latestCheckpointTime = Math.max(latestCheckpointTime, fileCheckpointTime);
     files.push(log);
   }
   for (const log of files) {
@@ -465,7 +493,7 @@ export async function prepareReadHistory(store, { conversationId, cwd, brainRoot
     ...identity, refs: pairs.map(p => p.ref), occurrences: pairs.map(p => p.occurrence ?? null)
   }));
   if (!logs.length && !old && !hasUserInstructions) return false;
-  store.setTimedMeta(markerKey, JSON.stringify({ ws, ambiguousWorkspace, logs, hasUserInstructions }));
+  store.setTimedMeta(markerKey, JSON.stringify({ ws, ambiguousWorkspace, fileIdentity: "fstat", logs, hasUserInstructions }));
   return logs.length > 0;
 }
 
@@ -480,15 +508,17 @@ async function* deliveredReads({ conversationId, cwd, brainRoots, includeDefault
   const dir = resolveConversationBrainDir(conversationId, brainRoots, { includeDefaultRoots });
   const ignore = loadAntigravityIgnore(cwd);
   const seen = new Set();
-  for (const log of marker.logs) {
-    const file = ownedLog(dir, log.location);
-    if (!file) continue;
-    let fd;
+  for await (const { entry: log, handle, stat, pathStat } of openedLogs(dir, marker.logs)) {
     try {
-      fd = fs.openSync(file.path, "r");
-      const stat = fs.fstatSync(fd);
-      if (stat.ino !== log.ino || stat.dev !== log.dev || stat.birthtimeMs !== log.birthtimeMs ||
-          stat.size < log.size || (stat.size === log.size && stat.mtimeMs !== log.mtimeMs)) continue;
+      if (!matchesSnapshot(log, stat)) {
+        // Older Windows markers recorded a path-based dev of zero. Require
+        // that both the old marker and the newly verified path still agree;
+        // the open descriptor must independently match its size and timestamp.
+        if (process.platform !== "win32" || Object.hasOwn(marker, "fileIdentity") ||
+            log.dev !== 0 || pathStat.dev !== 0 || !matchesSnapshot(log, pathStat) ||
+            stat.size !== pathStat.size || stat.mtimeMs !== pathStat.mtimeMs) continue;
+      }
+      const fd = handle.fd;
       for (const [n, ref] of log.refs.entries()) {
         const [startCall, lenCall, startReply, lenReply, i, proof, atMessage, lenMessage, messageProof] = ref;
         const a = readRecord(fd, startCall, lenCall);
@@ -532,7 +562,6 @@ async function* deliveredReads({ conversationId, cwd, brainRoots, includeDefault
           label: noOccurrence ? contentLabel : ["Pre-compaction " + target.name, source, when, position].filter(Boolean).join(" · ") };
       }
     } catch { /* A rotated or incomplete host artifact is unavailable. */ }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
   }
 }
 

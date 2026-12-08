@@ -1,11 +1,11 @@
 # `agy-dart` — AI 审阅技术简报（AI Review Brief）
 
 <!-- AUTO:INTRO:START -->
-> **本文档用途**：面向代码审阅 AI / 架构审计 AI / 安全审查 AI 的高密度项目总览与审阅路线图。对应当前版本 `v1.21.11`。代码行数、模块映射与测试数量由 `scripts/gen-review-brief.mjs` 自动同步并受 `--check` 漂移守卫保护。
+> **本文档用途**：面向代码审阅 AI / 架构审计 AI / 安全审查 AI 的高密度项目总览与审阅路线图。对应当前版本 `v1.21.12`。代码行数、模块映射与测试数量由 `scripts/gen-review-brief.mjs` 自动同步并受 `--check` 漂移守卫保护。
 <!-- AUTO:INTRO:END -->
 
 <!-- AUTO:META:START -->
-> **同步快照（由 `scripts/gen-review-brief.mjs` 自动维护）**：版本 `v1.21.11` · 核心追踪文件 100 个（合计 150,192 行） · 测试套件 126 个 / 872 个用例 · 可运行 `node scripts/gen-review-brief.mjs --check` 检验零漂移。
+> **同步快照（由 `scripts/gen-review-brief.mjs` 自动维护）**：版本 `v1.21.12` · 核心追踪文件 100 个（合计 150,221 行） · 测试套件 126 个 / 873 个用例 · 可运行 `node scripts/gen-review-brief.mjs --check` 检验零漂移。
 <!-- AUTO:META:END -->
 
 ---
@@ -113,7 +113,7 @@ flowchart TB
 | `context/lib/conversation-identity.js` | 175 | 钩子与看门狗共享的主会话、Battle Mode 分支和子代理身份判定 |
 | `context/lib/code-outline.js` | 2,358 | 共享语言符号提取、紧凑签名和按字节预算的大纲 |
 | `context/lib/execution-receipts.js` | 165 | 从当前对话的 ctx_execute 工具回执识别执行记录，用于归属节省统计 |
-| `context/lib/read-history.js` | 573 | 检索当前会话压缩前的逐次读取及已交付的子会话回包，核对历史证据的归属和顺序 |
+| `context/lib/read-history.js` | 602 | 检索当前会话压缩前的逐次读取及已交付的子会话回包，核对历史证据的归属和顺序 |
 | `context/lib/instruction-recovery.js` | 92 | 按当前会话分页恢复仍然有效的用户指令与完整路径 |
 | `context/lib/large-output-archive.js` | 127 | 分段暂存超出内存窗口的执行输出，供同一来源的全文检索 |
 | `context/lib/output-pem-filter.js` | 65 | 跨输出分段识别并遮蔽多行私钥，保留前后的日志记录 |
@@ -294,7 +294,7 @@ WAL 模式 + `busy_timeout = 5000` + `synchronous = NORMAL` + `_withBusyRetry` �
 ```bash
 # 1. 全量 126 个测试套件（覆盖全部生命周期钩子、双 MCP、缓存诊断、看门狗、多宿主安装/自更新、性能优化与安全回归）
 npm test
-# 预期基线：872/872 PASS, 0 fail
+# 预期基线：873/873 PASS, 0 fail
 
 # 2. 静态 Import 图打包完整性与 runtime/devtools 隔离校验
 npm run verify:pkg

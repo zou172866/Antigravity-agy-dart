@@ -9,6 +9,82 @@ import { createTools } from "../context/lib/tools.js";
 const call = (id, name, args) => ({ type: "PLANNER_RESPONSE", tool_calls: [{ id, name, args }] });
 const reply = (tool_call_id, content, meta = {}) => ({ type: "GENERIC", tool_call_id, content, ...meta });
 
+test("read-history handles survive path/descriptor volume differences and reject rewritten or rotated evidence", async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-history-volume-"));
+  const cwd = path.join(temp, "work");
+  const brain = path.join(temp, "brain");
+  const sid = "volume-history";
+  const logs = path.join(brain, sid, ".system_generated", "logs");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(logs, { recursive: true });
+  const file = path.join(logs, "transcript.jsonl");
+  const content = "invoice-review = A";
+  const transcript = [
+    call("view", "read_file", { Path: "ledger.txt" }), reply("view", content), { type: "CHECKPOINT" }
+  ].map(row => JSON.stringify(row)).join("\n") + "\n";
+  fs.writeFileSync(file, transcript);
+  const store = new ContextModeStore({ dbPath: path.join(temp, "store.sqlite") });
+  t.after(() => {
+    store.close();
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  // Windows Server 2025 with Node 22.16 reports dev=0 for path stat and the
+  // volume serial for fstat. Other platforms require the two values to agree.
+  const canonical = fs.realpathSync.native(file);
+  if (process.platform === "win32") {
+    const statSync = fs.statSync;
+    t.mock.method(fs, "statSync", (name, ...args) => {
+      const stat = statSync(name, ...args);
+      if (stat && typeof name === "string" && !path.relative(canonical, name)) stat.dev = 0;
+      return stat;
+    });
+  }
+  const api = createTools({ store, getCwd: () => cwd, getSessionId: () => sid,
+    getDirectConversationId: () => sid, recoveryBrainRoots: [brain], includeDefaultBrainRoots: false });
+  const query = { queries: ["invoice-review"] };
+  assert.match((await api.ctx_resume()).hint, /ctx_search/);
+  const { hits } = await api.ctx_search(query);
+  assert.deepEqual(hits.map(hit => hit.snippet), [content]);
+  const handle = { sourceId: hits[0].sourceId, ord: hits[0].ord };
+  const markerKey = "read_history:" + sid;
+  const current = JSON.parse(store.getTimedMeta(markerKey));
+  const { location, refs, occurrences } = current.logs[0];
+  const { dev, ino, birthtimeMs, size, mtimeMs } = fs.statSync(canonical);
+  // The previous release persisted path-stat fields without a format tag.
+  const legacy = { ...current, logs: [{ location, refs, occurrences, dev, ino, birthtimeMs, size, mtimeMs }] };
+  delete legacy.fileIdentity;
+  for (const marker of [legacy, current]) {
+    store.setTimedMeta(markerKey, JSON.stringify(marker));
+    const expanded = await api.ctx_search(handle);
+    assert.ok(expanded.found);
+    assert.equal(expanded.chunks[0].body, content);
+  }
+  const otherDevice = current.logs[0].dev === 0 ? 1 : 0;
+  for (const [field, other] of [["dev", otherDevice], ["ino", ino + 65536]]) {
+    const mismatched = structuredClone(current);
+    mismatched.logs[0][field] = other;
+    store.setTimedMeta(markerKey, JSON.stringify(mismatched));
+    assert.equal((await api.ctx_search(handle)).found, false, field + " differs from the indexed handle");
+  }
+  store.setTimedMeta(markerKey, JSON.stringify(current));
+
+  // Grow the file so the same-size mtime guard cannot mask a wrong byte proof.
+  fs.writeFileSync(file, transcript.replace(content, "invoice-review = B") + "\n");
+  assert.equal((await api.ctx_search(handle)).found, false);
+  assert.equal((await api.ctx_search(query)).totalMatches, 0);
+
+  // This is a distinct file containing the original bytes at the original
+  // offsets. A valid byte proof alone would let the old handle through.
+  fs.renameSync(file, path.join(logs, "rotated.jsonl"));
+  fs.writeFileSync(file, transcript + "\n");
+  for (const marker of [legacy, current]) {
+    store.setTimedMeta(markerKey, JSON.stringify(marker));
+    assert.equal((await api.ctx_search(handle)).found, false);
+    assert.equal((await api.ctx_search(query)).totalMatches, 0);
+  }
+});
+
 test("ctx_search pages current FTS and delivered reads from both owned transcripts, preserving privacy and exact handles", async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-read-history-"));
   const cwd = path.join(temp, "repo");
