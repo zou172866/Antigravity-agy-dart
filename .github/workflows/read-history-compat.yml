@@ -1,0 +1,50 @@
+name: Read history compatibility
+on:
+  push:
+    branches: [qa/read-history-win2216-v12112]
+permissions:
+  contents: read
+jobs:
+  read-history:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: ["22.16.0", "24"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Compare path and handle metadata for a new transcript
+        shell: pwsh
+        run: |
+          @'
+          import fs from 'node:fs';
+          import os from 'node:os';
+          import path from 'node:path';
+          const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-history-stat-'));
+          const file=path.join(dir,'transcript.jsonl');
+          fs.writeFileSync(file,'{"type":"CHECKPOINT"}\n');
+          const fd=fs.openSync(file,'r');
+          for(const bigint of [false,true]){
+            const pathStat=fs.statSync(file,{bigint});
+            const fdStat=fs.fstatSync(fd,{bigint});
+            for(const k of ['dev','ino','birthtimeMs','mtimeMs','size']){
+              console.log(k,bigint,String(pathStat[k]),String(fdStat[k]),pathStat[k]===fdStat[k]);
+            }
+          }
+          fs.closeSync(fd);
+          fs.rmSync(dir,{recursive:true});
+          '@ | node --input-type=module
+      - name: Run historical read and authority regressions
+        shell: pwsh
+        run: |
+          $testHome = Join-Path $env:RUNNER_TEMP ('agy-history-home-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $testHome | Out-Null
+          $env:HOME = $testHome
+          $env:USERPROFILE = $testHome
+          $env:ANTIGRAVITY_GEMINI_DIR = Join-Path $testHome '.gemini'
+          $env:AGY_DART_HOME = Join-Path $testHome '.agy-dart'
+          node --test tests/read-history-occurrences.test.mjs tests/read-history-recovery.test.mjs tests/authority-transitions.test.mjs
