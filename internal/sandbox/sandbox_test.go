@@ -1,0 +1,282 @@
+package sandbox
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"agy-dart/internal/proc"
+)
+
+func TestBuildSafeChildEnvStripsSecrets(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"HOME=/home/user",
+		"LC_ALL=en_US.UTF-8",
+		"OPENAI_API_KEY=sk-secret",
+		"ANTHROPIC_API_KEY=sk-ant-secret",
+		"GITHUB_TOKEN=ghp_secret",
+		"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+		"MY_CUSTOM_SECRET=xyz",
+		"DB_PASSWORD=hunter2",
+		"HTTP_PROXY=http://user:pass@proxy.internal:8080",
+		"HTTPS_PROXY=https://proxy.example.com:8443",
+		"CUSTOM_SAFE_VAR=hello",
+	}
+
+	got := BuildSafeChildEnv(base, []string{"CUSTOM_SAFE_VAR", "OPENAI_API_KEY", "MY_CUSTOM_SECRET"}, nil)
+	envMap := make(map[string]string, len(got))
+	for _, kv := range got {
+		eq := strings.IndexByte(kv, '=')
+		envMap[kv[:eq]] = kv[eq+1:]
+	}
+
+	for _, mustKeep := range []string{"PATH", "HOME", "LC_ALL", "HTTPS_PROXY", "CUSTOM_SAFE_VAR"} {
+		if _, ok := envMap[mustKeep]; !ok {
+			t.Fatalf("expected %s to be preserved, got %v", mustKeep, envMap)
+		}
+	}
+	for _, mustDrop := range []string{
+		"OPENAI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"GITHUB_TOKEN",
+		"AWS_ACCESS_KEY_ID",
+		"MY_CUSTOM_SECRET",
+		"DB_PASSWORD",
+		"HTTP_PROXY",
+	} {
+		if _, ok := envMap[mustDrop]; ok {
+			t.Fatalf("expected %s to be stripped", mustDrop)
+		}
+	}
+}
+
+func TestIsLikelyESMCode(t *testing.T) {
+	cases := []struct {
+		src  string
+		want bool
+	}{
+		{`console.log("hello")`, false},
+		{`const s = "import foo from 'bar'"; console.log(s);`, false},
+		{"// import foo from 'bar'\nconsole.log(1);", false},
+		{"const re = /import x/; console.log(re);", false},
+		{"const fn = () => import('fs');", false},
+		{"import fs from 'node:fs'; console.log(fs);", true},
+		{"export const x = 42;", true},
+		{"console.log(import.meta.url);", true},
+	}
+	for _, tc := range cases {
+		if got := IsLikelyESMCode(tc.src); got != tc.want {
+			t.Errorf("IsLikelyESMCode(%q) = %v, want %v", tc.src, got, tc.want)
+		}
+	}
+}
+
+func TestRunPowerShellParamAndUTF8(t *testing.T) {
+	if _, err := resolvePowerShellBinary(); err != nil {
+		t.Skip("powershell not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	out, err := Run(ctx, Job{
+		Language: PowerShell,
+		Code:     "param([string]$first, [string]$second)\nWrite-Output \"arg1=$first arg2=$second 中文\"",
+		Args:     []string{"hello world", "a&b"},
+		Timeout:  30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run PowerShell failed: %v (stderr=%q)", err, out.Stderr)
+	}
+	if !out.OK || out.ExitCode != 0 {
+		t.Fatalf("unexpected PowerShell status: ok=%v code=%d stderr=%q", out.OK, out.ExitCode, out.Stderr)
+	}
+	if !strings.Contains(out.Stdout, "arg1=hello world") || !strings.Contains(out.Stdout, "arg2=a&b") || !strings.Contains(out.Stdout, "中文") {
+		t.Fatalf("unexpected PowerShell stdout: %q", out.Stdout)
+	}
+}
+
+func TestRunCmdVerbatimAndMultiline(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("cmd test requires Windows")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	out, err := Run(ctx, Job{
+		Language: Cmd,
+		Code:     "echo first=\"%~1\"\r\necho second=\"%~2\"",
+		Args:     []string{"foo bar", "baz&qux"},
+		Timeout:  15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run Cmd failed: %v (stderr=%q)", err, out.Stderr)
+	}
+	if !out.OK || out.ExitCode != 0 {
+		t.Fatalf("unexpected Cmd status: ok=%v code=%d stderr=%q", out.OK, out.ExitCode, out.Stderr)
+	}
+	if !strings.Contains(out.Stdout, `first="foo bar"`) || !strings.Contains(out.Stdout, `second="baz&qux"`) {
+		t.Fatalf("unexpected Cmd stdout: %q", out.Stdout)
+	}
+}
+
+func TestRunNodeJSAndESM(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available in PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	out, err := Run(ctx, Job{
+		Language: NodeJS,
+		Code:     `import path from "node:path"; console.log("esm:" + path.basename("/a/b.txt") + ":" + process.argv[2]);`,
+		Args:     []string{"ok"},
+		Timeout:  15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run NodeJS ESM failed: %v (stderr=%q)", err, out.Stderr)
+	}
+	if !out.OK || !strings.Contains(out.Stdout, "esm:b.txt:ok") {
+		t.Fatalf("unexpected NodeJS stdout: ok=%v out=%q err=%q", out.OK, out.Stdout, out.Stderr)
+	}
+}
+
+func TestPEMSplitChunkRedactionAndArchiveSpill(t *testing.T) {
+	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----"
+	prefix := strings.Repeat("A", 4085)
+	suffix := strings.Repeat("Z", 128)
+	raw := prefix + pem + suffix
+
+	arch := NewLargeOutputArchive(1 << 20)
+	defer arch.Close()
+
+	res := proc.Result{
+		ExitCode: 0,
+		Stdout: proc.Captured{
+			Head:       []byte(raw),
+			TotalBytes: int64(len(raw)),
+		},
+	}
+	out, err := finalizeOutput(res, nil, 512, arch, "test-pem-spill")
+	if err != nil {
+		t.Fatalf("finalizeOutput error: %v", err)
+	}
+	if out.PEMRedactions != 1 {
+		t.Fatalf("expected 1 PEM redaction, got %d", out.PEMRedactions)
+	}
+	if !out.Truncated {
+		t.Fatalf("expected Truncated=true when output exceeds MaxBytes=512")
+	}
+	if strings.Contains(out.Stdout, "MIIEowIBAAKCAQEA") {
+		t.Fatalf("raw PEM leaked into stdout preview")
+	}
+
+	full, err := arch.ReadAll("test-pem-spill")
+	if err != nil {
+		t.Fatalf("arch.ReadAll failed: %v", err)
+	}
+	if strings.Contains(full, "MIIEowIBAAKCAQEA") || !strings.Contains(full, "[REDACTED:PRIVATE_KEY]") {
+		t.Fatalf("expected redacted PEM in archive, got len=%d", len(full))
+	}
+	if !strings.HasSuffix(full, suffix) {
+		t.Fatalf("expected archive to retain tail suffix")
+	}
+
+	hits, err := arch.Search("test-pem-spill", "REDACTED:PRIVATE_KEY")
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("expected archive Search hit, got hits=%v err=%v", hits, err)
+	}
+}
+
+func TestTimeoutTreeKill(t *testing.T) {
+	ctx := context.Background()
+	var job Job
+	if runtime.GOOS == "windows" {
+		if _, err := resolvePowerShellBinary(); err != nil {
+			t.Skip("powershell not available")
+		}
+		job = Job{
+			Language: PowerShell,
+			Code:     "Start-Sleep -Seconds 30",
+			Timeout:  1 * time.Second,
+		}
+	} else {
+		job = Job{
+			Language: Shell,
+			Code:     "sleep 30",
+			Timeout:  1 * time.Second,
+		}
+	}
+	out, _ := Run(ctx, job)
+	if !out.TimedOut || out.ExitCode != 124 {
+		t.Fatalf("expected TimedOut=true and ExitCode=124, got timedOut=%v exitCode=%d", out.TimedOut, out.ExitCode)
+	}
+}
+
+func TestLargeOutputArchiveSafeLineBreakAndClose(t *testing.T) {
+	text := "line1\nAuthorization: Bearer\n"
+	idx := SafeLineBreak(text)
+	if idx != len("line1\n") {
+		t.Fatalf("SafeLineBreak(%q) = %d, want %d", text, idx, len("line1\n"))
+	}
+
+	arch := NewLargeOutputArchive(0)
+	st, err := arch.StartStream("s1")
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	_, _ = st.Write([]byte("hello world\n"))
+	if err := st.Finish(); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	tmpDir := arch.tmpDir
+	if err := arch.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if tmpDir != "" {
+		if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+			t.Fatalf("expected temp archive dir %s to be removed on Close", tmpDir)
+		}
+	}
+}
+
+func TestDetectRuntimesAndSecretEnvInChild(t *testing.T) {
+	runtimes := DetectRuntimes()
+	if len(runtimes) == 0 {
+		t.Fatal("expected non-empty runtime map")
+	}
+
+	if _, err := exec.LookPath("node"); err != nil {
+		return
+	}
+	t.Setenv("OPENAI_API_KEY", "sk-should-not-leak-to-child-process")
+	out, err := Run(context.Background(), Job{
+		Language: NodeJS,
+		Code:     `console.log(process.env.OPENAI_API_KEY || "STRIPPED");`,
+		Timeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run node: %v", err)
+	}
+	if strings.TrimSpace(out.Stdout) != "STRIPPED" {
+		t.Fatalf("expected OPENAI_API_KEY to be stripped in child, got %q", out.Stdout)
+	}
+
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "hello.js")
+	if err := os.WriteFile(script, []byte(`console.log("file-ok");`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out2, err := Run(context.Background(), Job{
+		File:    script,
+		Timeout: 10 * time.Second,
+	})
+	if err != nil || strings.TrimSpace(out2.Stdout) != "file-ok" {
+		t.Fatalf("inferred JS file run failed: err=%v out=%q", err, out2.Stdout)
+	}
+}

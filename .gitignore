@@ -10,6 +10,8 @@ __pycache__/
 docs/
 native/island-win/build/
 native/island-win/dist/
+native/agy-fast/build/
+native/agy-fast/dist/
 *.obj
 *.pdb
 *.exe
