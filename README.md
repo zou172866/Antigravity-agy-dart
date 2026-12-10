@@ -88,13 +88,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.16/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.16/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -102,13 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 Send this to Antigravity:
 
 ```text
-Clone tag v1.21.16 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.21.17 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.21.16 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -222,6 +222,13 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## Changelog
+
+### v1.21.17
+
+- **Post-compact recovery now passes the exact conversation `sessionId` (`#30`)**: The post-compact anchor prompt now guides the AI to call `ctx_resume({ sessionId: "<id>" })` instead of bare `ctx_resume({})`, so shared multi-window hosts recover your current conversation's user instructions and checkpoint instead of falling back to another window's shared workspace bucket.
+- **Immediate mid-turn compaction recovery without late stale replays (`#31`)**: When auto-compaction fires mid-turn during a long tool chain, the recovery anchor now injects once on the very next continuation step (staying silent afterwards so hot KV-cache is preserved), and any uninjected episode expires cleanly once a turn finishes so later unrelated chats never replay stale file lists or old errors.
+- **Multi-window isolation and automatic decay for zombie check failures (`#31`)**: Post-compact anchors never fall back to shared `workspace:<hash>` buckets when a conversation ID is known; flag-corrected CLI retries (`--flag old` → `--flag new`), broad test suite passes after ad-hoc negative probes, clean `git commit` runs, and multi-turn aging now clear stale ghost failures so hot-cache compaction advice is never stuck indefinitely.
+- **Clearer `cache-audit` skill & host built-in baseline accounting**: `npm run cache:audit` now discovers `~/.agents/skills/` (with symlink deduplication and `--workspace-only` isolation) and separates Antigravity's read-only built-in skills (`hostBaseline`) with zero score penalty.
 
 ### v1.21.16
 

@@ -88,13 +88,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.16/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.16/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -102,13 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.16 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.17 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.16 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -222,6 +222,13 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.21.17
+
+- **压后恢复锚点精准携带会话 ID，告别多窗串台与约束丢失（`#30`）**：上下文压缩后的恢复提示现在会显式输出 `ctx_resume({ sessionId: "<当前会话 ID>" })`（缺失或异常时自动安全回退），多窗口共享宿主下按提示调用也能准确取回当前对话的用户约束与进度，不再串台到共享工作区桶。
+- **长任务半路自动压缩首跳即护航，任务结束后不再迟到弹旧账（`#31`）**：自动工具链中途触发压缩时，紧接着的下一跳就会一次性注入恢复锚点并立刻静默不扰热缓存；若某次压缩已跨过完整收口回复（`DONE`），旧快照会自动过期作废，下一轮闲聊不再冷不丁弹出过时的修改文件清单。
+- **多窗隔离与僵尸历史报错自然消退（`#31`）**：已知当前会话 ID 时压后锚点不再回退读取共享 `workspace:` 桶；命令行改对参数重跑通过（如 `--flag old` 改为 `--flag new`）、故意跑的反例测试在全套测试通过或跨多轮无复现后、以及完成正常 `git commit` 后，陈旧一次性报错会自动销账，不再永久锁死热缓存建议。
+- **`cache-audit` 补全 `~/.agents/skills/` 扫描与宿主内置只读底座拆账**：体检命令现在能识别全局代理技能目录（自动符号链接去重，支持 `--workspace-only` 隔离），并将宿主内置只读技能单独列为「宿主底座（0 告警、0 扣分）」，账本更清晰。
 
 ### v1.21.16
 
