@@ -1,0 +1,515 @@
+@layer palettes {
+  /* Per-band accent borders, ambient tints, and semantic CSS vars backed by tokens.css */
+  .card[data-band="ctx"] {
+    --band-tint: var(--tint-ctx);
+    --band-edge: var(--edge-ctx);
+    --band-accent: var(--accent);
+    background: var(--ctx-box-bg, var(--bg-panel));
+    border-color: var(--ctx-box-border, var(--edge-ctx, var(--border)));
+    box-shadow: var(--ctx-box-shadow, var(--card-shadow));
+  }
+
+  .card[data-band="ctx"].is-warn {
+    --band-edge: var(--warn);
+    --band-accent: var(--warn);
+    background: var(--ctx-box-warn-bg, var(--bg-panel));
+    border-color: var(--ctx-box-warn-border, var(--warn-border));
+    box-shadow: var(--ctx-box-warn-shadow, var(--card-shadow));
+  }
+
+  .card[data-band="ctx"].is-critical {
+    --band-edge: var(--danger);
+    --band-accent: var(--danger);
+    background: var(--ctx-box-critical-bg, var(--bg-panel));
+    border-color: var(--ctx-box-critical-border, var(--danger-border));
+    box-shadow: var(--ctx-box-critical-shadow, var(--card-shadow));
+  }
+
+  .card[data-band="safety"] {
+    --band-tint: var(--tint-safety);
+    --band-edge: var(--edge-safety);
+    --band-accent: var(--ok);
+    background-color: var(--bg-panel);
+    background-image: linear-gradient(180deg, var(--tint-safety, transparent) 0%, var(--bg-panel) 56px);
+    border-color: var(--border);
+    border-top-color: var(--edge-safety, var(--border));
+  }
+
+  .card[data-band="watchdog"] {
+    --band-tint: var(--tint-watchdog);
+    --band-edge: var(--edge-watchdog);
+    --band-accent: var(--turn-bar-mid);
+    background-color: var(--bg-panel);
+    background-image: linear-gradient(180deg, var(--tint-watchdog, transparent) 0%, var(--bg-panel) 56px);
+    border-color: var(--border);
+    border-top-color: var(--edge-watchdog, var(--border));
+  }
+
+  .card[data-band="savings"] {
+    --band-tint: var(--tint-savings);
+    --band-edge: var(--edge-savings);
+    --band-accent: var(--ok);
+    background-color: var(--bg-panel);
+    background-image: linear-gradient(180deg, var(--tint-savings, transparent) 0%, var(--bg-panel) 56px);
+    border-color: var(--border);
+    border-top-color: var(--edge-savings, var(--border));
+  }
+
+  .card[data-band="search"] {
+    --band-tint: var(--tint-search);
+    --band-edge: var(--edge-search);
+    --band-accent: var(--accent-search);
+    background-color: var(--bg-panel);
+    background-image: linear-gradient(180deg, var(--tint-search, transparent) 0%, var(--bg-panel) 56px);
+    border-color: var(--border);
+    border-top-color: var(--edge-search, var(--border));
+  }
+
+  .card[data-band="exempt"] {
+    --band-tint: var(--tint-exempt);
+    --band-edge: var(--edge-exempt);
+    --band-accent: var(--accent-exempt);
+    background-color: var(--bg-panel);
+    background-image: linear-gradient(180deg, var(--tint-exempt, transparent) 0%, var(--bg-panel) 56px);
+    border-color: var(--border);
+    border-top-color: var(--edge-exempt, var(--border));
+  }
+
+  .card[data-band="health"] {
+    --band-tint: var(--tint-health);
+    --band-edge: var(--edge-health);
+    --band-accent: var(--accent-health);
+    background-color: var(--bg-panel);
+    background-image: linear-gradient(180deg, var(--tint-health, transparent) 0%, var(--bg-panel) 56px);
+    border-color: var(--border);
+    border-top-color: var(--edge-health, var(--border));
+  }
+
+  /* ── Macaron Neo-Brutalist Refinements ── */
+  [data-palette="macaron"] .topbar {
+    border-bottom: 1.5px solid var(--border-strong);
+  }
+
+  [data-palette="macaron"] .brand-title {
+    font-weight: 800;
+  }
+
+  [data-palette="macaron"] .card,
+  [data-palette="macaron"] .fold-menu,
+  [data-palette="macaron"] .quota-header-card,
+  [data-palette="macaron"] .star-banner {
+    border: 1.5px solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+  }
+
+  [data-palette="macaron"] .kv-spotlight {
+    border: 1.5px solid var(--ctx-spotlight-border);
+  }
+
+  [data-palette="macaron"] .card-title {
+    font-weight: 700;
+  }
+
+  [data-palette="macaron"][data-theme="light"] .card-title::before {
+    width: 4px;
+    box-shadow: 0 0 0 1px rgba(20, 20, 20, 0.55);
+  }
+
+  [data-palette="macaron"][data-theme="light"] .kv-dual-track {
+    background: #24262D;
+    border: 1px solid #141414;
+  }
+
+  [data-palette="macaron"] .appearance-option.is-active {
+    border-color: var(--border-strong);
+  }
+
+  [data-palette="macaron"][data-theme="light"] .appearance-option.is-active {
+    background: #FFF7CC;
+    color: #141414;
+  }
+
+  [data-palette="macaron"] .section-jump-chip.is-active,
+  [data-palette="macaron"] .section-jump-chip[aria-current="true"] {
+    background: var(--accent);
+    border-color: #141414;
+    color: var(--accent-fg);
+    font-weight: 700;
+  }
+
+  /* ── Sakura Snow Milkshake / Dark Berry Refinements ── */
+  [data-palette="sakura"] .card,
+  [data-palette="sakura"] .fold-menu,
+  [data-palette="sakura"] .star-banner {
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+  }
+
+  [data-palette="sakura"] .kv-spotlight {
+    border-radius: 10px;
+    border: 1px solid var(--ctx-spotlight-border);
+  }
+
+  [data-palette="sakura"][data-theme="light"] .freshness-dot:not(.is-disconnected):not(.is-busy) {
+    background: #FF8FAB;
+    box-shadow: 0 0 0 3px rgba(255, 143, 171, 0.28);
+  }
+
+  [data-palette="sakura"][data-theme="mocha"] .freshness-dot:not(.is-disconnected):not(.is-busy) {
+    background: #FF8FAB;
+    box-shadow: 0 0 0 3px rgba(255, 143, 171, 0.22);
+  }
+
+  /* ── Unit-00 Frost Tactical Refinements ── */
+  [data-palette="unit00"] .topbar {
+    border-bottom: 1px solid var(--border-strong);
+    position: sticky;
+  }
+
+  [data-palette="unit00"]:not([data-popout="1"]) .topbar::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -3px;
+    height: 3px;
+    pointer-events: none;
+    background: repeating-linear-gradient(125deg, #5095CC 0 9px, #E8F5FF 9px 18px);
+    opacity: 0.85;
+  }
+
+  [data-palette="unit00"][data-theme="mocha"]:not([data-popout="1"]) .topbar::after {
+    background: repeating-linear-gradient(125deg, #3F76A3 0 9px, #0E1F30 9px 18px);
+    opacity: 0.9;
+  }
+
+  [data-palette="unit00"] .card,
+  [data-palette="unit00"] .fold-menu,
+  [data-palette="unit00"] .star-banner {
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+  }
+
+  [data-palette="unit00"] .kv-spotlight {
+    border-radius: 5px;
+    border: 1px solid var(--ctx-spotlight-border);
+  }
+
+  [data-palette="unit00"][data-theme="light"] .btn:not(.btn-primary):not(.btn-danger),
+  [data-palette="unit00"][data-theme="light"] .quota-header-card,
+  [data-palette="unit00"][data-theme="light"] .keepalive-group:not(.is-on):not(.is-warn) {
+    background: #F1F8FE;
+    border-color: #BAD9EE;
+    color: #173A54;
+  }
+
+  /* ── Borderlands Comic-Ink Linework Refinements (kairos / pandora / echo3) ── */
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]) {
+    font-synthesis-weight: none;
+    --bl-bw: 2.5px;
+    --bl-lift: 2.5px;
+    --bl-lift-hover: 4px;
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-theme="mocha"] {
+    --bl-ink-stroke: #050608;
+    --bl-hero-drop: var(--accent);
+    --bl-vignette: rgba(0, 0, 0, 0.42);
+    --bl-hatch-line: rgba(5, 6, 8, 0.72);
+    --bl-halftone-opacity: 0.11;
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-theme="light"] {
+    --bl-ink-stroke: #12161E;
+    --bl-hero-drop: var(--bl-ink-stroke);
+    --bl-vignette: rgba(18, 22, 30, 0.09);
+    --bl-glow: rgba(255, 255, 255, 0.62);
+    --bl-hatch-line: rgba(18, 22, 30, 0.22);
+    --bl-halftone-opacity: 0.13;
+  }
+
+  [data-palette="kairos"][data-theme="mocha"] {
+    --bl-header-bg: #202838;
+    --bl-glow: rgba(0, 210, 255, 0.075);
+    --bl-dot-color: rgba(232, 238, 245, 0.08);
+    --bl-scanline: rgba(0, 210, 255, 0.038);
+    --bl-stripe-a: #FFB900;
+    --bl-stripe-b: #131720;
+    --bl-hatch-accent: rgba(0, 210, 255, 0.30);
+    --bl-ok-aura: rgba(0, 210, 255, 0.22);
+  }
+
+  [data-palette="kairos"][data-theme="light"] {
+    --bl-header-bg: #E4EAF2;
+    --bl-ink-stroke: #12161E;
+    --bl-dot-color: rgba(18, 22, 30, 0.07);
+    --bl-scanline: rgba(0, 125, 168, 0.025);
+    --bl-stripe-a: #FFB900;
+    --bl-stripe-b: #12161E;
+    --bl-hatch-accent: rgba(18, 22, 30, 0.16);
+    --bl-grid: rgba(18, 22, 30, 0.055);
+    --bl-ok-aura: rgba(0, 125, 168, 0.16);
+  }
+
+  [data-palette="pandora"][data-theme="mocha"] {
+    --bl-header-bg: #262E39;
+    --bl-glow: rgba(255, 204, 0, 0.065);
+    --bl-dot-color: rgba(255, 204, 0, 0.10);
+    --bl-scanline: rgba(17, 204, 207, 0.045);
+    --bl-stripe-a: #FFCC00;
+    --bl-stripe-b: #141414;
+    --bl-hatch-accent: rgba(255, 204, 0, 0.32);
+    --bl-ok-aura: rgba(255, 204, 0, 0.20);
+  }
+
+  [data-palette="pandora"][data-theme="light"] {
+    --bl-header-bg: #E7D6B1;
+    --bl-ink-stroke: #141414;
+    --bl-dot-color: rgba(20, 20, 20, 0.09);
+    --bl-scanline: rgba(20, 20, 20, 0.025);
+    --bl-stripe-a: #FFCC00;
+    --bl-stripe-b: #141414;
+    --bl-hatch-accent: rgba(255, 204, 0, 0.30);
+    --bl-ok-aura: rgba(231, 130, 11, 0.16);
+  }
+
+  [data-palette="echo3"][data-theme="mocha"] {
+    --bl-header-bg: #1C2545;
+    --bl-glow: rgba(17, 204, 207, 0.10);
+    --bl-dot-color: rgba(17, 204, 207, 0.11);
+    --bl-scanline: rgba(17, 204, 207, 0.06);
+    --bl-stripe-a: #11CCCF;
+    --bl-stripe-b: #0E0B26;
+    --bl-hatch-accent: rgba(17, 204, 207, 0.32);
+    --bl-ok-aura: rgba(17, 204, 207, 0.24);
+  }
+
+  [data-palette="echo3"][data-theme="light"] {
+    --bl-header-bg: #DCEAF5;
+    --bl-ink-stroke: #101929;
+    --bl-dot-color: rgba(16, 25, 41, 0.07);
+    --bl-scanline: rgba(15, 182, 189, 0.035);
+    --bl-stripe-a: #0FB6BD;
+    --bl-stripe-b: #101929;
+    --bl-hatch-accent: rgba(15, 182, 189, 0.24);
+    --bl-grid: rgba(35, 87, 137, 0.075);
+    --bl-ok-aura: rgba(15, 182, 189, 0.16);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) body {
+    background-color: var(--bg-canvas);
+    background-image:
+      repeating-linear-gradient(180deg, transparent 0 3px, var(--bl-scanline) 3px 4px),
+      radial-gradient(ellipse at 50% 0%, var(--bl-glow) 0%, transparent 56%),
+      linear-gradient(to right, var(--bl-grid) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--bl-grid) 1px, transparent 1px);
+    background-size: auto, auto, 24px 24px, 24px 24px;
+  }
+
+  @media (min-width: 840px) {
+    :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .shell {
+      border-left: var(--bl-bw) solid var(--border-strong);
+      border-right: var(--bl-bw) solid var(--border-strong);
+      box-shadow: inset 0 0 0 1px var(--border), var(--card-shadow);
+    }
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]) .topbar {
+    background: var(--bg-panel);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-bottom: var(--bl-bw) solid var(--border-strong);
+    position: sticky;
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .topbar::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -6px;
+    height: 6px;
+    pointer-events: none;
+    background: repeating-linear-gradient(-45deg, var(--bl-stripe-a) 0 10px, var(--bl-stripe-b) 10px 20px);
+    border-bottom: 1.5px solid var(--border-strong);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card {
+    position: relative;
+    isolation: isolate;
+    border-radius: 0;
+    border: var(--bl-bw) solid var(--border-strong);
+    box-shadow: inset 0 0 0 1px var(--border), var(--card-shadow);
+    clip-path: polygon(
+      0 0,
+      calc(100% - 14px) 0,
+      100% 14px,
+      100% 100%,
+      14px 100%,
+      0 calc(100% - 14px)
+    );
+    background-color: var(--bg-panel);
+    background-image:
+      linear-gradient(225deg, var(--border-strong) 0 11.5px, var(--border) 11.5px 12.5px, transparent 12.5px),
+      linear-gradient(45deg, var(--border-strong) 0 11.5px, var(--border) 11.5px 12.5px, transparent 12.5px);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card[data-band="ctx"] {
+    box-shadow: inset 0 0 0 1px var(--border), var(--card-shadow), 0 0 14px var(--bl-ok-aura);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card[data-band="ctx"].is-warn {
+    box-shadow: inset 0 0 0 1.5px var(--warn), var(--ctx-box-warn-shadow);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card[data-band="ctx"].is-critical {
+    box-shadow: inset 0 0 0 1.5px var(--danger), var(--ctx-box-critical-shadow);
+  }
+
+  /* Full-bleed comic header bar + 4px glowing rarity strip */
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card > .card-head,
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card > summary.accordion-summary {
+    position: relative;
+    margin: -12px -14px 2px;
+    padding: 9px 14px 10px;
+    background:
+      linear-gradient(-52deg, var(--bl-hatch-line) 0 2px, transparent 2px 6px) right center / 34px 100% no-repeat,
+      var(--bl-header-bg);
+    border-bottom: 1.5px solid var(--border-strong);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card > .card-head::after,
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]):not([data-popout="1"]) .card > summary.accordion-summary::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 4px;
+    background: var(--band-edge, var(--bl-strip-default));
+    box-shadow: 0 1px 8px var(--band-edge, var(--bl-strip-default));
+    pointer-events: none;
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-theme="light"]:not([data-popout="1"]) .card > .card-head::after,
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-theme="light"]:not([data-popout="1"]) .card > summary.accordion-summary::after {
+    height: 5px;
+    box-shadow: none;
+    border-bottom: 1.5px solid var(--border-strong);
+  }
+
+  /* Primary Spotlight Panel: solid --bg-inset + 5px left rarity edge */
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]) .kv-spotlight {
+    border-radius: 3px;
+    border: var(--bl-bw) solid var(--border-strong);
+    background-color: var(--bg-inset);
+    border-left: 5px solid var(--edge-ctx);
+    box-shadow: inset 0 0 0 1px var(--border), var(--card-shadow);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]) .card[data-band="ctx"].is-warn .kv-spotlight {
+    border-left-color: var(--warn);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]) .card[data-band="ctx"].is-critical .kv-spotlight {
+    border-left-color: var(--danger);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"]) .fold-menu {
+    border-radius: 2px;
+    border: var(--bl-bw) solid var(--border-strong);
+  }
+
+  /* Borderlands frameless Dynamic Island 45deg chamfer HUD */
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-popout="1"][data-frameless="1"] .shell {
+    border-radius: 0;
+    border-width: 2px;
+    clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-popout="1"][data-frameless="1"] .island-capsule-dot {
+    border-radius: 1px;
+    transform: rotate(45deg);
+  }
+
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-popout="1"][data-frameless="1"] .island-capsule-track,
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-popout="1"][data-frameless="1"] .island-capsule-fill,
+  :is([data-palette="kairos"], [data-palette="pandora"], [data-palette="echo3"])[data-popout="1"][data-frameless="1"] .island-micro-btn {
+    border-radius: 2px;
+  }
+
+  /* ── Candy Window Neo-Brutalist Refinements ── */
+  [data-palette="candy"] {
+    font-synthesis-weight: none;
+  }
+
+  [data-palette="candy"][data-theme="light"] body,
+  [data-palette="candy"][data-theme="light"] .shell {
+    background-color: var(--bg-canvas);
+    background-image: radial-gradient(rgba(20, 20, 20, 0.11) 1px, transparent 1px);
+    background-size: 16px 16px;
+  }
+
+  [data-palette="candy"][data-theme="mocha"] body,
+  [data-palette="candy"][data-theme="mocha"] .shell {
+    background-color: var(--bg-canvas);
+    background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 16px 16px;
+  }
+
+  [data-palette="candy"] .topbar {
+    border-bottom: 1.5px solid var(--border-strong);
+    box-shadow: var(--topbar-shadow);
+  }
+
+  [data-palette="candy"] .card,
+  [data-palette="candy"] .fold-menu,
+  [data-palette="candy"] .star-banner {
+    border-radius: 14px;
+    border: 2px solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+  }
+
+  [data-palette="candy"] .card {
+    overflow: hidden;
+    background-image: none;
+  }
+
+  [data-palette="candy"][data-theme="mocha"] .card {
+    border-width: 1.5px;
+    border-color: var(--band-edge);
+  }
+
+  [data-palette="candy"][data-theme="light"] .card > .card-head,
+  [data-palette="candy"][data-theme="light"] .card > summary.accordion-summary {
+    margin: -12px -14px 2px;
+    padding: 9px 14px;
+    background: var(--band-tint);
+    border-bottom: 1.5px solid #141414;
+  }
+
+  [data-palette="candy"][data-theme="mocha"] .card > .card-head,
+  [data-palette="candy"][data-theme="mocha"] .card > summary.accordion-summary {
+    margin: -12px -14px 2px;
+    padding: 9px 14px;
+    background: var(--band-tint);
+    border-bottom: 1.5px solid var(--band-edge);
+  }
+
+  /* Select option colors in dark mocha mode */
+  select option {
+    background: var(--select-option-bg, var(--bg-panel));
+    color: var(--select-option-fg, var(--text-primary));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .island-capsule-dot.is-busy {
+      animation: none;
+    }
+    .island-capsule-fill {
+      transition: none;
+    }
+  }
+}
