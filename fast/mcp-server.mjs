@@ -6824,7 +6824,7 @@ var SERVER_VERSION = (() => {
     const pkg = JSON.parse(fsSyncNode.readFileSync(pathNodeTop.join(FAST_PLUGIN_ROOT, "package.json"), "utf8"));
     if (pkg && typeof pkg.version === "string" && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return "1.21.17";
+  return "1.21.18";
 })();
 function isExplicitAbsoluteCwdFast(raw) {
   if (typeof raw !== "string") return false;

@@ -88,13 +88,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -102,13 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 Send this to Antigravity:
 
 ```text
-Clone tag v1.21.17 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.21.18 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.21.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.18 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -222,6 +222,11 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## Changelog
+
+### v1.21.18
+
+- **New 0-LLM Prompt & Harness Ablation Audit (`agy-dart audit harness` / `audit prompt`)**: Locally scans workspace and plugin rules, Skills, and hooks in milliseconds to surface outdated weak-model scaffolding—over-emphatic slogan density, ungrounded "double-check" rituals, forced specialist hand-offs / per-step reviewer loops, long micromanaged step recipes, monolithic bloat, and conflicting directives—while exempting hard security/schema/budget boundaries and reminding you of model-tier trade-offs.
+- **Bidirectional cross-session retrospective (`agy-dart audit retro`)**: Alongside friction-driven rule suggestions, offline retro reports now highlight stale/over-scaffolded workspace rules ready for ablation pruning and surface recurring zero-correction multi-step workflows suited for distilling into concise Skills, staying strictly within the `<= 6 KB` UTF-8 summary budget and zero-external-link offline HTML rules.
 
 ### v1.21.17
 

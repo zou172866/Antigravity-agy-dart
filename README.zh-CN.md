@@ -88,13 +88,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.17/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -102,13 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.17 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.18 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.18 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -222,6 +222,11 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.21.18
+
+- **新增 0-LLM 提示词与 Harness 消融体检（`agy-dart audit harness` / `audit prompt`）**：本地毫秒级只读扫描项目规则、Skills 与钩子中的“旧模型过时脚手架”（高频泛化强调口号、未绑定命令的悬空复查仪式、无门限强制派工或每步审查、超长微步骤流程、臃肿单文件与自相矛盾指令），自动豁免安全、格式与配额等硬红线，并附带模型档位权衡提示。
+- **跨会话复盘升级为「加减法 + 沉淀 Skill」双向闭环（`agy-dart audit retro`）**：除了从高频摩擦提炼补坑规则外，现在还能顺手标出可做消融瘦身的工作区规则/Skill，并聚合窗口期内零用户纠偏、顺利跑通的多步成功轨迹供反推精简 Skill，继续严守 `<= 6 KB` 摘要上限与零外链离线 HTML 规范。
 
 ### v1.21.17
 
