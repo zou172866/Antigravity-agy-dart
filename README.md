@@ -11,7 +11,7 @@
 Zero extra dependencies · Works automatically in the background · Built-in right-sidebar dashboard
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Node.js 22.16+ (22.x) or 24+](https://img.shields.io/badge/Node.js-22.16%2B_(22.x)_or_24%2B-38bdf8.svg)](package.json)
+[![Go 1.26+ Pure Go](https://img.shields.io/badge/Go-1.26%2B_Pure_Go-00ADD8.svg)](go.mod)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
@@ -19,7 +19,7 @@ Zero extra dependencies · Works automatically in the background · Built-in rig
 [![QQ Group](https://img.shields.io/badge/QQ_Group-1131633447-12B7F5.svg)](#community--custom-workflows)
 [![Contact](https://img.shields.io/badge/Custom_MCP_&_Consulting-mr.prj%40qq.com-07c160.svg)](#community--custom-workflows)
 
-[How to Install](#how-to-install) · [How to Update](#how-to-update) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [Changelog](#changelog) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+[How to Install](#how-to-install) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [Changelog](#changelog) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
 </div>
 
@@ -58,14 +58,8 @@ See at a glance how much context space is left, how many minutes until cache exp
 ### 5. Catch silent background quota burn (Safety Monitor)
 Antigravity can occasionally re-review long chats in the background and quietly burn through your 5-hour quota or trigger 429 errors. The plugin watches local logs automatically (and keeps history even if a restart wipes the log): when everything is calm it stays collapsed to one quiet line; if a burn burst or quota cliff hits, the panel expands in plain language and gives you a one-click **Pack Progress & New Chat** button to stop the bleed.
 
-### 6. Native Dynamic Island & 16 Persistent Themes
-Pop out a lightweight floating Dynamic Island anytime (zero-dependency native C++ app on Windows with ~29 ms cold start and ~5 MB RAM; native floating panel on macOS; smooth mini-browser fallback on Linux): stays tucked at the top of your screen as a compact pill, expands smoothly on hover or click to show context usage, cache timer, and quota without stealing focus, and can stay **Antigravity-only** by default. Comes with **16 synced themes** (**8 palettes** × Light/Dark, including Macaron, Sakura, Unit-00, Borderlands comic HUDs, Candy Window, and Classic) saved locally so restarts, cleanups, and updates never reset your look.
-
-### 7. Block idle background wake-ups before they burn tokens
-When Antigravity sends a background idle notice while your machine is unattended or waiting on a long command, `agy-dart` blocks that empty turn by default so your entire conversation isn't reread for nothing. Real user messages, finished tasks, and unknown notices always pass through, and very long-timeout commands are automatically promoted to daemon mode so they stop interrupting you.
-
 ### Other built-in features
-1. **Keep your place across repeated `/compact` runs**: Tracks modified files, latest test/build status, saved reference IDs, per-file read/edit grants (including revocations), and earlier file reads/subagent reports so the AI picks right back up even after multiple compactions.
+1. **Keep your place after `/compact`**: Tracks modified files, latest test/build status, and saved reference IDs in the background so the AI picks right back up after compacting.
 2. **Local search for long docs & web pages**: Saves multi-thousand-word docs or web pages locally by section and pulls only matching snippets by keyword.
 3. **Filter huge logs & tables locally first**: On multi-MB logs, CSVs, or huge JSON dumps, the AI runs a quick local script to summarize (e.g., top 5 failing endpoints) and brings only the answer into chat; big JSON blobs automatically surface error rows.
 4. **Workspace map on new chats**: Gives the AI a compact folder layout, script list, and core-file overview as soon as a new chat starts.
@@ -73,7 +67,7 @@ When Antigravity sends a background idle notice while your machine is unattended
 6. **Secret masking & sensitive-file protection**: Masks API keys and tokens in logs or web pages, blocks accidental reads of `.env` files when configured, and stops untrusted Git configs from running external commands.
 7. **Keep tool replies under 8.8 KB**: Antigravity spills tool replies above ~10 KB into a temp file that costs an extra read turn; the plugin stays inside 8.8 KB and shifts leftover space from short passing checks to real error stack traces.
 8. **Usage breakdown, inline diagnostic cards & one-click updates**: Inspect how much context goes to file reads, terminal output, or subagents, view 15-turn cache trends, see interactive inline cards when running `ctx_stats` / `ctx_doctor` (with one-click jump pills to open the side panel on Antigravity `v2.35.1+`), update right from the panel top bar, or replay past chats via CLI to estimate cache hits and warming cost.
-9. **Plays nicely with your Skills + Skills & Quota Audits**: Your Skills handle workflows while `agy-dart` quietly guards file reads, trims logs, and watches cache underneath; run `node bin/agy-dart.mjs audit skills` to inspect Skill startup tax or `node bin/agy-dart.mjs audit quota` (with `--mark-gemini <pct>` / `--mark-claude-gpt <pct>` and `--calibrate-baseline`) to separate 1× work by model pool, thinking-token cost attribution & per-model breakdown (`modelBreakdown`), `#1890` 4× custom-agent calls, and `#1886` background reviews.
+9. **Plays nicely with your Skills + Cache & Quota Audits**: Your Skills handle workflows while `agy-dart` quietly guards file reads, trims logs, and watches cache underneath; run `agy-dart audit cache --no-live` or `agy-dart audit quota` to inspect cache status and quota pools.
 
 > Antigravity updates frequently — click **Star** at the top right to follow compatibility updates.
 
@@ -81,7 +75,7 @@ When Antigravity sends a background idle notice while your machine is unattended
 
 ## How to Install
 
-Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages — the installer checks that Node's built-in SQLite search engine (FTS5 with trigram) is ready.
+Built as a **100% pure-Go (`CGO_ENABLED=0`) single binary** with an embedded SQLite FTS5 (Porter + Trigram) engine — zero Node.js runtime required. Requires **Go 1.26+** to build from source (or download a prebuilt binary from GitHub Releases).
 
 ### Option 1: One-line terminal install (no clone needed)
 
@@ -102,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 Send this to Antigravity:
 
 ```text
-Clone tag v1.21.16 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, build with `CGO_ENABLED=0 go build ./cmd/agy-dart`, run `agy-dart install`, and confirm `agy-dart doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
@@ -111,8 +105,8 @@ Clone tag v1.21.16 of https://github.com/zou172866/Antigravity-agy-dart.git to a
 git clone --branch v1.21.16 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
-# Windows PowerShell (optional -InstallRg auto-installs ripgrep)
-.\install.ps1 -InstallRg
+# Windows PowerShell
+.\install.ps1
 
 # macOS / Linux
 ./install.sh
@@ -121,42 +115,16 @@ cd Antigravity-agy-dart
 **Other commands:**
 
 ```bash
-node scripts/install.mjs install                        # Global install (auto-syncs GEMINI_HOME & T3 ACP if present)
-node scripts/install.mjs install --project /repo/path   # Single-project install
-node scripts/install.mjs doctor                         # Check install health
-node scripts/install.mjs uninstall                      # Uninstall
+go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
+./agy-dart install                        # Global install (auto-syncs GEMINI_HOME & T3 ACP if present)
+./agy-dart install --project              # Single-project install (run inside repo)
+./agy-dart doctor                         # Check install health
+./agy-dart uninstall                      # Uninstall
 ```
 
 Restart or reload Antigravity after installing and open a new chat. Your own `rules/*.local.md` files are preserved across upgrades. If you previously installed standalone `agy-fast` or `antigravity-plugin-context-mode`, disable the old ones in your plugin list.
 
 Saved document indexes and usage history live locally in `~/.agy-dart/context.db` and stay intact on uninstall. To clear the current chat's index before uninstalling, call `ctx_purge` (when the host omits a session ID, this clears unattributed data for the current workspace); pass `scope: "all"` to wipe all projects. Global uninstall also removes installer-tracked Gemini/T3 copies and lists any older untracked copies with a dedicated removal command instead of deleting blindly.
-
----
-
-## How to Update
-
-Already using `agy-dart`? Pick either of the first two options — **no need to uninstall first**:
-
-### Option 1: One-click update in the side panel (Recommended)
-1. Open the **agy-dart Context** panel on the right, click **Check Update** in the top bar, and click **Update Now** when a newer release appears.
-2. If GitHub is slow in your region, click **Auto / Official / CN Mirror** next to the update button to switch download mirrors.
-3. Want hands-off upgrades? Toggle **Auto-Update: OFF/ON** (off by default) to install same-major releases silently in the background.
-4. Every release manifest is verified with an Ed25519 signature and every package with SHA-256; failed updates roll back automatically.
-
-### Option 2: Re-run the one-line install command
-Simply run the latest PowerShell or Shell one-liner from [How to Install → Option 1](#option-1-one-line-terminal-install-no-clone-needed) again to upgrade in place, then reload Antigravity.
-
-### Option 3: Special setups & fallbacks
-- **Installed via `git clone`**: When a `.git` folder exists in the plugin directory, in-panel self-update disables itself so it never overwrites your working tree. Run `git pull` followed by `node scripts/install.mjs install`.
-- **"No verified asset" or network error**: Re-run Option 2's one-liner or download the latest release directly from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-dart/releases/latest).
-- **Standalone `dashboard` / `popout` windows**: Servers launched manually with `node bin/agy-dart.mjs dashboard` or `popout` stay alive after updating files on disk so browser reloads don't hit `ERR_CONNECTION_REFUSED`; restart them whenever convenient to pick up the new version.
-
-### Will updating wipe my settings or history?
-**No.** Upgrading automatically preserves:
-- Your settings and saved theme/palette (`~/.agy-dart/config.json` and `~/.agy-dart/context.db`);
-- Local document indexes, usage history, and safety logs (`~/.agy-dart/context.db`);
-- Custom `rules/*.local.md` files and your chosen tool-loading mode (`mcp_config.json`).
-- **Windows Native Dynamic Island**: `~/.agy-dart/bin/agy-dart-island-win-x64.exe` updates itself automatically on next launch with SHA-256 + Ed25519 verification and atomic rollback (even while running).
 
 ---
 
@@ -166,45 +134,25 @@ Everyday switches live right in the **agy-dart Context** side panel:
 
 - **Auto-Keepalive (off by default)**: Turn it on for the current chat in the panel, or click **Warm 1×** next to the countdown anytime for a single manual ping. Use **Global Warm** to set the default count and schedule (**Auto**, **Fixed 4 / 9 / 15 min**, or **Custom 1–60 min**). Turning warming off for a chat also silences its expiry and limit alerts.
   > Note: Each warm-up asks the model for a short `OK` reply and uses input tokens (or the full conversation if the cache already expired).
-- **Desktop alerts (off by default)**: Cache expiry, stalled-chat alerts, background quota burn alerts (**Burn Alert: OFF/ON**), and idle wake-up notifications all start off and can be toggled individually.
-- **Native Dynamic Island & 16 synced themes**: Open **Appearance** in the panel header to switch Light / Dark / System mode and **8 palettes** (**16 synced themes** total, persisted across restarts and updates). Click the pop-out button to launch the native Windows `WinExe` or macOS Dynamic Island (or mini-browser fallback on Linux), with **Antigravity-only** visibility and optional auto-launch on startup.
-- **Background idle wake-up guard (on by default)**: Automatically blocks empty host idle notifications before inference while letting user prompts and finished tasks through; view blocked counts and estimated savings in the panel, `ctx_stats`, and `ctx_doctor`.
-- **Thinking-token burn alert**: When optional inline banners are enabled, shows a single non-intrusive warning if a high-reasoning model spends excessive thinking tokens and cost share.
-- **Other panel controls**: Check/switch update sources, pause protection, clean up old local data, and adjust file-size read limits directly in the panel.
+- **Desktop alerts (off by default)**: Cache expiry, stalled-chat alerts, and background quota burn alerts (**Burn Alert: OFF/ON**) all start off and can be toggled individually.
+- **One-click & automatic updates (with multi-source / CN mirror fallback)**: Click **Check Update** / **Update Now** in the top bar anytime, toggle **Auto-Update: OFF/ON** (off by default) for silent same-major upgrades, or switch the top-bar update source (`Auto` / `Official` / `CN Mirror`) for static-manifest checks (short-cache mirrors / `jsDelivr` fallback / raw before GitHub API) and SHA-256-verified mirror downloads.
+- **Other panel controls**: Pause protection, clear old local data, and adjust file-size limits directly in the panel.
+- **Thinking-token burn alert (`~/.agy-dart/config.json` / `AGY_DART_*`)**: When opt-in `cacheWatchInlineAlerts` is enabled, `PreInvocation` emits a single-shot zero-prefix-pollution notice if a high-reasoning model's thinking tokens and cost share exceed thresholds (`thinkingBurnAlert`: `true` via `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`, `thinkingBurnMinTokens`: `30000` via `AGY_DART_THINKING_BURN_MIN_TOKENS`, `thinkingBurnMinCostSharePct`: `60` via `AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`).
+- **Mini companion window (`popoutBrowser`, Windows & macOS Native Dynamic Island + browser fallback)**: In `auto` mode, Windows x64 and ARM64 open the frameless Dynamic Island built into `agy-dart.exe` itself (`agy-dart island`: pure-Go Win32 + Direct2D + DirectWrite, nothing to download, no console window; a companion browser opens instead if the process cannot be started), featuring a hovering pill ↔ concentric rounded card with a horizontal context thermometer gauge and 16 synced themes — 8 palettes × Light/Dark; macOS launches a zero-dependency native `NSPanel + WKWebView` Dynamic Island (`popout-island-mac.js`) with collapsed-capsule ↔ expanded-card morphing, live always-on-top & Antigravity-only visibility (`hostOnly`), native `NSPasteboard` copy, live SSE 16-theme/comic-HUD/language sync, `flock` single-instance locking, parent-PID orphan cleanup, and early-crash fallback; Linux, native launch failures, or explicit browser modes fall back smoothly to Edge / Chrome / Brave / Chromium `--app=` or **Firefox** (isolated profile at `~/.agy-dart/popout-profile/firefox`). On Windows, it also queries `App Paths` in the registry to detect browsers installed on custom drives (D:/E:/etc.), and portable/custom executables can be configured via `"popoutBrowserPath"` in `~/.agy-dart/config.json` or `AGY_DART_POPOUT_BROWSER_PATH`. Values for `popoutBrowser` / `AGY_DART_POPOUT_BROWSER`: `auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default` (or `agy-dart popout --browser`).
 
 Preset read limits & tool-loading modes via CLI:
 
 ```bash
-node scripts/install.mjs mode host-45k              # Default: direct read up to 45 KB code / 128 KB patches, block >16 KB noisy logs
-node scripts/install.mjs mode balanced-16k          # Outline first above 16 KB
-node scripts/install.mjs mode fast-32k              # Raise normal file limit to 32 KB
-node scripts/install.mjs mode strict-8k             # Block above 8 KB
-node scripts/install.mjs mode no-read-hook          # Never block file reads, only trim noisy terminal output
+agy-dart mode host-45k              # Default: direct read up to 45 KB code / 128 KB patches, block >16 KB noisy logs
+agy-dart mode balanced-16k          # Outline first above 16 KB
+agy-dart mode fast-32k              # Raise normal file limit to 32 KB
+agy-dart mode strict-8k             # Block above 8 KB
+agy-dart mode no-read-hook          # Never block file reads, only trim noisy terminal output
 
-node scripts/install.mjs tool-loading fast-eager    # Default: 4 fast tools eager, 8 context tools lazy
-node scripts/install.mjs tool-loading lazy          # All 12 tools lazy-loaded
-node scripts/install.mjs tool-loading eager         # All 12 tools eager-loaded
+agy-dart tool-loading fast-eager    # Default: 4 fast tools eager, 8 context tools lazy
+agy-dart tool-loading lazy          # All 12 tools lazy-loaded
+agy-dart tool-loading eager         # All 12 tools eager-loaded
 ```
-
-<details>
-<summary><strong>Advanced config keys & environment variables (<code>~/.agy-dart/config.json</code> / <code>AGY_DART_*</code>)</strong></summary>
-
-- **Background idle wake-ups**:
-  - `idleWakeupGuard` (`AGY_DART_IDLE_WAKEUP_GUARD`): default `"block"`, or `"observe"` (count only) / `"off"`. `AGY_DART_DISABLE_IDLE_WAKEUP_GUARD=1` overrides and disables the guard.
-  - `idleWakeupSpinCooldownSec` (`AGY_DART_IDLE_WAKEUP_SPIN_COOLDOWN_SEC`): repeat hits within cooldown pass through; default `300` s (range `60–1800`).
-  - `idleWakeupDesktopNotify` (`AGY_DART_IDLE_WAKEUP_DESKTOP_NOTIFY`): set `true` for a desktop notification when a turn is blocked.
-  - `daemonAutoPromoteMinTimeoutSec` (`AGY_DART_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC`): native `run_command` calls with explicit `NotificationTimeoutSeconds` at or above this threshold (default `1800` s) automatically receive `IsDaemon: true` after inspection (explicit daemon settings win; set `0` to disable).
-  - Saved tokens and USD estimate the cost of rereading the last known context; actual quota usage depends on the host.
-- **Thinking-token burn alert** (requires opt-in `cacheWatchInlineAlerts`):
-  - `thinkingBurnAlert`: default `true` (`AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`).
-  - `thinkingBurnMinTokens`: default `30000` (`AGY_DART_THINKING_BURN_MIN_TOKENS`).
-  - `thinkingBurnMinCostSharePct`: default `60` (`AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`).
-- **Mini companion window & browser fallback**:
-  - `popoutBrowser` (`AGY_DART_POPOUT_BROWSER`): `auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default` (CLI supports `node bin/agy-dart.mjs popout --firefox`).
-  - In `auto` mode, Windows x64 prefers the zero-dependency native C++20 `WinExe` Dynamic Island (`~/.agy-dart/bin/agy-dart-island-win-x64.exe`, SHA-256 + Ed25519 verified, with automatic WPF fallback on ARM64/offline/errors); macOS launches the native `NSPanel + WKWebView` Dynamic Island; Linux or native failures fall back to Edge / Chrome / Brave / Chromium `--app=` or Firefox (isolated profile `~/.agy-dart/popout-profile/firefox`).
-  - Windows also reads registry `App Paths` for non-C: browsers, and custom/portable paths can be set via `popoutBrowserPath` (`AGY_DART_POPOUT_BROWSER_PATH`).
-
-</details>
 
 <details>
 <summary>Troubleshooting: <code>ide-tools</code> duplicate <code>/required</code> schema error</summary>
@@ -220,6 +168,14 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 </details>
 
 ---
+
+### Background idle wake-ups
+
+The default `idleWakeupGuard: "block"` ends a primary turn before inference when its transcript contains only the host's background-idle notice after the last response. User input, task completions, unfamiliar notifications and incomplete transcripts pass through. Choose `observe` to count matches or `off` to disable the guard. A repeat within `idleWakeupSpinCooldownSec` (default 300, range 60–1800) passes through. Set `idleWakeupDesktopNotify: true` for a local notification on a block.
+
+Native `run_command` calls with an explicit `NotificationTimeoutSeconds` of at least `daemonAutoPromoteMinTimeoutSec` (default 1800) receive `IsDaemon: true` after command inspection. An explicit daemon choice takes precedence. Set the threshold to 0 to disable promotion.
+
+Set these keys in `~/.agy-dart/config.json` or use `AGY_DART_IDLE_WAKEUP_GUARD`, `AGY_DART_IDLE_WAKEUP_SPIN_COOLDOWN_SEC`, `AGY_DART_IDLE_WAKEUP_DESKTOP_NOTIFY` and `AGY_DART_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC`. `AGY_DART_DISABLE_IDLE_WAKEUP_GUARD=1` overrides the mode. The Sidecar, `ctx_stats` and `ctx_doctor` expose guard counts and transcript-based usage. Saved tokens and USD estimate the cost of rereading the last known context. Actual quota usage depends on the host.
 
 ## Changelog
 
@@ -268,59 +224,48 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ### v1.21.12
 
-- **Fixed missing file-read history after compaction on Windows (Node.js 22.16)**: Resolved a Windows file-identity mismatch that caused `ctx_search` to treat unchanged transcripts as replaced and miss earlier reads or subagent reports.
+- On Windows with Node.js 22.16.0, history recovery now identifies each transcript through the file handle it uses to read it, both during indexing and during lookup. This prevents `ctx_search` from treating an unchanged transcript as a replacement and omitting earlier file reads.
 
 ### v1.21.11
 
-- **Major post-compaction memory & grant recovery upgrade**:
-  - Restores the latest explicit read/edit grants per file after `/compact`, including withdrawals, directory exceptions, and release approvals.
-  - Recovers successive reads of the same file in order (including pre-edit contents) as well as delivered subagent reports.
-  - Deduplicates concurrent recovery hints, keeps large script/batch outputs searchable with cross-chunk key redaction, and skips redundant dashboard DB lookups.
+- After compaction, `ctx_resume` restores the latest explicit read and edit permissions for each named file, including withdrawals and directory exceptions. It also preserves approvals for individual release candidates and the batch status associated with a time-limited grant. Use `ctx_search` to retrieve instructions omitted from the preview.
+- `ctx_search` can recover successive reads of the same file in order, including earlier contents after the file changes. It can also retrieve subagent reports delivered to the parent conversation.
+- Concurrent hooks deliver one recovery hint per checkpoint. A failed lookup or a request for one event leaves the hint available until the session recovery summary is delivered.
+- Large `ctx_execute` and `ctx_batch` outputs remain searchable beyond the inline preview. Streaming redaction covers private keys split across output chunks. If the archive is partial, the result identifies the gap.
+- When a window has no transcript yet, the dashboard reuses its watchdog lease snapshot during refresh, avoiding a second SQLite lookup.
 
 ### v1.21.10
 
-- **Fixed occasional crashes in the macOS Native Dynamic Island**: Eliminated an asynchronous crash when refreshing the macOS Dynamic Island UI and added an automated regression guard.
-
-<details>
-<summary>Technical details</summary>
-
-- Replaced direct `webView.evaluateJavaScriptCompletionHandler(..., $())` calls in `sidecars/dashboard/popout-island-mac.js` with `ObjC.bindFunction("sel_registerName")` + non-variadic `objc_msgSend` passing C `NULL` (`$()`), avoiding JXA `@?` block forwarding crashes (`SIGABRT`), plus a static guard in `tests/macos-island.test.mjs`.
-
-</details>
+- **Fix macOS JXA `evaluateJavaScript:completionHandler:` block-bridge crash (`SIGABRT`)**: Replaced direct `webView.evaluateJavaScriptCompletionHandler(..., $())` calls in `sidecars/dashboard/popout-island-mac.js` (where JXA wraps `$()` into a `__forwarding_prep_b___` completion block that crashes in `JSOCForwardInvocation` when WebKit completes asynchronously) with `ObjC.bindFunction("sel_registerName")` + non-variadic `ObjC.bindFunction("objc_msgSend", ["void", ["id", "void*", "id", "void*"]])` passing C `NULL` (`$()`) as `completionHandler`, plus a static guard in `tests/macos-island.test.mjs` preventing regressions.
 
 ### v1.21.9
 
-- **Fixed macOS Dynamic Island startup errors and missed window-switch hiding**: Fixed null-value passing to macOS native APIs so pages load cleanly and Antigravity-only auto-hide reacts reliably.
-
-<details>
-<summary>Technical details</summary>
-
-- Replaced 14 JS `null` arguments passed to Objective-C APIs in `sidecars/dashboard/popout-island-mac.js` with true JXA ObjC `nil` (`$()`) so they are not bridged as `[NSNull null]`, plus static guards and `macos-latest` CI smoke checks.
-
-</details>
+- **Fix macOS JXA Objective-C `nil` bridging (`$()` vs JS `null`)**: Replaced all 14 Objective-C API arguments passing JS `null` (which JXA bridges as `[NSNull null]`, causing `-[NSNull absoluteString]: unrecognized selector` in `loadHTMLStringBaseURL`, broken `NSNotificationCenter` sender filtering in `addObserverSelectorNameObject`, and unsafe completion-block pointers in `evaluateJavaScriptCompletionHandler`) with true JXA Objective-C `nil` (`$()`) in `sidecars/dashboard/popout-island-mac.js`, added a static JXA `null` regression guard in `tests/macos-island.test.mjs`, and added a demo-smoke probe verifying `NSEvent.mouseLocation` + `evaluateJavaScriptCompletionHandler(..., $())` on `macos-latest` CI.
 
 ### v1.21.8
 
-- **Fixed macOS Dynamic Island getting stuck expanded**: Single-clicking the capsule now expands unlocked (matching Windows) and auto-collapses when the pointer moves away; added a **Collapse back to Dynamic Island** button, `Escape` shortcut, title-bar double-click lock toggle, and automatic collapse on window blur or app switch.
+- **Fix macOS Dynamic Island stuck in expanded mode**: Single-clicking the collapsed capsule now expands unlocked (`lock: false`, matching Windows) so moving the pointer away auto-collapses back to the capsule; added a dedicated **Collapse back to Dynamic Island** (`#island-collapse-btn`) strip button with `900ms` post-collapse hover-bounce suppression, two-stage `Escape` shortcut (closes open appearance popover first, then collapses), title-bar double-click lock toggle (`mousedown(detail >= 2)` separated from `startDrag` + `>2px` drag-move check), `window.blur` collapse fallback, and native AppKit `NSTrackingArea` (`NSTrackingActiveAlways`) + `120ms` `NSEvent.mouseLocation` outside-pointer guard + `hostOnly` auto-collapse in `sidecars/dashboard/popout-island-mac.js` (`tests/macos-island.test.mjs`).
 
 ### v1.21.7
 
-- **Persistent theme & 8 palettes across restarts and updates (zero white flash)**: Light/Dark/System mode and all 8 palettes are now stored in `~/.agy-dart/context.db` so reopening, purging cache, or updating the plugin never resets your look; legacy preferences migrate automatically.
-- **Fewer false "stuck in a loop" warnings**: Distinguishes ordinary edit/tool errors from real build or test failures so normal work doesn't trigger phantom oscillation alerts.
+- **Persistent dashboard theme & color palette across reopens, restarts, and updates**: Persisted UI theme mode (`auto | light | mocha`) and all 8 palettes (`macaron`, `sakura`, `unit00`, `kairos`, `pandora`, `echo3`, `candy`, `classic`) in `~/.agy-dart/context.db` (`ui:appearance`, immune to `ctx_purge(all)`, ephemeral sidecar port changes, and plugin updates) with zero-FOUC server-side HTML injection (`data-saved-theme-mode` / `data-saved-palette`), `/api/watchdog/action` `setUiAppearance` persistence, Dynamic Island two-way sync without clobbering `auto` on OS `matchMedia` flips, and one-time legacy `localStorage` migration (`tests/v1.21.7-ui-appearance-persistence.test.mjs`).
+- **Accurate oscillation & verification failure classification (`osc-12`)**: Hardened `context/lib/cache-analyzer.js` to distinguish edit-tool and non-check tool failures from real build/test verification failures so phantom oscillations and false `checkStatus` failures no longer trigger unnecessary recovery warnings (`tests/v1.7.4-oscillation-false-positive-fixes.test.mjs`).
 
 ### v1.21.6
 
-- **Native macOS Dynamic Island upgrade**: Upgraded the macOS popout into a zero-dependency floating Dynamic Island (Apple Silicon & Intel, no Gatekeeper prompts) that collapses into a top-center capsule and expands smoothly on hover/click with all 16 synced themes, Borderlands comic HUDs, Antigravity-only auto-hide, native clipboard copy, live language/theme sync, and automatic mini-browser fallback on launch errors.
+- **Full macOS Dynamic Island (`NSPanel + WKWebView`) upgrade**: Upgraded `popout-island-mac.js` from a static borderless box into a zero-dependency floating Dynamic Island (Apple Silicon & Intel, zero Gatekeeper quarantine prompts) featuring a compact `276×36` top-center capsule that smoothly expands on hover/click into the 16-theme companion card (including Borderlands 45° chamfered comic HUDs and Candy Window), live always-on-top switching, Antigravity-only auto-hide (`hostOnly` via `NSWorkspace`), native `NSPasteboard` clipboard writes, live SSE sync (`/api/island-stream`) for theme/language/pin/focus, per-user `flock` single-instance locking, parent-PID orphan guard, external-link browser handoff, and `<5s` early-crash fallback to macOS browser companion windows.
+- **macOS Dynamic Island regression suite & CI smoke job**: Added `tests/macos-island.test.mjs` covering JXA safety/font compliance, `frameless=1` capsule/expanded morphing, chunked SSE parsing, and early-crash fallback, plus a dedicated `verify-island-mac` (`macos-latest`) GitHub Actions smoke job.
 
 ### v1.21.5
 
-- **Cleaner Borderlands theme typography**: Fixed outer diagonal cross-hatching bleeding into card backgrounds across Kairos / Pandora / ECHO-3 so text, halftone dots, scanlines, and hero numbers stay crisp.
-- **Polished opt-in full MCP tool descriptions**: Refined full parameter and error docs for external MCP clients while keeping Antigravity's default compact zero-bloat schemas unchanged.
+- **1:1 canonical Borderlands card layering & crystal-clear text (`kairos` BL4, `pandora` BL2, `echo3` BL3)**: Fixed a single-DOM `isolation: isolate` stacking trap in the Sidecar Dashboard that spilled outer `-45deg` cross-hatch drop shadows across card interiors. Cross-hatching now peeks strictly `5px` outside bottom-right card bevels while preserving full `72% × 85%` `6px` graduated Ben-Day halftone corner dots over solid `--bg-panel`, 3-tier `--bg-panel` / `--bg-inset` / `--bg-subtle` depth, `18px × 3px` top-left accented KPI cells, `z-index: 4` ECHO scanlines, `--accent`-filled light-mode hero numerals, and 3-stop cel-shaded comic-inked secondary controls.
+- **Refined full-TDQS MCP descriptions & schema sync guards**: Polished 4-line structured parameter precedence, return-shape, and error guidance across all 12 tools under `AGY_DART_SCHEMA_PROFILE=full`, aligned `ctx_resume` `readOnlyHint`, and added automated schema parity checks.
 
 ### v1.21.4
 
-- **Full Borderlands 3-generation comic HUD alignment across panel & Windows Dynamic Island**: Improved light-mode contrast and upgraded the 6 Borderlands themes with 45° chamfered frames, hazard stripes, diamond beacon lights, and segmented shield bars (leaving Macaron, Sakura, Unit-00, Candy, and Classic untouched).
-- **Opt-in full MCP schema profile & single-process container mode**: Added full tool schemas for external registries (`AGY_DART_SCHEMA_PROFILE=full`) plus `--unified` and `--sandbox-tmp` CLI flags.
+- **Authentic Borderlands 3-generation comic-ink alignment (`kairos` BL4, `pandora` BL2, `echo3` BL3)**: Fixed light-mode low-contrast section titles (`--text-primary` ink lettering + WCAG AA `--accent-text` & `--shell-bg`), upgraded the Sidecar Dashboard to full-bleed `--bl-header-bg` hatched headers with `4px` glowing rarity strips, `-8deg` skewed nameplate badges, 45° industrial chamfered panels with top-left pen overshoot L-brackets & `-45deg` cross-hatch shadow plates, ECHO horizontal scanlines, and solid comic selection colors.
+- **Upgraded Windows Dynamic Island (`WinExe` + WPF fallback) comic HUD**: Strictly scoped to the 6 Borderlands presets (`isComic == true`, zero change to Macaron/Sakura/Unit-00/Candy/Classic), added 45° chamfered heavy-ink outer frames (`2.5 DIP`), top `-45deg` hazard stripes, 45° diamond shield beacon LEDs (synced across D2D and hibernated CPU fast-path), segmented battle HUD shield bars, and sharp `3 DIP` cel-shaded controls.
+- **Opt-in full TDQS rich MCP schema profile & unified container mode**: Added opt-in rich tool descriptions/annotations (`AGY_DART_SCHEMA_PROFILE=full`, keeping compact zero-bloat schemas as the default for Antigravity) plus `--unified` and `--sandbox-tmp` CLI flags for single-process MCP inspection and containerized deployments.
 
 ### v1.21.3
 
@@ -345,9 +290,6 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 - **Native C++20 Dynamic Island for Windows x64 (~495 KB)**: Replaced the heavy PowerShell + WPF shell with a zero-dependency native executable (`agy-dart-island-win-x64.exe`). On a 200% 4K display, cold startup dropped from ~1.5–3 s to **29 ms**, private memory dropped from ~226 MB to **~5 MB (-97.8%)**, idle CPU is **0%**, and the busy breathing halo uses ~**0.1%** of a single core.
 - **Full 1:1 parity across all 16 themes**: Preserves all 8 palettes × Light/Dark (including Borderlands comic ink outlines and Candy Window), damped spring animations, real-time streaming updates, non-activating hover/focus behavior, and the open-source `Source Han Sans CN` font.
 - **Signed on-demand download with seamless fallback**: Shipped as a separate GitHub Release asset downloaded on first launch with SHA-256 + Ed25519 verification (supporting CN mirrors and `--install-island`); automatically falls back to the PowerShell/WPF script on ARM64, offline environments, verification failure, or early crash.
-
-<details>
-<summary>Show earlier releases (v1.1.0 – v1.20.10)</summary>
 
 ### v1.20.10
 
@@ -625,6 +567,9 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 - **Hand the AI a file map when blocking a full large-file read**: When the AI tries to read a huge code file all at once for the first time, the block message now includes a line-numbered list of functions and classes so it can jump straight to the lines it needs without an extra turn.
 - **Unified CLI with Claude Code & Codex support**: Added `node bin/agy-dart.mjs` to install for Antigravity, Claude Code, or Codex, print file outlines, and compare token usage across chats; also shipped lightweight built-in coding/review subagents and stronger workspace & Node.js checks.
 
+<details>
+<summary>Show earlier releases (v1.1.0 – v1.6.0)</summary>
+
 ### v1.6.0
 - **4 core tools preloaded directly, fixing occasional dropped multi-file edits**: Batch search, file outlines, multi-file edits, and quick checks now load directly instead of going through an extra layer that sometimes emptied multi-file edits; the other 8 large-log tools stay on-demand to save startup context.
 - **Fixed Auto-Keepalive stalls & skipped all background subagents**: The background panel now restarts cleanly after plugin updates so stale processes don't interfere; subagents spawned by `/boost`, browser tasks, or workflows — plus closed chats — never send keepalive pings or crowd the top status bar.
@@ -681,24 +626,25 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ## Using with Other AI Tools (CLI)
 
-`node bin/agy-dart.mjs` installs for Antigravity by default and can also target other coding tools (saving a restore record in `~/.agy-dart/` so uninstalling cleanly puts your original config back):
+`agy-dart` installs for Antigravity by default and can also target other coding tools (saving a restore record in `~/.agy-dart/` so uninstalling cleanly puts your original config back):
 
 ```bash
-node bin/agy-dart.mjs install                        # Install for Antigravity (default)
-node bin/agy-dart.mjs install --target dsh           # Install for DeepSeek Harness (optional --profile <name> or --mcp-only)
-node bin/agy-dart.mjs install --target claude        # Install for Claude Code
-node bin/agy-dart.mjs install --target codex         # Install for Codex
+agy-dart install                        # Install for Antigravity (default)
+agy-dart install --target dsh           # Install for DeepSeek Harness (optional --profile <name> or --mcp-only)
+agy-dart install --target claude        # Install for Claude Code
+agy-dart install --target codex         # Install for Codex
 ```
 
 Handy CLI utilities:
 
 ```bash
-node bin/agy-dart.mjs dashboard                      # Open the live dashboard standalone in a browser
-node bin/agy-dart.mjs audit safety                   # Check recent background quota-burn events
-node bin/agy-dart.mjs audit skills                   # Audit startup context usage of installed Skills
-node bin/agy-dart.mjs outline <file>                 # Print a file's function/class map with line numbers
-node bin/agy-dart.mjs session <id>                   # Inspect one chat's token bill
-node bin/agy-dart.mjs compare <before> <after>       # Compare token usage across two chats
+agy-dart dashboard                      # Open the live dashboard standalone in a browser
+agy-dart audit cache --no-live          # Audit Prompt Cache config and workspace assets
+agy-dart audit quota                    # Check quota pool status
+agy-dart audit memory                   # Audit memory bank index and topics
+agy-dart audit prefix-budget --json     # Inspect Turn-0 prefix budget & SHA-256 tool fingerprints
+agy-dart benchmark cache --local        # Replay recent local transcripts for cache hit metrics
+agy-dart outline <file>                 # Print a file's function/class map with line numbers
 ```
 
 ---
@@ -707,13 +653,12 @@ node bin/agy-dart.mjs compare <before> <after>       # Compare token usage acros
 <summary><strong>Developer Local Checks (for contributors)</strong></summary>
 
 ```bash
-npm test                                           # Run full test suite
-npm run verify:pkg                                 # Verify installer file list
-npm run prefix:budget                              # Estimate configured Antigravity startup and full-catalog token usage
-npm run brief:check                                # Check that AI_REVIEW_BRIEF.md line/test counts are up to date
-node scripts/cache-audit.mjs --workspace . --no-live
-node bin/agy-dart.mjs audit skills --workspace .   # Check startup context usage and structure of installed Skills
-npm run cache:simulate
+gofmt -l cmd internal embed.go embed_test.go       # Check Go formatting
+CGO_ENABLED=0 go vet ./...                         # Static analysis
+CGO_ENABLED=0 go test -count=1 ./...               # Run full pure-Go test suite
+CGO_ENABLED=0 go build -ldflags="-s -w" ./cmd/agy-dart
+./agy-dart audit prefix-budget --json              # Estimate Turn-0 prefix & tool schema fingerprints
+./agy-dart audit cache --workspace . --no-live --json
 ```
 
 After adding, removing, or editing modules or tests, keep these three places in sync so local checks stay green:
