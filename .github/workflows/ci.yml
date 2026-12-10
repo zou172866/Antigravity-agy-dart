@@ -10,12 +10,11 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  verify-go:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        node-version: ["22.16.0", "22", "24"]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     runs-on: ${{ matrix.os }}
 
@@ -23,25 +22,66 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          node-version: ${{ matrix.node-version }}
+          go-version-file: go.mod
 
-      - name: Verify package import graph
-        run: node scripts/verify-package-graph.mjs
+      - name: Check gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l cmd internal embed.go embed_test.go)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
 
-      - name: Run full test suite (zero npm dependencies)
-        run: npm test
+      - name: Run go vet
+        shell: bash
+        run: CGO_ENABLED=0 go vet ./...
 
-      - name: Audit Turn-0 prefix budget & MCP schema determinism
-        run: npm run prefix:budget
+      - name: Run Go tests with race detector (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: go test -race -count=1 ./...
 
-      - name: Audit Prompt Cache configuration
-        run: node scripts/cache-audit.mjs --workspace . --no-live
+      - name: Run Go tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go test -count=1 ./...
 
-      - name: Verify AI_REVIEW_BRIEF.md metrics have zero drift
-        run: node scripts/gen-review-brief.mjs --check
+      - name: Build agy-dart binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/agy-dart.exe ./cmd/agy-dart
+          else
+            CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/agy-dart ./cmd/agy-dart
+          fi
+
+      - name: Audit Turn-0 prefix budget & cache config (isolated HOME)
+        shell: bash
+        run: |
+          tmp_home=$(mktemp -d)
+          trap 'rm -rf "$tmp_home"' EXIT
+          bin="./dist/agy-dart"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            bin="./dist/agy-dart.exe"
+          fi
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit prefix-budget --json >/dev/null
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit cache --workspace . --no-live --json >/dev/null
+
+      - name: Upload agy-dart binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-dart-${{ runner.os }}
+          path: dist/agy-dart*
+          if-no-files-found: error
+          retention-days: 14
 
   build-island-win:
     runs-on: windows-latest
@@ -55,14 +95,6 @@ jobs:
         run: |
           pwsh -NoProfile -File native/island-win/build.ps1 -OutDir native/island-win/dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Setup Node.js for WinExe live WndProc & handoff regression test
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Run WinExe live WndProc click & handoff regression suite
-        run: node --test tests/v1.21.0-winexe-island.test.mjs
 
       - name: Run deterministic headless smoke tests
         shell: pwsh
@@ -194,19 +226,11 @@ jobs:
           retention-days: 14
 
   verify-island-mac:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Node.js for macOS Dynamic Island regression tests
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Run macOS Dynamic Island regression suite
-        run: node --test tests/macos-island.test.mjs tests/v1.13.0-popout-companion.test.mjs tests/dashboard-theme.test.mjs
 
       - name: Run deterministic macOS osascript Dynamic Island smoke tests
         shell: bash

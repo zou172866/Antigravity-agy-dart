@@ -1,6 +1,6 @@
 # Third-Party Notices & Open-Source Attributions
 
-`agy-dart` is released under the MIT License with zero runtime npm dependencies. All reused MIT upstream copyright notices and clear architectural-inspiration boundaries are documented below.
+`agy-dart` is released under the MIT License as a pure-Go (`CGO_ENABLED=0`) single-binary plugin. All reused MIT upstream copyright notices and clear architectural-inspiration boundaries are documented below.
 
 ---
 
@@ -128,3 +128,16 @@ The following modules were authored from scratch under the MIT License for `agy-
 - `context/lib/cache-simulator.js` — offline 9-policy KV-cache replay engine
 - `scripts/cache-audit.mjs` — global Antigravity Prompt Cache environment auditor
 - `scripts/verify-package-graph.mjs` & `scripts/gen-review-brief.mjs` — static import-graph packaging verifier and review-brief metrics generator
+
+---
+
+## 5. Go Compile-Time / Statically Linked Modules
+
+The `agy-dart` Go binary compiles and statically links the following 4 Go modules (MIT / MIT-0 / BSD-3-Clause, verified via `go list -m all`):
+
+| Module | Version | License | Purpose |
+| :--- | :--- | :---: | :--- |
+| **[github.com/ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)** | `v0.38.2` | MIT | Pure-Go (`CGO_ENABLED=0`) SQLite3 + FTS5 driver |
+| **[github.com/ncruces/go-sqlite3-wasm/v6](https://github.com/ncruces/go-sqlite3-wasm/v6)** | `v6.7.35401` | MIT-0 | Embedded SQLite3 WebAssembly binary |
+| **[github.com/ncruces/julianday](https://github.com/ncruces/julianday)** | `v1.0.0` | MIT | Julian day number conversion for SQLite |
+| **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** | `v0.50.0` | BSD-3-Clause | Low-level OS system call wrappers |
