@@ -157,6 +157,42 @@ const DEFAULT_IGNORED_VALUE_FLAGS = new Set([
   "-o"
 ]);
 
+const GENERIC_CLI_BOOL_FLAGS = new Set([
+  "--all",
+  "--bail",
+  "--check",
+  "--ci",
+  "--color",
+  "--coverage",
+  "--debug",
+  "--dry-run",
+  "--fail-fast",
+  "--fix",
+  "--force",
+  "--full",
+  "--help",
+  "--json",
+  "--list",
+  "--no-color",
+  "--quiet",
+  "--recursive",
+  "--run",
+  "--short",
+  "--silent",
+  "--strict",
+  "--summary",
+  "--verbose",
+  "--version",
+  "--watch",
+  "--yes"
+]);
+
+const GIT_COMMIT_STAGE_RE =
+  /^git(?:\.exe)?\s+(?:(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--no-pager|--git-dir(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)|--work-tree(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+))\s+)*commit(?:\s|$)/i;
+const GIT_COMMIT_NON_MUTATING_FLAG_RE = /(?:^|\s)(?:--dry-run|--short|--porcelain|--help|-h)(?=\s|$)/i;
+const GIT_COMMIT_NOOP_OR_ERR_RE =
+  /(?:nothing to commit|nothing added to commit|no changes added to commit|Command exited with code [1-9]\d*|exit(?:ed)?(?:\s+with)?\s+code\s*:?\s*[1-9]\d*)/i;
+
 function isSinglePipe(s, i) {
   return s[i] === "|" && s[i + 1] !== "|" && s[i - 1] !== "|" ? 1 : 0;
 }
@@ -722,6 +758,34 @@ export function isConvergingVerifyCommand(cmdStr) {
   return false;
 }
 
+export function isRealGitCommitCommand(cmdStr) {
+  if (typeof cmdStr !== "string" || !cmdStr.trim()) return false;
+  const { clauses, operators } = getFailFastTrailingClauses(cmdStr);
+  if (clauses.length === 0 || operators.includes("||")) return false;
+  for (const rawClause of clauses) {
+    const unwrapped = unwrapPsPrevOkClause(rawClause);
+    const subClauses = unwrapped ? splitShellClauses(unwrapped).clauses : [rawClause];
+    for (const clause of subClauses) {
+      if (isPureSetupClause(clause) || PS_FAILFAST_ABORT_RE.test(String(clause || "").trim())) {
+        continue;
+      }
+      const stages = splitOutsideQuotes(clause, isSinglePipe);
+      if (stages.length === 0) continue;
+      const head = cleanPipeStageHead(stages[0]);
+      if (GIT_COMMIT_STAGE_RE.test(head) && !GIT_COMMIT_NON_MUTATING_FLAG_RE.test(head)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isSuccessfulGitCommitOutput(outputText = "") {
+  if (typeof outputText !== "string") return true;
+  if (!outputText.trim()) return true;
+  return !GIT_COMMIT_NOOP_OR_ERR_RE.test(outputText);
+}
+
 function isSafeDownstreamInspectionStage(stage) {
   const head = cleanPipeStageHead(stage);
   if (!head) return false;
@@ -922,7 +986,8 @@ export function extractCheckIdentity(
         skipSubcommands = new Set(),
         parseFlagsAfterDoubleDash = false,
         positionalAsFilter = false,
-        cargoTestMode = false
+        cargoTestMode = false,
+        consumeUnknownLongFlagValues = false
       } = {}
     ) => {
       const paths = [];
@@ -996,6 +1061,19 @@ export function extractCheckIdentity(
               idx += 1;
             }
             continue;
+          }
+          if (
+            consumeUnknownLongFlagValues &&
+            inlineVal === null &&
+            /^--[a-z0-9][a-z0-9_-]*$/i.test(flagName) &&
+            !flagName.startsWith("--no-") &&
+            !GENERIC_CLI_BOOL_FLAGS.has(flagName) &&
+            idx + 1 < argsList.length
+          ) {
+            const nextTok = argsList[idx + 1];
+            if (nextTok && !nextTok.startsWith("-") && !/[\\/.]/.test(nextTok)) {
+              idx += 1;
+            }
           }
           continue;
         }
@@ -1091,7 +1169,7 @@ export function extractCheckIdentity(
         isBroad = pathTargets.length === 0 && scopeSelectors.length === 0 && filters.length === 0;
       } else {
         tool = "node";
-        const parsed = collectArgs(rest);
+        const parsed = collectArgs(rest, { consumeUnknownLongFlagValues: true });
         pathTargets = parsed.pathTargets;
         scopeSelectors = parsed.scopeSelectors;
         filters = parsed.filters;
@@ -1168,7 +1246,7 @@ export function extractCheckIdentity(
       isBroad = pathTargets.length === 0 && scopeSelectors.length === 0 && filters.length === 0;
     } else if (head) {
       tool = head;
-      const parsed = collectArgs(rest);
+      const parsed = collectArgs(rest, { consumeUnknownLongFlagValues: true });
       pathTargets = parsed.pathTargets;
       scopeSelectors = parsed.scopeSelectors;
       filters = parsed.filters;

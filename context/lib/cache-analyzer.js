@@ -16,7 +16,9 @@ import {
   isNonConvergingPassCommand,
   isPureSetupClause,
   isReadOnlyClause,
+  isRealGitCommitCommand,
   isRealVerifyCommand,
+  isSuccessfulGitCommitOutput,
   isZeroMatchFilterCommand,
   normalizeStageCommandHead,
   splitOutsideQuotes,
@@ -3665,6 +3667,8 @@ export function analyzeTranscriptCache(steps, options = {}) {
   let latestCompactionEvent = null;
   let compactionCount = 0;
   let compactionEpisodeKey = "";
+  let episodeOpenedAtStepIndex = -1;
+  let postCompactHasCompletedTurn = false;
   let pendingCompactEpisodeOpen = false;
   let pendingCompactPreCtx = 0;
   let postCompactRetentionRatio = null;
@@ -3674,6 +3678,8 @@ export function analyzeTranscriptCache(steps, options = {}) {
   let prevCompactSubCtx = 0;
   let prevCompactModel = "";
   let seenPrimaryCompactTurn = false;
+  let primaryUserTurnIdx = 0;
+  let primaryCompletedTurnCount = 0;
 
   const seenReadSignatures = new Set();
 
@@ -3690,6 +3696,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
   const deferredBgPasses = new Map(); // launchEditEpoch -> max launchStep of passed checks waiting for same-epoch siblings
   const epochBgFailedStep = new Map(); // launchEditEpoch -> max settlement step index of a real check failure in that epoch
   let checkSeq = 0;
+  let latestBroadPassSeq = 0;
   let latestCheck = null;
   const checkSlots = new Map(); // checkKey -> latest confirmed pass/fail record for that specific check identity
   const checkHistory = []; // bounded chronological check settlements (including stale late background notices)
@@ -3819,6 +3826,8 @@ export function analyzeTranscriptCache(steps, options = {}) {
         launchStep: effectiveLaunchStep,
         stepIndex,
         seq: checkSeq,
+        _userTurnIdx: primaryUserTurnIdx,
+        _completedTurnsAtRecord: primaryCompletedTurnCount,
         at: at || null
       };
       checkSlots.set(identity.checkKey, rec);
@@ -3846,6 +3855,9 @@ export function analyzeTranscriptCache(steps, options = {}) {
         continue;
       }
       checkSlots.delete(slotKey);
+    }
+    if (effectivePassIds.some((pid) => pid && pid.isBroad)) {
+      latestBroadPassSeq = checkSeq;
     }
     const rec = {
       outcome: "pass",
@@ -4371,6 +4383,9 @@ export function analyzeTranscriptCache(steps, options = {}) {
       // New user turn starts: clear previous turn's tool attribution so user prompt growth isn't misattributed
       if (!stepIsSubagent) {
         inToolLoop = false;
+        if (!isSlashCompactText(userText)) {
+          primaryUserTurnIdx += 1;
+        }
       }
       if (turnMeta.length > 0 && isSlashCompactText(userText)) {
         compactionSincePrevUsage = true;
@@ -4393,6 +4408,8 @@ export function analyzeTranscriptCache(steps, options = {}) {
         } else if (!(pendingCompactPreCtx > 0) && refPrevUserCompact > 0) {
           pendingCompactPreCtx = refPrevUserCompact;
         }
+        episodeOpenedAtStepIndex = i;
+        postCompactHasCompletedTurn = false;
         postCompactRetentionRatio = null;
         ctxResumeCalledAfterCompact = false;
         ctxResumeDeliveredAfterCompact = false;
@@ -4456,10 +4473,14 @@ export function analyzeTranscriptCache(steps, options = {}) {
         } else if (!(pendingCompactPreCtx > 0) && refPrevCompactCtx > 0) {
           pendingCompactPreCtx = refPrevCompactCtx;
         }
+        episodeOpenedAtStepIndex = i;
+        postCompactHasCompletedTurn = false;
       } else {
         compactionCount += 1;
         countedExplicitCompactOnThisStep = true;
         compactionEpisodeKey = latestCompactionEvent.stamp || `ep:${compactionCount}`;
+        episodeOpenedAtStepIndex = i;
+        postCompactHasCompletedTurn = false;
         pendingCompactPreCtx = refPrevCompactCtx > 0 ? refPrevCompactCtx : 0;
         ctxResumeCalledAfterCompact = false;
         ctxResumeDeliveredAfterCompact = false;
@@ -5220,6 +5241,22 @@ export function analyzeTranscriptCache(steps, options = {}) {
             }
             continue;
           }
+          if (
+            bareTool === "run_command" &&
+            isRealGitCommitCommand(info?.cmdStr || "") &&
+            !memoIsStepFailure(r, bareTool) &&
+            !memoIsStepTimeoutOnly(r, bareTool) &&
+            isSuccessfulGitCommitOutput(rText)
+          ) {
+            for (const [slotKey, slot] of Array.from(checkSlots.entries())) {
+              if (slot && slot.outcome === "fail" && (slot.stepIndex ?? -1) < i) {
+                checkSlots.delete(slotKey);
+              }
+            }
+            if (latestCheck && latestCheck.outcome === "fail" && (latestCheck.stepIndex ?? -1) < i) {
+              latestCheck = null;
+            }
+          }
           if (!info?.isCheckCall) {
             continue;
           }
@@ -5788,6 +5825,8 @@ export function analyzeTranscriptCache(steps, options = {}) {
         } else {
           compactionCount += 1;
           compactionEpisodeKey = latestCompactionEvent.stamp || `ep:${compactionCount}`;
+          episodeOpenedAtStepIndex = i;
+          postCompactHasCompletedTurn = false;
           pendingCompactEpisodeOpen = false;
           pendingCompactPreCtx = refPrevCompactCtx > 0 ? refPrevCompactCtx : 0;
           postCompactRetentionRatio = pendingCompactPreCtx > 0 ? Number((ctxTok / pendingCompactPreCtx).toFixed(4)) : null;
@@ -5835,6 +5874,14 @@ export function analyzeTranscriptCache(steps, options = {}) {
       if (compactionCount > 0 && turnCalledCtxResume) {
         ctxResumeCalledAfterCompact = true;
         if (turnDeliveredCtxResume) ctxResumeDeliveredAfterCompact = true;
+      }
+    }
+
+    const hasStepToolCalls = Array.isArray(step.tool_calls) && step.tool_calls.length > 0;
+    if (!stepIsSubagent && !isTurnAborted && !isExplicitCompactStep && !hasStepToolCalls) {
+      primaryCompletedTurnCount += 1;
+      if (compactionEpisodeKey && i > episodeOpenedAtStepIndex) {
+        postCompactHasCompletedTurn = true;
       }
     }
 
@@ -6213,17 +6260,29 @@ export function analyzeTranscriptCache(steps, options = {}) {
 
   const stripInternalCheckFields = (rec) => {
     if (!rec || typeof rec !== "object") return null;
-    const { _identity, _batchIdentities, ...clean } = rec;
+    const { _identity, _batchIdentities, _userTurnIdx, _completedTurnsAtRecord, ...clean } = rec;
     return clean;
   };
+  const isAgedZombieFailure = (rec) => {
+    if (!rec || rec.outcome !== "fail") return false;
+    const isAdhocCheck =
+      rec.kind !== "build" && !rec.missingDetails && !isRealVerifyCommand(rec.command || "");
+    if (!isAdhocCheck) return false;
+    if (latestBroadPassSeq > (rec.seq || 0)) {
+      return true;
+    }
+    const turnsElapsed = primaryUserTurnIdx - (rec._userTurnIdx ?? 0);
+    const completedElapsed = primaryCompletedTurnCount - (rec._completedTurnsAtRecord ?? 0);
+    return turnsElapsed >= 2 && completedElapsed >= 2;
+  };
   const unresolvedFailures = Array.from(checkSlots.values())
-    .filter((r) => r && r.outcome === "fail")
+    .filter((r) => r && r.outcome === "fail" && !isAgedZombieFailure(r))
     .sort((a, b) => (b.seq || 0) - (a.seq || 0))
     .map((r) => stripInternalCheckFields(r));
   const latestRealFailure = unresolvedFailures[0] || null;
   const checksByKind = {};
   for (const rec of checkSlots.values()) {
-    if (!rec) continue;
+    if (!rec || isAgedZombieFailure(rec)) continue;
     const k = rec.kind || "check";
     const cur = checksByKind[k];
     if (!cur) {
@@ -6234,13 +6293,15 @@ export function analyzeTranscriptCache(steps, options = {}) {
       checksByKind[k] = stripInternalCheckFields(rec);
     }
   }
+  const effectiveLatestCheck =
+    latestCheck && isAgedZombieFailure(latestCheck) ? null : stripInternalCheckFields(latestCheck);
   const checkStatus = {
-    latestCheck: stripInternalCheckFields(latestCheck),
+    latestCheck: effectiveLatestCheck,
     latestRealFailure: latestRealFailure ? { ...latestRealFailure } : null,
     unresolvedFailures,
     checksByKind,
     history: checkHistory.map((h) => stripInternalCheckFields(h)).filter(Boolean),
-    hasConfirmedResult: Boolean(latestCheck)
+    hasConfirmedResult: Boolean(effectiveLatestCheck)
   };
   const hasActiveCheckIssue = Boolean(
     checkStatus.latestCheck?.outcome === "timeout" ||
@@ -6341,6 +6402,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
     latestCompactionEvent,
     compactionCount,
     compactionEpisodeKey,
+    compactionEpisodeStale: Boolean(compactionEpisodeKey && postCompactHasCompletedTurn),
     postCompactRetentionRatio,
     thinkingCostSharePct,
     ctxResumeCalledAfterCompact,

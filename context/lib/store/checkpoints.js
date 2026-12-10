@@ -9,6 +9,7 @@ import {
   extractCheckIdentity,
   extractCompoundPassIdentities,
   formatCheckDisplayName,
+  isRealVerifyCommand,
   stripCheckDurationSuffix
 } from "../check-identity.js";
 import {
@@ -156,9 +157,13 @@ function mergeCheckpointFailures(newItems = [], existingItems = [], limit = MAX_
 }
 
 function removeVerifiedFailures(failures, passIds, kind, { batch = false, total = 0 } = {}) {
+  const hasBroadTestPass = passIds.some((pass) => Boolean(pass && pass.isBroad && pass.kind === "test"));
   return failures.filter((failure) => {
     if (failure.missingDetails) {
       return !batch || !doesBatchPassResolveMissingFailure(passIds, failure, { passTotalCount: total });
+    }
+    if (hasBroadTestPass && failure.kind !== "build" && !isRealVerifyCommand(failure.command || "")) {
+      return false;
     }
     const identity = extractCheckIdentity(failure.kind || kind, failure.name || "", failure.command || "");
     return !passIds.some((pass) =>
@@ -706,6 +711,85 @@ export class CheckpointMethods {
     });
 
     return this.getSessionCheckpoint(sid);
+  }
+
+  /** Clear unresolved verification failures for a session family after a clean git commit in the same worktree */
+  clearFailuresOnCommit(sessionId, { worktree = "" } = {}) {
+    this.open();
+    const sid = sessionId || "default";
+    if (!sid || sid === "default" || /^workspace:/i.test(sid)) return 0;
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    let clearedRows = 0;
+
+    this._withWriteTx(() => {
+      const root = typeof this.resolveRootSessionId === "function" ? this.resolveRootSessionId(sid) : sid;
+      const targets = Array.from(
+        new Set([
+          sid,
+          ...(root && root !== sid && !/^workspace:/i.test(root) ? [root] : []),
+          ...(typeof this.getSessionFamilyIds === "function"
+            ? this.getSessionFamilyIds(root).filter((id) => id && !/^workspace:/i.test(id))
+            : [])
+        ])
+      );
+      const readStmt = this.db.prepare(
+        "SELECT worktree, last_test_json, last_build_json FROM session_checkpoints WHERE session_id = ?"
+      );
+      for (const id of targets) {
+        const row = readStmt.get(id);
+        if (!row) continue;
+        if (worktree && row.worktree) {
+          try {
+            if (path.relative(row.worktree, worktree)) continue;
+          } catch {}
+        }
+        let changed = false;
+        const updates = {};
+        for (const field of ["last_test_json", "last_build_json"]) {
+          if (!row[field]) continue;
+          let slot = null;
+          try {
+            slot = JSON.parse(row[field]);
+          } catch {
+            continue;
+          }
+          if (!slot || typeof slot !== "object") continue;
+          const isTimeout = slot.outcome === "timeout" || slot.timedOut === true;
+          const hadUnresolved = Array.isArray(slot.unresolvedFailures) && slot.unresolvedFailures.length > 0;
+          const hadPrevFail = Boolean(slot.previousFailure && typeof slot.previousFailure === "object");
+          const wasRealFail = !slot.ok && !isTimeout;
+          if (!hadUnresolved && !hadPrevFail && !wasRealFail) continue;
+          const copy = { ...slot };
+          delete copy.unresolvedFailures;
+          delete copy.previousFailure;
+          if (wasRealFail) {
+            copy.ok = true;
+            copy.outcome = "pass";
+            copy.exitCode = 0;
+            copy.at = nowIso;
+            delete copy.failureExcerpt;
+            delete copy.missingDetails;
+            delete copy.missingFailureCount;
+            delete copy.batchKeys;
+            delete copy.batchCommands;
+            delete copy.batchTotalCount;
+          }
+          updates[field] = JSON.stringify(copy);
+          changed = true;
+        }
+        if (changed) {
+          this.db
+            .prepare(
+              "UPDATE session_checkpoints SET last_test_json = COALESCE(?, last_test_json), last_build_json = COALESCE(?, last_build_json), updated_ts = ?, updated_at = ? WHERE session_id = ?"
+            )
+            .run(updates.last_test_json ?? null, updates.last_build_json ?? null, now, nowIso, id);
+          clearedRows += 1;
+        }
+      }
+    });
+
+    return clearedRows;
   }
 
   /** Retrieve compact structured session checkpoint for compaction recovery */

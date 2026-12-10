@@ -754,7 +754,10 @@ test("D5: config parseRatioOrZero(0), doctor output, and PreInvocation one-shot 
     assert.ok(sysMsg.systemMessage.includes("handoff.js"));
     assert.ok(sysMsg.systemMessage.includes("npm test"));
     assert.ok(sysMsg.systemMessage.includes("Ship post-compact anchor"));
-    assert.ok(sysMsg.systemMessage.includes("Call ctx_resume({}) if full checkpoint/FTS5 handles are needed."));
+    assert.ok(
+      sysMsg.systemMessage.includes(`Call ctx_resume({ sessionId: ${JSON.stringify(convId)} }) if full checkpoint/FTS5 handles are needed.`)
+    );
+    assert.equal(sysMsg.systemMessage.includes("ctx_resume({})"), false, "valid sessionId anchor must not emit bare ctx_resume({})");
 
     // Next turn arrives with clustered compaction_bust PLANNER_RESPONSE -> MUST NOT double-inject!
     const step4Bust = {

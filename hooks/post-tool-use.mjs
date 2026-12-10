@@ -1344,7 +1344,30 @@ export async function processPostToolPayload(rawPayload) {
     (clearAllSession || paths.length > 0 || Boolean(failedReadTarget) || Boolean(verifySignal) || fs.existsSync(resolvedDbPath));
 
   const finishClaudeRead = claudeReadResult && payload.tool_use_id && fs.existsSync(resolvedDbPath);
-  if (clearAllSession || paths.length > 0 || failedReadTarget || finishClaudeRead || verifySignal || shouldTouchWatchdog || receipt || fastFingerprint) {
+  let succeededGitCommit = false;
+  if (
+    bareToolLower === "run_command" &&
+    !responseIsError &&
+    !hasCancelledOrFailedSignal(payload) &&
+    payload.hook_event_name !== "PostToolUseFailure" &&
+    payload.is_interrupt !== true &&
+    resolvedDbPath &&
+    fs.existsSync(resolvedDbPath)
+  ) {
+    const rawRunCmd = String(args.CommandLine ?? args.commandLine ?? args.command ?? "");
+    if (/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(rawRunCmd)) {
+      await ensureCheckIdentityAsync();
+      if (
+        typeof checkIdentityMod?.isRealGitCommitCommand === "function" &&
+        checkIdentityMod.isRealGitCommitCommand(rawRunCmd) &&
+        (typeof checkIdentityMod?.isSuccessfulGitCommitOutput !== "function" ||
+          checkIdentityMod.isSuccessfulGitCommitOutput(responseText))
+      ) {
+        succeededGitCommit = true;
+      }
+    }
+  }
+  if (clearAllSession || paths.length > 0 || failedReadTarget || finishClaudeRead || verifySignal || succeededGitCommit || shouldTouchWatchdog || receipt || fastFingerprint) {
     let store = null;
     try {
       const [{ ContextModeStore }, { redactSecrets }, watchdogLeaseMod, filterRulesMod] = await Promise.all([
@@ -1571,6 +1594,11 @@ export async function processPostToolPayload(rawPayload) {
           failureExcerpt: safeFailureExcerpt,
           worktree: cwd
         });
+      }
+      if (succeededGitCommit && typeof store.clearFailuresOnCommit === "function") {
+        try {
+          store.clearFailuresOnCommit(effectiveRootSessionId, { worktree: cwd });
+        } catch {}
       }
       if (
         shouldTouchWatchdog &&

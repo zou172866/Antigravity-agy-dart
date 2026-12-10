@@ -12,12 +12,13 @@
  * sequence, and Sidecar/desktop watchdog leases) active.
  *
  * v1.20 cold-boundary post-compact exception (D5 `postCompactAutoInject`, aligned
- * with F-16): on the first Turn-0 (`invocationNum === 0`) immediately following a
+ * with F-16): on the first post-compact invocation (`invocationNum === 0` or a
+ * fresh mid-turn continuation `invocationNum >= 1`) immediately following a
  * compaction episode (where the KV-cache prefix is already cold/rebuilt) and before
- * `ctx_resume` runs, may emit a one-shot, episode-deduplicated
- * (`compact_anchor_injected:<convId>`), bounded model-facing `systemMessage`
- * (strictly omitting `metadata`) re-anchoring user redlines, modified files,
- * failing checks, and open tasks.
+ * `ctx_resume` runs or the compacted turn finishes, may emit a one-shot,
+ * episode-deduplicated (`compact_anchor_injected:<convId>`), bounded model-facing
+ * `systemMessage` (strictly omitting `metadata`) re-anchoring user redlines,
+ * modified files, failing checks, and open tasks.
  */
 import { hasLegacyBattleRoot } from "../context/lib/conversation-identity.js";
 import { executionReceiptsFromSteps, fastToolClaimsFromSteps } from "../context/lib/execution-receipts.js";
@@ -101,7 +102,46 @@ function sliceUtf16Safe(str, maxLen) {
   return str.slice(0, end);
 }
 
+function sliceUtf8BytesSafe(str, maxBytes) {
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (!str || limit === 0) return "";
+  if (Buffer.byteLength(str, "utf8") <= limit) return str;
+  let lo = 0;
+  let hi = Math.min(str.length, limit);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const cand = sliceUtf16Safe(str, mid);
+    if (Buffer.byteLength(cand, "utf8") <= limit) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return sliceUtf16Safe(str, lo);
+}
+
+const RESERVED_ANCHOR_SESSION_SENTINELS = new Set(["default", "all", "app", "lifetime", "__unbound__"]);
+
+function resolveSafeAnchorResumeSessionId(rawSessionId, redactFn = (s) => s) {
+  if (typeof rawSessionId !== "string") return "";
+  const trimmed = rawSessionId.trim();
+  if (!trimmed || trimmed.length > 128) return "";
+  if (RESERVED_ANCHOR_SESSION_SENTINELS.has(trimmed.toLowerCase())) return "";
+  if (/^workspace:/i.test(trimmed)) return "";
+  if (trimmed === "." || trimmed === ".." || trimmed.includes("..")) return "";
+  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) return "";
+  if (typeof redactFn === "function") {
+    try {
+      if (String(redactFn(trimmed) || "") !== trimmed) return "";
+    } catch {
+      return "";
+    }
+  }
+  return trimmed;
+}
+
 export function buildPostCompactAnchorText({
+  sessionId = "",
   userConstraints = [],
   userConstraintsOmitted = false,
   hasUserDecision = false,
@@ -109,7 +149,7 @@ export function buildPostCompactAnchorText({
   checkpoint = null,
   maxBytes = 1500,
   redactFn = (s) => s,
-  truncateUtf8Fn = (s, cap) => sliceUtf16Safe(s, cap)
+  truncateUtf8Fn = (s, cap) => sliceUtf8BytesSafe(s, cap)
 } = {}) {
   const safeMax = Number.isFinite(Number(maxBytes)) ? Math.min(3000, Math.max(400, Math.floor(Number(maxBytes)))) : 1500;
   const flatten = (raw, capChars = 180) => {
@@ -188,11 +228,20 @@ export function buildPostCompactAnchorText({
     bodyLines.push(`- Open tasks: ${tasks.join(" | ")}`);
   }
 
-  if (userConstraintsOmitted) bodyLines.unshift("- Some user constraints were omitted from this preview. Call ctx_resume({}) for the remaining instructions.");
+  const safeResumeSessionId = resolveSafeAnchorResumeSessionId(sessionId, redactFn);
+  const resumeCall = safeResumeSessionId
+    ? `ctx_resume({ sessionId: ${JSON.stringify(safeResumeSessionId)} })`
+    : "ctx_resume({})";
+
+  if (userConstraintsOmitted) {
+    bodyLines.unshift(
+      `- Some user constraints were omitted from this preview. Call ${resumeCall} for the remaining instructions.`
+    );
+  }
   if (bodyLines.length === 0) return "";
 
   const header = "[agy-dart post-compact anchor]";
-  const footer = "Call ctx_resume({}) if full checkpoint/FTS5 handles are needed.";
+  const footer = `Call ${resumeCall} if full checkpoint/FTS5 handles are needed.`;
   const redactedBody = String(redactFn(bodyLines.join("\n")) || "").trim();
   if (!redactedBody) return "";
 
@@ -776,7 +825,7 @@ async function main() {
   }
 
   const inv = payload.invocationNum ?? payload.invocation_num;
-  if (guardOnly && inv !== 0 && inv !== "0") { process.stdout.write("{}\n"); return; }
+  if (guardOnly && !postCompactAutoInjectEnabled && inv !== 0 && inv !== "0") { process.stdout.write("{}\n"); return; }
   const sessionId = resolveSessionId(payload);
   const directConvId = resolveDirectConversationId(payload);
   enableVersionedCompileCache();
@@ -821,7 +870,15 @@ async function main() {
     } = cacheAnalyzerMod;
 
     const targetConvId = directConvId && directConvId !== "default" ? directConvId : sessionId;
-    const isSubagentConv = Boolean(directConvId && directConvId !== "default" && directConvId !== sessionId);
+    const isWorkspaceBucketSession = /^workspace:/i.test(String(sessionId || ""));
+    const isSubagentConv = Boolean(
+      directConvId &&
+        directConvId !== "default" &&
+        sessionId &&
+        sessionId !== "default" &&
+        !isWorkspaceBucketSession &&
+        directConvId !== sessionId
+    );
 
     // The custom Stop belongs to the previous block only until another invocation starts.
     if (store && dbExists && directConvId && directConvId !== "default") {
@@ -862,6 +919,7 @@ async function main() {
         : NaN;
     const isMidTurnContinuation = Number.isFinite(parsedInvNum) && parsedInvNum >= 1;
     const isExplicitTurnEntry = Number.isFinite(parsedInvNum) && parsedInvNum === 0;
+    const isValidAnchorInvocation = isExplicitTurnEntry || isMidTurnContinuation;
 
     // 1. Detect initialNumSteps rollback (trajectory rewind/reset -> immediate invalidation)
     if (!guardOnly && initialNumSteps !== null && targetConvId && targetConvId !== "default") {
@@ -926,7 +984,7 @@ async function main() {
         if (store && (dbExists || store.db) && typeof store.getSessionCheckpoint === "function") {
           try {
             const candidateSids = [targetConvId];
-            if (sessionId && sessionId !== "default" && sessionId !== targetConvId) {
+            if (sessionId && sessionId !== "default" && !isWorkspaceBucketSession && sessionId !== targetConvId) {
               candidateSids.push(sessionId);
             }
             for (const sid of candidateSids) {
@@ -957,6 +1015,7 @@ async function main() {
     let diag = null;
     let compactEvent = null;
     let compactionEpisodeKey = "";
+    let compactionEpisodeStale = false;
     let ctxResumeDeliveredAfterCompact = false;
     let loadedSteps = [];
     let idleCandidate = false;
@@ -1029,6 +1088,7 @@ async function main() {
         diag = analyzeTranscriptCache(steps, diagOpts);
         compactEvent = diag.latestCompactionEvent || null;
         compactionEpisodeKey = typeof diag.compactionEpisodeKey === "string" ? diag.compactionEpisodeKey : "";
+        compactionEpisodeStale = Boolean(diag.compactionEpisodeStale);
         ctxResumeDeliveredAfterCompact = Boolean(diag.ctxResumeDeliveredAfterCompact);
         const txReadState =
           typeof extractTranscriptReadState === "function" ? extractTranscriptReadState(steps) : null;
@@ -1081,11 +1141,13 @@ async function main() {
     const needsGuardOnlyPostCompact = Boolean(
       postCompactAutoInjectEnabled &&
         !isSubagentConv &&
+        isValidAnchorInvocation &&
         compactionEpisodeKey &&
+        !compactionEpisodeStale &&
         !ctxResumeDeliveredAfterCompact &&
         targetConvId &&
         targetConvId !== "default" &&
-        !(typeof rawLastUserInput === "string" && rawLastUserInput.trim() && isSlashCompactText(rawLastUserInput))
+        !(!isMidTurnContinuation && typeof rawLastUserInput === "string" && rawLastUserInput.trim() && isSlashCompactText(rawLastUserInput))
     );
     if (guardOnly && !idleCandidate && !needsGuardOnlyPostCompact) { store?.close(); process.stdout.write("{}\n"); return; }
 
@@ -1707,7 +1769,7 @@ async function main() {
       !isKeepaliveTurn &&
       !isBackgroundWakeup &&
       !isPendingSlashCompact &&
-      isExplicitTurnEntry &&
+      isValidAnchorInvocation &&
       targetConvId &&
       targetConvId !== "default" &&
       Boolean(compactionEpisodeKey) &&
@@ -1717,7 +1779,7 @@ async function main() {
         const anchorDedupKey = `compact_anchor_injected:${targetConvId}`;
         const prevInjectedEpisode = store && (dbExists || store.db) ? store.getTimedMeta(anchorDedupKey, "") : "";
         if (prevInjectedEpisode !== compactionEpisodeKey) {
-          if (ctxResumeDeliveredAfterCompact) {
+          if (ctxResumeDeliveredAfterCompact || compactionEpisodeStale) {
             if (store && (dbExists || store.db)) pendingAnchor = { key: anchorDedupKey, text: "" };
           } else {
             const [{ extractSessionRecoveryAnchors, recoveryInstructionKind }, { redactSecrets }, { truncateUtf8Safe }] = await Promise.all([
@@ -1733,11 +1795,16 @@ async function main() {
               includeDefaultRoots
             });
 
-            // Follow L683-689 checkpoint lookup order (targetConvId first, then sessionId fallback)
+            // Never fall back to shared `workspace:<hash>` buckets when targetConvId is known (multi-window isolation)
             let cp = null;
-            if (store && (dbExists || store.db) && typeof store.getSessionCheckpoint === "function") {
+            if (
+              store &&
+              (dbExists || store.db) &&
+              typeof store.getSessionCheckpoint === "function" &&
+              !/^workspace:/i.test(targetConvId)
+            ) {
               const candidateSids = [targetConvId];
-              if (sessionId && sessionId !== "default" && sessionId !== targetConvId) {
+              if (sessionId && sessionId !== "default" && !isWorkspaceBucketSession && sessionId !== targetConvId) {
                 candidateSids.push(sessionId);
               }
               for (const sid of candidateSids) {
@@ -1757,6 +1824,7 @@ async function main() {
             }
 
             const anchorText = buildPostCompactAnchorText({
+              sessionId: targetConvId,
               userConstraints: recovery?.userConstraints || [],
               userConstraintsOmitted: Boolean(recovery?.userConstraintsOmitted),
               hasUserDecision: recovery?.userConstraints?.some(text => ["grant", "scope", "revocation", "test-status", "phase-status"].includes(recoveryInstructionKind(text))),
