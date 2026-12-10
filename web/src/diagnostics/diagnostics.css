@@ -1,0 +1,303 @@
+@import '../shared/tokens-core.css';
+
+:root {
+  color-scheme: light dark;
+  --bg-1: var(--color-background-primary, var(--bg-panel, #ffffff));
+  --bg-2: var(--color-background-secondary, var(--bg-subtle, #f6f7f9));
+  --bg-3: var(--color-background-tertiary, var(--bg-hover, #eef1f5));
+  --bg-info: var(--color-background-info, var(--accent-soft, #e8f1fd));
+  --bg-ok: var(--color-background-success, var(--ok-soft, #e7f6ec));
+  --bg-warn: var(--color-background-warning, var(--warn-soft, #fef6e0));
+  --bg-err: var(--color-background-danger, var(--danger-soft, #fdecea));
+  --fg-1: var(--color-text-primary, var(--text-primary, #171a1f));
+  --fg-2: var(--color-text-secondary, var(--text-secondary, #525b68));
+  --fg-3: var(--color-text-tertiary, var(--text-muted, #7a8391));
+  --fg-info: var(--color-text-info, var(--accent-text, #175cd3));
+  --fg-ok: var(--color-text-success, var(--ok-text, #16794f));
+  --fg-warn: var(--color-text-warning, var(--warn-text, #9a6700));
+  --fg-err: var(--color-text-danger, var(--danger-text, #c62828));
+  --bd-1: var(--color-border-primary, var(--border, #dde2e8));
+  --bd-2: var(--color-border-secondary, var(--border-subtle, #e9edf2));
+  --font: var(--font-sans, 'Source Han Sans CN', sans-serif);
+  --mono: var(--font-mono, 'Source Han Sans CN', sans-serif);
+}
+
+:root[data-theme="dark"],
+:root[data-theme="mocha"] {
+  --bg-1: var(--color-background-primary, var(--bg-panel, #16181d));
+  --bg-2: var(--color-background-secondary, var(--bg-subtle, #1e2128));
+  --bg-3: var(--color-background-tertiary, var(--bg-hover, #272b34));
+  --bg-info: var(--color-background-info, var(--accent-soft, #182942));
+  --bg-ok: var(--color-background-success, var(--ok-soft, #152e23));
+  --bg-warn: var(--color-background-warning, var(--warn-soft, #332712));
+  --bg-err: var(--color-background-danger, var(--danger-soft, #391b1d));
+  --fg-1: var(--color-text-primary, var(--text-primary, #eceff4));
+  --fg-2: var(--color-text-secondary, var(--text-secondary, #a8b2c1));
+  --fg-3: var(--color-text-tertiary, var(--text-muted, #7f8a9a));
+  --fg-info: var(--color-text-info, var(--accent-text, #7cb4ff));
+  --fg-ok: var(--color-text-success, var(--ok-text, #57d195));
+  --fg-warn: var(--color-text-warning, var(--warn-text, #f2c14e));
+  --fg-err: var(--color-text-danger, var(--danger-text, #ff7b7b));
+  --bd-1: var(--color-border-primary, var(--border, #2e3440));
+  --bd-2: var(--color-border-secondary, var(--border-subtle, #252a34));
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-1);
+  color: var(--fg-1);
+  font-family: var(--font);
+  font-variant-numeric: lining-nums tabular-nums;
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.shell {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-family: var(--font);
+}
+
+.hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--bd-1);
+  background-color: var(--bg-2);
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+
+.badge.ok {
+  background-color: var(--bg-ok);
+  color: var(--fg-ok);
+  border-color: transparent;
+}
+
+.badge.warn {
+  background-color: var(--bg-warn);
+  color: var(--fg-warn);
+  border-color: transparent;
+}
+
+.badge.err {
+  background-color: var(--bg-err);
+  color: var(--fg-err);
+  border-color: transparent;
+}
+
+.badge.info {
+  background-color: var(--bg-info);
+  color: var(--fg-info);
+  border-color: transparent;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.btn {
+  appearance: none;
+  border: 1px solid var(--bd-1);
+  background-color: var(--bg-2);
+  color: var(--fg-1);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.btn:hover {
+  background-color: var(--bg-3);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+}
+
+.kpi {
+  background-color: var(--bg-2);
+  border: 1px solid var(--bd-2);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.kpi-label {
+  font-size: 11px;
+  color: var(--fg-2);
+  margin-bottom: 2px;
+}
+
+.kpi-val {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.kpi-sub {
+  font-size: 11px;
+  color: var(--fg-3);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.panel {
+  background-color: var(--bg-2);
+  border: 1px solid var(--bd-2);
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sec-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-2);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.bar-row {
+  display: grid;
+  grid-template-columns: 118px 1fr 68px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background-color: var(--bg-3);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--fg-info);
+  transition: width 0.2s ease;
+}
+
+.bar-fill.muted {
+  background-color: var(--fg-3);
+  opacity: 0.55;
+}
+
+.bar-fill.ok {
+  background-color: var(--fg-ok);
+}
+
+.bar-num {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+
+.callout {
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 12px;
+  background-color: var(--bg-warn);
+  color: var(--fg-warn);
+}
+
+.callout.ok {
+  background-color: var(--bg-ok);
+  color: var(--fg-ok);
+}
+
+.callout.err {
+  background-color: var(--bg-err);
+  color: var(--fg-err);
+}
+
+.callout.info {
+  background-color: var(--bg-info);
+  color: var(--fg-info);
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--bd-2);
+}
+
+th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+
+td.num,
+th.num {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+tr:last-child td {
+  border-bottom: none;
+}
+
+.empty {
+  color: var(--fg-2);
+  padding: 14px 4px;
+  text-align: center;
+}

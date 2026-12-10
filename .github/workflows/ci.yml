@@ -4,18 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  verify:
+  verify-go:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        node-version: ["22.16.0", "22", "24"]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     runs-on: ${{ matrix.os }}
 
@@ -23,58 +22,101 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          node-version: ${{ matrix.node-version }}
+          go-version-file: go.mod
 
-      - name: Verify package import graph
-        run: node scripts/verify-package-graph.mjs
+      - name: Check gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l cmd internal embed.go embed_test.go)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
 
-      - name: Run full test suite (zero npm dependencies)
-        run: npm test
+      - name: Run go vet
+        shell: bash
+        run: CGO_ENABLED=0 go vet ./...
 
-      - name: Audit Turn-0 prefix budget & MCP schema determinism
-        run: npm run prefix:budget
+      - name: Run Go tests with race detector (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: go test -race -count=1 ./...
 
-      - name: Audit Prompt Cache configuration
-        run: node scripts/cache-audit.mjs --workspace . --no-live
+      - name: Run Go tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go test -count=1 ./...
 
-      - name: Verify AI_REVIEW_BRIEF.md metrics have zero drift
-        run: node scripts/gen-review-brief.mjs --check
+      - name: Build agy-dart binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/agy-dart.exe ./cmd/agy-dart
+          else
+            CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/agy-dart ./cmd/agy-dart
+          fi
 
-  build-island-win:
+      - name: Audit Turn-0 prefix budget & cache config (isolated HOME)
+        shell: bash
+        run: |
+          tmp_home=$(mktemp -d)
+          trap 'rm -rf "$tmp_home"' EXIT
+          bin="./dist/agy-dart"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            bin="./dist/agy-dart.exe"
+          fi
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit prefix-budget --json >/dev/null
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit cache --workspace . --no-live --json >/dev/null
+
+      - name: Upload agy-dart binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-dart-${{ runner.os }}
+          path: dist/agy-dart*
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-island-win:
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build native WinExe Dynamic Island and run C++ gates
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build agy-dart for windows/amd64 and cross-compile windows/arm64
         shell: pwsh
         run: |
-          pwsh -NoProfile -File native/island-win/build.ps1 -OutDir native/island-win/dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Setup Node.js for WinExe live WndProc & handoff regression test
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Run WinExe live WndProc click & handoff regression suite
-        run: node --test tests/v1.21.0-winexe-island.test.mjs
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          foreach ($arch in 'amd64', 'arm64') {
+            $env:GOARCH = $arch
+            go build -ldflags="-s -w" -o "dist/agy-dart-windows-$arch.exe" ./cmd/agy-dart
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Run deterministic headless smoke tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path 'native/island-win/dist/agy-dart-island-win-x64.exe').Path
+          $exe = (Resolve-Path 'dist/agy-dart-windows-amd64.exe').Path
           $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-island-smoke-" + [Guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
           function Start-IslandProcess {
             param([hashtable]$EnvOverrides)
-            $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($exe, 'island')
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             foreach ($k in @($psi.Environment.Keys | Where-Object { $_ -like 'AGY_DART_ISLAND_*' })) {
@@ -141,15 +183,21 @@ jobs:
             $mutexLog2 = Join-Path $tmpDir 'smoke-mutex-2.log'
             $p1 = Start-IslandProcess @{
               AGY_DART_ISLAND_DEMO = '1'
-              AGY_DART_ISLAND_SMOKE_EXIT_MS = '6500'
+              AGY_DART_ISLAND_SMOKE_EXIT_MS = '10000'
               AGY_DART_ISLAND_LOG_PATH = $mutexLog1
             }
             $p2 = $null
             try {
-              Start-Sleep -Milliseconds 400
-              if ($p1.HasExited) {
-                if (Test-Path $mutexLog1) { Get-Content -Path $mutexLog1 -Raw | Write-Host }
-                throw "Smoke (c) first instance exited prematurely with code $($p1.ExitCode)"
+              # Wait until p1 acquires the mutex and creates its 0-byte crash log (up to 5s)
+              $readyDeadline = [DateTime]::UtcNow.AddSeconds(5)
+              while (-not (Test-Path $mutexLog1)) {
+                if ($p1.HasExited) {
+                  throw "Smoke (c) first instance exited prematurely with code $($p1.ExitCode)"
+                }
+                if ([DateTime]::UtcNow -gt $readyDeadline) {
+                  throw 'Smoke (c) timed out waiting for first instance to acquire mutex'
+                }
+                Start-Sleep -Milliseconds 50
               }
               $p2 = Start-IslandProcess @{
                 AGY_DART_ISLAND_DEMO = '1'
@@ -164,7 +212,7 @@ jobs:
                 if (Test-Path $mutexLog2) { Get-Content -Path $mutexLog2 -Raw | Write-Host }
                 throw "Smoke (c) expected second instance exit code 11, got $($p2.ExitCode)"
               }
-              if (-not $p1.WaitForExit(15000)) {
+              if (-not $p1.WaitForExit(20000)) {
                 $p1.Kill()
                 throw 'Smoke (c) timed out waiting for first demo instance clean exit'
               }
@@ -185,28 +233,12 @@ jobs:
             Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Upload native Windows Dynamic Island binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: agy-dart-island-win-x64
-          path: native/island-win/dist/agy-dart-island-win-x64.exe
-          if-no-files-found: error
-          retention-days: 14
-
   verify-island-mac:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Node.js for macOS Dynamic Island regression tests
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Run macOS Dynamic Island regression suite
-        run: node --test tests/macos-island.test.mjs tests/v1.13.0-popout-companion.test.mjs tests/dashboard-theme.test.mjs
 
       - name: Run deterministic macOS osascript Dynamic Island smoke tests
         shell: bash
@@ -285,3 +317,35 @@ jobs:
             exit 1
           fi
           echo "Smoke (c) passed: duplicate flock exited with code 11 and first exited with code 0"
+
+  verify-ui:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Regenerate TypeScript API contract
+        shell: bash
+        run: go run ./cmd/gen-ui-types
+
+      - name: Install UI dependencies and verify build
+        working-directory: web
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run verify
+
+      - name: Enforce zero drift on generated and embedded UI outputs
+        shell: bash
+        run: git diff --exit-code -- web/src/generated/api-contract.d.ts sidecars/dashboard/index.html sidecars/dashboard/ui context/ui/diagnostics.html

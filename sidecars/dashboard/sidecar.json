@@ -1,6 +1,6 @@
 {
-  "command": "node",
-  "args": ["server.mjs"],
+  "command": "../../bin/agy-dart",
+  "args": ["sidecar"],
   "restart_policy": "always",
   "display_name": "agy-dart Context",
   "description": "Live context window savings, token reduction telemetry, cutoff control, and SQLite FTS5 search inspector for agy-dart.",

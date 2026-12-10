@@ -1,6 +1,6 @@
 # Third-Party Notices & Open-Source Attributions
 
-`agy-dart` is released under the MIT License with zero runtime npm dependencies. All reused MIT upstream copyright notices and clear architectural-inspiration boundaries are documented below.
+`agy-dart` is released under the MIT License as a pure-Go (`CGO_ENABLED=0`) single-binary plugin. All reused MIT upstream copyright notices and clear architectural-inspiration boundaries are documented below.
 
 ---
 
@@ -128,3 +128,53 @@ The following modules were authored from scratch under the MIT License for `agy-
 - `context/lib/cache-simulator.js` — offline 9-policy KV-cache replay engine
 - `scripts/cache-audit.mjs` — global Antigravity Prompt Cache environment auditor
 - `scripts/verify-package-graph.mjs` & `scripts/gen-review-brief.mjs` — static import-graph packaging verifier and review-brief metrics generator
+
+---
+
+## 5. Go Compile-Time / Statically Linked Modules
+
+The `agy-dart` Go binary compiles and statically links the following 5 Go modules (MIT / MIT-0 / BSD-3-Clause, verified via `go list -m all`):
+
+| Module | Version | License | Purpose |
+| :--- | :--- | :---: | :--- |
+| **[github.com/ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)** | `v0.38.2` | MIT | Pure-Go (`CGO_ENABLED=0`) SQLite3 + FTS5 driver |
+| **[github.com/ncruces/go-sqlite3-wasm/v6](https://github.com/ncruces/go-sqlite3-wasm/v6)** | `v6.7.35401` | MIT-0 | Embedded SQLite3 WebAssembly binary |
+| **[github.com/ncruces/julianday](https://github.com/ncruces/julianday)** | `v1.0.0` | MIT | Julian day number conversion for SQLite |
+| **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** | `v0.50.0` | BSD-3-Clause | Low-level OS system call wrappers |
+| **[golang.org/x/text](https://pkg.go.dev/golang.org/x/text)** | `v0.45.0` | BSD-3-Clause | Pure-Go UTF-16 & GB18030 text decoders |
+
+---
+
+## 6. Bundled Frontend Runtime Modules (MIT)
+
+The embedded UI bundles compile and inline the following runtime dependency into static HTML/JS assets inside the `agy-dart` binary:
+
+### 6.1 Preact (`preact`, MIT License)
+
+- **Repository**: https://github.com/preactjs/preact
+- **License**: MIT License
+- **Purpose**: Lightweight 3 KB Virtual DOM UI runtime powering the embedded MCP App Diagnostics view (`context/ui/diagnostics.html`) and Sidecar Dashboard UI.
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015-present Jason Miller
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
