@@ -27,6 +27,7 @@
     "quota:audit": "node scripts/quota-audit.mjs",
     "memory:audit": "node scripts/memory-consolidate.mjs audit",
     "retro:audit": "node scripts/retro-audit.mjs",
+    "harness:audit": "node scripts/harness-audit.mjs",
     "prefix:budget": "node scripts/prefix-budget.mjs",
     "verify:pkg": "node scripts/verify-package-graph.mjs",
     "brief:sync": "node scripts/gen-review-brief.mjs --write",

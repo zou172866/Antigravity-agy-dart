@@ -703,6 +703,7 @@ node bin/agy-dart.mjs install --target codex         # 装到 Codex
 node bin/agy-dart.mjs dashboard                      # 在浏览器里单独打开监控面板
 node bin/agy-dart.mjs audit safety                   # 查最近有没有后台“偷烧额度”
 node bin/agy-dart.mjs audit skills                   # 体检本机已装 Skill 各自占了多少开场额度
+node bin/agy-dart.mjs audit harness --workspace .    # 0-LLM 静态体检旧模型冗余提示词、悬空复查与强制派工反模式
 node bin/agy-dart.mjs outline <文件>                 # 查看大文件的函数/类目录（带行号）
 node bin/agy-dart.mjs session <ID>                   # 看某次对话花了多少 token
 node bin/agy-dart.mjs compare <前> <后>              # 对比两次对话的消耗

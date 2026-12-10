@@ -42,6 +42,7 @@ const FALLBACK_DEVTOOLS_FILES = new Set([
   "scripts/quota-audit.mjs",
   "scripts/memory-consolidate.mjs",
   "scripts/retro-audit.mjs",
+  "scripts/harness-audit.mjs",
   "scripts/prefix-budget.mjs",
   "scripts/verify-package-graph.mjs",
   "scripts/gen-review-brief.mjs"

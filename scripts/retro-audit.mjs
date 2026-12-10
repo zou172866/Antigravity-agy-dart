@@ -40,6 +40,7 @@ import {
 import { detectSensitiveFile, redactSecrets } from "../context/lib/security.js";
 import { stableSortObject, truncateUtf8Safe } from "../context/lib/stable-json.js";
 import { isHeadlessWorkerPrompt, isTtlKeepalivePrompt } from "../context/lib/watchdog-lease.js";
+import { auditHarness } from "./harness-audit.mjs";
 
 const DEFAULT_DAYS = 14;
 const DEFAULT_RECENT = 40;
@@ -50,6 +51,8 @@ const MAX_CORRECTIONS = 12;
 const MAX_CORRECTION_ITEM_BYTES = 140;
 const MAX_HOT_FILES = 8;
 const MAX_RECURRING_ERRORS = 8;
+const MAX_ABLATION_CANDIDATES = 4;
+const MAX_SKILL_CANDIDATES = 3;
 const HIGH_CONTEXT_THRESHOLD = 130_000;
 
 const PREFERRED_TRANSCRIPT_SUBPATHS = Object.freeze([
@@ -775,12 +778,82 @@ function readWorkspacePitfallAnchors({ workspace = "", cfg = null, homeDir = os.
   return anchors.slice(-4).reverse();
 }
 
+function collectWorkspaceAblationCandidates(
+  resolvedWorkspace,
+  userCorrections,
+  hotFiles,
+  windowDays,
+  sessionsMatched = 0,
+  deadlineMs = Infinity
+) {
+  if (!resolvedWorkspace || Date.now() >= deadlineMs) return [];
+  try {
+    if (!fs.existsSync(resolvedWorkspace) || !fs.statSync(resolvedWorkspace).isDirectory()) return [];
+    const harness = auditHarness({ workspace: resolvedWorkspace, workspaceOnly: true });
+    if (!harness?.ok) return [];
+
+    const out = [];
+    const seenKeys = new Set();
+    const seenTargets = new Set();
+    const frictionBlob = [
+      ...(Array.isArray(userCorrections) ? userCorrections : []),
+      ...(Array.isArray(hotFiles) ? hotFiles.map((h) => h.path || "") : [])
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    for (const f of harness.findings || []) {
+      if (out.length >= MAX_ABLATION_CANDIDATES) break;
+      const flatTarget = redactAndFlatten(f.target, 80);
+      const key = `${flatTarget}:${f.code}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      seenTargets.add(flatTarget);
+      out.push({
+        target: flatTarget,
+        signal: redactAndFlatten(`${f.code} (${f.metric})`, 110),
+        action: redactAndFlatten(f.recommendation, 120)
+      });
+    }
+
+    // Only emit zero-correction low-friction heuristics when enough sessions were observed in the window.
+    if (sessionsMatched >= 3) {
+      for (const sf of harness.scannedFiles || []) {
+        if (out.length >= MAX_ABLATION_CANDIDATES) break;
+        if (sf.kind !== "rule" && sf.kind !== "skill") continue;
+        const minTok = sf.kind === "rule" ? 500 : 1000;
+        if ((sf.tokens || 0) < minTok) continue;
+        const flatTarget = redactAndFlatten(sf.path, 80);
+        if (seenTargets.has(flatTarget)) continue;
+        const stem = path.basename(sf.path, path.extname(sf.path)).toLowerCase();
+        const parentStem = path.basename(path.dirname(sf.path)).toLowerCase();
+        const touched =
+          (stem && stem !== "agents" && stem !== "skill" && frictionBlob.includes(stem)) ||
+          (parentStem && parentStem !== "rules" && parentStem !== "skills" && frictionBlob.includes(parentStem));
+        if (!touched) {
+          seenTargets.add(flatTarget);
+          out.push({
+            target: flatTarget,
+            signal: redactAndFlatten(`~${sf.tokens} tok ${sf.kind}, 0 related corrections across ${sessionsMatched} session(s) in ${windowDays}d`, 110),
+            action: "Candidate for ablation slimming; test removing stale rules against evals."
+          });
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function enforceRetroReportBudget(report, maxBytes = MAX_SUMMARY_BYTES) {
   const fits = (obj) => Buffer.byteLength(JSON.stringify(obj), "utf8") <= maxBytes;
   if (fits(report)) return report;
 
   const trimmed = structuredClone(report);
   const trimLists = [
+    () => trimmed.ablation_candidates,
+    () => trimmed.skill_candidates,
     () => trimmed.rule_candidates_hint,
     () => trimmed.friction_signals.user_corrections,
     () => trimmed.friction_signals.recurring_errors,
@@ -858,6 +931,7 @@ export function auditRetro({
   const bustTotals = new Map();
   const userCorrections = [];
   const seenCorrectionKeys = new Set();
+  const cleanWorkflowMap = new Map(); // workflowSig -> { workflow, sessions, totalTools, passedSessions, sampleGoal }
 
   let sessionsScanned = 0;
   let sessionsMatched = 0;
@@ -905,6 +979,12 @@ export function auditRetro({
     let hasSubagentSender = false;
     let sessionBatchCalls = 0;
     let sessionFailedChecks = 0;
+    let sessionCorrectionCount = 0;
+    let sessionToolCalls = 0;
+    let sessionSawPass = false;
+    let sessionFirstGoal = "";
+    const sessionToolChain = [];
+    const seenSessionTools = new Set();
     let recentEditedInSession = new Set();
     const sessionFileEdits = new Map(); // normPath -> edit count
     const sessionFileFails = new Map(); // normPath -> fail count
@@ -930,9 +1010,16 @@ export function auditRetro({
       const userText = extractAuthenticUserInput(step);
       if (userText) {
         hasHumanUserInput = true;
-        if (userCorrections.length < MAX_CORRECTIONS) {
-          const snippet = extractCorrectionSnippet(userText);
-          if (snippet) {
+        if (!sessionFirstGoal) {
+          const goalCand = redactAndFlatten(userText, 80);
+          if (goalCand && !BARE_SLASH_CMD_RE.test(goalCand) && !CONTROL_COMMAND_RE.test(goalCand)) {
+            sessionFirstGoal = goalCand;
+          }
+        }
+        const snippet = extractCorrectionSnippet(userText);
+        if (snippet) {
+          sessionCorrectionCount += 1;
+          if (userCorrections.length < MAX_CORRECTIONS) {
             const dedupKey = snippet.toLowerCase();
             if (!seenCorrectionKeys.has(dedupKey)) {
               seenCorrectionKeys.add(dedupKey);
@@ -944,6 +1031,11 @@ export function auditRetro({
 
       // 2. Tool calls -> edit tracking + batch tool usage
       for (const tc of extractToolCallsFromStep(step)) {
+        sessionToolCalls += 1;
+        if (tc.bare && !seenSessionTools.has(tc.bare) && sessionToolChain.length < 6) {
+          seenSessionTools.add(tc.bare);
+          sessionToolChain.push(tc.bare);
+        }
         if (BATCH_TOOL_NAMES.has(tc.bare)) {
           sessionBatchCalls += 1;
         }
@@ -977,6 +1069,7 @@ export function auditRetro({
         const resText = extractStepText(step.tool_result ?? step.output ?? step.content);
         if (/\b(?:PASS|passed|0 failed|exit(?:ed with)? code 0)\b/i.test(resText)) {
           recentEditedInSession.clear();
+          sessionSawPass = true;
         }
       }
     }
@@ -1035,6 +1128,28 @@ export function auditRetro({
 
     if ((diag.turnsWithUsage || 0) >= 2 && (diag.loopWatch?.editFailOscillations || 0) === 0 && sessionFailedChecks === 0) {
       cleanConvergeSessions += 1;
+    }
+    if (
+      hasHumanUserInput &&
+      sessionCorrectionCount === 0 &&
+      sessionFailedChecks === 0 &&
+      (diag.loopWatch?.editFailOscillations || 0) === 0 &&
+      sessionToolCalls >= 3 &&
+      sessionToolChain.length >= 2
+    ) {
+      const wfSig = sessionToolChain.join(" -> ");
+      const wfRec = cleanWorkflowMap.get(wfSig) || {
+        workflow: wfSig,
+        sessions: 0,
+        totalTools: 0,
+        passedSessions: 0,
+        sampleGoal: ""
+      };
+      wfRec.sessions += 1;
+      wfRec.totalTools += sessionToolCalls;
+      if (sessionSawPass) wfRec.passedSessions += 1;
+      if (!wfRec.sampleGoal && sessionFirstGoal) wfRec.sampleGoal = sessionFirstGoal;
+      cleanWorkflowMap.set(wfSig, wfRec);
     }
     if (sessionBatchCalls >= 2) {
       batchToolSessions += 1;
@@ -1139,6 +1254,32 @@ export function auditRetro({
     });
   }
 
+  const skill_candidates = Array.from(cleanWorkflowMap.values())
+    .sort(
+      (a, b) =>
+        b.sessions - a.sessions ||
+        b.passedSessions - a.passedSessions ||
+        b.totalTools - a.totalTools ||
+        compareAscii(a.workflow, b.workflow)
+    )
+    .slice(0, MAX_SKILL_CANDIDATES)
+    .map((w) => ({
+      workflow: redactAndFlatten(w.workflow, 96),
+      sessions: w.sessions,
+      avgTools: roundNum(w.totalTools / Math.max(1, w.sessions), 1),
+      passedSessions: w.passedSessions,
+      sampleGoal: redactAndFlatten(w.sampleGoal || "", 80)
+    }));
+
+  const ablation_candidates = collectWorkspaceAblationCandidates(
+    resolvedWorkspace,
+    userCorrections,
+    hot_files,
+    safeDays,
+    sessionsMatched,
+    deadlineMs
+  );
+
   const avgCacheHitRate = hitRateSessions > 0 ? roundNum(hitRateSum / hitRateSessions, 4) : 0;
   const highContextPct = sessionsMatched > 0 ? roundNum((highContextSessions / sessionsMatched) * 100, 1) : 0;
 
@@ -1177,7 +1318,9 @@ export function auditRetro({
       memory_pitfalls
     },
     working_well: working_well.slice(0, 3),
-    rule_candidates_hint: rule_candidates_hint.slice(0, 6)
+    rule_candidates_hint: rule_candidates_hint.slice(0, 6),
+    ablation_candidates,
+    skill_candidates
   });
 
   return enforceRetroReportBudget(rawReport, MAX_SUMMARY_BYTES);
@@ -1197,8 +1340,8 @@ export function formatRetroMarkdown(report) {
     "Based ONLY on the hard facts above, produce a concise 4-section retrospective:",
     "1. **What's Working** — highlight proven habits to keep.",
     "2. **Friction Analysis** — diagnose root causes behind hot files, corrections, and recurring errors.",
-    "3. **<=5 Candidate Rules (`AGENTS.md` / `/learn`)** — crisp, copy-pasteable, enforceable rules.",
-    "4. **Quick Wins** — 2-3 immediate config/workflow adjustments for the next sprint."
+    "3. **Rule Diff (`AGENTS.md` / `/learn`)** — <=5 rules to ADD for repeated friction + stale/over-scaffolded rules to PRUNE via ablation.",
+    "4. **Skill Distillation & Quick Wins** — turn proven zero-correction workflows into concise Skills + 2-3 immediate config tweaks."
   ].join("\n");
 
   const headerLines = [
@@ -1267,6 +1410,19 @@ export function formatRetroMarkdown(report) {
     bodyLines.push("", "## Rule Candidate Seeds");
     for (const r of report.rule_candidates_hint) {
       bodyLines.push(`- [${r.source}] ${r.signal} -> ${r.focus}`);
+    }
+  }
+  if (report.ablation_candidates?.length) {
+    bodyLines.push("", "## Ablation Candidates (Prune Stale / Over-Scaffolded Rules)");
+    for (const a of report.ablation_candidates) {
+      bodyLines.push(`- \`${a.target}\` — ${a.signal} -> ${a.action}`);
+    }
+  }
+  if (report.skill_candidates?.length) {
+    bodyLines.push("", "## Proven Workflows (Skill Distillation Candidates)");
+    for (const sk of report.skill_candidates) {
+      const goalNote = sk.sampleGoal ? ` | sample: "${sk.sampleGoal}"` : "";
+      bodyLines.push(`- \`${sk.workflow}\` (${sk.sessions} clean session(s), avg ${sk.avgTools} tools${goalNote})`);
     }
   }
 
@@ -1425,6 +1581,13 @@ export function renderRetroHtml(report) {
   <div class="card">
     <h2>5. 规则补丁候选种子 (AGENTS.md / /learn)</h2>
     ${renderList(report?.rule_candidates_hint, "暂无自动提取的规则补丁种子。", (r) => `<code>${escapeHtml(r.source)}</code> ${escapeHtml(r.signal)} → ${escapeHtml(r.focus)}`)}
+  </div>
+
+  <div class="card">
+    <h2>6. 可消融精简候选与可沉淀 Skill 轨迹</h2>
+    ${renderList(report?.ablation_candidates, "暂未检测到需消融精简的工作区规则或技能。", (a) => `<code>${escapeHtml(a.target)}</code> — ${escapeHtml(a.signal)} → ${escapeHtml(a.action)}`)}
+    <h3 style="margin:12px 0 6px;font-size:14px;color:var(--muted);">零纠偏成功轨迹（可反推精简 Skill）</h3>
+    ${renderList(report?.skill_candidates, "窗口内暂无满足多步零纠偏条件的成功轨迹。", (sk) => `<code>${escapeHtml(sk.workflow)}</code>（${escapeHtml(sk.sessions)} 场，均 ${escapeHtml(sk.avgTools)} 次工具）${sk.sampleGoal ? ` · ${escapeHtml(sk.sampleGoal)}` : ""}`)}
   </div>
 </div>
 </body>

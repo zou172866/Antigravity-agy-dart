@@ -703,6 +703,7 @@ Handy CLI utilities:
 node bin/agy-dart.mjs dashboard                      # Open the live dashboard standalone in a browser
 node bin/agy-dart.mjs audit safety                   # Check recent background quota-burn events
 node bin/agy-dart.mjs audit skills                   # Audit startup context usage of installed Skills
+node bin/agy-dart.mjs audit harness --workspace .    # Static ablation audit for outdated prompt/hook scaffolding
 node bin/agy-dart.mjs outline <file>                 # Print a file's function/class map with line numbers
 node bin/agy-dart.mjs session <id>                   # Inspect one chat's token bill
 node bin/agy-dart.mjs compare <before> <after>       # Compare token usage across two chats
