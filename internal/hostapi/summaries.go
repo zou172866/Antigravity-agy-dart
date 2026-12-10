@@ -1,0 +1,551 @@
+package hostapi
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"agy-dart/internal/identity"
+	"agy-dart/internal/pathutil"
+	"agy-dart/internal/sqlite"
+)
+
+const (
+	defaultBurstWindowMs   = 250
+	minValidEpochMs        = 946684800000
+	maxAnnotationFileBytes = 64 * 1024
+)
+
+var (
+	rePbtxtArchived = regexp.MustCompile(`(?i)(?:^|[\s;,])archived\s*:\s*(true|false|1|0)(?:$|[\s;,])`)
+	rePbtxtSeconds  = regexp.MustCompile(`(?i)(?:^|[\s;,])seconds\s*:\s*(-?\d+)(?:$|[\s;,])`)
+	rePbtxtNanos    = regexp.MustCompile(`(?i)(?:^|[\s;,])nanos\s*:\s*(\d+)(?:$|[\s;,])`)
+)
+
+func (c *client) Summary(convID identity.ConvID) (Summary, bool) {
+	safeID := identity.SanitizeConvID(string(convID))
+	if safeID == "" {
+		return Summary{}, false
+	}
+
+	dbPaths := c.candidateSummaryDBPaths()
+	var fallbackArchived bool
+	for _, dbPath := range dbPaths {
+		agRoot := filepath.Dir(dbPath)
+		annArchived := readAnnotationArchived(agRoot, safeID)
+		if annArchived != nil && *annArchived {
+			fallbackArchived = true
+		}
+
+		if _, err := os.Stat(dbPath); err != nil {
+			continue
+		}
+		db, err := sqlite.Open(dbPath, sqlite.Options{
+			ReadOnly:    true,
+			BusyTimeout: 50 * time.Millisecond,
+		})
+		if err != nil {
+			continue
+		}
+		sum, ok := querySummaryRow(db, safeID, annArchived)
+		_ = db.Close()
+		if ok {
+			return sum, true
+		}
+	}
+
+	return Summary{Archived: fallbackArchived}, false
+}
+
+func (c *client) candidateSummaryDBPaths() []string {
+	var raw []string
+	if c.opts.SummaryDBPath != "" {
+		raw = append(raw, string(c.opts.SummaryDBPath))
+	}
+	if envDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_GEMINI_DIR")); envDir != "" {
+		for _, sub := range []string{"antigravity", "antigravity-ide", "antigravity-cli"} {
+			raw = append(raw, filepath.Join(envDir, sub, "conversation_summaries.db"))
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, sub := range []string{"antigravity", "antigravity-ide", "antigravity-cli"} {
+			raw = append(raw, filepath.Join(home, ".gemini", sub, "conversation_summaries.db"))
+		}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	var out []string
+	for _, p := range raw {
+		abs, err := pathutil.Resolve("", p)
+		if err != nil {
+			continue
+		}
+		k := pathutil.Key(abs)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, string(abs))
+	}
+	return out
+}
+
+func querySummaryRow(db *sql.DB, safeID identity.ConvID, annArchived *bool) (Summary, bool) {
+	queries := []string{
+		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name, killed, archived, last_user_input_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name, killed, last_user_input_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name, killed, archived FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name, killed FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+		"SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+	}
+
+	for idx, q := range queries {
+		var title, wsURIs, parentID, agentName, lastInput sql.NullString
+		var depth sql.NullInt64
+		var killed, archived sql.NullBool
+		var err error
+
+		switch idx {
+		case 0:
+			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs, &parentID, &depth, &agentName, &killed, &archived, &lastInput)
+		case 1:
+			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs, &parentID, &depth, &agentName, &killed, &lastInput)
+		case 2:
+			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs, &parentID, &depth, &agentName, &killed, &archived)
+		case 3:
+			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs, &parentID, &depth, &agentName, &killed)
+		case 4:
+			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs, &parentID, &depth, &agentName)
+		case 5:
+			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs)
+		}
+		if err != nil {
+			if err == sql.ErrNoRows {
+				return Summary{}, false
+			}
+			continue
+		}
+
+		isArch := archived.Bool
+		if annArchived != nil {
+			isArch = *annArchived
+		}
+		pID := identity.SanitizeConvID(parentID.String)
+		d := int(max(0, depth.Int64))
+		isSub := (pID != "" && pID != safeID) || d > 0 || identity.SubagentRoleRE.MatchString(agentName.String)
+
+		return Summary{
+			Found:                true,
+			Title:                strings.TrimSpace(title.String),
+			Cwd:                  strings.TrimSpace(wsURIs.String),
+			IsSubagent:           isSub,
+			Killed:               killed.Bool,
+			Archived:             isArch,
+			ParentConversationID: pID,
+			NestingDepth:         d,
+			AgentName:            strings.TrimSpace(agentName.String),
+			LastUserInputMs:      parseSummaryTimestampMs(lastInput.String),
+		}, true
+	}
+	return Summary{}, false
+}
+
+func parseSummaryTimestampMs(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "0001-") || strings.HasPrefix(trimmed, "0000-") {
+		return 0
+	}
+	if f, err := strconv.ParseFloat(trimmed, 64); err == nil && f > 0 {
+		if f >= minValidEpochMs {
+			return int64(f)
+		}
+		if f >= minValidEpochMs/1000 && f < 1e11 {
+			return int64(f * 1000)
+		}
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		ms := t.UnixMilli()
+		if ms >= minValidEpochMs {
+			return ms
+		}
+	}
+	return 0
+}
+
+func readAnnotationArchived(agRoot string, safeID identity.ConvID) *bool {
+	annPath := filepath.Join(agRoot, "annotations", string(safeID)+".pbtxt")
+	f, err := os.Open(annPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	buf := make([]byte, maxAnnotationFileBytes)
+	n, err := f.Read(buf)
+	if err != nil && n == 0 {
+		return nil
+	}
+	arch, _, _ := ParseAnnotationViewMetadata(string(buf[:n]))
+	return arch
+}
+
+// ParseAnnotationViewMetadata parses top-level archived, title, and last_user_view_time
+// from an Antigravity .pbtxt annotation file, ignoring nested submessages and comments.
+func ParseAnnotationViewMetadata(rawText string) (archived *bool, title string, viewMs int64) {
+	if rawText == "" {
+		return nil, "", 0
+	}
+	var topLevel strings.Builder
+	var depth int
+	var quote byte
+	var escaped bool
+	var inComment bool
+	var token strings.Builder
+	var lastTopKey string
+	var expectColon bool
+	var captureTitle bool
+	var titleBuf strings.Builder
+	var captureView bool
+	var viewBuf strings.Builder
+
+	flushToken := func() {
+		if token.Len() == 0 {
+			return
+		}
+		t := token.String()
+		token.Reset()
+		if depth == 0 {
+			if t == "title" || t == "last_user_view_time" {
+				lastTopKey = t
+				expectColon = true
+			} else {
+				lastTopKey = ""
+				expectColon = false
+			}
+		}
+	}
+
+	for i := 0; i < len(rawText); i++ {
+		ch := rawText[i]
+		if inComment {
+			if ch == '\n' || ch == '\r' {
+				inComment = false
+				if depth == 0 {
+					topLevel.WriteByte(' ')
+				}
+			}
+			continue
+		}
+		if quote != 0 {
+			if escaped {
+				if captureTitle {
+					titleBuf.WriteByte('\\')
+					titleBuf.WriteByte(ch)
+				}
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == quote {
+				quote = 0
+				if captureTitle {
+					title = unescapePbtxtString(titleBuf.String())
+					captureTitle = false
+					titleBuf.Reset()
+					lastTopKey = ""
+				}
+				if depth == 0 {
+					topLevel.WriteByte(' ')
+				}
+			} else if captureTitle {
+				titleBuf.WriteByte(ch)
+			}
+			continue
+		}
+		if ch == '#' {
+			flushToken()
+			inComment = true
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			flushToken()
+			quote = ch
+			if depth == 0 && lastTopKey == "title" && !expectColon {
+				captureTitle = true
+				titleBuf.Reset()
+			} else if depth == 0 {
+				lastTopKey = ""
+				expectColon = false
+			}
+			continue
+		}
+		if ch == '{' || ch == '<' {
+			flushToken()
+			if depth == 0 && lastTopKey == "last_user_view_time" {
+				captureView = true
+				viewBuf.Reset()
+				lastTopKey = ""
+				expectColon = false
+			} else if depth == 0 {
+				lastTopKey = ""
+				expectColon = false
+			}
+			if depth == 0 {
+				topLevel.WriteByte(' ')
+			}
+			depth++
+			continue
+		}
+		if ch == '}' || ch == '>' {
+			flushToken()
+			if depth > 0 {
+				depth--
+			}
+			if depth == 0 {
+				topLevel.WriteByte(' ')
+			}
+			if depth == 0 && captureView {
+				captureView = false
+				vb := viewBuf.String()
+				viewBuf.Reset()
+				secM := rePbtxtSeconds.FindStringSubmatch(vb)
+				nanoM := rePbtxtNanos.FindStringSubmatch(vb)
+				var sec, nanos int64
+				if len(secM) > 1 {
+					sec, _ = strconv.ParseInt(secM[1], 10, 64)
+				}
+				if len(nanoM) > 1 {
+					nanos, _ = strconv.ParseInt(nanoM[1], 10, 64)
+				}
+				if sec > 0 {
+					if nanos < 0 || nanos >= 1_000_000_000 {
+						nanos = 0
+					}
+					ms := sec*1000 + nanos/1_000_000
+					if ms >= minValidEpochMs {
+						viewMs = ms
+					}
+				}
+			}
+			continue
+		}
+		if captureView && depth == 1 {
+			viewBuf.WriteByte(ch)
+			continue
+		}
+		if depth == 0 {
+			topLevel.WriteByte(ch)
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+				token.WriteByte(ch)
+			} else {
+				flushToken()
+				if ch == ':' && expectColon {
+					expectColon = false
+				} else if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' {
+					lastTopKey = ""
+					expectColon = false
+				}
+			}
+		}
+	}
+
+	matches := rePbtxtArchived.FindAllStringSubmatch(topLevel.String(), -1)
+	if len(matches) > 0 {
+		last := strings.ToLower(matches[len(matches)-1][1])
+		v := last == "true" || last == "1"
+		archived = &v
+	}
+	return archived, title, viewMs
+}
+
+func unescapePbtxtString(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var out []byte
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch != '\\' || i+1 >= len(raw) {
+			out = append(out, ch)
+			continue
+		}
+		next := raw[i+1]
+		if next >= '0' && next <= '7' {
+			end := min(len(raw), i+4)
+			j := i + 2
+			for j < end && raw[j] >= '0' && raw[j] <= '7' {
+				j++
+			}
+			if val, err := strconv.ParseUint(raw[i+1:j], 8, 8); err == nil {
+				out = append(out, byte(val))
+			}
+			i = j - 1
+			continue
+		}
+		if (next == 'x' || next == 'X') && i+3 < len(raw) {
+			if val, err := strconv.ParseUint(raw[i+2:i+4], 16, 8); err == nil {
+				out = append(out, byte(val))
+				i += 3
+				continue
+			}
+		}
+		switch next {
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		default:
+			out = append(out, next)
+		}
+		i++
+	}
+	return string(out)
+}
+
+type AnnotationEntry struct {
+	ConvID   identity.ConvID
+	Title    string
+	Archived bool
+	ViewMs   int64
+	MtimeMs  int64
+}
+
+type BurstTracker struct {
+	mu                      sync.Mutex
+	burstWindowMs           int64
+	lastProcessedBurstMaxMs int64
+}
+
+func NewBurstTracker(burstWindowMs int64) *BurstTracker {
+	if burstWindowMs <= 0 {
+		burstWindowMs = defaultBurstWindowMs
+	}
+	return &BurstTracker{burstWindowMs: burstWindowMs}
+}
+
+// Select implements Antigravity's <= 250ms departing+arriving burst disambiguation.
+func (b *BurstTracker) Select(entries []AnnotationEntry, prevConvID identity.ConvID) (AnnotationEntry, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	var cands []AnnotationEntry
+	for _, e := range entries {
+		if e.Archived || e.ViewMs <= 0 || e.ConvID == "" {
+			continue
+		}
+		cands = append(cands, e)
+	}
+	if len(cands) == 0 {
+		return AnnotationEntry{}, false
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].ViewMs != cands[j].ViewMs {
+			return cands[i].ViewMs > cands[j].ViewMs
+		}
+		return cands[i].MtimeMs > cands[j].MtimeMs
+	})
+
+	maxViewMs := cands[0].ViewMs
+	var burst []AnnotationEntry
+	for _, e := range cands {
+		if maxViewMs-e.ViewMs <= b.burstWindowMs {
+			burst = append(burst, e)
+		} else {
+			break
+		}
+	}
+	if len(burst) == 0 {
+		return AnnotationEntry{}, false
+	}
+
+	pool := burst
+	cleanPrev := identity.SanitizeConvID(string(prevConvID))
+	isNewBurst := maxViewMs > b.lastProcessedBurstMaxMs
+	if len(burst) >= 2 && cleanPrev != "" {
+		if isNewBurst {
+			var arriving []AnnotationEntry
+			for _, e := range burst {
+				if e.ConvID != cleanPrev {
+					arriving = append(arriving, e)
+				}
+			}
+			if len(arriving) > 0 {
+				pool = arriving
+			}
+		} else {
+			var stay []AnnotationEntry
+			for _, e := range burst {
+				if e.ConvID == cleanPrev {
+					stay = append(stay, e)
+				}
+			}
+			if len(stay) > 0 {
+				pool = stay
+			}
+		}
+	}
+
+	sort.Slice(pool, func(i, j int) bool {
+		if pool[i].MtimeMs != pool[j].MtimeMs {
+			return pool[i].MtimeMs > pool[j].MtimeMs
+		}
+		return pool[i].ViewMs > pool[j].ViewMs
+	})
+	best := pool[0]
+	if maxViewMs > b.lastProcessedBurstMaxMs {
+		b.lastProcessedBurstMaxMs = maxViewMs
+	}
+	return best, true
+}
+
+func ActiveConversation(annotationsDir pathutil.Abs, tracker *BurstTracker, prevConvID identity.ConvID) (identity.ConvID, bool) {
+	if annotationsDir == "" {
+		return "", false
+	}
+	if tracker == nil {
+		tracker = NewBurstTracker(defaultBurstWindowMs)
+	}
+	dirEntries, err := os.ReadDir(string(annotationsDir))
+	if err != nil {
+		return "", false
+	}
+	var entries []AnnotationEntry
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(strings.ToLower(de.Name()), ".pbtxt") {
+			continue
+		}
+		idRaw := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name()))
+		cid := identity.SanitizeConvID(idRaw)
+		if cid == "" {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(string(annotationsDir), de.Name()))
+		if err != nil {
+			continue
+		}
+		arch, title, viewMs := ParseAnnotationViewMetadata(string(data))
+		entries = append(entries, AnnotationEntry{
+			ConvID:   cid,
+			Title:    title,
+			Archived: arch != nil && *arch,
+			ViewMs:   viewMs,
+			MtimeMs:  info.ModTime().UnixMilli(),
+		})
+	}
+	best, ok := tracker.Select(entries, prevConvID)
+	if !ok {
+		return "", false
+	}
+	return best.ConvID, true
+}
