@@ -339,7 +339,7 @@ const ENGINE_ENTRIES = [
   ["bin/agy-dart.mjs", "统一 CLI 入口（devtools）：派发 install/doctor/dashboard/popout/benchmark/cache-audit/prefix-budget/memory/retro/outline"],
   ["install.ps1", "Windows 一键安装/诊断/状态/模式切换 PowerShell 引导脚本（支持远程 `irm | iex` 与本地 `scripts/install.mjs` 路由，非交互）"],
   ["install.sh", "macOS / Linux 一键安装与管理 POSIX `sh` 引导脚本（支持远程 `curl | sh` 与本地 `scripts/install.mjs` 透传，非交互）"],
-  ["scripts/cache-audit.mjs", "全域环境 Prompt Cache 体检 `npm run cache:audit`（devtools）：规则/技能 CJK 估 token、双次握手探测 MCP 确定性、静态分析中段 Hook（含 v1.20 冷边界压后单次锚点结构契约识别）、`workspace`/`global` 归属统计、`--workspace-only` 单仓过滤与 `#1890` 自定义 Agent 体检"],
+  ["scripts/cache-audit.mjs", "全域环境 Prompt Cache 体检 `npm run cache:audit`（devtools）：规则/技能（含 `~/.agents/skills/` `global-agents`）CJK 估 token、只读宿主内置底座拆账（`hostBaseline`，0 告警 0 扣分）、双次握手探测 MCP 确定性、静态分析中段 Hook（含 v1.20 冷边界压后单次锚点结构契约识别）、`workspace`/`global` 归属统计、`--workspace-only` 单仓过滤与 `#1890` 自定义 Agent 体检"],
   ["scripts/quota-audit.mjs", "轻量 CLI 扣额归因与 `#1890` 4× 自定义 Agent 哨兵 `npm run quota:audit`（devtools）：全机多会话按模型池（`gemini`/`claude-gpt`）1× 等效账单与 `CHECKPOINT` 模型继承、思考 Token 成本归因与 `modelBreakdown` 分模型均价拆解、自定义 Agent 及其后代谱系越界检测、复用 `#1886` 后台安检归因、双池打点及分池持久化个人 1× 基线定标"],
   ["scripts/memory-consolidate.mjs", "跨会话记忆库只读体检、零 LLM 确定性清理与 CAS 安全写回 CLI `npm run memory:audit`（devtools）：派发 `status`/`audit`/`prune`（`auto`）/`apply`，复用 `auditMemoryBank`、`consolidateMemoryBankDeterministic` 与 `applyConsolidatedMemory`"],
   ["scripts/retro-audit.mjs", "跨会话摩擦复盘引擎 `npm run retro:audit`（devtools）：Stage A 本地 0-Token 只读扫描近期三端 Transcript、严格 `USER_INPUT` 纠偏隔离、强制脱敏、`<= 6 KB` 摘要与零外链离线 HTML 报告"],

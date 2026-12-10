@@ -798,6 +798,173 @@ function discoverPlugins(configDir, workspaceDir, { workspaceOnly = false } = {}
  * Check 1: Turn-0 Rules & Skill YAML Frontmatter Prefix Audit
  * ========================================================================== */
 
+const HOST_BUILTIN_SURFACES = Object.freeze([
+  { surface: "antigravity", relDir: ["antigravity", "builtin", "skills"] },
+  { surface: "antigravity-ide", relDir: ["antigravity-ide", "builtin", "skills"] },
+  { surface: "antigravity-cli", relDir: ["antigravity-cli", "builtin", "skills"] }
+]);
+
+function isStandardConfigDirPath(configDir) {
+  const cfgBase = path.basename(path.resolve(configDir));
+  return process.platform === "win32" ? cfgBase.toLowerCase() === "config" : cfgBase === "config";
+}
+
+function resolveHomeRootFromConfigDir(configDir) {
+  const resolvedCfg = path.resolve(configDir);
+  const cfgBase = path.basename(resolvedCfg).toLowerCase();
+  const cfgParent = path.dirname(resolvedCfg);
+  if (cfgBase === "config" && path.basename(cfgParent).toLowerCase() === ".gemini") {
+    return path.dirname(cfgParent);
+  }
+  return null;
+}
+
+function scanHostBuiltinBaseline(configDir, { workspaceOnly = false } = {}) {
+  const empty = {
+    readOnly: true,
+    affectsScore: false,
+    skipped: Boolean(workspaceOnly),
+    skippedReason: workspaceOnly ? "workspace_only" : null,
+    surface: null,
+    builtinSkillsDir: null,
+    skillCount: 0,
+    frontmatterBytes: 0,
+    frontmatterChars: 0,
+    frontmatterTokens: 0,
+    bodyBytes: 0,
+    bodyTokens: 0,
+    auxFileCount: 0,
+    auxBytes: 0,
+    auxTokens: 0,
+    items: []
+  };
+
+  if (workspaceOnly || !isStandardConfigDirPath(configDir)) {
+    return empty;
+  }
+
+  const geminiDir = path.dirname(path.resolve(configDir));
+  let matchedSurface = null;
+  let matchedDir = null;
+  let matchedSkillFiles = [];
+  let fallbackSurface = null;
+  let fallbackDir = null;
+
+  for (const candidate of HOST_BUILTIN_SURFACES) {
+    const dir = path.join(geminiDir, ...candidate.relDir);
+    if (!isDir(dir)) continue;
+    const found = listSkillFiles(dir);
+    if (found.length > 0) {
+      matchedSurface = candidate.surface;
+      matchedDir = dir;
+      matchedSkillFiles = found;
+      break;
+    }
+    if (!fallbackDir) {
+      fallbackSurface = candidate.surface;
+      fallbackDir = dir;
+    }
+  }
+
+  if (!matchedDir && fallbackDir) {
+    return {
+      ...empty,
+      surface: fallbackSurface,
+      builtinSkillsDir: path.resolve(fallbackDir)
+    };
+  }
+
+  if (!matchedDir) {
+    return empty;
+  }
+
+  const seenHost = new Set();
+  const items = [];
+  for (const { skillName, path: filePath } of matchedSkillFiles) {
+    if (!isFile(filePath)) continue;
+    const key = canonicalPathKey(filePath);
+    if (seenHost.has(key)) continue;
+    seenHost.add(key);
+
+    let text;
+    try {
+      text = fs.readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    const { frontmatter, body, hasFrontmatter } = splitFrontmatter(text);
+    const fmStats = measureTextStats(frontmatter);
+    const bodyStats = measureTextStats(body);
+    const aux = inspectSkillAuxAssets(path.dirname(filePath));
+    items.push({
+      kind: "host_builtin_skill",
+      scope: `host-builtin:${matchedSurface}`,
+      skillName,
+      name: `builtin/skills/${skillName}/${path.basename(filePath)}`,
+      path: path.resolve(filePath),
+      bytes: fmStats.bytes,
+      chars: fmStats.chars,
+      cjkChars: fmStats.cjkChars,
+      tokens: fmStats.tokens,
+      sha256: fmStats.sha256,
+      hasFrontmatter,
+      bodyBytes: bodyStats.bytes,
+      bodyTokens: bodyStats.tokens,
+      auxDirs: aux.auxDirs,
+      auxFileCount: aux.auxFileCount,
+      auxBytes: aux.auxBytes,
+      auxTokens: aux.auxTokens
+    });
+  }
+
+  items.sort((a, b) =>
+    b.tokens !== a.tokens
+      ? b.tokens - a.tokens
+      : b.bodyTokens !== a.bodyTokens
+        ? b.bodyTokens - a.bodyTokens
+        : compareAscii(a.path, b.path)
+  );
+
+  let frontmatterBytes = 0;
+  let frontmatterChars = 0;
+  let frontmatterTokens = 0;
+  let bodyBytes = 0;
+  let bodyTokens = 0;
+  let auxFileCount = 0;
+  let auxBytes = 0;
+  let auxTokens = 0;
+
+  for (const item of items) {
+    frontmatterBytes += item.bytes;
+    frontmatterChars += item.chars;
+    frontmatterTokens += item.tokens;
+    bodyBytes += item.bodyBytes;
+    bodyTokens += item.bodyTokens;
+    auxFileCount += item.auxFileCount;
+    auxBytes += item.auxBytes;
+    auxTokens += item.auxTokens;
+  }
+
+  return {
+    readOnly: true,
+    affectsScore: false,
+    skipped: false,
+    skippedReason: null,
+    surface: matchedSurface,
+    builtinSkillsDir: path.resolve(matchedDir),
+    skillCount: items.length,
+    frontmatterBytes,
+    frontmatterChars,
+    frontmatterTokens,
+    bodyBytes,
+    bodyTokens,
+    auxFileCount,
+    auxBytes,
+    auxTokens,
+    items
+  };
+}
+
 function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen = new Set(), { workspaceOnly = false } = {}) {
   const skillItems = [];
 
@@ -841,10 +1008,16 @@ function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, se
     return entry;
   };
 
-  // Global configDir skills
+  // Global skills (~/.gemini/config/skills & ~/.agents/skills)
   if (!workspaceOnly) {
     for (const s of listSkillFiles(path.join(configDir, "skills"))) {
       addSkillFile(s, "global");
+    }
+    const homeRoot = resolveHomeRootFromConfigDir(configDir);
+    if (homeRoot) {
+      for (const s of listSkillFiles(path.join(homeRoot, ".agents", "skills"))) {
+        addSkillFile(s, "global-agents");
+      }
     }
   }
 
@@ -899,9 +1072,7 @@ function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, se
   );
 
   if (!workspaceOnly) {
-    const cfgBase = path.basename(configDir);
-    const isStandardConfigDir = process.platform === "win32" ? cfgBase.toLowerCase() === "config" : cfgBase === "config";
-    if (isStandardConfigDir) {
+    if (isStandardConfigDirPath(configDir)) {
       scanLegacySkillsRoot(
         path.join(path.dirname(configDir), "antigravity", "skills"),
         "global-legacy",
@@ -3944,11 +4115,8 @@ function auditCustomAgents(configDir, workspaceDir, activePlugins, findings, { w
       const rel = toPosixDisplay(f, configDir);
       addAgentFile(f, "global", `global:${rel}`);
     }
-    const resolvedCfg = path.resolve(configDir);
-    const cfgBase = path.basename(resolvedCfg).toLowerCase();
-    const cfgParent = path.dirname(resolvedCfg);
-    if (cfgBase === "config" && path.basename(cfgParent).toLowerCase() === ".gemini") {
-      const homeRoot = path.dirname(cfgParent);
+    const homeRoot = resolveHomeRootFromConfigDir(configDir);
+    if (homeRoot) {
       for (const f of listMarkdownFiles(path.join(homeRoot, ".agents", "agents"), 2)) {
         const rel = toPosixDisplay(f, homeRoot);
         addAgentFile(f, "global", `global:${rel}`);
@@ -4055,6 +4223,7 @@ function classifyFindingScopeGroup(finding, workspaceDir, { workspaceOnly = fals
   if (
     target.startsWith("global:") ||
     target.startsWith("global/") ||
+    target.startsWith("global-agents:") ||
     target.startsWith("global-legacy:") ||
     target.startsWith("plugin:") ||
     target === "safety-monitor"
@@ -4096,6 +4265,7 @@ export function auditSkillsOnly(options = {}) {
   const findings = [];
   const { activePlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
   const skillAudit = scanAndAuditSkills(configDir, workspace, activePlugins, findings, new Set(), { workspaceOnly });
+  const hostBaseline = scanHostBuiltinBaseline(configDir, { workspaceOnly });
 
   const sortedRaw = sortFindings(findings);
   const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
@@ -4130,17 +4300,59 @@ export function auditSkillsOnly(options = {}) {
       totalBodyTokens: skillAudit.skillBodyTokens,
       totalAuxFileCount: skillAudit.skillAuxFileCount,
       totalAuxBytes: skillAudit.skillAuxBytes,
-      totalAuxTokens: skillAudit.skillAuxTokens
+      totalAuxTokens: skillAudit.skillAuxTokens,
+      hostBuiltinSkillCount: hostBaseline.skillCount,
+      hostBuiltinFrontmatterTokens: hostBaseline.frontmatterTokens
     },
+    hostBaseline,
     skills: skillAudit.skillItems,
     findings: sortedFindings
   });
+}
+
+function appendHostBuiltinBaselineMarkdown(lines, hb, heading = "### 1.1 Host Built-in Baseline (Read-Only · 0 Penalty)") {
+  if (!hb || hb.skipped || !Array.isArray(hb.items) || hb.skillCount <= 0) return;
+  const dirNote = hb.builtinSkillsDir ? `\`${toPosixDisplay(hb.builtinSkillsDir)}\`` : "_host builtin directory_";
+  lines.push(heading, "");
+  lines.push(
+    `> Read-only host baseline (${dirNote}, surface=\`${mdCell(hb.surface || "host")}\`). **Excluded from health score and controllable Turn-0 budgets** — do **not** edit or delete host \`builtin/\` files. Closed-source host system prompt & built-in tool declarations (e.g. \`<featured_plugins>\`, \`search_marketplace\`, \`swarm\`) sit outside local Markdown files and are not included in this count.`,
+    ""
+  );
+  const MAX_HOST_ROWS = 15;
+  const shown = hb.items.slice(0, MAX_HOST_ROWS);
+  const hidden = hb.items.slice(MAX_HOST_ROWS);
+  lines.push("| Surface | Built-in Skill | Frontmatter Tok | Body Tok | Aux Payload (On-Demand) |");
+  lines.push("| :--- | :--- | ---: | ---: | :--- |");
+  for (const item of shown) {
+    const auxPayload =
+      item.auxFileCount > 0
+        ? `${item.auxFileCount} file(s) (${formatBytesCompact(item.auxBytes)}, ~${item.auxTokens} tok)`
+        : "—";
+    lines.push(
+      `| \`${mdCell(item.scope)}\` | \`${mdCell(item.name)}\` | ${item.tokens} | ${item.bodyTokens} | ${auxPayload} |`
+    );
+  }
+  if (hidden.length > 0) {
+    const restFm = hidden.reduce((acc, i) => acc + i.tokens, 0);
+    const restBody = hidden.reduce((acc, i) => acc + i.bodyTokens, 0);
+    const restAuxFiles = hidden.reduce((acc, i) => acc + i.auxFileCount, 0);
+    const restAuxBytes = hidden.reduce((acc, i) => acc + i.auxBytes, 0);
+    const restAuxTok = hidden.reduce((acc, i) => acc + i.auxTokens, 0);
+    lines.push(
+      `| _..._ | _+${hidden.length} more (see \`--json\`)_ | ${restFm} | ${restBody} | ${restAuxFiles} file(s) (${formatBytesCompact(restAuxBytes)}, ~${restAuxTok} tok) |`
+    );
+  }
+  lines.push(
+    `| **HOST BASELINE** | **${hb.skillCount} built-in skill(s) (Read-Only · 0 Penalty)** | **${hb.frontmatterTokens}** | **${hb.bodyTokens}** | **${hb.auxFileCount} file(s) (${formatBytesCompact(hb.auxBytes)}, ~${hb.auxTokens} tok)** |`
+  );
+  lines.push("");
 }
 
 export function formatSkillsAuditMarkdown(report) {
   const sb = report.scoreBreakdown;
   const s = report.summary;
   const t = report.thresholds;
+  const hb = report.hostBaseline && typeof report.hostBaseline === "object" ? report.hostBaseline : null;
   const scopeNote = report.findingsByScope
     ? ` (workspace: ${report.findingsByScope.workspace}, global: ${report.findingsByScope.global})`
     : "";
@@ -4151,10 +4363,17 @@ export function formatSkillsAuditMarkdown(report) {
     `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info${scopeNote}`,
     `- **Turn-0 Resident Frontmatter**: **~${s.totalFrontmatterTokens.toLocaleString("en-US")} tokens** across **${s.skillCount} skill(s)** (budget <= ${t.totalSkillsFrontmatterWarnTokens.toLocaleString("en-US")} tok; single skill <= ${t.singleSkillFrontmatterWarnTokens} tok)`,
     `- **On-Demand Payload (0 Turn-0 tax)**: body ~${s.totalBodyTokens.toLocaleString("en-US")} tok · progressive aux **${s.totalAuxFileCount} file(s)** (${formatBytesCompact(s.totalAuxBytes)}, ~${s.totalAuxTokens.toLocaleString("en-US")} tok, excluded from Turn 0)`,
-    `- **Progressive Disclosure Adoption**: ${s.progressiveSkillCount}/${s.skillCount} skill(s) using \`references/\`, \`examples/\`, \`scripts/\`, or \`resources/\``,
+    `- **Progressive Disclosure Adoption**: ${s.progressiveSkillCount}/${s.skillCount} skill(s) using \`references/\`, \`examples/\`, \`scripts/\`, or \`resources/\``
+  ];
+  if (hb && !hb.skipped && hb.skillCount > 0) {
+    lines.push(
+      `- **Host Built-in Baseline (Read-Only · 0 Penalty)**: **~${hb.frontmatterTokens.toLocaleString("en-US")} tokens** across **${hb.skillCount} built-in skill(s)** (\`${mdCell(hb.surface || "host")}\`; excluded from user budget & score; closed-source host system prompt & built-in tools sit above this local baseline)`
+    );
+  }
+  lines.push(
     `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\``,
     ""
-  ];
+  );
 
   lines.push("## 1. Installed Skills Inventory", "");
   if (report.skills.length === 0) {
@@ -4192,6 +4411,8 @@ export function formatSkillsAuditMarkdown(report) {
     );
     lines.push("");
   }
+
+  appendHostBuiltinBaselineMarkdown(lines, hb);
 
   lines.push("## 2. Findings & Actionable Fixes", "");
   if (report.findings.length === 0) {
@@ -4257,6 +4478,7 @@ export async function auditEnvironmentCache(options = {}) {
   const { activePlugins, disabledPlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
 
   const prefix = auditTurn0Prefix(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  const hostBaseline = scanHostBuiltinBaseline(configDir, { workspaceOnly });
   const mcp = await auditMcpServers(
     configDir,
     workspace,
@@ -4302,7 +4524,9 @@ export async function auditEnvironmentCache(options = {}) {
     mcpSchemaTokens: mcp.totalSchemaTokens,
     eagerMcpSchemaTokens: mcp.totalEagerSchemaTokens,
     lazyMcpCatalogTokens: mcp.totalLazyCatalogTokens,
-    estimatedTurn0Tokens: prefix.totalTokens + mcp.totalEagerSchemaTokens
+    estimatedTurn0Tokens: prefix.totalTokens + mcp.totalEagerSchemaTokens,
+    hostBuiltinSkillTokens: hostBaseline.frontmatterTokens,
+    estimatedCombinedTurn0Tokens: prefix.totalTokens + mcp.totalEagerSchemaTokens + hostBaseline.frontmatterTokens
   };
 
   return stableSortObject({
@@ -4322,6 +4546,7 @@ export async function auditEnvironmentCache(options = {}) {
     findingsByScope,
     totals,
     prefix,
+    hostBaseline,
     mcp,
     hooks,
     customAgents,
@@ -4332,6 +4557,7 @@ export async function auditEnvironmentCache(options = {}) {
 
 export function formatCacheAuditMarkdown(report) {
   const sb = report.scoreBreakdown;
+  const hb = report.hostBaseline && typeof report.hostBaseline === "object" ? report.hostBaseline : null;
   const eagerMcpTok = Number.isFinite(report.totals.eagerMcpSchemaTokens)
     ? report.totals.eagerMcpSchemaTokens
     : report.totals.mcpSchemaTokens;
@@ -4348,10 +4574,20 @@ export function formatCacheAuditMarkdown(report) {
     "",
     `- **Health Score**: **${report.score}/100 (Grade ${report.grade})**`,
     `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info${scopeCountNote}`,
-    `- **Estimated Turn-0 Prefix**: **~${report.totals.estimatedTurn0Tokens.toLocaleString("en-US")} tokens** (rules & skills frontmatter: ${report.totals.rulesAndSkillsTokens.toLocaleString("en-US")} tok + eager MCP schemas: ${eagerMcpTok.toLocaleString("en-US")} tok${lazyNote})`,
+    `- **Estimated Turn-0 Prefix**: **~${report.totals.estimatedTurn0Tokens.toLocaleString("en-US")} tokens** (rules & skills frontmatter: ${report.totals.rulesAndSkillsTokens.toLocaleString("en-US")} tok + eager MCP schemas: ${eagerMcpTok.toLocaleString("en-US")} tok${lazyNote})`
+  ];
+  if (hb && !hb.skipped && hb.skillCount > 0) {
+    const combinedTok = Number.isFinite(report.totals?.estimatedCombinedTurn0Tokens)
+      ? report.totals.estimatedCombinedTurn0Tokens
+      : report.totals.estimatedTurn0Tokens + hb.frontmatterTokens;
+    lines.push(
+      `- **Host Built-in Baseline (Read-Only · 0 Penalty)**: **~${hb.frontmatterTokens.toLocaleString("en-US")} tokens** across **${hb.skillCount} built-in skill(s)** (\`${mdCell(hb.surface || "host")}\`) → **~${combinedTok.toLocaleString("en-US")} tok combined local Turn-0** _(excludes closed-source host system prompt & built-in tool declarations such as \`<featured_plugins>\`, \`search_marketplace\`, \`swarm\`)_`
+    );
+  }
+  lines.push(
     `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\` · liveMCP=${report.options.live ? "on" : "off"}${workspaceOnlyNote}`,
     ""
-  ];
+  );
 
   // Section 1: Turn-0 Prefix Breakdown
   lines.push("## 1. Turn-0 Rules & Skills Frontmatter Prefix", "");
@@ -4382,6 +4618,8 @@ export function formatCacheAuditMarkdown(report) {
     );
     lines.push("");
   }
+
+  appendHostBuiltinBaselineMarkdown(lines, hb);
 
   // Section 2: MCP Server Determinism & Schema Budget
   lines.push("## 2. MCP Server Determinism & Schema Bloat", "");
