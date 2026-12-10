@@ -11,7 +11,7 @@
 零额外依赖 · 装好自动在后台工作 · 自带右侧面板
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Node.js 22.16+ (22.x) 或 24+](https://img.shields.io/badge/Node.js-22.16%2B_(22.x)_or_24%2B-38bdf8.svg)](package.json)
+[![Go 1.26+ 纯 Go](https://img.shields.io/badge/Go-1.26%2B_Pure_Go-00ADD8.svg)](go.mod)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
@@ -19,7 +19,7 @@
 [![QQ 群](https://img.shields.io/badge/QQ交流群-1131633447-12B7F5.svg)](#社群交流与定制合作)
 [![WeChat](https://img.shields.io/badge/微信交流_&_定制-zhijianzhizou-07c160.svg)](#社群交流与定制合作)
 
-[怎么安装](#怎么安装) · [怎么更新](#怎么更新) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [更新日志](#更新日志) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
+[怎么安装](#怎么安装) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [更新日志](#更新日志) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
 
 </div>
 
@@ -58,14 +58,8 @@ AI 要搜好几个关键词时一次同时搜完，要改多个文件时一次�
 ### 5. 揪出后台“偷烧额度”（安全审查监测）
 Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度烧干甚至触发 429 报错。插件会自动盯着本地运行日志（重启软件也不丢账本）：平时没事就安静收成一行不打扰；一旦发现后台正在反复重审或接近额度红线，面板会自动展开用大白话告诉你现在怎么做，点一下「整理进度，换新对话」就能及时换窗止损。
 
-### 6. 原生灵动岛与 16 套持久化主题
-支持一键弹出轻量悬浮灵动岛（Windows 纯原生程序冷启动约 29 毫秒、内存约 5 MB；macOS 原生悬浮面板，Linux 自动回退独立小窗）：平时缩在屏幕顶部成一枚极简胶囊，悬停或点击平滑展开查看上下文水位、缓存倒计时和剩余额度，不抢焦点，默认「仅在 Antigravity 内显示」。内置 **16 套同步配色**（**8 套色板** × 浅色/暗夜，含马卡龙、樱花、零号机、《无主之地》三代美漫 HUD、糖果弹窗与经典蓝），重开窗口、清缓存或升级插件后主题都不会丢失。
-
-### 7. 拦住后台空闲唤醒，不白烧一整轮额度
-电脑挂机或长命令等待期间，宿主偶尔会发一条后台空闲通知把主对话悄悄叫醒、白白重读整段历史上下文。插件默认自动识别并拦停这类纯空闲唤醒，只在有你的新消息、后台任务真正完工或其他正常通知时才放行，并可把超长等待命令自动升为后台守护模式，避免反复打扰。
-
 ### 其他贴心小功能
-1. **连续压缩对话（`/compact`）后不断片**：后台自动记着改过哪些文件、最近测试过没过、你对每个文件给过/撤回过哪些读写授权，以及之前读过的文件内容和子任务结论，就算连续压缩多次，AI 也能直接接着干。
+1. **压缩对话（`/compact`）后不断片**：后台自动记着改过哪些文件、最近测试过没过、存了哪些资料，压缩完 AI 直接接着往下做。
 2. **长文档与网页存本地按需搜**：几万字的开发文档或网页按章节存进本机，用到哪段按关键词搜哪段，不硬塞进对话。
 3. **大日志和大表格先在本地筛完再汇报**：几十 MB 的日志、CSV 或几万行 JSON，AI 先在本地受限脚本执行器（以当前系统用户身份运行，采用环境变量白名单并过滤凭据、封顶输出）跑几行脚本做统计（比如筛出报错最多的 5 个接口），只把结论带回对话；大 JSON 还会自动挑出报错的异常条。
 4. **新对话自动附带项目目录**：刚开对话时自动给 AI 一份精简目录、常用脚本和核心文件清单，不用每次从头摸黑找文件。
@@ -73,7 +67,7 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 6. **密钥打码与敏感文件防护**：日志和网页里的 API Key、口令自动打码；可挡住 AI 误读 `.env` 等敏感文件，并防止陌生仓库的 Git 配置偷偷执行外部命令。
 7. **把单次返回压在 8.8 KB 内**：Antigravity 单次工具返回超过约 10 KB 会转存临时文件、害 AI 多跑一轮去读；插件把返回稳在 8.8 KB 内，还会把简短命令省下的字数匀给真正报错的长堆栈。
 8. **面板看账本、聊天内联卡片与一键更新**：右侧面板可看上下文都花在读文件、终端还是子助手上，查看最近 15 轮缓存命中走势，调 `ctx_stats` / `ctx_doctor` 还能直接在聊天里看交互式诊断卡片（Antigravity `v2.35.1+` 支持一键点进右侧面板）；顶栏支持一键检查/自动更新，命令行还能拿历史记录测算缓存和续温成本。
-9. **和各类 Skill 放心叠加，还能做体检与扣额归因**：你装的各类 Skill 照常管流程，插件在底层负责防盲读、压日志和保缓存，互不打架；跑 `node bin/agy-dart.mjs audit skills` 查各 Skill 开场占用，或跑 `node bin/agy-dart.mjs audit quota`（配合 `--mark-gemini` / `--mark-claude-gpt` 与 `--calibrate-baseline`）按模型池拆清 1× 正常消耗、思考 Token 成本归因与按模型均价拆解（`modelBreakdown`）、`#1890` 自定义 Agent 4× 越界与 `#1886` 后台安全审查。
+9. **和各类 Skill 放心叠加，还能做缓存与额度体检**：你装的各类 Skill 照常管流程，插件在底层负责防盲读、压日志和保缓存，互不打架；跑 `agy-dart audit cache --no-live` 或 `agy-dart audit quota` 即可查缓存配置与额度状态。
 
 > Antigravity 官方更新很勤，点一下右上角 **Star** 方便随时跟进兼容更新。
 
@@ -81,7 +75,7 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 ## 怎么安装
 
-需要先安装 **Node.js 22.16+（22.x）或 24+**。插件零第三方依赖，安装时会自动检查 Node.js 内置的本地搜索数据库（SQLite FTS5 / trigram）是否可用。
+采用 **100% 纯 Go（`CGO_ENABLED=0`）单一可执行文件** 架构，内置纯 Go SQLite FTS5（Porter + Trigram）搜索引擎，零 Node.js 运行期依赖。从源码编译需要 **Go 1.26+**（也可直接从 GitHub Releases 下载预编译二进制）。
 
 ### 方法一：终端一行命令直装（免手动克隆）
 
@@ -102,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.16 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 克隆到临时目录，运行 `CGO_ENABLED=0 go build ./cmd/agy-dart` 编译后执行 `agy-dart install` 完成全局安装并跑 `agy-dart doctor` 自检。
 ```
 
 ### 方法三：克隆仓库自定义安装
@@ -111,8 +105,8 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 git clone --branch v1.21.16 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
-# Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
-.\install.ps1 -InstallRg
+# Windows PowerShell
+.\install.ps1
 
 # macOS / Linux
 ./install.sh
@@ -121,42 +115,16 @@ cd Antigravity-agy-dart
 **常用管理命令：**
 
 ```bash
-node scripts/install.mjs install                     # 全局安装（本机有 GEMINI_HOME 或 T3 ACP 目录会自动同步）
-node scripts/install.mjs install --project /项目路径  # 只装到单个项目
-node scripts/install.mjs doctor                      # 检查安装状态
-node scripts/install.mjs uninstall                   # 卸载
+go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
+./agy-dart install                     # 全局安装（本机有 GEMINI_HOME 或 T3 ACP 目录会自动同步）
+./agy-dart install --project           # 只装到当前项目（在项目根目录运行）
+./agy-dart doctor                      # 检查安装状态
+./agy-dart uninstall                   # 卸载
 ```
 
 装完重启或刷新一下 Antigravity 窗口，新开对话即生效。升级重装会自动保留你自建的 `rules/*.local.md`；以前单独装过旧版 `agy-fast` 或 `antigravity-plugin-context-mode` 的话，去插件列表把旧的关掉即可。
 
 本机存下来的文档索引和用量记录保存在 `~/.agy-dart/context.db`，卸载插件时不会误删。想清掉当前对话的索引，卸载前让 AI 跑一次 `ctx_purge`（软件没传会话 ID 时会清理当前项目的未归属记录）；想把所有项目的记录一并清干净，带上 `scope: "all"` 即可。全局卸载也会清理安装器记录过的 Gemini / T3 同步副本；遇到早年手动装过、无法确认归属的旧副本时，会列出路径和单独清理命令，不会乱删。
-
----
-
-## 怎么更新
-
-已经装过 `agy-dart` 的老用户，推荐直接用前两种方式升级，**不用先卸载**：
-
-### 方式一：右侧面板一键更新（最省事，推荐）
-1. 打开 Antigravity 右侧的 **agy-dart Context** 面板，点顶栏 **「检查更新」**，发现新版后点 **「立即更新」** 即可原地升级并自动重连。
-2. 如果 GitHub 直连较慢，点顶栏的 **「自动 / 官方直连 / 国内镜像」** 切换到国内镜像再查。
-3. 想彻底省心，可把旁边的 **「自动更新：关/开」** 设为开启（默认关闭；打开后同大版本新发布会在后台静默升级）。
-4. 全程校验作者 Ed25519 数字签名与安装包 SHA-256 摘要，遇到异常会自动回滚到旧版，不会把插件升坏。
-
-### 方式二：终端重跑一行安装命令（原地覆盖升级）
-直接复制上方 [怎么安装 → 方法一](#方法一终端一行命令直装免手动克隆) 中最新版的一行 PowerShell / Shell 命令再执行一遍即可。升级完成后重启或刷新 Antigravity 窗口生效。
-
-### 方式三：特殊安装方式与排查兜底
-- **用 `git clone` 手动装的**：为了防止覆盖你的本地源码，插件目录里包含 `.git` 时，面板在线自更新会自动停用。请进入仓库目录执行 `git pull`，再跑一遍 `node scripts/install.mjs install`。
-- **面板提示「缺少已校验安装包」或网络失败**：可以直接重跑方式二的一行命令，或前往 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-dart/releases/latest) 手动下载最新正式包更新。
-- **手动独立打开的网页面板 / 悬浮窗**：用 `node bin/agy-dart.mjs dashboard` 或 `popout` 手动拉起的独立进程，在升级写盘后不会突然退出断连，等方便时刷新或重开窗口即可切到新版。
-
-### 升级会丢配置和历史数据吗？
-**不会。** 升级会自动保留：
-- 你的全部偏好设置与主题配色（`~/.agy-dart/config.json` 与 `~/.agy-dart/context.db`）；
-- 已保存的文档索引、用量账本和后台审查记录（`~/.agy-dart/context.db`）；
-- 你的自建规则（`rules/*.local.md`）与工具加载档位（`mcp_config.json`）。
-- **Windows 原生灵动岛**：独立程序 `~/.agy-dart/bin/agy-dart-island-win-x64.exe` 会在下次拉起时自动验签并安全热替换（正在运行也能无缝升级，失败自动回退）。
 
 ---
 
@@ -166,45 +134,25 @@ node scripts/install.mjs uninstall                   # 卸载
 
 - **自动续温（默认关闭）**：需要时给当前对话打开「自动续温」，也可以随时点倒计时旁的 **「续温 1×」** 手动续一次；想统一设默认次数和间隔，点「全局续温」（支持 **动态估算**、**固定 4 / 9 / 15 分钟** 或 **自定义 1–60 分钟**）。关掉当前窗口的自动续温后，快过期和次数用完都不会再弹窗。
   > 说明：每次续温都会让模型回一个 `OK` 并消耗一点输入额度；如果缓存其实已经过期，会重新处理一遍整段历史。
-- **桌面弹窗提醒（默认关闭）**：缓存临期、任务卡死、后台偷烧额度（**偷烧弹窗提醒**）与后台空闲拦截弹窗全默认关闭，按需在面板里单独打开。
-- **原生灵动岛与 16 套同步配色**：点面板顶栏「外观」可切换浅色 / 暗夜 / 跟随系统与 **8 套色板**（共 **16 套同步配色**，重启和升级自动保留）；点弹出按钮自动启动 Windows 纯原生 `WinExe` 或 macOS 原生悬浮灵动岛（Linux 或异常时无缝回退迷你浏览器窗），支持「仅在 Antigravity 内显示」与可选开机自启。
-- **后台空闲唤醒守卫（默认开启）**：自动拦下无意义的系统空闲唤醒通知，不白烧额度，也不打断你自己的输入或后台任务完工汇报；在面板、`ctx_stats` 和 `ctx_doctor` 里都能看到累计拦下次数与估算节省额。
-- **高推理思考烧额提醒**：开启面板内联提醒后，当高推理模型的思考 Token 与成本占比过高时，会自动给出一次零干扰提示，方便及时收敛或换模型。
-- **其他开关**：一键检查/切换更新源、暂停保护、清理旧记录、调整文件读取大小上限，都可以在面板里直接改。
+- **桌面弹窗提醒（默认关闭）**：缓存临期、任务卡死、后台偷烧额度（**偷烧弹窗提醒**）的桌面弹窗全默认关闭，按需在面板里单独打开。
+- **一键更新 / 自动更新（支持国内镜像与多源回退）**：顶栏可直接点「检查更新 / 立即更新」原地升级，或点「自动 / 官方直连 / 国内镜像」切换更新源（优先走短缓存国内镜像 / `jsDelivr` 兜底静态清单 `latest.json` 与 SHA-256 校验镜像下载，失败自动回退官方直连）；旁边的 **「自动更新：关/开」** 默认关闭，打开后同大版本新发布会在后台静默升级。
+- **其他开关**：暂停保护、清理旧记录、调整文件读取大小上限，都可以在面板里直接改。
+- **高推理思考烧额提醒（`~/.agy-dart/config.json` / `AGY_DART_*`）**：开启可选内联横幅 `cacheWatchInlineAlerts` 后，当高推理模型的思考 Token 与成本占比双达标时，`PreInvocation` 会单次触发零前缀污染提示（`thinkingBurnAlert` 默认 `true`，环境变量 `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`；`thinkingBurnMinTokens` 默认 `30000`，`AGY_DART_THINKING_BURN_MIN_TOKENS`；`thinkingBurnMinCostSharePct` 默认 `60`，`AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`）。
+- **悬浮小窗形态与浏览器兜底（Windows 原生 `WinExe` / macOS 原生 `NSPanel` 灵动岛与浏览器兜底）**：`auto` 模式下 Windows x64 优先拉起**零依赖原生 C++20 `WinExe` 无边框灵动岛**（`agy-dart-island-win-x64.exe`，`/MT` 静态编译 Win32 + Direct2D + DirectWrite + WinHTTP，首次按需下载至 `~/.agy-dart/bin/` 并通过 SHA-256 与 Ed25519 双重验签；若 ARM64、无网或启动异常则自动无缝回退至系统伴侣浏览器），平时收起成极简胶囊、悬停或点击平滑展开同心圆角卡片，内置横向玻璃温度计进度条与 16 套同步配色：8 套色板 × 浅色/深色；macOS 默认拉起零依赖原生 `NSPanel + WKWebView` 灵动岛（`popout-island-mac.js`，内置胶囊收起 ↔ 展开卡片、动态置顶、仅 Antigravity 内显示、原生剪贴板、SSE 实时双语/16 套配色与美漫切角同步、`flock` 单实例锁、父进程防孤儿与早崩自动回退）；Linux、原生启动失败或手动指定浏览器时自动无缝回退至 Edge / Chrome / Brave / Chromium `--app=` 或 **Firefox**（独立配置档 `~/.agy-dart/popout-profile/firefox`）。Windows 同时支持注册表 `App Paths` 识别非 C 盘浏览器及 `popoutBrowserPath` 自定义路径；`popoutBrowser` / `AGY_DART_POPOUT_BROWSER` 可选值：`auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default`（命令行支持 `agy-dart popout --browser`）。
 
 也可以用命令切拦截档位和工具加载方式：
 
 ```bash
-node scripts/install.mjs mode host-45k              # 默认：普通代码 45 KB、补丁 128 KB 内直读，大日志超 16 KB 拦截
-node scripts/install.mjs mode balanced-16k          # 超过 16 KB 先看目录挑重点读
-node scripts/install.mjs mode fast-32k              # 普通文件放宽到 32 KB
-node scripts/install.mjs mode strict-8k             # 超过 8 KB 拦截
-node scripts/install.mjs mode no-read-hook          # 读文件不拦，只拦终端刷屏大日志
+agy-dart mode host-45k              # 默认：普通代码 45 KB、补丁 128 KB 内直读，大日志超 16 KB 拦截
+agy-dart mode balanced-16k          # 超过 16 KB 先看目录挑重点读
+agy-dart mode fast-32k              # 普通文件放宽到 32 KB
+agy-dart mode strict-8k             # 超过 8 KB 拦截
+agy-dart mode no-read-hook          # 读文件不拦，只拦终端刷屏大日志
 
-node scripts/install.mjs tool-loading fast-eager    # 默认：4 个高频 fast 工具预载，8 个 context 工具按需加载
-node scripts/install.mjs tool-loading lazy          # 12 个工具全部按需加载
-node scripts/install.mjs tool-loading eager         # 12 个工具全部预载
+agy-dart tool-loading fast-eager    # 默认：4 个高频 fast 工具预载，8 个 context 工具按需加载
+agy-dart tool-loading lazy          # 12 个工具全部按需加载
+agy-dart tool-loading eager         # 12 个工具全部预载
 ```
-
-<details>
-<summary><strong>进阶配置与环境变量（<code>~/.agy-dart/config.json</code> / <code>AGY_DART_*</code>）</strong></summary>
-
-- **后台空闲唤醒守卫**：
-  - `idleWakeupGuard`（环境变量 `AGY_DART_IDLE_WAKEUP_GUARD`）：默认 `"block"`（自动拦截纯空闲唤醒），可改为 `"observe"`（仅统计）或 `"off"`（关闭）；设 `AGY_DART_DISABLE_IDLE_WAKEUP_GUARD=1` 优先关闭。
-  - `idleWakeupSpinCooldownSec`（`AGY_DART_IDLE_WAKEUP_SPIN_COOLDOWN_SEC`）：冷却期内重复命中放行，默认 `300` 秒（范围 `60–1800`）。
-  - `idleWakeupDesktopNotify`（`AGY_DART_IDLE_WAKEUP_DESKTOP_NOTIFY`）：设为 `true` 开启拦截后的本地弹窗提醒。
-  - `daemonAutoPromoteMinTimeoutSec`（`AGY_DART_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC`）：原生 `run_command` 显式传入的 `NotificationTimeoutSeconds` 达到该阈值（默认 `1800` 秒）时，通过检查后自动补上 `IsDaemon: true`（已有显式设置优先，设为 `0` 关闭）。
-  - 节省的 Token 与美元按上次已知上下文的冷读成本估算，实际扣额取决于宿主。
-- **高推理思考烧额提醒**（需先开启可选内联横幅 `cacheWatchInlineAlerts`）：
-  - `thinkingBurnAlert`：默认 `true`（`AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`）。
-  - `thinkingBurnMinTokens`：默认 `30000`（`AGY_DART_THINKING_BURN_MIN_TOKENS`）。
-  - `thinkingBurnMinCostSharePct`：默认 `60`（`AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`）。
-- **悬浮小窗形态与浏览器兜底**：
-  - `popoutBrowser`（`AGY_DART_POPOUT_BROWSER`）：可选 `auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default`（命令行支持 `node bin/agy-dart.mjs popout --firefox`）。
-  - `auto` 模式下，Windows x64 优先启动零依赖原生 C++20 `WinExe` 灵动岛（`~/.agy-dart/bin/agy-dart-island-win-x64.exe`，SHA-256 + Ed25519 双重验签，ARM64/无网/异常无缝回退 WPF 脚本）；macOS 启动原生 `NSPanel + WKWebView` 灵动岛；Linux 或原生启动异常时自动回退 Edge / Chrome / Brave / Chromium `--app=` 或 Firefox（独立配置档 `~/.agy-dart/popout-profile/firefox`）。
-  - Windows 支持读取注册表 `App Paths` 识别非 C 盘浏览器，也可用 `popoutBrowserPath`（`AGY_DART_POPOUT_BROWSER_PATH`）指定便携版浏览器路径。
-
-</details>
 
 <details>
 <summary>遇到 <code>ide-tools</code> 报 <code>/required</code> 重复参数错误怎么办？</summary>
@@ -220,6 +168,14 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 </details>
 
 ---
+
+### 后台空闲唤醒
+
+默认 `idleWakeupGuard: "block"` 会在主会话推理前检查轨迹。上次模型响应之后只有宿主后台空闲通知时才拦截。用户输入、任务完工、未知通知和未写完整的轨迹均放行。设为 `observe` 可只统计，设为 `off` 可关闭。冷却期内重复命中会放行，`idleWakeupSpinCooldownSec` 默认 300 秒，范围 60–1800 秒。`idleWakeupDesktopNotify: true` 开启拦截后的本地提醒。
+
+原生 `run_command` 显式提供的 `NotificationTimeoutSeconds` 达到 `daemonAutoPromoteMinTimeoutSec`（默认 1800 秒）时，命令通过检查后会补上 `IsDaemon: true`。已有的显式设置优先，阈值设为 0 可关闭自动升级。
+
+可在 `~/.agy-dart/config.json` 中设置上述键，也可使用 `AGY_DART_IDLE_WAKEUP_GUARD`、`AGY_DART_IDLE_WAKEUP_SPIN_COOLDOWN_SEC`、`AGY_DART_IDLE_WAKEUP_DESKTOP_NOTIFY` 和 `AGY_DART_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC`。设置 `AGY_DART_DISABLE_IDLE_WAKEUP_GUARD=1` 可优先关闭守卫。Sidecar、`ctx_stats` 和 `ctx_doctor` 可查看防护计数和轨迹用量。节省的 Token 和美元按上次已知上下文的冷读成本估算，实际扣额取决于宿主。
 
 ## 更新日志
 
@@ -268,59 +224,48 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ### v1.21.12
 
-- **修好 Windows（Node.js 22.16）下压缩后搜不到历史读取记录的问题**：之前在部分 Windows 机器上，插件会误以为对话日志被替换过，导致压缩前读过的文件和子任务报告搜不出来，现在已彻底修好。
+- 在 Windows 的 Node.js 22.16.0 环境中，历史恢复在建立索引和查询时，都通过当次读取转录日志的文件句柄确认文件身份。这避免了 `ctx_search` 将未变动的日志误判为已替换，导致先前的文件读取记录无法查回。
 
 ### v1.21.11
 
-- **连续压缩后的记忆与权限恢复大升级**：
-  - 压缩后能按每个文件分别记住最新的读写权限、撤销记录、目录例外和发布批准，不会记混。
-  - 同一文件被改写前后的多次读取记录都能按先后顺序找回，也能检索之前子助手交上来的报告。
-  - 并发钩子不再重复发恢复提示；超大命令输出和跨块私钥脱敏更完整，没有对话日志时打开面板也更快。
+- 对话压缩后，`ctx_resume` 按文件恢复最新的读取和修改授权，区分哪些权限已撤销、哪些文件仍是目录规则的例外。它也保留具名候选版本的发布批准，以及限时授权所依赖的批次状态。预览未列出的指令可通过 `ctx_search` 查回。
+- `ctx_search` 可按先后顺序找回同一文件的多次读取，包括文件被改写前读到的旧内容，也可检索已交付给主会话的子代理报告。
+- 多个 Hook 并发处理同一检查点时只交付一次恢复提示。查询失败或仅查询单个事件时，仍会保留提示，直到会话恢复摘要成功交付。
+- `ctx_execute` 和 `ctx_batch` 的大输出可检索到预览以外的内容。私钥即使跨输出分块也会脱敏。归档不完整时，结果会标明缺失区段。
+- 窗口尚无转录文件时，仪表盘刷新会复用已取得的看门狗租约快照，省去一次重复的 SQLite 查询。
 
 ### v1.21.10
 
-- **修好 macOS 原生灵动岛偶发闪退的问题**：消除了在 macOS 灵动岛里刷新界面时偶发直接崩溃退出的兼容问题，并加上了自动化防复发检查。
-
-<details>
-<summary>技术细节</summary>
-
-- 在 `sidecars/dashboard/popout-island-mac.js` 中改用 `ObjC.bindFunction("sel_registerName")` 与非变参 `objc_msgSend` 以 C `NULL`（`$()`）调用 `evaluateJavaScript:completionHandler:`，绕开 JXA 对 `@?` block 参数的异步转发崩溃（`SIGABRT`），并在 `tests/macos-island.test.mjs` 新增静态守卫。
-
-</details>
+- **修复 macOS JXA `evaluateJavaScript:completionHandler:` 块桥接崩溃（`SIGABRT`）**：在 `sidecars/dashboard/popout-island-mac.js` 中用 `ObjC.bindFunction("sel_registerName")` 与非变参 `ObjC.bindFunction("objc_msgSend", ["void", ["id", "void*", "id", "void*"]])` 直接以 C `NULL`（`$()`）调用 `evaluateJavaScript:completionHandler:`，彻底绕开 JXA 对 `@?` block 参数构造 `__forwarding_prep_b___` / `JSOCForwardInvocation` 转发块导致的异步崩溃，并在 `tests/macos-island.test.mjs` 新增防回退静态门禁。
 
 ### v1.21.9
 
-- **修好 macOS 灵动岛启动报错和漏监听切窗的问题**：补齐了 macOS 原生接口空值传递的兼容修复，解决加载页面报错与切换应用时不自动隐藏的问题。
-
-<details>
-<summary>技术细节</summary>
-
-- 将 `sidecars/dashboard/popout-island-mac.js` 中 14 处传给 Objective-C API 的 JS `null` 替换为真正的 JXA ObjC `nil`（`$()`），避免被桥接为 `[NSNull null]` 引发崩溃或漏收应用切换通知，并新增静态检查与 `macos-latest` CI 烟测。
-
-</details>
+- **修复 macOS JXA Objective-C `nil` 桥接热修（`$()` 替代 JS `null`）**：将 `sidecars/dashboard/popout-island-mac.js` 中 14 处传给 Objective-C API 的 JS `null`（JXA 会错误桥接为 `[NSNull null]`，导致 `loadHTMLStringBaseURL` 报 `-[NSNull absoluteString]` 崩溃、`addObserverSelectorNameObject` 漏收应用切换通知、`evaluateJavaScriptCompletionHandler` 传入非法 block 指针）全部替换为真正的 JXA ObjC `nil`（`$()`），在 `tests/macos-island.test.mjs` 新增静态守卫，并在 Demo 烟测中直接验证 `NSEvent.mouseLocation` 与 `evaluateJavaScriptCompletionHandler(..., $())`。
 
 ### v1.21.8
 
-- **修好 macOS 灵动岛点开后缩不回胶囊的问题**：现在单击胶囊展开但不锁定（和 Windows 手感一致），鼠标移开就会自动缩回顶部胶囊；展开后顶栏新增一键「收起回胶囊」按钮，也支持按 `Esc` 收起、双击标题栏锁定/解锁，切出窗口或失焦时自动收起。
+- **修复 macOS 灵动岛点开后退不回胶囊模式**：单击胶囊改为展开但不锁定（与 Windows 灵动岛一致，移开鼠标自动收起回胶囊）；展开顶栏新增一键「收起回灵动岛胶囊」按钮（`#island-collapse-btn`，带 `900ms` 防悬停反弹冷却）、二段式 `Escape` 快捷键（先关外观菜单再收起）、标题栏双击切换锁定（在 `mousedown(detail >= 2)` 隔离 `startDrag` 并按位移 `> 2px` 判定拖拽）与 `window.blur` 自动收起；在 `sidecars/dashboard/popout-island-mac.js` 补齐原生 `NSTrackingArea`（`NSTrackingActiveAlways`）、展开未锁定时 `120ms` `NSEvent.mouseLocation` 离域守卫及 `hostOnly` 隐藏自动收起（`tests/macos-island.test.mjs`）。
 
 ### v1.21.7
 
-- **主题与 8 套配色重启、更新都不再重置（且零白闪）**：选好的浅色/暗夜/跟随系统模式和 8 套配色现在安全存进本地数据库，重开面板、清缓存或升级插件都不会变回默认，打开瞬间也不再闪一下白屏；老版本设置会自动无缝迁移。
-- **减少误报“AI 在原地打转”**：现在能分清普通工具报错和真正的测试/构建失败，不会轻易弹出不必要的死循环提醒。
+- **主题与 8 套配色跨重开/重启/更新持久化（零白闪恢复）**：将仪表盘深浅色模式（`auto | light | mocha`）与全部 8 套配色方案落盘至 `~/.agy-dart/context.db`（`ui:appearance`，免疫重开换临时端口、`ctx_purge(all)` 与插件更新）；服务端首屏零白闪注入 `data-saved-theme-mode` / `data-saved-palette`，新增 `/api/watchdog/action` 的 `setUiAppearance` 持久化、灵动岛双向同步（系统 `matchMedia` 切色与暗色下重选均不覆写 `auto`）以及旧版 `localStorage` 一次性自动迁移（`tests/v1.21.7-ui-appearance-persistence.test.mjs`）。
+- **震荡检测与校验失败精准区分（`osc-12`）**：增强 `context/lib/cache-analyzer.js` 对编辑工具与非校验类失败的识别，避免把普通工具报错误判为真实测试/构建失败或触发假震荡告警（`tests/v1.7.4-oscillation-false-positive-fixes.test.mjs`）。
 
 ### v1.21.6
 
-- **macOS 悬浮窗全面升级为原生灵动岛**：零额外依赖、不弹系统拦截提示，Apple Silicon 与 Intel 机型通用——平时收在屏幕顶部居中成极简胶囊，悬停或点击平滑展开完整监控卡片，支持全部 16 套配色与美漫切角 HUD、动态置顶、「仅在 Antigravity 内显示」、一键复制与语言实时同步，启动异常时自动回退迷你浏览器窗。
+- **macOS 灵动岛全面升级（零依赖原生 `NSPanel + WKWebView`）**：把 macOS 悬浮窗升级为完整的无边框真·灵动岛（走系统签名 `/usr/bin/osascript`，零 Gatekeeper 拦截、Apple Silicon / Intel 通吃），默认收起为顶部居中极简胶囊、悬停或点击平滑展开完整监控卡片，支持 16 套同步配色与《无主之地》三代 45° 切角 HUD、动态置顶、「仅在 Antigravity 内显示」、原生 `NSPasteboard` 一键复制、SSE 实时双语/主题/置前同步、用户隔离 `flock` 单实例锁、父进程防孤儿退出、外链自动交系统浏览器打开与启动早崩自动回退迷你浏览器窗。
+- **补齐 macOS 灵动岛回归测试与 CI 烟测**：新增 `tests/macos-island.test.mjs` 专项回归测试，并在 GitHub Actions 增加 `verify-island-mac`（`macos-latest`）真机烟测任务。
 
 ### v1.21.5
 
-- **修好《无主之地》三套主题下斜纹阴影“吃字”的问题**：把凯罗斯 / 潘多拉 / ECHO-3 卡片外沿斜排线收回到切角外侧，卡片正文、波普网点、扫描线和亮色大字都更清晰利落。
-- **完善可选的完整工具说明档位**：为外部 MCP 客户端/平台打磨了完整参数与排错说明（Antigravity 日常默认保持紧凑零膨胀，不影响开场额度）。
+- **《无主之地》三代卡片分层 1:1 还原与文字清晰度修复（凯罗斯 BL4 / 潘多拉 BL2 / ECHO-3 BL3）**：修复侧边栏单层 DOM `isolation: isolate` 导致外沿 `-45deg` 斜排线投影翻入卡片底色吃字的问题；斜排线现严格只从卡片右下 45° 切角外沿露出 `5px` 投影，完整保留 `z-index: 4` 全息扫描线、实心 `--bg-panel` 上的 `72% × 85%` `6px` 渐变大小波普圆点、`--bg-panel` / `--bg-inset` / `--bg-subtle` 三级实心层次、左上 `18px × 3px` 彩标独立 KPI 格、亮色主题金/青色英雄大字与三层斜面漫画勾边次级按钮。
+- **完整 TDQS 档位工具描述精修与 Schema 同步守卫**：精细打磨 `AGY_DART_SCHEMA_PROFILE=full` 下全部 12 个 MCP 工具的 4 段式参数优先级、返回结构与排错说明，对齐 `ctx_resume` 的 `readOnlyHint` 注解并补齐自动化 Schema 一致性守卫。
 
 ### v1.21.4
 
-- **《无主之地》三代美漫主题全面对齐，Windows 灵动岛同步换装战斗 HUD**：修好亮色模式下标题发虚的问题，右侧面板与 Windows 灵动岛在 6 套美漫配色下同步升级为 45° 工业切角、警示斜纹、菱形护盾灯与分段进度条（马卡龙/樱花/零号机/糖果/经典配色保持原样）。
-- **新增容器沙箱模式与可选完整工具说明档位**：支持外部客户端按需启用完整 MCP 说明，并新增单进程合并（`--unified`）与容器临时目录（`--sandbox-tmp`）运行参数。
+- **《无主之地》三代美漫风格全面对齐（凯罗斯 BL4 / 潘多拉 BL2 / ECHO-3 BL3）**：修复亮色模式下分区标题低对比发虚问题，全面对齐设计系统源文件的 `--shell-bg` 机箱层、`--accent-text` 与实心文本选区；侧边栏监控面板升级为无毛玻璃实心顶栏 + `-45deg` 警示斜纹、`-8deg` 斜切铭牌、45° 工业切角卡片（左上 L 形笔锋出头 + 右下 `-45deg` 斜排线阴影底板）、通栏深色排线卡头 + `4px` 发光稀有度分割带、ECHO 水平扫描线与去底框斜切百分比跳字。
+- **原生 `WinExe` 灵动岛与 WPF 兜底同步换装硬派战斗 HUD**：严格限定在 6 套美漫主题（马卡龙/樱花/零号机/糖果/经典完全不变），升级为右上/左下 45° 切角 `2.5 DIP` 重墨外框、顶沿警示斜纹、45° 菱形护盾信标灯（Direct2D 与休眠态 CPU 快路径同步）、分段护盾进度条与 `3 DIP` 赛璐璐硬框按钮。
+- **可选完整 TDQS 工具描述档位与单进程容器模式**：新增按需开启的完整 MCP Schema 描述与安全注解档位（`AGY_DART_SCHEMA_PROFILE=full`，Antigravity 默认保持零膨胀紧凑前缀不变），并支持 `--unified` 单进程双服务合并与 `--sandbox-tmp` 容器沙箱参数。
 
 ### v1.21.3
 
@@ -345,9 +290,6 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 - **Windows 悬浮灵动岛全面换装纯原生程序（约 495 KB）**：用零依赖原生 C++ 重写了 Windows x64 灵动岛，彻底告别笨重的 PowerShell 壳子——高分屏真机实测冷启动从 1.5–3 秒缩到 **29 毫秒**，内存占用从约 226 MB 降到 **约 5 MB（-97.8%）**，平时空闲 **0% CPU**，忙碌呼吸光晕也仅占约 **0.1%** 单核 CPU，不会再触发多余系统进程。
 - **16 套配色与动效 1:1 完整保留**：8 套配色 × 明/暗模式（含《无主之地》美漫描边与糖果弹窗）、弹簧展开动画、实时推送、不抢焦点悬浮和开源思源黑体全部原样保留。
 - **按需安全下载、异常自动回退**：原生灵动岛作为独立文件发布，首次使用时自动下载到本地并通过 SHA-256 与 Ed25519 双重验签（支持国内镜像和 `--install-island` 预装）；遇到 ARM64 机型、无网、验签失败或启动异常时，会自动无缝退回旧版脚本，不影响使用。
-
-<details>
-<summary>展开查看更早版本更新记录（v1.1.0 – v1.20.10）</summary>
 
 ### v1.20.10
 
@@ -625,6 +567,9 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 - **拦住整篇硬读大文件时，顺手把目录递给 AI**：AI 第一次想整篇读大代码文件被拦下时，插件会直接附上一份带行号的函数和类清单，AI 不用再多问一轮目录，直接挑要看的那几行去读。
 - **新增统一命令行工具，支持装到 Claude Code 和 Codex**：用 `node bin/agy-dart.mjs` 可安装到 Antigravity、Claude Code 或 Codex，还能直接查看代码大纲、对比不同对话花了多少 token；同时内置了轻量的改代码 / 审查子助手，并加强了多项目隔离和 Node.js 环境检查。
 
+<details>
+<summary>展开查看更早版本更新记录（v1.1.0 – v1.6.0）</summary>
+
 ### v1.6.0
 - **常用 4 个工具改为直连，修好多文件修改偶发丢内容**：把最常用的 4 个功能（批量搜、看大纲、改文件、跑检查）改成直接预载，避开以前偶尔把多文件改动清空的坑；另外 8 个处理大日志的工具继续用到再加载，省开场额度。
 - **修好自动续温偶尔失效，后台子任务不再乱续温**：更新插件后后台面板会自动重启，不再被旧进程卡住；`/boost`、浏览器、工作流派出去的后台子任务和已经关掉的旧对话，一律不再发续温请求，也不再挤占面板顶部状态栏。
@@ -681,24 +626,25 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ## 在其他 AI 工具里使用（CLI 命令行）
 
-`node bin/agy-dart.mjs` 默认装到 Antigravity，也可以加上 `--target` 装到其他工具（安装时会自动记一份还原清单在 `~/.agy-dart/` 里，以后卸载能干净恢复原样，不会弄乱你原来的配置）：
+`agy-dart` 默认装到 Antigravity，也可以加上 `--target` 装到其他工具（安装时会自动记一份还原清单在 `~/.agy-dart/` 里，以后卸载能干净恢复原样，不会弄乱你原来的配置）：
 
 ```bash
-node bin/agy-dart.mjs install                        # 装到 Antigravity（默认）
-node bin/agy-dart.mjs install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
-node bin/agy-dart.mjs install --target claude        # 装到 Claude Code
-node bin/agy-dart.mjs install --target codex         # 装到 Codex
+agy-dart install                        # 装到 Antigravity（默认）
+agy-dart install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
+agy-dart install --target claude        # 装到 Claude Code
+agy-dart install --target codex         # 装到 Codex
 ```
 
 几个顺手的命令行小工具：
 
 ```bash
-node bin/agy-dart.mjs dashboard                      # 在浏览器里单独打开监控面板
-node bin/agy-dart.mjs audit safety                   # 查最近有没有后台“偷烧额度”
-node bin/agy-dart.mjs audit skills                   # 体检本机已装 Skill 各自占了多少开场额度
-node bin/agy-dart.mjs outline <文件>                 # 查看大文件的函数/类目录（带行号）
-node bin/agy-dart.mjs session <ID>                   # 看某次对话花了多少 token
-node bin/agy-dart.mjs compare <前> <后>              # 对比两次对话的消耗
+agy-dart dashboard                      # 在浏览器里单独打开监控面板
+agy-dart audit cache --no-live          # 检查 Prompt Cache 配置与工作区状态
+agy-dart audit quota                    # 查看额度池状态
+agy-dart audit memory                   # 检查记忆库索引与主题文件
+agy-dart audit prefix-budget --json     # 估算首轮前缀占用与工具 Schema 指纹
+agy-dart benchmark cache --local        # 扫描本地历史对话测算缓存命中率
+agy-dart outline <文件>                 # 查看大文件的函数/类目录（带行号）
 ```
 
 ---
@@ -707,13 +653,12 @@ node bin/agy-dart.mjs compare <前> <后>              # 对比两次对话的�
 <summary><strong>开发者本地自检（改插件源码后用）</strong></summary>
 
 ```bash
-npm test                                           # 跑全套测试
-npm run verify:pkg                                 # 检查安装包文件完整性
-npm run prefix:budget                              # 估算 Antigravity 首轮占用与全量工具占用
-npm run brief:check                                # 检查 AI_REVIEW_BRIEF.md 里的行数和测试数是不是最新的
-node scripts/cache-audit.mjs --workspace . --no-live
-node bin/agy-dart.mjs audit skills --workspace .   # 检查本机已装 Skills 的开场上下文占用和文件拆分情况
-npm run cache:simulate
+gofmt -l cmd internal embed.go embed_test.go       # 检查 Go 代码格式
+CGO_ENABLED=0 go vet ./...                         # 静态检查
+CGO_ENABLED=0 go test -count=1 ./...               # 跑全套纯 Go 测试
+CGO_ENABLED=0 go build -ldflags="-s -w" ./cmd/agy-dart
+./agy-dart audit prefix-budget --json              # 估算 Antigravity 首轮占用与工具 Schema 指纹
+./agy-dart audit cache --workspace . --no-live --json
 ```
 
 改了源码文件或增删测试后，记得顺手同步下面三处，不然本地自检会报错：
