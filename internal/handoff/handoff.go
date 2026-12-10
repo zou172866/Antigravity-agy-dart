@@ -1,0 +1,1184 @@
+package handoff
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"agy-dart/internal/identity"
+	"agy-dart/internal/pathutil"
+	"agy-dart/internal/proc"
+	"agy-dart/internal/security"
+	"agy-dart/internal/store"
+	"agy-dart/internal/transcript"
+	"agy-dart/internal/utf8cap"
+)
+
+const (
+	DefaultMaxBytes           = 5800
+	defaultRecentSourcesLimit = 5
+	defaultGitTimeout         = 2 * time.Second
+	maxDiffStatBytes          = 1600
+	maxDiffStatLines          = 24
+	maxConstraints            = 12
+)
+
+type StallContext struct {
+	Severity          string
+	Phase             string
+	Subphase          string
+	SilentSec         float64
+	ThresholdSec      float64
+	ContextTokens     int
+	Model             string
+	CauseID           string
+	CauseLabel        string
+	ActiveTool        string
+	LastCompletedTool string
+	ActiveToolSummary string
+	LastUserInput     string
+	Tips              []string
+}
+
+type BriefOptions struct {
+	SessionID          identity.SessionID
+	Workspace          string
+	TranscriptPath     pathutil.Abs
+	StallContext       *StallContext
+	OpenTasks          []string
+	MaxBytes           int
+	RecentSourcesLimit int
+	GitTimeout         time.Duration
+}
+
+type Brief struct {
+	SessionID       string
+	Workspace       string
+	Branch          string
+	GitDiffStat     string
+	StallContext    *StallContext
+	Checkpoint      store.SessionCheckpoint
+	RecentSources   []store.SourceSummary
+	UserConstraints []string
+	OpenTasks       []string
+	Summary         string
+	Markdown        string
+	RedactedSecrets int
+	Truncated       bool
+}
+
+const nextStepLine = "Continue from the checkpoint and indexed handles above; use `ctx_search` / `ctx_chunk_window` to inspect specific indexed details instead of re-reading full files."
+
+func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	sid := strings.TrimSpace(string(opts.SessionID))
+	if sid == "" {
+		sid = "default"
+	}
+	budget := opts.MaxBytes
+	if budget <= 0 {
+		budget = DefaultMaxBytes
+	}
+	srcLimit := opts.RecentSourcesLimit
+	if srcLimit <= 0 {
+		srcLimit = defaultRecentSourcesLimit
+	}
+	gitTimeout := opts.GitTimeout
+	if gitTimeout <= 0 {
+		gitTimeout = defaultGitTimeout
+	}
+
+	workspace := strings.TrimSpace(opts.Workspace)
+	branch, diffStat := inspectGit(ctx, workspace, gitTimeout)
+
+	var cp store.SessionCheckpoint
+	var sources []store.SourceSummary
+	if q != (store.Q{}) {
+		if got, err := q.Checkpoint(identity.SessionID(sid)); err == nil {
+			cp = got
+		}
+		if got, err := q.RecentSources(identity.SessionID(sid), srcLimit); err == nil {
+			sources = got
+		}
+	}
+	if len(sources) > srcLimit {
+		sources = sources[:srcLimit]
+	}
+
+	var constraints []string
+	if opts.TranscriptPath != "" {
+		if rec, err := transcript.RecoverUserInstructions(opts.TranscriptPath); err == nil && len(rec.Instructions) > 0 {
+			texts := make([]string, 0, len(rec.Instructions))
+			for _, ins := range rec.Instructions {
+				texts = append(texts, ins.Text)
+			}
+			constraints = ExtractUserConstraints(texts)
+		}
+	}
+
+	openTasks := cleanStringList(opts.OpenTasks, 8)
+
+	var sections []string
+	var summaryParts []string
+
+	headerLines := []string{
+		"# agy-dart Handoff Brief",
+		fmt.Sprintf("- **Session**: `%s`", sanitizeInline(sid, 96)),
+	}
+	if workspace != "" {
+		headerLines = append(headerLines, fmt.Sprintf("- **Workspace**: `%s`", sanitizeInline(strings.ReplaceAll(workspace, "\\", "/"), 220)))
+	}
+	if branch != "" {
+		headerLines = append(headerLines, fmt.Sprintf("- **Git Branch**: `%s`", sanitizeInline(branch, 120)))
+		summaryParts = append(summaryParts, "branch="+sanitizeInline(branch, 48))
+	}
+	sections = append(sections, strings.Join(headerLines, "\n"))
+
+	if opts.StallContext != nil && (opts.StallContext.Phase != "" || opts.StallContext.Severity != "" || opts.StallContext.CauseID != "") {
+		sc := opts.StallContext
+		var stallLines []string
+		sev := sc.Severity
+		if sev == "" {
+			sev = "stalled"
+		}
+		sevUpper := strings.ToUpper(sev)
+		var silentPart string
+		if sc.SilentSec > 0 {
+			if sc.ThresholdSec > 0 {
+				silentPart = fmt.Sprintf(" (silent %s / threshold %s)", formatDurationCompact(sc.SilentSec), formatDurationCompact(sc.ThresholdSec))
+			} else {
+				silentPart = fmt.Sprintf(" (silent %s)", formatDurationCompact(sc.SilentSec))
+			}
+		}
+		stallLines = append(stallLines, fmt.Sprintf("- **Status**: %s%s", sanitizeInline(sevUpper, 24), silentPart))
+
+		if sc.Phase != "" {
+			var subPart, ctxPart, modelPart string
+			if sc.Subphase != "" {
+				subPart = fmt.Sprintf(" (%s)", sanitizeInline(sc.Subphase, 48))
+			}
+			if sc.ContextTokens > 0 {
+				ctxPart = fmt.Sprintf(" · %s tok", formatTokensK(sc.ContextTokens))
+			}
+			if sc.Model != "" {
+				modelPart = fmt.Sprintf(" · `%s`", sanitizeInline(sc.Model, 64))
+			}
+			stallLines = append(stallLines, fmt.Sprintf("- **Phase**: `%s`%s%s%s", sanitizeInline(sc.Phase, 32), subPart, ctxPart, modelPart))
+		}
+		if sc.CauseLabel != "" || sc.CauseID != "" {
+			cLabel := sc.CauseLabel
+			if cLabel == "" {
+				cLabel = sc.CauseID
+			}
+			var cIDPart string
+			if sc.CauseID != "" && sc.CauseLabel != "" {
+				cIDPart = fmt.Sprintf(" (`%s`)", sanitizeInline(sc.CauseID, 48))
+			}
+			stallLines = append(stallLines, fmt.Sprintf("- **Suspected Cause**: %s%s", sanitizeInline(cLabel, 120), cIDPart))
+		}
+		toolName := sc.ActiveTool
+		if toolName == "" {
+			toolName = sc.LastCompletedTool
+		}
+		if toolName != "" || sc.ActiveToolSummary != "" {
+			toolLabel := "`tool`"
+			if toolName != "" {
+				toolLabel = fmt.Sprintf("`%s`", sanitizeInline(toolName, 64))
+			}
+			var sumPart string
+			if sc.ActiveToolSummary != "" {
+				sumPart = fmt.Sprintf(" — `%s`", sanitizeInline(sc.ActiveToolSummary, 160))
+			}
+			stallLines = append(stallLines, fmt.Sprintf("- **Last Tool / Command**: %s%s", toolLabel, sumPart))
+		}
+		if sc.LastUserInput != "" {
+			stallLines = append(stallLines, fmt.Sprintf("- **Last User Input**: %s", sanitizeInline(sc.LastUserInput, 220)))
+		}
+		var cleanTips []string
+		for _, tip := range sc.Tips {
+			if len(cleanTips) >= 2 {
+				break
+			}
+			if t := strings.TrimSpace(tip); t != "" {
+				cleanTips = append(cleanTips, fmt.Sprintf("  %d. %s", len(cleanTips)+1, sanitizeInline(t, 220)))
+			}
+		}
+		if len(cleanTips) > 0 {
+			stallLines = append(stallLines, "- **Troubleshooting**:\n"+strings.Join(cleanTips, "\n"))
+		}
+		if len(stallLines) > 0 {
+			sections = append(sections, "## Stall Rescue Snapshot\n"+strings.Join(stallLines, "\n"))
+			summaryParts = append([]string{"stall=" + sanitizeInline(strings.ToLower(sev), 16)}, summaryParts...)
+		}
+	}
+
+	if diffStat != "" {
+		sections = append(sections, "## Git Diff Stat\n"+wrapSafeFence(diffStat, "text"))
+	}
+
+	var cpLines []string
+	modCount := cp.ModifiedFileCount
+	if len(cp.ModifiedFiles) > modCount {
+		modCount = len(cp.ModifiedFiles)
+	}
+	if len(cp.ModifiedFiles) > 0 {
+		limit := min(12, len(cp.ModifiedFiles))
+		shown := make([]string, 0, limit)
+		for _, f := range cp.ModifiedFiles[:limit] {
+			shown = append(shown, fmt.Sprintf("`%s`", sanitizeInline(f, 160)))
+		}
+		extra := ""
+		if modCount > len(shown) {
+			extra = fmt.Sprintf(" (+%d more)", modCount-len(shown))
+		}
+		cpLines = append(cpLines, fmt.Sprintf("- **Modified Files (%d)**: %s%s", modCount, strings.Join(shown, ", "), extra))
+		summaryParts = append(summaryParts, fmt.Sprintf("%d modified", modCount))
+	}
+	if line := formatVerificationLine("Last Test", cp.LastTest); line != "" {
+		cpLines = append(cpLines, line)
+		if cp.LastTest.OK {
+			summaryParts = append(summaryParts, "test=PASS")
+		} else {
+			summaryParts = append(summaryParts, "test=FAIL")
+		}
+	}
+	if line := formatVerificationLine("Last Build", cp.LastBuild); line != "" {
+		cpLines = append(cpLines, line)
+		if cp.LastBuild.OK {
+			summaryParts = append(summaryParts, "build=PASS")
+		} else {
+			summaryParts = append(summaryParts, "build=FAIL")
+		}
+	}
+	if len(cpLines) > 0 {
+		sections = append(sections, "## Session Checkpoint\n"+strings.Join(cpLines, "\n"))
+	}
+
+	if len(sources) > 0 {
+		srcLines := make([]string, 0, len(sources))
+		for _, src := range sources {
+			id := sanitizeInline(src.ID, 80)
+			label := sanitizeInline(src.Label, 160)
+			if label == "" {
+				label = "untitled"
+			}
+			sz := formatBytesCompact(src.BytesTotal)
+			chunkNote := ""
+			if src.ChunkCount > 0 {
+				unit := "chunks"
+				if src.ChunkCount == 1 {
+					unit = "chunk"
+				}
+				chunkNote = fmt.Sprintf(", %d %s", src.ChunkCount, unit)
+			}
+			srcLines = append(srcLines, fmt.Sprintf("- `%s` — %s (%s%s)", id, label, sz, chunkNote))
+		}
+		sections = append(sections, "## Indexed FTS5 Handles\n"+strings.Join(srcLines, "\n"))
+		unit := "sources"
+		if len(sources) == 1 {
+			unit = "source"
+		}
+		summaryParts = append(summaryParts, fmt.Sprintf("%d FTS5 %s", len(sources), unit))
+	}
+
+	if len(constraints) > 0 {
+		cLines := make([]string, 0, len(constraints))
+		for _, c := range constraints {
+			cLines = append(cLines, "- "+sanitizeInline(c, 220))
+		}
+		sections = append(sections, "## User Constraints\n"+strings.Join(cLines, "\n"))
+		summaryParts = append(summaryParts, fmt.Sprintf("%d constraints", len(constraints)))
+	}
+
+	if len(openTasks) > 0 {
+		tLines := make([]string, 0, len(openTasks))
+		for _, t := range openTasks {
+			tLines = append(tLines, "- "+sanitizeInline(t, 200))
+		}
+		sections = append(sections, "## Open Tasks\n"+strings.Join(tLines, "\n"))
+	}
+
+	nextStepSection := "## Next Step\n" + nextStepLine
+
+	rawBody := strings.Join(sections, "\n\n")
+	redactedBody, hits1 := security.Redact(rawBody)
+	fullMarkdown := redactedBody + "\n\n" + nextStepSection
+
+	markdown := fullMarkdown
+	truncated := false
+	if len(markdown) > budget {
+		truncated = true
+		footerBlock := fmt.Sprintf("\n\n... [truncated to <=%d B]\n\n%s", budget, nextStepSection)
+		if budget > len(footerBlock)+32 {
+			bodyBudget := budget - len(footerBlock)
+			cutBody := utf8cap.Truncate(redactedBody, bodyBudget)
+			if lastNL := strings.LastIndexByte(cutBody, '\n'); lastNL > 0 && lastNL >= (bodyBudget*6)/10 {
+				cutBody = strings.TrimRight(cutBody[:lastNL], " \t\r\n")
+			}
+			markdown = ensureClosedFencesWithinBudget(cutBody, bodyBudget) + footerBlock
+		} else {
+			markdown = ensureClosedFencesWithinBudget(fullMarkdown, budget)
+		}
+		if len(markdown) > budget || hasUnclosedFence(markdown) {
+			markdown = ensureClosedFencesWithinBudget(markdown, budget)
+		}
+	}
+
+	rawSummary := "session=" + sanitizeInline(sid, 48)
+	if len(summaryParts) > 0 {
+		rawSummary = strings.Join(summaryParts, " | ")
+	}
+	summary, hits2 := security.Redact(rawSummary)
+
+	redactedConstraints := make([]string, 0, len(constraints))
+	for _, c := range constraints {
+		rc, h := security.Redact(c)
+		hits2 += h
+		redactedConstraints = append(redactedConstraints, rc)
+	}
+	redactedDiff, hDiff := security.Redact(diffStat)
+	hits2 += hDiff
+
+	return Brief{
+		SessionID:       sid,
+		Workspace:       workspace,
+		Branch:          branch,
+		GitDiffStat:     redactedDiff,
+		StallContext:    opts.StallContext,
+		Checkpoint:      cp,
+		RecentSources:   sources,
+		UserConstraints: redactedConstraints,
+		OpenTasks:       openTasks,
+		Summary:         summary,
+		Markdown:        markdown,
+		RedactedSecrets: hits1 + hits2,
+		Truncated:       truncated,
+	}
+}
+
+func inspectGit(ctx context.Context, workspace string, timeout time.Duration) (branch string, diffStat string) {
+	if workspace == "" {
+		return "", ""
+	}
+	if branchArgs, err := security.ValidateReadOnlyGitArgs([]string{"rev-parse", "--abbrev-ref", "HEAD"}); err == nil {
+		res, err := proc.Run(ctx, proc.Spec{
+			Path:    "git",
+			Args:    branchArgs,
+			Dir:     workspace,
+			Timeout: timeout,
+		})
+		if err == nil && res.ExitCode == 0 && !res.TimedOut {
+			b := strings.TrimSpace(string(res.Stdout.Bytes()))
+			if b != "" && b != "HEAD" {
+				branch = b
+			}
+		}
+	}
+	if branch == "" {
+		if symArgs, err := security.ValidateReadOnlyGitArgs([]string{"rev-parse", "--is-inside-work-tree"}); err == nil {
+			res, err := proc.Run(ctx, proc.Spec{
+				Path:    "git",
+				Args:    symArgs,
+				Dir:     workspace,
+				Timeout: timeout,
+			})
+			if err != nil || res.ExitCode != 0 || strings.TrimSpace(string(res.Stdout.Bytes())) != "true" {
+				return "", ""
+			}
+		} else {
+			return "", ""
+		}
+	}
+
+	if diffArgs, err := security.ValidateReadOnlyGitArgs([]string{"diff", "--stat", "--no-color"}); err == nil {
+		res, err := proc.Run(ctx, proc.Spec{
+			Path:    "git",
+			Args:    diffArgs,
+			Dir:     workspace,
+			Timeout: timeout,
+		})
+		if err == nil && res.ExitCode == 0 && !res.TimedOut {
+			diffStat = boundDiffStat(string(res.Stdout.Bytes()))
+		}
+	}
+	return branch, diffStat
+}
+
+func boundDiffStat(raw string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) > maxDiffStatLines {
+		omitted := len(lines) - maxDiffStatLines
+		kept := append([]string(nil), lines[:maxDiffStatLines-1]...)
+		kept = append(kept, fmt.Sprintf("... (%d more lines)", omitted))
+		kept = append(kept, lines[len(lines)-1])
+		trimmed = strings.Join(kept, "\n")
+	}
+	if len(trimmed) > maxDiffStatBytes {
+		return strings.TrimRight(utf8cap.Truncate(trimmed, maxDiffStatBytes), " \t\r\n") + "\n... [diff stat truncated]"
+	}
+	return trimmed
+}
+
+func formatVerificationLine(label string, slot *store.VerificationSlot) string {
+	if slot == nil {
+		return ""
+	}
+	status := "FAIL"
+	if slot.OK {
+		status = "PASS"
+	}
+	exitPart := ""
+	if slot.ExitCode != nil {
+		exitPart = fmt.Sprintf(" (exit %d)", *slot.ExitCode)
+	}
+	cmdPart := ""
+	if slot.Command != "" {
+		cmdPart = fmt.Sprintf(" `%s`", sanitizeInline(slot.Command, 120))
+	}
+	summaryPart := ""
+	if slot.Summary != "" {
+		summaryPart = " — " + sanitizeInline(slot.Summary, 180)
+	}
+	srcPart := ""
+	if slot.SourceID != "" {
+		srcPart = fmt.Sprintf(" [sourceId: `%s`]", sanitizeInline(slot.SourceID, 64))
+	}
+	return fmt.Sprintf("- **%s**: %s%s%s%s%s", label, status, exitPart, cmdPart, summaryPart, srcPart)
+}
+
+func formatBytesCompact(b int) string {
+	if b <= 0 {
+		return "0 B"
+	}
+	if b < 1024 {
+		return fmt.Sprintf("%d B", b)
+	}
+	if b < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(b)/1024.0)
+	}
+	return fmt.Sprintf("%.2f MB", float64(b)/(1024.0*1024.0))
+}
+
+func formatTokensK(tokens int) string {
+	if tokens <= 0 {
+		return "0"
+	}
+	if tokens < 1000 {
+		return strconv.Itoa(tokens)
+	}
+	return fmt.Sprintf("%dk", int(math.Round(float64(tokens)/1000.0)))
+}
+
+func formatDurationCompact(sec float64) string {
+	s := int(math.Round(sec))
+	if s < 0 {
+		s = 0
+	}
+	if s < 60 {
+		return fmt.Sprintf("%ds", s)
+	}
+	if s >= 3600 {
+		h := s / 3600
+		m := (s % 3600) / 60
+		if m > 0 {
+			return fmt.Sprintf("%dh %dm", h, m)
+		}
+		return fmt.Sprintf("%dh", h)
+	}
+	m := s / 60
+	r := s % 60
+	if r > 0 {
+		return fmt.Sprintf("%dm %ds", m, r)
+	}
+	return fmt.Sprintf("%dm", m)
+}
+
+func sanitizeInline(s string, maxBytes int) string {
+	if s == "" {
+		return ""
+	}
+	valid := strings.ToValidUTF8(s, "\uFFFD")
+	var b strings.Builder
+	b.Grow(len(valid))
+	inSpace := false
+	for _, r := range valid {
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
+			if !inSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteRune(r)
+	}
+	flat := strings.TrimSpace(b.String())
+	if maxBytes > 0 && len(flat) > maxBytes {
+		capLen := max(8, maxBytes-3)
+		return utf8cap.Truncate(flat, capLen) + "..."
+	}
+	return flat
+}
+
+func wrapSafeFence(content, lang string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
+	maxRun := maxBacktickRun(norm)
+	fence := strings.Repeat("`", max(3, maxRun+1))
+	return fence + lang + "\n" + norm + "\n" + fence
+}
+
+func maxBacktickRun(s string) int {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return maxRun
+}
+
+type fenceState struct {
+	ch  byte
+	len int
+}
+
+func stepFenceState(open *fenceState, rawLine string) (*fenceState, bool) {
+	stripped := strings.TrimLeft(rawLine, " ")
+	for strings.HasPrefix(stripped, ">") {
+		stripped = strings.TrimLeft(stripped[1:], " ")
+	}
+	if open == nil {
+		if len(stripped) >= 3 && (stripped[0] == '`' || stripped[0] == '~') {
+			ch := stripped[0]
+			run := 0
+			for run < len(stripped) && stripped[run] == ch {
+				run++
+			}
+			if run >= 3 {
+				info := stripped[run:]
+				if ch == '`' && strings.ContainsRune(info, '`') {
+					return nil, false
+				}
+				return &fenceState{ch: ch, len: run}, true
+			}
+		}
+		return nil, false
+	}
+	run := 0
+	for run < len(stripped) && stripped[run] == open.ch {
+		run++
+	}
+	if run >= open.len && strings.TrimSpace(stripped[run:]) == "" {
+		return nil, true
+	}
+	return open, false
+}
+
+func detectOpenFence(md string) *fenceState {
+	if md == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(md, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	var open *fenceState
+	for _, line := range lines {
+		open, _ = stepFenceState(open, line)
+	}
+	return open
+}
+
+func hasUnclosedFence(md string) bool {
+	return detectOpenFence(md) != nil
+}
+
+func ensureClosedFencesWithinBudget(md string, budget int) string {
+	out := md
+	if len(out) > budget {
+		out = utf8cap.Truncate(out, budget)
+	}
+	for range 6 {
+		open := detectOpenFence(out)
+		if open == nil {
+			return out
+		}
+		closeFence := "\n" + strings.Repeat(string(open.ch), open.len)
+		if budget <= len(closeFence) {
+			break
+		}
+		if len(out)+len(closeFence) <= budget {
+			return out + closeFence
+		}
+		nextTrimmed := utf8cap.Truncate(out, budget-len(closeFence))
+		nextOpen := detectOpenFence(nextTrimmed)
+		if nextOpen == nil {
+			return nextTrimmed
+		}
+		nextClose := "\n" + strings.Repeat(string(nextOpen.ch), nextOpen.len)
+		if len(nextTrimmed)+len(nextClose) <= budget {
+			return nextTrimmed + nextClose
+		}
+		if nextTrimmed == out {
+			break
+		}
+		out = nextTrimmed
+	}
+	lines := strings.Split(out, "\n")
+	for len(lines) > 0 && detectOpenFence(strings.Join(lines, "\n")) != nil {
+		lines = lines[:len(lines)-1]
+	}
+	return utf8cap.Truncate(strings.Join(lines, "\n"), budget)
+}
+
+func cleanStringList(items []string, limit int) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(limit, len(items)))
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		s := strings.TrimSpace(it)
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, s)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+var (
+	reProhibitionZH = regexp.MustCompile(`禁止|不得|不能|不要|不可|切勿|严禁|不许|勿|仅限|只能|必须先|务必先`)
+	reProhibitionEN = regexp.MustCompile(`(?i)\b(?:do not|don't|never|must not|mustn't|cannot|can't|forbid|prohibit|disallow|avoid|until|unless)\b`)
+	reObjectClue    = regexp.MustCompile(`(?i)[A-Za-z0-9_./\\-]{2,}|[\x{4e00}-\x{9fff}]{2,}`)
+	reListHeaderZH  = regexp.MustCompile(`(?:约束|限制|禁区|禁止|规则|边界|原则|要求|注意事项)`)
+	reListHeaderEN  = regexp.MustCompile(`(?i)\b(?:constraints?|rules?|restrictions?|boundaries|forbidden|requirements?|do not|don't)\b`)
+)
+
+type quotePair struct {
+	open  rune
+	close rune
+	bit   uint32
+}
+
+var quotePairs = map[rune]quotePair{
+	'"':      {open: '"', close: '"', bit: 1 << 0},
+	'\'':     {open: '\'', close: '\'', bit: 1 << 1},
+	'\u201c': {open: '\u201c', close: '\u201d', bit: 1 << 2},
+	'\u2018': {open: '\u2018', close: '\u2019', bit: 1 << 3},
+	'「':      {open: '「', close: '」', bit: 1 << 4},
+	'『':      {open: '『', close: '』', bit: 1 << 5},
+	'«':      {open: '«', close: '»', bit: 1 << 6},
+}
+
+type savedSpan struct {
+	raw   string
+	shell string
+}
+
+type maskedLine struct {
+	masked      string
+	tokenPrefix string
+	tokenSuffix string
+	saved       []savedSpan
+}
+
+func maskQuotedSpansForLine(line string) maskedLine {
+	if line == "" {
+		return maskedLine{}
+	}
+	tokenPrefix := "\uE000Q"
+	if strings.Contains(line, tokenPrefix) {
+		used := make(map[string]bool)
+		pos := 0
+		for {
+			idx := strings.Index(line[pos:], "\uE000Q")
+			if idx < 0 {
+				break
+			}
+			start := pos + idx + len("\uE000Q")
+			end := min(len(line), start+13)
+			for k := start; k < end; k++ {
+				if line[k] == '_' {
+					if k > start {
+						used[line[start:k]] = true
+					}
+					break
+				}
+			}
+			pos = start
+		}
+		salt := 0
+		for used[strconv.Itoa(salt)] {
+			salt++
+		}
+		tokenPrefix = fmt.Sprintf("\uE000Q%d_", salt)
+	}
+	const tokenSuffix = "\uE001"
+
+	var out strings.Builder
+	var saved []savedSpan
+	var missingQuoteMask uint32
+	var missingBacktickMask uint32
+
+	chunkStart := 0
+	n := len(line)
+	for i := 0; i < n; {
+		if line[i] == '`' {
+			runEnd := i + 1
+			for runEnd < n && line[runEnd] == '`' {
+				runEnd++
+			}
+			tickLen := runEnd - i
+			if tickLen <= 16 && (missingBacktickMask&(1<<uint(tickLen-1))) != 0 {
+				i = runEnd
+				continue
+			}
+			searchPos := runEnd
+			closeStart := -1
+			for searchPos < n {
+				rel := strings.IndexByte(line[searchPos:], '`')
+				if rel < 0 {
+					break
+				}
+				nextTick := searchPos + rel
+				nextEnd := nextTick + 1
+				for nextEnd < n && line[nextEnd] == '`' {
+					nextEnd++
+				}
+				if nextEnd-nextTick == tickLen {
+					closeStart = nextTick
+					break
+				}
+				searchPos = nextEnd
+			}
+			if closeStart < 0 {
+				if tickLen <= 16 {
+					missingBacktickMask |= 1 << uint(tickLen-1)
+				}
+				i = runEnd
+				continue
+			}
+			if i > chunkStart {
+				out.WriteString(line[chunkStart:i])
+			}
+			idx := len(saved)
+			ticks := line[i:runEnd]
+			saved = append(saved, savedSpan{
+				raw:   line[i : closeStart+tickLen],
+				shell: ticks + ticks,
+			})
+			out.WriteString(tokenPrefix)
+			out.WriteString(strconv.Itoa(idx))
+			out.WriteString(tokenSuffix)
+			i = closeStart + tickLen
+			chunkStart = i
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(line[i:])
+		spec, ok := quotePairs[r]
+		if !ok || (missingQuoteMask&spec.bit) != 0 {
+			i += size
+			continue
+		}
+		if r == '\'' && i > 0 && isASCIIWordByte(line[i-1]) {
+			i += size
+			continue
+		}
+
+		closeIdx := -1
+		if r == '\'' || r == '\u2018' {
+			searchFrom := i + size
+			for searchFrom < n {
+				rel := strings.IndexRune(line[searchFrom:], spec.close)
+				if rel < 0 {
+					break
+				}
+				cand := searchFrom + rel
+				after := cand + utf8.RuneLen(spec.close)
+				if after >= n || !isASCIIWordByte(line[after]) {
+					closeIdx = cand
+					break
+				}
+				searchFrom = after
+			}
+		} else {
+			if rel := strings.IndexRune(line[i+size:], spec.close); rel >= 0 {
+				closeIdx = i + size + rel
+			}
+		}
+
+		if closeIdx < 0 {
+			missingQuoteMask |= spec.bit
+			i += size
+			continue
+		}
+
+		if i > chunkStart {
+			out.WriteString(line[chunkStart:i])
+		}
+		closeEnd := closeIdx + utf8.RuneLen(spec.close)
+		idx := len(saved)
+		saved = append(saved, savedSpan{
+			raw:   line[i:closeEnd],
+			shell: string(spec.open) + string(spec.close),
+		})
+		out.WriteString(tokenPrefix)
+		out.WriteString(strconv.Itoa(idx))
+		out.WriteString(tokenSuffix)
+		i = closeEnd
+		chunkStart = i
+	}
+
+	if len(saved) == 0 {
+		return maskedLine{masked: line}
+	}
+	if chunkStart < n {
+		out.WriteString(line[chunkStart:])
+	}
+	return maskedLine{
+		masked:      out.String(),
+		tokenPrefix: tokenPrefix,
+		tokenSuffix: tokenSuffix,
+		saved:       saved,
+	}
+}
+
+func (m maskedLine) replaceTokens(seg string, useRaw bool) string {
+	if len(m.saved) == 0 || m.tokenPrefix == "" {
+		return seg
+	}
+	var b strings.Builder
+	pos := 0
+	for {
+		rel := strings.Index(seg[pos:], m.tokenPrefix)
+		if rel < 0 {
+			b.WriteString(seg[pos:])
+			break
+		}
+		start := pos + rel
+		b.WriteString(seg[pos:start])
+		numStart := start + len(m.tokenPrefix)
+		endRel := strings.Index(seg[numStart:], m.tokenSuffix)
+		if endRel < 0 {
+			b.WriteString(seg[start:])
+			break
+		}
+		numStr := seg[numStart : numStart+endRel]
+		idx, err := strconv.Atoi(numStr)
+		if err != nil || idx < 0 || idx >= len(m.saved) {
+			b.WriteString(seg[start : numStart+endRel+len(m.tokenSuffix)])
+		} else if useRaw {
+			b.WriteString(m.saved[idx].raw)
+		} else {
+			b.WriteString(m.saved[idx].shell)
+		}
+		pos = numStart + endRel + len(m.tokenSuffix)
+	}
+	return b.String()
+}
+
+func (m maskedLine) toTriggerText(seg string) string  { return m.replaceTokens(seg, false) }
+func (m maskedLine) toOriginalText(seg string) string { return m.replaceTokens(seg, true) }
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func splitMaskedLineSentences(masked string) []string {
+	trimmed := strings.TrimSpace(masked)
+	if trimmed == "" {
+		return nil
+	}
+	var out []string
+	start := 0
+	n := len(trimmed)
+	for i := 0; i < n; {
+		r, size := utf8.DecodeRuneInString(trimmed[i:])
+		if r == '。' || r == '！' || r == '？' || r == '；' || r == ';' {
+			seg := strings.TrimSpace(trimmed[start:i])
+			isQuestion := r == '？'
+			j := i + size
+			for j < n {
+				nr, nsize := utf8.DecodeRuneInString(trimmed[j:])
+				if nr == '。' || nr == '！' || nr == '？' || nr == '；' || nr == ';' {
+					if nr == '？' {
+						isQuestion = true
+					}
+					j += nsize
+				} else {
+					break
+				}
+			}
+			if seg != "" && !isQuestion {
+				splitASCIISentences(seg, &out)
+			}
+			start = j
+			i = j
+			continue
+		}
+		i += size
+	}
+	if start < n {
+		if seg := strings.TrimSpace(trimmed[start:]); seg != "" {
+			splitASCIISentences(seg, &out)
+		}
+	}
+	return out
+}
+
+func splitASCIISentences(chunk string, out *[]string) {
+	start := 0
+	n := len(chunk)
+	for i := 0; i < n; i++ {
+		ch := chunk[i]
+		if ch != '.' && ch != '!' && ch != '?' {
+			continue
+		}
+		if ch == '.' && i > 0 && isASCIIAlpha(chunk[i-1]) && (i == 1 || !isASCIIWordByte(chunk[i-2])) {
+			continue
+		}
+		j := i + 1
+		hasSpace := false
+		for j < n && (chunk[j] == ' ' || chunk[j] == '\t') {
+			hasSpace = true
+			j++
+		}
+		if !hasSpace || j >= n {
+			continue
+		}
+		seg := strings.TrimSpace(chunk[start:i])
+		if seg != "" && ch != '?' && !strings.HasSuffix(seg, "?") && !strings.HasSuffix(seg, "？") {
+			*out = append(*out, seg)
+		}
+		start = j
+		i = j - 1
+	}
+	if start < n {
+		seg := strings.TrimSpace(chunk[start:])
+		if seg != "" && !strings.HasSuffix(seg, "?") && !strings.HasSuffix(seg, "？") {
+			*out = append(*out, seg)
+		}
+	}
+}
+
+func stripBulletPrefix(trimmed string) (body string, isBullet bool) {
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "+ ") {
+		return strings.TrimSpace(trimmed[2:]), true
+	}
+	if strings.HasPrefix(trimmed, "•") {
+		return strings.TrimSpace(strings.TrimPrefix(trimmed, "•")), true
+	}
+	if strings.HasPrefix(trimmed, "(") || strings.HasPrefix(trimmed, "（") {
+		openLen := 1
+		if strings.HasPrefix(trimmed, "（") {
+			openLen = len("（")
+		}
+		j := openLen
+		for j < len(trimmed) && trimmed[j] >= '0' && trimmed[j] <= '9' {
+			j++
+		}
+		if j > openLen && j < len(trimmed) {
+			if trimmed[j] == ')' {
+				return strings.TrimSpace(trimmed[j+1:]), true
+			}
+			if strings.HasPrefix(trimmed[j:], "）") {
+				return strings.TrimSpace(trimmed[j+len("）"):]), true
+			}
+		}
+	}
+	j := 0
+	for j < len(trimmed) && trimmed[j] >= '0' && trimmed[j] <= '9' {
+		j++
+	}
+	if j > 0 && j < len(trimmed) {
+		rest := trimmed[j:]
+		if strings.HasPrefix(rest, ". ") || strings.HasPrefix(rest, ") ") {
+			return strings.TrimSpace(rest[2:]), true
+		}
+		if strings.HasPrefix(rest, "、") {
+			return strings.TrimSpace(rest[len("、"):]), true
+		}
+	}
+	return trimmed, false
+}
+
+func splitInlineMixedBullets(line string) []string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil
+	}
+	var items []string
+	start := 0
+	n := len(trimmed)
+	for i := 0; i < n; i++ {
+		if i > 0 && (trimmed[i] == ' ' || trimmed[i] == '\t') {
+			rest := strings.TrimLeft(trimmed[i:], " \t")
+			if _, ok := stripBulletPrefix(rest); ok {
+				if seg := strings.TrimSpace(trimmed[start:i]); seg != "" {
+					items = append(items, seg)
+				}
+				start = n - len(rest)
+				i = start
+			}
+		}
+	}
+	if start < n {
+		if seg := strings.TrimSpace(trimmed[start:]); seg != "" {
+			items = append(items, seg)
+		}
+	}
+	return items
+}
+
+func isConstraintListHeader(triggerLine string) bool {
+	if triggerLine == "" || len(triggerLine) > 120 {
+		return false
+	}
+	if strings.HasSuffix(triggerLine, "?") || strings.HasSuffix(triggerLine, "？") {
+		return false
+	}
+	isHeading := strings.HasPrefix(triggerLine, "#") ||
+		strings.HasSuffix(triggerLine, ":") ||
+		strings.HasSuffix(triggerLine, "：") ||
+		strings.HasSuffix(triggerLine, ":**") ||
+		strings.HasSuffix(triggerLine, "：**")
+	if !isHeading {
+		return false
+	}
+	return reListHeaderZH.MatchString(triggerLine) || reListHeaderEN.MatchString(triggerLine)
+}
+
+func hasExplicitProhibition(triggerText, originalText string) bool {
+	if triggerText == "" || originalText == "" {
+		return false
+	}
+	if !reProhibitionZH.MatchString(triggerText) && !reProhibitionEN.MatchString(triggerText) {
+		return false
+	}
+	return reObjectClue.MatchString(originalText)
+}
+
+func ExtractUserConstraints(texts []string) []string {
+	var tier1 []string
+	var tier2 []string
+
+	for _, rawText := range texts {
+		if strings.TrimSpace(rawText) == "" {
+			continue
+		}
+		lines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
+		var openFence *fenceState
+		inConstraintList := false
+
+		for _, rawLine := range lines {
+			nextOpen, isBoundary := stepFenceState(openFence, rawLine)
+			if isBoundary {
+				openFence = nextOpen
+				inConstraintList = false
+				continue
+			}
+			if openFence != nil {
+				continue
+			}
+			trimmed := strings.TrimSpace(rawLine)
+			if trimmed == "" {
+				inConstraintList = false
+				continue
+			}
+
+			if inConstraintList {
+				if body, ok := stripBulletPrefix(trimmed); ok && body != "" {
+					for _, sub := range splitInlineMixedBullets(body) {
+						subBody, _ := stripBulletPrefix(sub)
+						if subBody == "" {
+							continue
+						}
+						q := maskQuotedSpansForLine(subBody)
+						trig := strings.TrimSpace(q.toTriggerText(q.masked))
+						if trig == "" {
+							continue
+						}
+						if hasExplicitProhibition(trig, subBody) || transcript.ClassifyInstructionKind(trig) != transcript.InstructionGeneral {
+							tier1 = append(tier1, subBody)
+						} else {
+							tier2 = append(tier2, subBody)
+						}
+					}
+					continue
+				}
+				inConstraintList = false
+			}
+
+			lineMask := maskQuotedSpansForLine(trimmed)
+			triggerLine := strings.TrimSpace(lineMask.toTriggerText(lineMask.masked))
+			if isConstraintListHeader(triggerLine) {
+				inConstraintList = true
+				continue
+			}
+
+			for _, sub := range splitInlineMixedBullets(lineMask.masked) {
+				subClean, _ := stripBulletPrefix(sub)
+				for _, maskedSeg := range splitMaskedLineSentences(subClean) {
+					trig := strings.TrimSpace(lineMask.toTriggerText(maskedSeg))
+					if trig == "" {
+						continue
+					}
+					orig := strings.TrimSpace(lineMask.toOriginalText(maskedSeg))
+					if orig == "" {
+						continue
+					}
+					kind := transcript.ClassifyInstructionKind(trig)
+					if hasExplicitProhibition(trig, orig) ||
+						kind == transcript.InstructionRestriction ||
+						kind == transcript.InstructionRevocation ||
+						kind == transcript.InstructionScope {
+						tier1 = append(tier1, orig)
+					}
+				}
+			}
+		}
+	}
+
+	combined := make([]string, 0, len(tier1)+len(tier2))
+	combined = append(combined, tier1...)
+	combined = append(combined, tier2...)
+	slices.Reverse(combined)
+	out := cleanStringList(combined, maxConstraints)
+	slices.Reverse(out)
+	return out
+}

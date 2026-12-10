@@ -1,0 +1,237 @@
+package transcript
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agy-dart/internal/identity"
+	"agy-dart/internal/pathutil"
+)
+
+func TestProfilesAndPricing(t *testing.T) {
+	neon := ResolveModelProfile("gemini-4-neon")
+	if neon.ID != "gemini-4-512k" || neon.WindowTokens != 512000 || neon.InputPer1M != 3.0 || neon.CacheDiscountRate != 0.95 {
+		t.Fatalf("unexpected neon profile: %+v", neon)
+	}
+	if !IsHighReasoningModel("gemini-4-neon") || !IsHighReasoningModel("claude-opus-4-6") {
+		t.Fatal("expected high reasoning models")
+	}
+	if IsHighReasoningModel("gemini-4-neon-low") || IsHighReasoningModel("claude-sonnet-4-medium") {
+		t.Fatal("low/medium effort should not be high reasoning")
+	}
+
+	claude := ResolveModelProfile("claude-sonnet-4-5-1m")
+	if claude.ID != "claude-1m" || claude.WindowTokens != 1000000 || claude.CacheWriteMultiplier != 1.25 {
+		t.Fatalf("unexpected claude 1m profile: %+v", claude)
+	}
+
+	cost := ComputeStepCostUSD(StepUsage{
+		InputTokens:         1000,
+		CacheReadTokens:     100000,
+		CacheCreationTokens: 2000,
+		OutputTokens:        500,
+		ThinkingTokens:      1500,
+	}, "claude-sonnet-4-5", 0)
+	if cost.TotalUSD <= 0 || cost.ThinkingUSD <= 0 || cost.CacheSavingsUSD <= 0 {
+		t.Fatalf("expected positive cost breakdown, got %+v", cost)
+	}
+
+	idle := 30.0
+	warmth := ComputeCacheWarmth(CacheWarmthInput{
+		CurrentContextTokens: 40000,
+		IdleSeconds:          &idle,
+		TTLSec:               300,
+		WeightedHitRate:      0.92,
+		WarnTokens:           130000,
+		CriticalTokens:       160000,
+		ColdCompactTokens:    60000,
+		DelayHotMinTokens:    30000,
+		MinCacheableTokens:   4000,
+	})
+	if warmth.Temperature != "hot" || warmth.CompactAdvice != "delay_hot_cache" {
+		t.Fatalf("unexpected warmth: %+v", warmth)
+	}
+}
+
+func TestUsageNormalizerAndCompactionUnwrap(t *testing.T) {
+	anth := json.RawMessage(`{"type":"PLANNER_RESPONSE","model":"claude-sonnet-4-5","usage":{"input_tokens":120,"cache_read_input_tokens":5000,"cache_creation_input_tokens":400,"output_tokens":80}}`)
+	u := ExtractStepUsage(anth)
+	if u.InputTokens != 120 || u.CacheReadTokens != 5000 || u.CacheCreationTokens != 400 || u.ContextTokens != 5520 || !u.CacheReadReported {
+		t.Fatalf("unexpected anthropic usage: %+v", u)
+	}
+
+	oai := json.RawMessage(`{"type":"PLANNER_RESPONSE","model":"o3","usage":{"prompt_tokens":2000,"prompt_tokens_details":{"cached_tokens":1500},"completion_tokens":300,"completion_tokens_details":{"reasoning_tokens":200}}}`)
+	uo := ExtractStepUsage(oai)
+	if uo.InputTokens != 500 || uo.CacheReadTokens != 1500 || uo.ThinkingTokens != 200 || uo.OutputTokens != 100 || uo.ContextTokens != 2000 {
+		t.Fatalf("unexpected openai inclusive usage: %+v", uo)
+	}
+
+	compactInput := "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>foo</SYSTEM_MESSAGE>\n<USER_REQUEST>/compact keep summary</USER_REQUEST>"
+	if !IsSlashCompactText(compactInput) {
+		t.Fatal("expected <USER_REQUEST>/compact</USER_REQUEST> to be detected")
+	}
+
+	steps := []json.RawMessage{
+		json.RawMessage(`{"type":"PLANNER_RESPONSE","step_index":0,"usage":{"input_tokens":10000,"output_tokens":50}}`),
+		json.RawMessage(`{"type":"USER_INPUT","step_index":1,"content":` + mustJSON(compactInput) + `}`),
+		json.RawMessage(`{"type":"CHECKPOINT","step_index":2,"created_at":"2026-12-09T00:00:00Z","content":"# Resuming from a compaction\nSummary"}`),
+	}
+	sig, ok := ExtractCompactionSignal(steps)
+	if !ok || sig.Kind != CompactionExplicit || sig.StepIndex != 2 {
+		t.Fatalf("expected explicit checkpoint compaction, got ok=%v sig=%+v", ok, sig)
+	}
+}
+
+func TestTailAndIdleWakeupUndelivered(t *testing.T) {
+	tmp := t.TempDir()
+	convID := identity.ConvID("11111111-2222-3333-4444-555555555555")
+	logsDir := filepath.Join(tmp, string(convID), ".system_generated", "logs")
+	msgDir := filepath.Join(tmp, string(convID), ".system_generated", "messages")
+	undelivDir := filepath.Join(msgDir, "undelivered")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(undelivDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	txPath := filepath.Join(logsDir, "transcript.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":0,"content":"<USER_REQUEST>Build it</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-09T01:00:00Z","model":"gemini-4-neon","usage":{"input_tokens":5000,"output_tokens":100}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(txPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	brainAbs, err := pathutil.Resolve("", tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	located, err := LocateTranscript(convID, brainAbs)
+	if err != nil {
+		t.Fatalf("LocateTranscript failed: %v", err)
+	}
+	tail, err := ReadTail(located, 64*1024)
+	if err != nil {
+		t.Fatalf("ReadTail failed: %v", err)
+	}
+	if !tail.Terminal || tail.Usage.ContextTokens != 5000 {
+		t.Fatalf("unexpected tail: %+v", tail)
+	}
+	lastIn, ok := LastUserInput(located)
+	if !ok || lastIn != "Build it" {
+		t.Fatalf("unexpected last user input: %q %v", lastIn, ok)
+	}
+
+	msgUUID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	if err := os.WriteFile(filepath.Join(undelivDir, msgUUID), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msgJSON := `{"id":"` + msgUUID + `","recipient":"` + string(convID) + `","sender":"system","timestamp":"2026-12-09T01:05:00Z","content":"[Notice] The conversation has been idle for 5m with background tasks or subagents still running."}`
+	if err := os.WriteFile(filepath.Join(msgDir, msgUUID+".json"), []byte(msgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wakeup := DetectIdleWakeup(tail.Steps, 2, located, convID)
+	if !wakeup.Matched || !wakeup.PendingUndelivered {
+		t.Fatalf("expected pending undelivered idle wakeup, got %+v", wakeup)
+	}
+}
+
+func TestAnalyzerLoopOscillationAndThinkingBurn(t *testing.T) {
+	tmp := t.TempDir()
+	txPath := filepath.Join(tmp, "transcript.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":0,"content":"Fix foo.go"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"model":"gemini-4-neon","usage":{"input_tokens":8000,"output_tokens":50,"thinking_tokens":4000},"tool_calls":[{"id":"c1","name":"edit_file","arguments":{"path":"foo.go"}}]}`,
+		`{"type":"TOOL_RESULT","step_index":2,"tool_call_id":"c1","isError":true,"content":"compile error"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":3,"model":"gemini-4-neon","usage":{"input_tokens":1000,"cache_read_tokens":8000,"output_tokens":50,"thinking_tokens":4000},"tool_calls":[{"id":"c2","name":"edit_file","arguments":{"path":"foo.go"}}]}`,
+		`{"type":"TOOL_RESULT","step_index":4,"tool_call_id":"c2","isError":true,"content":"compile error"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":5,"model":"gemini-4-neon","usage":{"input_tokens":1000,"cache_read_tokens":9000,"output_tokens":50,"thinking_tokens":4000},"tool_calls":[{"id":"c3","name":"edit_file","arguments":{"path":"foo.go"}}]}`,
+		`{"type":"TOOL_RESULT","step_index":6,"tool_call_id":"c3","isError":false,"content":"ok"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(txPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	abs, _ := pathutil.Resolve("", txPath)
+	idle := 10.0
+	diag, err := Analyze(abs, AnalyzeOptions{IdleSeconds: &idle, Now: time.Now()})
+	if err != nil {
+		t.Fatalf("Analyze failed: %v", err)
+	}
+	if diag.TurnsWithUsage != 3 || diag.ThinkingBurnSharePct <= 50 {
+		t.Fatalf("unexpected thinking burn: %+v", diag)
+	}
+	if diag.LoopWatch.Status != "warn" || diag.LoopWatch.MaxRepeatCount != 3 || diag.LoopWatch.EditFailOscillations < 1 {
+		t.Fatalf("unexpected loop watch: %+v", diag.LoopWatch)
+	}
+	if diag.ContextComposition.TotalEstTokens == 0 || diag.ContextComposition.Thinking == 0 {
+		t.Fatalf("expected non-zero context composition: %+v", diag.ContextComposition)
+	}
+}
+
+func TestHistoryAndSafetyAudit(t *testing.T) {
+	tmp := t.TempDir()
+	txPath := filepath.Join(tmp, "transcript.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":0,"content":"<USER_REQUEST>Do not touch go.mod</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[{"id":"r1","name":"read_file","arguments":{"Path":"internal/foo.go"}}]}`,
+		`{"type":"TOOL_RESULT","step_index":2,"tool_call_id":"r1","content":"package foo"}`,
+		`{"type":"SYSTEM_MESSAGE","step_index":3,"source":"SYSTEM","content":"[Message] timestamp=2026-12-09T01:00:00Z sender=researcher content=Found 2 usages"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(txPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	txAbs, _ := pathutil.Resolve("", txPath)
+	wsAbs, _ := pathutil.Resolve("", tmp)
+	hist, err := RecoverReadHistory(txAbs, wsAbs)
+	if err != nil {
+		t.Fatalf("RecoverReadHistory failed: %v", err)
+	}
+	if len(hist.Records) != 2 || hist.Records[0].Path != "internal/foo.go" || !hist.Records[1].Subagent {
+		t.Fatalf("unexpected read history: %+v", hist.Records)
+	}
+
+	ins, err := RecoverUserInstructions(txAbs)
+	if err != nil {
+		t.Fatalf("RecoverUserInstructions failed: %v", err)
+	}
+	if len(ins.Instructions) != 1 || ins.Instructions[0].Kind != InstructionRestriction {
+		t.Fatalf("unexpected instructions: %+v", ins)
+	}
+
+	logPath := filepath.Join(tmp, "language_server.log")
+	oversized := strings.Repeat("A", 1024)
+	logBody := strings.Join([]string{
+		`I1209 01:00:00.123456 42 tool.go:10] Monitor agy_tool_safety FINISHED: triggered=false, duration=1ms`,
+		oversized,
+		`I1209 01:00:01.123456 42 llm.go:20] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)`,
+		`W1209 01:00:02.123456 42 http.go:30] HTTP 429 RESOURCE_EXHAUSTED`,
+		`I1209 01:00:03.123456 42 llm.go:40] parent sir_flash_lite failed, running it anyway`,
+		`I1209 01:00:04.123456 42 llm.go:50] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 180000`,
+		`I1209 01:00:04.223456 42 llm.go:51] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(logBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logAbs, _ := pathutil.Resolve("", logPath)
+	audit, err := AuditSafetyLogs([]pathutil.Abs{logAbs}, SafetyAuditOptions{MaxLineBytes: 512})
+	if err != nil {
+		t.Fatalf("AuditSafetyLogs failed: %v", err)
+	}
+	if audit.ParseStatus != ParseRecognized || audit.Status != "429_avalanche" || audit.OversizedLinesSkipped != 1 || audit.HeavyCharsTotal != 180000 {
+		t.Fatalf("unexpected safety audit: %+v", audit)
+	}
+}
+
+func mustJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
