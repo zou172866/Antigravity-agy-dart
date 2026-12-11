@@ -979,11 +979,19 @@ test("F-42: closing companion server during listen leaves no orphan port, and pr
   };
 
   const startedAt = Date.now();
-  const state = await probeSingleLoopbackBind(45678, "127.0.0.1", {
-    createServerFn: fakeCreateServer,
-    probeTimeoutMs: 500,
-    closeTimeoutMs: 40
-  });
+  // probeSingleLoopbackBind intentionally unrefs its closeTimeoutId so production shutdown
+  // never hangs; keep a scoped ref'd timer while awaiting the pure-JS fake server on Node 22.
+  const keepLoopAlive = setTimeout(() => {}, 1000);
+  let state;
+  try {
+    state = await probeSingleLoopbackBind(45678, "127.0.0.1", {
+      createServerFn: fakeCreateServer,
+      probeTimeoutMs: 500,
+      closeTimeoutMs: 40
+    });
+  } finally {
+    clearTimeout(keepLoopAlive);
+  }
   const elapsedMs = Date.now() - startedAt;
   assert.equal(state, "free");
   assert.ok(unrefCalls >= 1, "probeSingleLoopbackBind must call srv.unref()");

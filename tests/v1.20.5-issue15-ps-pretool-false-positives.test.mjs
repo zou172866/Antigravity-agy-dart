@@ -140,10 +140,16 @@ test("Issue #15 RC2: PowerShell common/paging value flags, colon syntax, and cap
 
 test("Issue #15 security: scriptblocks, hashtables, unbalanced braces, GNU cat short flags, colon -Path:, and sensitive files cannot bypass guard", (t) => {
   const cwd = makeTempDir(t, "agy-issue15-sec-");
+  const repoDir = path.join(cwd, "repo");
+  fs.mkdirSync(repoDir, { recursive: true });
   const bigFile = path.join(cwd, "big.log");
+  const nestedBigFile = path.join(repoDir, "big.log");
   const envFile = path.join(cwd, ".env");
+  const nestedEnvFile = path.join(repoDir, ".env");
   fs.writeFileSync(bigFile, "secret big payload\n".repeat(2500), "utf8");
+  fs.writeFileSync(nestedBigFile, "nested secret big payload\n".repeat(2500), "utf8");
   fs.writeFileSync(envFile, "API_KEY=super_secret_token\n", "utf8");
+  fs.writeFileSync(nestedEnvFile, "NESTED_SECRET=super_secret_token\n", "utf8");
 
   const mustDenyBigCommands = [
     // Scriptblocks & Bash command groups hiding un-paged big file dumps
@@ -173,6 +179,7 @@ test("Issue #15 security: scriptblocks, hashtables, unbalanced braces, GNU cat s
     // Non-numeric / negative -TotalCount on big file and unbounded $env: path stay denied
     "Get-Content big.log -TotalCount $limit",
     "Get-Content big.log -TotalCount -1",
+    'Get-Content "repo\\big.log" -ErrorAction SilentlyContinue',
     'Get-Content "$env:USERPROFILE\\big.log"'
   ];
 
@@ -195,6 +202,8 @@ test("Issue #15 security: scriptblocks, hashtables, unbalanced braces, GNU cat s
     "Get-Content -Path:.env",
     "Get-Content -LiteralPath:.env -ErrorAction SilentlyContinue",
     "Get-Content .env -ErrorAction SilentlyContinue -TotalCount 5",
+    'Get-Content "repo\\.env" -ErrorAction SilentlyContinue',
+    'gc "repo\\.env" -TotalCount 5',
     'Get-Content "$dir\\.env" | Select-String "API_KEY"',
     "Get-ChildItem | ForEach-Object { Get-Content .env } | Select-Object -First 5"
   ];

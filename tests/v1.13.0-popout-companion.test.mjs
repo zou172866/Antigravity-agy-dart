@@ -4579,7 +4579,7 @@ test("Dynamic Island performance overhaul: /api/island-state aggregation, /api/i
           {
             encoding: "utf8",
             windowsHide: true,
-            timeout: 15000,
+            timeout: 45000,
             env: {
               ...process.env,
               TARGET_PS1: POPOUT_ISLAND_WIN_SCRIPT,

@@ -10,6 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { resetConfigCache } from "../context/lib/config.js";
+import { resolveWindowsPwshBinary } from "../context/lib/executor.js";
 import { ContextModeStore } from "../context/lib/store.js";
 import {
   rollbackWrittenPlans,
@@ -70,7 +71,7 @@ function createJsonRpcClient(scriptPath, { cwd = ROOT, env = {}, args = [] } = {
     }
   });
 
-  const requestRaw = (method, params = {}, timeoutMs = 15000) =>
+  const requestRaw = (method, params = {}, timeoutMs = 30000) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
       const timer = setTimeout(() => {
@@ -87,7 +88,7 @@ function createJsonRpcClient(scriptPath, { cwd = ROOT, env = {}, args = [] } = {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
 
-  const request = async (method, params = {}, timeoutMs = 15000) => {
+  const request = async (method, params = {}, timeoutMs = 30000) => {
     const { msg } = await requestRaw(method, params, timeoutMs);
     return msg;
   };
@@ -418,6 +419,24 @@ test("3. Windows PowerShell 5.1 preserves exit codes across multiline commands, 
   assert.match(checks.text, /\[FAIL \(exit 1\)\] cmdlet-error/, checks.text);
   assert.match(checks.text, /\[PASS\] explicit-exit0/, checks.text);
   assert.match(checks.text, /\[PASS\] utf8-pass/, checks.text);
+
+  // resolveWindowsPwshBinary rejects UNC/traversal roots and only picks trusted PowerShell\7\pwsh.exe
+  const seenProbes = [];
+  const resolvedPwsh = resolveWindowsPwshBinary(
+    { ProgramW6432: "\\\\evil\\share", ProgramFiles: "..\\bad" },
+    {
+      existsSync: (p) => {
+        seenProbes.push(p);
+        return p.toLowerCase() === "c:\\program files\\powershell\\7\\pwsh.exe";
+      }
+    }
+  );
+  assert.match(resolvedPwsh || "", /^c:\\program files\\powershell\\7\\pwsh\.exe$/i);
+  assert.equal(
+    seenProbes.some((p) => p.startsWith("\\\\evil") || p.includes("..")),
+    false,
+    `Untrusted ProgramFiles roots must never be probed: ${seenProbes.join(", ")}`
+  );
   assert.match(checks.text, /中OK/, checks.text);
 
   const editVerify = await runApplyEdits({

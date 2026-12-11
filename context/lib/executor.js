@@ -49,6 +49,33 @@ function resolveWindowsSystemBinary(relPath, fallbackName, env = process.env) {
   return path.win32.join(roots[0] || "C:\\Windows", relPath);
 }
 
+/** Resolve PowerShell 7 (pwsh.exe) only from sanitized absolute Program Files roots (immune to CWD/PATH planting). */
+export function resolveWindowsPwshBinary(env = process.env, { existsSync = fs.existsSync } = {}) {
+  if (process.platform !== "win32") return null;
+  const roots = [];
+  const pushRoot = (r) => {
+    const clean = sanitizeWindowsSystemRoot(r);
+    if (clean && !roots.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      roots.push(clean);
+    }
+  };
+  pushRoot(env?.ProgramW6432);
+  pushRoot(env?.PROGRAMW6432);
+  pushRoot(env?.ProgramFiles);
+  pushRoot(env?.PROGRAMFILES);
+  pushRoot(process.env.ProgramW6432);
+  pushRoot(process.env.ProgramFiles);
+  pushRoot("C:\\Program Files");
+
+  for (const root of roots) {
+    const candidate = path.win32.join(root, "PowerShell", "7", "pwsh.exe");
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return null;
+}
+
 const SAFE_CHILD_ENV_ALLOWLIST = new Set([
   // Core OS & filesystem environment (Windows + POSIX)
   "PATH",
@@ -533,13 +560,16 @@ export function runProcess({
     const spawnEnv =
       env !== undefined && env !== null ? { ...env } : buildSafeChildEnv(process.env);
 
+    const hasStdin =
+      (typeof stdinData === "string" && stdinData.length > 0) ||
+      (ArrayBuffer.isView(stdinData) && stdinData.byteLength > 0);
     const child = spawn(cmd, args, {
       cwd: cwd || process.cwd(),
       env: spawnEnv,
       detached: process.platform !== "win32",
       windowsHide: true,
       windowsVerbatimArguments: Boolean(windowsVerbatimArguments),
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"]
     });
 
     child.stdin?.on("error", () => {});
@@ -632,7 +662,7 @@ export function runProcess({
       forceCloseTimer.unref?.();
     }, effTimeoutMs);
 
-    if (stdinData && child.stdin) {
+    if (hasStdin && child.stdin) {
       try {
         child.stdin.end(stdinData);
       } catch {
@@ -940,7 +970,7 @@ export async function executeCode({
       `if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $?) { exit 1 }`;
     return runWithBudget({
       cmd: bin,
-      args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
+      args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
       cwd: workdir,
       timeoutMs,
       maxBytes: effMaxBytes,
@@ -989,7 +1019,7 @@ export async function executeCode({
         : PS_UTF8_PRELUDE;
       return runWithBudget({
         cmd: bin,
-        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", inlineCommand],
+        args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", inlineCommand],
         cwd: workdir,
         timeoutMs,
         maxBytes: effMaxBytes,
@@ -1015,7 +1045,7 @@ export async function executeCode({
       const wrapper = `${PS_UTF8_PRELUDE} $__agyCode = $env:__AGY_PS_CODE; $__agyArgs = @(${psArgItems.join(", ")}); ${clearStmts.join("; ")}; $global:LASTEXITCODE = $null; & ([scriptblock]::Create($__agyCode)) @__agyArgs; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`;
       return runWithBudget({
         cmd: bin,
-        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
+        args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
         cwd: workdir,
         timeoutMs,
         maxBytes: effMaxBytes,
@@ -1031,10 +1061,14 @@ export async function executeCode({
   };
 
   if (normLang === "pwsh" || normLang === "powershell") {
-    const bin =
+    const winPs51Bin =
       process.platform === "win32"
         ? resolveWindowsSystemBinary("System32\\WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe", childEnv)
         : "pwsh";
+    const bin =
+      process.platform === "win32" && normLang === "pwsh"
+        ? resolveWindowsPwshBinary(childEnv) || winPs51Bin
+        : winPs51Bin;
     if (trimmedFile) {
       const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       if (process.platform === "win32" && /\.(?:bat|cmd)$/i.test(scriptPath)) {
@@ -1107,11 +1141,13 @@ export async function executeCode({
 
   // 5. Default Shell
   if (process.platform === "win32") {
-    const winPsBin = resolveWindowsSystemBinary(
-      "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-      "powershell.exe",
-      childEnv
-    );
+    const winPsBin =
+      resolveWindowsPwshBinary(childEnv) ||
+      resolveWindowsSystemBinary(
+        "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "powershell.exe",
+        childEnv
+      );
     if (trimmedFile) {
       const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       if (/\.(?:bat|cmd)$/i.test(scriptPath)) {

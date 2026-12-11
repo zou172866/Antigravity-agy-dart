@@ -2163,6 +2163,16 @@ function inspectSingleCommandSegment({
     if (verb === "type" && process.platform !== "win32") {
       return { shouldDeny: false };
     }
+    const isPowerShellDumpVerb = verb === "get-content" || verb === "gc";
+    const resolveDumpTargetCandidates = (cleanTarget) => {
+      const primary = path.isAbsolute(cleanTarget) ? cleanTarget : path.resolve(cwd, cleanTarget);
+      if (isPowerShellDumpVerb && process.platform !== "win32" && cleanTarget.includes("\\")) {
+        const posixLike = cleanTarget.replace(/\\+/g, "/");
+        const alt = path.isAbsolute(posixLike) ? posixLike : path.resolve(cwd, posixLike);
+        if (alt !== primary) return [primary, alt];
+      }
+      return [primary];
+    };
 
     const restAfterVerb = cmdNoStderrRedir.slice(printMatch[0].length);
     const rawTargets = extractFileDumpTargets(restAfterVerb, verb);
@@ -2253,16 +2263,17 @@ function inspectSingleCommandSegment({
           }
           continue;
         }
-        const absPath = path.isAbsolute(cleanTarget) ? cleanTarget : path.resolve(cwd, cleanTarget);
-        const sens = checkCandidateSensitive(absPath);
-        if (sens.sensitive) {
-          return {
-            shouldDeny: true,
-            reason:
-              `[agy-dart sensitive-file] Command attempts to dump sensitive file '${cleanTarget}' (${sens.reason}), blocked by AGY_DART_SENSITIVE_FILE_GUARD=deny.`,
-            size: 4096,
-            targetPath: cleanTarget
-          };
+        for (const candidateAbs of resolveDumpTargetCandidates(cleanTarget)) {
+          const sens = checkCandidateSensitive(candidateAbs);
+          if (sens.sensitive) {
+            return {
+              shouldDeny: true,
+              reason:
+                `[agy-dart sensitive-file] Command attempts to dump sensitive file '${cleanTarget}' (${sens.reason}), blocked by AGY_DART_SENSITIVE_FILE_GUARD=deny.`,
+              size: 4096,
+              targetPath: cleanTarget
+            };
+          }
         }
       }
     }
@@ -2295,10 +2306,13 @@ function inspectSingleCommandSegment({
       }
 
       const cleanTarget = cleanFilePath(rawTarget);
-      const absPath = path.isAbsolute(cleanTarget) ? cleanTarget : path.resolve(cwd, cleanTarget);
+      const candidateAbsPaths = resolveDumpTargetCandidates(cleanTarget);
       let checked = false;
       try {
-        if (fs.existsSync(absPath)) {
+        let maxNonExemptSize = 0;
+        let sawNonExempt = false;
+        for (const absPath of candidateAbsPaths) {
+          if (!fs.existsSync(absPath)) continue;
           checked = true;
           let realAbsPath = absPath;
           try {
@@ -2306,9 +2320,13 @@ function inspectSingleCommandSegment({
           } catch {}
           if (isAgentInstructionFile(rawTarget, absPath) && isAgentInstructionFile(realAbsPath, realAbsPath)) continue;
           const stat = fs.statSync(absPath);
-          cumulativeNonExemptBytes += stat.size;
-          if (shellDumpMaxBytes > 0 && (stat.size > shellDumpMaxBytes || cumulativeNonExemptBytes > shellDumpMaxBytes)) {
-            const reportSize = Math.max(stat.size, cumulativeNonExemptBytes);
+          sawNonExempt = true;
+          if (stat.size > maxNonExemptSize) maxNonExemptSize = stat.size;
+        }
+        if (sawNonExempt) {
+          cumulativeNonExemptBytes += maxNonExemptSize;
+          if (shellDumpMaxBytes > 0 && (maxNonExemptSize > shellDumpMaxBytes || cumulativeNonExemptBytes > shellDumpMaxBytes)) {
+            const reportSize = Math.max(maxNonExemptSize, cumulativeNonExemptBytes);
             return {
               shouldDeny: true,
               reason:
