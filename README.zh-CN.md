@@ -88,13 +88,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.19/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.19/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -102,13 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.18 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.19 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.18 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.19 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -222,6 +222,12 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.21.19
+
+- **Windows 批量命令与脚本执行提速防超时**：在已安装 PowerShell 7 的 Windows 系统（如 Windows Server 2025）上，默认终端与批量命令现在会自动优先调用受信任系统目录下的 PowerShell 7（未安装时无缝回退 Windows PowerShell 5.1），并去掉无输入时的多余标准输入管道，消除旧版冷启动慢与超时问题，同时继续防范当前目录劫持。
+- **修复 Linux / macOS 下 PowerShell 反斜杠路径误拦**：在 Linux 或 macOS 上使用带反斜杠相对路径的 `Get-Content` / `gc` 读取小文件时不再误判不存在而被拦截，同时继续双向拦住反斜杠路径下的超大文件与 `.env` 等敏感文件。
+- **跨平台全矩阵稳定性加固**：消除 Node 22 与 Windows 并发环境下的偶发测试超时/早退问题，Linux / Windows / macOS（Node 22 与 24）全矩阵 CI 全绿通过。
 
 ### v1.21.18
 

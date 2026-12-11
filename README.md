@@ -88,13 +88,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.19/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.18/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.19/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -102,13 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 Send this to Antigravity:
 
 ```text
-Clone tag v1.21.18 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.21.19 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.21.18 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.19 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -222,6 +222,12 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## Changelog
+
+### v1.21.19
+
+- **Faster & more reliable Windows command execution**: On Windows systems with PowerShell 7 installed (such as Windows Server 2025), default shell and batch commands now automatically prefer the trusted PowerShell 7 binary (falling back seamlessly to Windows PowerShell 5.1 when unavailable) and avoid opening unused stdin pipes, eliminating cold-start slowdowns and timeouts while staying immune to working-directory binary hijacking.
+- **Cross-platform PowerShell backslash path handling**: Running PowerShell `Get-Content` / `gc` with backslash relative paths on Linux or macOS no longer triggers false denials on small files, while still blocking oversized dumps and sensitive files (such as `.env`) across both literal and normalized paths.
+- **Full-matrix CI reliability**: Hardened cross-platform test stability across Linux, Windows, and macOS on both Node.js 22 and Node.js 24.
 
 ### v1.21.18
 
