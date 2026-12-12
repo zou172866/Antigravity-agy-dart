@@ -21,7 +21,7 @@
 
 [怎么安装](#怎么安装) · [怎么更新](#怎么更新) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [更新日志](#更新日志) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
 
-**Codex 独立插件** · [下载 GTP-dart 0.1.0（ZIP）](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0.zip) · [安装与卸载](https://github.com/zou172866/Antigravity-agy-dart/tree/main/gtp-dart)
+**Codex 独立插件** · [下载 GTP-dart 0.1.0 经典灵动岛版（ZIP）](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) · [安装与使用](https://github.com/zou172866/Antigravity-agy-dart/tree/main/gtp-dart)
 
 </div>
 

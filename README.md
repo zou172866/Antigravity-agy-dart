@@ -21,7 +21,7 @@ Zero extra dependencies · Works automatically in the background · Built-in rig
 
 [How to Install](#how-to-install) · [How to Update](#how-to-update) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [Changelog](#changelog) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
-**Standalone Codex plugin** · [Download GTP-dart 0.1.0 (ZIP)](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0.zip) · [Install and uninstall](https://github.com/zou172866/Antigravity-agy-dart/tree/main/gtp-dart#english)
+**Standalone Codex plugin** · [Download GTP-dart 0.1.0 with the classic Windows island (ZIP)](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) · [Install and use](https://github.com/zou172866/Antigravity-agy-dart/tree/main/gtp-dart#english)
 
 </div>
 
