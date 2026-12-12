@@ -90,13 +90,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.22/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.23/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.22/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.23/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -104,13 +104,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 Send this to Antigravity:
 
 ```text
-Clone tag v1.21.22 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.21.23 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.21.22 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.23 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -224,6 +224,24 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## Changelog
+
+### v1.21.23
+
+After compaction, agy-dart recognizes more requests to pause edits or releases and flags unclear withdrawals for confirmation. Long instructions can be read in parts. Summaries of batch checks prioritize conflicting rollout decisions, including a single denial among repeated approvals. Update from the agy-dart Context panel or rerun the installer.
+
+- 压缩会话后，插件能识别“先别发版了，等我消息”“这个文件先别动”和“刚才说可以改那句不算了”等更正。撤回对象不清楚时，会提示再次确认，避免沿用旧授权。
+- 超过 8 KiB 的单条指令现在可以分段找回。预览放不下时会提示继续读取，恢复不完整时也会说明。
+- 压缩批量检查日志时，会优先保留相互冲突的上线判断。即使进度序号不断变化，也更容易看到中间出现的一次禁止上线。
+
+**升级** 在 Antigravity 的 agy-dart Context 面板点击「检查更新」→「立即更新」，或重新运行安装命令。
+
+<details>
+<summary>技术说明 / Technical notes</summary>
+
+- 自动预览最多显示 3 条约束。需要展开时，使用 `ctx_resume` 返回的会话和来源信息，通过 `ctx_search` 逐页读取。恢复明细最多 256 条、合计 256 KiB。
+- `run_checks` 仍受输出长度限制。命令执行成功不代表已获上线许可，涉及修改或发布时请核对最新授权。
+
+</details>
 
 ### v1.21.22
 

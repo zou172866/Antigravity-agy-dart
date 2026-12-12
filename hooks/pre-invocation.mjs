@@ -239,7 +239,7 @@ export function buildPostCompactAnchorText({
 
   if (userConstraintsOmitted) {
     bodyLines.unshift(
-      `- Some user constraints were omitted from this preview. Call ${resumeCall} for the remaining instructions.`
+      `- Some user constraints were omitted from this preview. Call ${resumeCall} for the remaining instructions. Verify permissions before acting. If unclear, ask the user.`
     );
   }
   if (bodyLines.length === 0) return "";

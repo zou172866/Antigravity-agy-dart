@@ -90,13 +90,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.22/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.23/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.22/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.23/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -104,13 +104,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.22 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.23 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.22 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.23 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -224,6 +224,24 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.21.23
+
+- 压缩会话后，插件能识别“先别发版了，等我消息”“这个文件先别动”和“刚才说可以改那句不算了”等更正。撤回对象不清楚时，会提示再次确认，避免沿用旧授权。
+- 超过 8 KiB 的单条指令现在可以分段找回。预览放不下时会提示继续读取，恢复不完整时也会说明。
+- 压缩批量检查日志时，会优先保留相互冲突的上线判断。即使进度序号不断变化，也更容易看到中间出现的一次禁止上线。
+
+**升级** 在 Antigravity 的 agy-dart Context 面板点击「检查更新」→「立即更新」，或重新运行安装命令。
+
+**English** After compaction, agy-dart recognizes more requests to pause edits or releases and flags unclear withdrawals for confirmation. Long instructions can be read in parts. Summaries of batch checks prioritize conflicting rollout decisions, including a single denial among repeated approvals. Update from the agy-dart Context panel or rerun the installer.
+
+<details>
+<summary>技术说明 / Technical notes</summary>
+
+- 自动预览最多显示 3 条约束。需要展开时，使用 `ctx_resume` 返回的会话和来源信息，通过 `ctx_search` 逐页读取。恢复明细最多 256 条、合计 256 KiB。
+- `run_checks` 仍受输出长度限制。命令执行成功不代表已获上线许可，涉及修改或发布时请核对最新授权。
+
+</details>
 
 ### v1.21.22
 

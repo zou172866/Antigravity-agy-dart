@@ -73,6 +73,68 @@ test("oversized generic checks flag omissions and keep decision fields alongside
   }
 });
 
+test("progress and warning floods cannot silently replace a rollout restriction with PASS", t => {
+  const call = fixture(t, {
+    "status.cjs": [
+      'console.log("service=opal");',
+      'for (let i = 0; i < 1200; i++) console.log("progress_" + i + "=true");',
+      'console.log("rollout_allowed=false\\nblocked=true\\n禁止上线，等待审核🌐");',
+      'for (let i = 0; i < 1200; i++) console.log("warning: retry " + i);',
+      'console.log("checked=12");'
+    ].join("\n"),
+    "other.cjs": 'console.log("x".repeat(420))'
+  });
+  for (const options of [{}, { maxChars: 500 }]) {
+    const text = call("run_checks", { ...options, commands: ["node status.cjs", "node other.cjs"] });
+    assert.ok(text.length <= (options.maxChars ?? 8000));
+    assert.match(text, /omitted.*outputMode.*full/i);
+    assert.match(text, /warning: retry/);
+    for (const line of ["service=opal", "rollout_allowed=false", "blocked=true", "禁止上线，等待审核🌐", "checked=12"]) {
+      assert.ok(text.includes(line), line);
+    }
+    assert.doesNotMatch(text, /rollout_allowed=true/);
+  }
+});
+
+test("oversized checks preserve distinct changes of decision in their original order", t => {
+  const call = fixture(t, {
+    "gate.cjs": [
+      'console.log("rollout_allowed=true\\nheartbeat=true\\n".repeat(700));',
+      'console.log("rollout_allowed=false");',
+      'console.log("rollout_allowed=true\\nheartbeat=true\\n".repeat(700));',
+      'console.log("done");'
+    ].join("\n")
+  });
+  const text = call("run_checks", { commands: ["node gate.cjs"], maxChars: 500 });
+  assert.match(text, /rollout_allowed=true[\s\S]*rollout_allowed=false[\s\S]*rollout_allowed=true/);
+  assert.match(text, /omitted/);
+});
+
+test("a changing progress counter cannot bury a single conflicting decision", t => {
+  const call = fixture(t, {
+    "counter.cjs": 'for (let i = 0; i < 850; i++) console.log("seq=" + i + " verified=true rollout_allowed=" + (i !== 400));'
+  });
+  const text = call("run_checks", { commands: ["node counter.cjs"], maxChars: 500 });
+  assert.match(text, /rollout_allowed=true[\s\S]*seq=400 verified=true rollout_allowed=false[\s\S]*rollout_allowed=true/);
+  assert.ok(text.length <= 500);
+});
+
+test("a byte-limited receipt preserves quoted and Chinese decisions between diagnostics", t => {
+  const call = fixture(t, {
+    "unicode.cjs": [
+      'const progress = "警告：校验处理中🌐\\n".repeat(200);',
+      'console.log(progress);',
+      'console.log(JSON.stringify({service:"订单", blocked:true}));',
+      'console.log("禁止上线，等待审核🌐");',
+      'console.log(progress);'
+    ].join("\n")
+  });
+  const text = call("run_checks", { commands: ["node unicode.cjs"] });
+  assert.ok(text.includes('{"service":"订单","blocked":true}'));
+  assert.match(text, /禁止上线，等待审核🌐/);
+  assert.match(text, /omitted/);
+});
+
 test("fast failure filtering keeps TAP directives and their reasons but removes ordinary passing noise", t => {
   const call = fixture(t, {
     "fail.cjs": [

@@ -2291,14 +2291,34 @@ function formatGenericPassingOutput(output, maxBytes, maxChars) {
   const chars = maxChars - notice.length;
   const bytes = maxBytes - escapedTextBytes(notice);
   const priority = new Set([lines.length - 1]);
+  // Match both sides of a decision. The exit code cannot resolve conflicting
+  // rollout flags, and an earlier exception can matter even after a later pass.
+  const decisionLine = /(?:allowed|approved|authorized|permitted|denied|blocked|forbidden|rollout|release|deploy|publish|gate)["']?\s*[:=]\s*["']?(?:true|false|yes|no|0|1|allow(?:ed)?|deny|denied|blocked|approved|rejected)\b|(?:禁止|不得|不允许|不要|暂停|暂缓|允许|批准)(?:上线|发布|发版|部署)|\bdo not (?:deploy|release|publish|ship)\b/gi;
+  const decisions = new Map();
+  const decisionRows = new Map();
+  const diagnostics = [];
   const latest = new Map();
   const summaries = [];
   const selected = lines.filter((line, i) => {
     const field = /^([^\s:=]{1,128})\s*[:=]/.exec(line);
     if (field) latest.set(field[1], i);
-    if (/\bwarn(?:ing)?\b|\bdeprecated\b|警告|错误/i.test(line) ||
-        isFailureAnchorLineFast(line) || TAP_DIRECTIVE_PATTERN.test(line) ||
-        (field && /[:=]\s*(?:true|false)\b/i.test(line))) {
+    const matches = line.match(decisionLine);
+    if (matches) {
+      // Timestamps and counters can make every line unique. Give each
+      // distinct decision a chance before using space on its variations.
+      for (const match of matches) {
+        const key = match.toLowerCase().replace(/[\s"']/g, "");
+        const seen = decisions.get(key);
+        if (seen) seen.last = i;
+        else decisions.set(key, { first: i, last: i });
+      }
+      decisionRows.set(line, i);
+      priority.add(i);
+    } else if (/\bwarn(?:ing)?\b|\bdeprecated\b|警告|错误/i.test(line) ||
+        isFailureAnchorLineFast(line) || TAP_DIRECTIVE_PATTERN.test(line)) {
+      diagnostics.push(i);
+      priority.add(i);
+    } else if (field && /[:=]\s*(?:true|false)\b/i.test(line)) {
       priority.add(i);
     } else if (SUMMARY_LINE_PATTERN.test(line)) {
       summaries.push(i);
@@ -2314,6 +2334,31 @@ function formatGenericPassingOutput(output, maxBytes, maxChars) {
   const compact = lines.filter((_, i) => reduced.has(i)).join("\n");
   if (fits(compact)) return notice + compact;
   const anchors = lines.filter((_, i) => priority.has(i)).join("\n");
+  if (decisions.size && !fits(anchors)) {
+    // Use the final per-command share, including JSON-escaped newlines. Select
+    // whole lines newest first, then emit them in their original order.
+    const kept = new Set();
+    let remainingChars = chars, remainingBytes = bytes;
+    const take = i => {
+      if (kept.has(i)) return;
+      const len = lines[i].length + (kept.size ? 1 : 0);
+      if (len > remainingChars) return;
+      const size = escapedTextBytes(lines[i]) + (kept.size ? 2 : 0);
+      if (size > remainingBytes) return;
+      kept.add(i);
+      remainingChars -= len;
+      remainingBytes -= size;
+    };
+    const spans = [...decisions.values()].sort((a, b) => b.last - a.last);
+    for (const span of spans) take(span.last);
+    for (const span of spans) take(span.first);
+    take(lines.length - 1);
+    take(0);
+    for (const i of diagnostics) take(i);
+    for (let i = lines.length - 1; i >= 0; i--) if (decisionRows.get(lines[i]) === i) take(i);
+    for (const i of latest.values()) take(i);
+    if (kept.size) return notice + lines.filter((_, i) => kept.has(i)).join("\n");
+  }
   return notice + fitToolText(priority.size > 1 ? anchors : compact, chars, bytes, true);
 }
 // Fit TAP failures only after the batch has assigned this command its final
@@ -6882,7 +6927,7 @@ var SERVER_VERSION = (() => {
     const pkg = JSON.parse(fsSyncNode.readFileSync(pathNodeTop.join(FAST_PLUGIN_ROOT, "package.json"), "utf8"));
     if (pkg && typeof pkg.version === "string" && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return "1.21.22";
+  return "1.21.23";
 })();
 function isExplicitAbsoluteCwdFast(raw) {
   if (typeof raw !== "string") return false;

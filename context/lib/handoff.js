@@ -1394,8 +1394,8 @@ function explicitFileDecision(text) {
   const enWithdraw = clean.match(/^(?:I (?:now )?|please )?(?:revoke|withdraw|rescind) (?:your |the )?(?:permission|authorization) to (edit|modify|read|view) (.+)$/i) ||
     clean.match(/^(edit|read|view) (?:access|permission|authorization) (?:to|for) (.+?) (?:is|has been) (?:revoked|withdrawn)$/i);
   const pausedFile = !permitted && !codePause && (
-    body.match(/^(.+?)(?:[，,]\s*)?也?(?:先|暂时)?(?:别|不要)(?:再)?(?:修改|改动|改|动)了?$/u) ||
-    body.match(/^(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:修改|改动|改|动)\s*(.+?)了?$/u)
+    body.match(/^(.+?)(?:[，,]\s*)?也?(?:先|暂时)?(?:别|不要)(?:再)?(?:修改|改动|改|动|碰)了?$/u) ||
+    body.match(/^(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:修改|改动|改|动|碰)\s*(.+?)了?$/u)
   );
   if (!prefix && !zhWithdraw && !enWithdraw && !pausedFile) return null;
   const operation = zhWithdraw ? zhWithdraw[2] : enWithdraw?.[1] ?? (pausedFile ? "edit" : prefix[0]);
@@ -1407,7 +1407,7 @@ function explicitFileDecision(text) {
   const wrapper = QUOTE_CLOSE_MAP.get(target[0]);
   const quoted = Boolean(wrapper && target.endsWith(wrapper.close));
   const file = quoted ? target.slice(1, -1) : target;
-  if (zhWithdraw && !quoted && /^(?:这[个份]|该|此)(?:文件|路径)$/.test(file)) {
+  if ((zhWithdraw || pausedFile) && !quoted && /^(?:[这那][个份些]|该|此)(?:文件|路径)$/.test(file)) {
     return { kind, action, unresolved: true };
   }
   // Multiple files comprise one exclusive scope. Splitting them into
@@ -1430,21 +1430,65 @@ function explicitFileDecision(text) {
   return { kind, action, file: normalizedFile, grant: permitted, exclusive };
 }
 
+// Match a withdrawal against the permission it refers to. Never replay the
+// embedded permission as an instruction, even if the target is ambiguous.
+function spokenWithdrawal(clause) {
+  const recall = clause.match(/^(?:我)?(?:刚才|刚刚|之前|前面|此前|上次)(?:我)?(?:说过|说的|说|给的)?(.*?)(?:那句(?:话|授权)?|那条(?:指令|授权)?|的话|的授权|的许可)(?:先)?(?:不算数?|作废|撤回|取消)了?$/u);
+  if (!recall) return null;
+  const phrase = recall[1].trim();
+  const wrapper = QUOTE_CLOSE_MAP.get(phrase[0]);
+  const subject = wrapper && phrase.endsWith(wrapper.close) ? phrase.slice(1, -1).trim() : phrase;
+  const grant = explicitFileDecision(subject);
+  if (grant?.kind === "grant" && grant.file)
+    return { kind: "revocation", action: grant.action, file: grant.file };
+  const release = subject.match(/^(?:我)?(?:允许|同意|批准|可以)?(?:发布|发版)(?:版本)?(?:\s*([\w.+-]{1,128}))?$/u);
+  if (release) return { kind: "revocation", action: "release", target: release[1] ? "named:" + release[1] : "" };
+  return { kind: "revocation", action: "all", unresolved: true };
+}
+
 // Keep positive authorization anchored to a complete first-person instruction.
 // A test confirmation and a release precondition are independently recoverable facts.
 function classifyRecoveryInstruction(text) {
   const file = explicitFileDecision(text);
   if (file) return file;
   const s = normalizeConstraintDedupKey(text);
-  if (!s || s.length > 1024 || /[?？]/.test(text)) return null;
+  if (!s || /[?？]/.test(text) || /(?:吗|么|呢)$/u.test(s)) return null;
   const body = restrictionBody(s);
+  // An explicit stop stands even when the user adds an explanation or a
+  // waiting condition. Keep the entire sentence, and never extract a grant
+  // from just its first clause.
+  const comma = body.search(/[，,]/u);
+  const lead = comma < 0 ? body : body.slice(0, comma).trimEnd();
+  if (comma >= 0) {
+    const stop = explicitFileDecision(lead);
+    if (stop && !stop.grant) return stop;
+    // The first comma can separate a file name from the stop itself.
+    const nextComma = body.slice(comma + 1).search(/[，,]/u);
+    if (nextComma > 0) {
+      const namedStop = explicitFileDecision(body.slice(0, comma + 1 + nextComma));
+      if (namedStop && !namedStop.grant) return namedStop;
+    }
+  }
+  if (lead.length <= 4608) {
+    const withdrawn = spokenWithdrawal(lead);
+    if (withdrawn) return withdrawn;
+  }
+  // Bare 发 can also mean sending a message. Require a version in that form.
+  const pauseRelease = lead.match(/^(?:请)?(?:先|暂时|现在|目前)?(?:不要|别|取消|暂停|不)(?:发布|发版|发(?=\s*[vV]?\d+\.\d))(?:(候选版本|版本)\s+([\w.+-]{1,128})|\s*([vV]?\d+\.\d[\w.+-]{0,120}))?(?:\s*了)?$/u);
+  if (pauseRelease) {
+    const [, type, label, version] = pauseRelease;
+    const id = label || version;
+    return { kind: "revocation", action: "release", target: id ? "named:" + id : "",
+      releaseType: !id ? undefined : type === "候选版本" ? "candidate" : "version" };
+  }
   const codePause = body.match(CODE_PAUSE_RE);
   if (codePause) {
     const rest = body.slice(codePause[0].length);
     if (/^[，,]\s*(?:帮我)?(?:只|就)?(?:看看|看一下|检查一下|只读检查)(?:就行|即可|就好)?$/u.test(rest))
       return { kind: "restriction", action: "edit", file: null, exclusive: true, grant: false };
-    if (!rest) return { kind: "revocation", action: "previous-source-edit" };
+    return { kind: "revocation", action: "previous-source-edit" };
   }
+  if (s.length > 1024) return null;
   if (/^(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?文件$/.test(body) ||
       /^(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?$/.test(body) ||
       /^(?:please )?(?:(?:switch to |stay |remain )?read[- ]only(?: mode| review)?|(?:do not|don't|never|you must not) (?:edit|modify|change|touch) (?:any )?files)$/i.test(s)) {
@@ -1464,14 +1508,6 @@ function classifyRecoveryInstruction(text) {
     s.match(/^(?:only (?:while|after|before)|while|until|after|before) (?:the )?(batch|phase)\s+([\w.+-]{1,100})(?=\s|,)/i);
   if (condition && /(?:允许|可以|禁止|不得|授权|\b(?:may|authorized|allowed|must not|do not)\b)/i.test(s))
     return { kind: "scope-condition", action: "phase", target: phaseKey(condition) };
-  // Bare 发 can also mean sending a message. Require a version in that form.
-  const pauseRelease = body.match(/^(?:请)?(?:先|暂时|现在|目前)?(?:不要|别|取消|暂停|不)(?:发布|发版|发(?=\s*[vV]?\d+\.\d))(?:(候选版本|版本)\s+([\w.+-]{1,128})|\s*([vV]?\d+\.\d[\w.+-]{0,120}))?(?:\s*了)?(?:[，,]\s*(?:请)?等(?:待)?(?:我|我的)?(?:再次|进一步)?(?:确认|批准|通知|点头)(?:后再发(?:布)?)?)?$/u);
-  if (pauseRelease) {
-    const [, type, label, version] = pauseRelease;
-    const id = label || version;
-    return { kind: "revocation", action: "release", target: id ? "named:" + id : "",
-      releaseType: !id ? undefined : type === "候选版本" ? "candidate" : "version" };
-  }
   const zhNamedRelease =
     s.match(/^(?:我(?:现在|现已|已)?(?:明确|正式)?(批准|授权|同意|允许|没有批准|没有授权|未批准|未授权|不批准|不允许|撤销授权|撤销批准|撤回授权|撤回批准)|(?:现在)?(禁止|不得|严禁|不要|撤销授权|撤销批准|撤回授权|撤回批准))发布(候选版本|版本)\s+([\w.+-]{1,128})$/u) ||
     s.match(/^(?:我(?:现在|现已|已)?(?:明确|正式)?)?(撤销|撤回|收回|取消)(?:对)?(?:发布)?(候选版本|版本)\s+([\w.+-]{1,128})\s*的(?:发布)?(?:授权|批准|许可)$/u) ||
@@ -1500,8 +1536,12 @@ function classifyRecoveryInstruction(text) {
     const target = !release[1] ? "" : /候选版本|candidate/i.test(release[1]) ? "candidate" : "version";
     return { kind: denied ? "revocation" : "grant", action: "release", target };
   }
+  // "之前谈过的版本是否允许发布" asks about prior approval. Distinguish it
+  // from a prerequisite like "发布之前先问我", even with no question mark.
+  const beforeRelease = s.includes("之前") &&
+    !/(?:^|[、，,\s])之前[^，,]*(?:是否(?:允许|可以|批准)?|能否|可否)(?:发布|上线|部署)$/u.test(body);
   if (/(?:发布|上线|部署|\b(?:release|publish|deploy|ship)\b)/i.test(s) &&
-      /(?:之前|前不得|不得|禁止|不能|必须|才能|方可|才可|仅当|只有|除非|未经|等待|\b(?:must not|do not|don't|unless|until|only (?:if|after)|requires?|wait for)\b)/i.test(s)) {
+      (beforeRelease || /(?:前不得|不得|禁止|不能|必须|才能|方可|才可|仅当|只有|除非|未经|等待|\b(?:must not|do not|don't|unless|until|only (?:if|after)|requires?|wait for)\b)/i.test(s))) {
     // Quoted statements and examples are never instructions to publish.
     if (!/^(?:[「『“"'‘`]|(?:示例|举例|引用|原文)[：:]|(?:example|quote):)/i.test(s))
       return { kind: "release-condition", action: "release" };
@@ -1629,6 +1669,7 @@ function selectNewestUserConstraints(
   let previousSourceAuthorityRevokedPriorTurns = false;
   let newerTestStatus = false;
   const listItems = new Map();
+  let listBytes = 0;
   let seenHumanTurn = false;
   let overflow = false;
 
@@ -1694,6 +1735,19 @@ function selectNewestUserConstraints(
       if (historical && replyOnlyInstruction(seg)) { tier1Prohibitions[i] = null; continue; }
       const decision = classifyRecoveryInstruction(seg);
       if (!decision) continue;
+      if (decision.unresolved) {
+        // Walk newest first: this only invalidates older permissions. An
+        // ambiguous withdrawal cannot lift a ban or cancel a newer decision.
+        unresolvedWithdrawals.add(decision.action);
+        onIncomplete?.();
+        continue;
+      }
+      if ((decision.kind === "grant" || decision.kind === "scope") &&
+          (unresolvedWithdrawals.has("all") || unresolvedWithdrawals.has(decision.action) ||
+            (unresolvedWithdrawals.has("file") && (decision.action === "edit" || decision.action === "read")))) {
+        tier1Prohibitions[i] = null;
+        continue;
+      }
       if (decision.kind === "scope" && i >= conditionalScopeStart) {
         // Retire obsolete grants without overriding bans on the target file.
         newerExclusiveScope = true;
@@ -1744,13 +1798,6 @@ function selectNewestUserConstraints(
         continue;
       }
       if (decision.action !== "edit" && decision.action !== "read" && decision.action !== "file") continue;
-      if (decision.unresolved) {
-        // A reference such as "this file" needs confirmation. Do not guess a
-        // path or replay older grants as current while the reference is unclear.
-        unresolvedWithdrawals.add(decision.action);
-        onIncomplete?.();
-        continue;
-      }
       const edit = decision.action === "edit";
       const subject = decision.action + "\0" + decision.file;
       const lowerSubject = latestFilesLower && decision.file ? subject.toLowerCase() : null;
@@ -1770,11 +1817,8 @@ function selectNewestUserConstraints(
       );
       // An unqualified withdrawal invalidates both older read and edit grants.
       // It cannot lift an independent prohibition on either operation.
-      const revokedFile = decision.grant && (
-        unresolvedWithdrawals.has("file") || unresolvedWithdrawals.has(decision.action) ||
-        (decision.file && (latestFiles.has("file\0" + decision.file) ||
-          latestFilesLower?.has("file\0" + decision.file.toLowerCase())))
-      );
+      const revokedFile = decision.grant && decision.file && (latestFiles.has("file\0" + decision.file) ||
+        latestFilesLower?.has("file\0" + decision.file.toLowerCase()));
       if (supersededByExact || supersededByWinCase || revokedFile || (edit && newerExclusiveScope && decision.grant) || revokedBySourceWithdrawal) {
         tier1Prohibitions[i] = null;
       }
@@ -1808,11 +1852,16 @@ function selectNewestUserConstraints(
     for (const seg of tier2ListItems) {
       if (entry.authorityUnverified || (historical && replyOnlyInstruction(seg))) continue;
       const flat = preserveWhole ? flattenPreRedacted(redactSecrets(seg, { force: true }).text, Infinity) : redactAndFlatten(seg, perItemCap);
-      if (preserveWhole && Buffer.byteLength(flat) > perItemCap) { onIncomplete?.(); continue; }
       const key = normalizeConstraintDedupKey(flat);
       if (!key || listItems.has(key) || excludeDedupKeys.has(flat) || excludeDedupKeys.has(key) ||
           isConstraintAlreadyDisplayed(flat, key, displayedEntries)) continue;
-      if (listItems.size < itemLimit) listItems.set(key, { seg: flat, stepIndex, tsMs }); else onIncomplete?.();
+      const bytes = Buffer.byteLength(flat);
+      if (listItems.size >= itemLimit || (preserveWhole && (bytes > perItemCap || listBytes + bytes > totalCap))) {
+        onIncomplete?.();
+        continue;
+      }
+      listItems.set(key, { seg: flat, stepIndex, tsMs });
+      listBytes += bytes;
     }
   }
   for (const cand of listItems.values()) {
@@ -2292,7 +2341,10 @@ export function extractSessionRecoveryAnchors(
       gap() { this.authorityUnverified = true; incomplete = true; } };
     const recovered = selectNewestUserConstraints(confirmedRecoveryMessages(conversationId, brainRoots, convDirInfo, includeDefaultRoots, scan), {
       maxItems: 256,
-      maxItemBytes: 8192, maxTotalBytes: constraintDetail ? 256 * 1024 : 40 * 1024,
+      // Explicit lookup can page a whole instruction within the existing
+      // recovery budget. The automatic preview keeps its small working set.
+      maxItemBytes: constraintDetail ? MAX_RECOVERY_LINE_BYTES : 8192,
+      maxTotalBytes: constraintDetail ? 256 * 1024 : 40 * 1024,
       preserveWhole: true, stopAtCount: false,
       previewCap: constraintDetail
         ? null

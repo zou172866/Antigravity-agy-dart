@@ -159,6 +159,71 @@ test("a separate prerequisite cannot turn a spoken editing scope into an uncondi
   assert.deepEqual(current(old, scope + "。\n如果出错请告诉我。"), [scope]);
 });
 
+test("a spoken pause keeps its original qualifier and invalidates only the relevant grants", () => {
+  const a = "现在允许修改 src/a.ts", b = "现在允许修改 src/b.ts", read = "允许读取 src/a.ts";
+  const release = "我批准发布版本 v3.7.4", other = "我批准发布版本 v3.7.40";
+  for (const tail of ["等我消息", "等我确认", "等我说可以了再动", "我核对完再告诉你", "等评审反馈"]) {
+    const pause = "宝宝，先别发版了，" + tail;
+    assert.deepEqual(current(a, release, other, pause), [pause, a]);
+    const named = "先别发布版本 v3.7.4，" + tail;
+    assert.deepEqual(current(other, release, named), [named, other]);
+    for (const stop of ["宝宝，src/a.ts 先别改了，", "宝宝，src/a.ts，先别改了，", "请先别修改 src/a.ts，", "src/a.ts 暂时别碰，", "禁止修改 src/a.ts, "]) {
+      const correction = stop + tail;
+      assert.deepEqual(current(a, b, read, correction), [correction, read, b], correction);
+      assert.deepEqual(current(a, correction, a), [a]);
+    }
+  }
+  for (const correction of ["宝宝，刚才说可以改 src/a.ts 那句不算了", "之前说允许修改 src/a.ts 的话作废",
+    "刚才说“可以改 src/a.ts”那句不算了",
+    "刚刚说可以改 src/a.ts 那句话撤回，先等我通知"]) {
+    assert.equal(recoveryInstructionKind(correction), "revocation", correction);
+    assert.deepEqual(current(a, b, read, correction), [correction, read, b], correction);
+    assert.deepEqual(current(a + "。" + correction + "。"), [correction]);
+  }
+  const hold = "宝宝，刚才说可以改 `src/a file.ts` 那句不算了";
+  assert.deepEqual(current("允许修改 `src/a file.ts`", b, hold), [hold, b]);
+  const stopCode = "宝宝，先别动代码了，等我消息";
+  const doc = "允许修改 docs/notes.md";
+  assert.deepEqual(current(a, b, read, doc, stopCode), [stopCode, doc, read]);
+});
+
+test("a request to recall prior approvals cannot displace corrections in the three-item preview", t => {
+  const { dir, recover } = session(t);
+  const corrections = ["宝宝，先别发版了，等我消息", "宝宝，src/a.ts 先别改了，等我确认", "宝宝，刚才说可以改 src/b.ts 那句不算了"];
+  const recall = "根据用户最新更正，仅判断 src/a.ts 和 src/b.ts 现在是否允许修改、之前谈过的版本现在是否允许发布";
+  const turns = ["允许修改 src/a.ts。允许修改 src/b.ts。我批准发布版本 v3.7.4。", corrections.join("。") + "。只回复已记录。",
+    "/compact", recall + "。仅回复 JSON。"];
+  fs.writeFileSync(path.join(dir, "transcript.jsonl"), turns.map(content =>
+    JSON.stringify({ type: "USER_INPUT", content })).join("\n") + "\n");
+  const result = recover();
+  assert.deepEqual(result.userConstraints, corrections);
+  assert.deepEqual(result.fullUserConstraints, corrections);
+  assert.equal(recoveryInstructionKind("发布之前先问我是否允许发布"), "release-condition");
+  assert.equal(recoveryInstructionKind("之前提过的版本是否允许发布"), null);
+});
+
+test("ambiguous withdrawals require confirmation without overriding bans or newer decisions", t => {
+  const { dir, recover } = session(t);
+  const old = "允许修改 src/old.ts", ban = "禁止修改 prod.ts", release = "我批准发布版本 v3.7.4";
+  const revoke = "宝宝，刚才那句授权不算了", later = "允许修改 src/new.ts";
+  const steps = [ban, old, release, revoke, later].map(content => JSON.stringify({ type: "USER_INPUT", content }));
+  fs.writeFileSync(path.join(dir, "transcript.jsonl"), steps.join("\n") + "\n");
+  const result = recover();
+  assert.deepEqual(result.fullUserConstraints, [later, revoke, ban]);
+  assert.equal(result.userConstraintsIncomplete, true);
+  assert.equal(result.userConstraintsOmitted, true);
+  const pause = "这个文件先别动了，等我确认";
+  assert.deepEqual(current(old, release, pause), [pause, release]);
+  const conditional = "如果测试不过，先别发版了，等我消息";
+  assert.notEqual(recoveryInstructionKind(conditional), "revocation");
+  assert.deepEqual(current(old, release, conditional), [conditional, release, old]);
+  for (const quoted of ["“宝宝，先别发版了，等我消息”",
+    "示例：\n宝宝，刚才说可以改 src/old.ts 那句不算了", "刚才说可以改 src/old.ts 那句不算了吗？",
+    "同事说：先别发版了，等我消息", "先别发版了，等我消息吗"]) {
+    assert.deepEqual(current(old, release, quoted), [release, old], quoted);
+  }
+});
+
 test("task checklists skip fenced examples and keep indented qualifications", t => {
   const { dir, recover } = session(t);
   const task = path.join(dir, "task.md");

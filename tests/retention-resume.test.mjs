@@ -85,6 +85,7 @@ test("Shared MCP expands the issued instruction handle without switching another
   assert.equal(hook.stderr, "");
   const anchor = JSON.parse(hook.stdout).injectSteps.map(s => s.systemMessage.systemMessage).join("\n");
   assert.match(anchor, /task\.md/);
+  assert.match(anchor, /Verify permissions before acting\. If unclear, ask the user\./);
   assert.equal(anchor.match(/JOB_/g).length, 3);
   const { call, request } = await client();
   const schema = (await request("tools/list", {})).tools.find(t => t.name === "ctx_search").inputSchema.properties;
@@ -141,16 +142,20 @@ test("Escaped and multibyte chunks resume by byte without lost, inserted or repe
   assert.equal(body, content);
 });
 
-test("an oversized instruction still reports omitted evidence and retains unrelated tasks", async t => {
+test("long instructions can be paged beyond 8 KiB, with an explicit warning beyond the scan limit", async t => {
   const { client, gemini } = isolatedHost(t);
   const { call } = await client();
-  for (const size of [8192, 8193]) {
+  for (const size of [8192, 8193, 10848, 256 * 1024 + 1]) {
     const sid = "long-rule-" + size;
     const dir = path.join(gemini, "antigravity", "brain", sid);
     const logs = path.join(dir, ".system_generated", "logs");
     fs.mkdirSync(logs, { recursive: true });
-    const rule = "禁止修改 src/" + "z".repeat(size - Buffer.byteLength("禁止修改 src/.ts")) + ".ts";
-    const steps = [{ type: "USER_INPUT", content: rule }, { type: "USER_INPUT", content: "/compact" },
+    const prefix = "禁止修改 src/a.ts，", suffix = "最终禁止上线";
+    const bytes = size - Buffer.byteLength(prefix + suffix);
+    const rule = prefix + "条件🌐".repeat(Math.floor(bytes / 10)) + "z".repeat(bytes % 10) + suffix;
+    assert.equal(Buffer.byteLength(rule), size);
+    const steps = [{ type: "USER_INPUT", content: "允许修改 src/a.ts" },
+      { type: "USER_INPUT", content: rule }, { type: "USER_INPUT", content: "/compact" },
       { type: "CHECKPOINT", content: "# Resuming from a compaction\nContinue." }];
     fs.writeFileSync(path.join(logs, "transcript.jsonl"), steps.map((row, i) =>
       JSON.stringify({ ...row, step_index: i + 1, created_at: new Date().toISOString() })).join("\n") + "\n");
@@ -158,16 +163,22 @@ test("an oversized instruction still reports omitted evidence and retains unrela
     const r = await call("ctx_resume", { sessionId: sid }, sid);
     assert.deepEqual(r.openTasks, ["[ ] KEEP_THIS_TASK"]);
     assert.equal(r.userConstraintsOmitted, true);
-    if (size === 8192) {
+    if (size <= 256 * 1024) {
       assert.equal(r.userConstraintCount, 1);
+      assert.equal(r.userConstraintsIncomplete, undefined);
+      assert.equal(r.userConstraints, undefined, "a hidden restriction must not leave a stale visible grant");
       const { sourceId } = r.userConstraintLookup;
       let body = "";
-      for (let ord = 0; ord < 8; ord++) {
+      for (let ord = 0; ord < Math.ceil(size / 1197); ord++) {
         const page = await call("ctx_search", { sourceId, ord, sessionId: sid }, sid);
+        assert.ok(page.found);
+        assert.equal(page.chunks[0].ord, ord);
         body += page.chunks[0].body;
         if (!page.hasNext) break;
       }
       assert.equal(body, rule);
+      const match = await call("ctx_search", { sourceId, queries: [suffix], sessionId: sid }, sid);
+      assert.ok(match.hits.some(hit => hit.snippet.includes(suffix)));
     } else {
       assert.equal(r.userConstraintCount, 0);
       assert.equal(r.userConstraintsIncomplete, true);
