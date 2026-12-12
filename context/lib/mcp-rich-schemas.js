@@ -121,7 +121,7 @@ export const RAW_CONTEXT_TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "ctx_search",
-    description: "Search ranked snippets or expand chunk by sourceId+ord.",
+    description: "Search ranked snippets or expand sourceId+ord. Continue with nextByteOffset as byteOffset.",
     inputSchema: {
       type: "object",
       properties: {
@@ -129,6 +129,8 @@ export const RAW_CONTEXT_TOOL_DEFINITIONS = Object.freeze([
         queries: { type: "array", items: { type: "string" } },
         sourceId: { type: "string" },
         ord: { type: "integer", minimum: 0 },
+        byteOffset: { type: "integer", minimum: 0 },
+        sessionId: { type: "string" },
         contextChunks: { type: "integer", minimum: 0, maximum: 3 },
         scope: { type: "string", enum: ["session", "worktree", "all"] },
         limit: { type: "integer" },
@@ -440,6 +442,8 @@ export const RICH_TOOL_OVERRIDES = Object.freeze({
       "queries[]": "Single search query string.",
       sourceId: "Indexed source identifier (from ctx_index/ctx_execute/ctx_batch/ctx_search).",
       ord: "Zero-based chunk ordinal for contiguous chunk-window expansion.",
+      byteOffset: "UTF-8 byte offset within the target chunk. Use nextByteOffset with the same sourceId and ord to continue a partial body.",
+      sessionId: "Explicit session for indexed sources. For instructions, use the ID from ctx_resume.userConstraintLookup.",
       contextChunks: "Neighbor chunks (0-3, default 0) included before and after ord.",
       scope: "Visibility boundary: 'session' (default), 'worktree', or 'all'.",
       limit: "Maximum ranked hits per page (default 5).",

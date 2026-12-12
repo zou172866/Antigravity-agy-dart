@@ -427,6 +427,19 @@ const CODE_EXPR_VALUE_RE =
 
 const CODE_CALL_VALUE_RE = /^\s*[A-Za-z_$][\w$.]*\(/;
 
+// An empty log field can precede a new diagnostic. Require independent evidence
+// on the same or next line. Quoted, indented and ambiguous values stay masked.
+function isSeparateDiagnostic(prefix, value, suffix, text, end) {
+  if (suffix || !/:[ \t]*\r?\n$/.test(prefix) || value.length > 96 ||
+      !/^[A-Z]+(?:_[A-Z]+)+$/.test(value) ||
+      /(?:^|_)(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?)(?:_|$)/.test(value) ||
+      !/(?:^|_)(?:FAIL|FAILED|FAILURE|ERROR|FATAL|EXCEPTION|PANIC)(?:_|$)/.test(value)) return false;
+  const rest = text.slice(end, end + 360);
+  return /^[ \t]+(?:in|at)[ \t]+\S{1,280}:\d+(?::\d+)?(?=\s|$)/.test(rest) ||
+    (/(?:^|_)(?:BUILD|VALIDATION|TEST|CHECK|ASSERT|COMPILE|LINT)(?:_|$)/.test(value) &&
+      /^\r?\nEND_(?:RESULT|LOG|REPORT)(?=\r?\n|$)/.test(rest));
+}
+
 const PEM_BEGIN_RE = /-----BEGIN ((?:[A-Z0-9 ]{1,32} )?PRIVATE KEY(?: BLOCK)?)-----/g;
 const PEM_ARMOR_HEADER_RE = /^[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):[ \t]*[^\r\n]*$/i;
 const PEM_BASE64_LINE_RE = /^[ \t]*[A-Za-z0-9+/=_-]+[ \t]*$/;
@@ -657,8 +670,9 @@ const SECRET_PATTERNS = [
   },
   {
     kind: "ENV_SECRET",
-    re: /((?:^|[\s,{(])["']?(?:[A-Za-z][A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|secret[_-]?key|access[_-]?key|auth[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|api[_-]?secret|signing[_-]?secret|jwt[_-]?secret|webhook[_-]?secret|session[_-]?secret|cookie[_-]?secret|app[_-]?secret|token[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|api[_-]?token|secret[_-]?token|(?:db|database|redis|mysql|postgres(?:ql)?|mongo(?:db)?|smtp|admin|root|auth|app|master)[_-]?pass(?:word|wd))["']?\s*[:=]\s*["']?)([^\s"'`,;}\r\n]{12,})(["']?)/gim,
-    replace: (_m, prefix, val, suffix) => {
+    re: /((?:^|[\s,{(])["']?(?:[A-Za-z][A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|secret[_-]?key|access[_-]?key|auth[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|api[_-]?secret|signing[_-]?secret|jwt[_-]?secret|webhook[_-]?secret|session[_-]?secret|cookie[_-]?secret|app[_-]?secret|token[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|api[_-]?token|secret[_-]?token|(?:db|database|redis|mysql|postgres(?:ql)?|mongo(?:db)?|smtp|admin|root|auth|app|master)[_-]?pass(?:word|wd)?)["']?\s*[:=]\s*["']?)([^\s"'`,;}\r\n]{12,})(["']?)/gim,
+    replace: (_m, prefix, val, suffix, offset, text) => {
+      if (isSeparateDiagnostic(prefix, val, suffix, text, offset + _m.length)) return _m;
       let cleanVal = val;
       let cleanSuffix = suffix;
       let openParens = 0;

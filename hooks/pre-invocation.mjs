@@ -146,6 +146,7 @@ export function buildPostCompactAnchorText({
   userConstraintsOmitted = false,
   hasUserDecision = false,
   openTasks = [],
+  openTasksOmitted = false,
   checkpoint = null,
   maxBytes = 1500,
   redactFn = (s) => s,
@@ -227,6 +228,9 @@ export function buildPostCompactAnchorText({
   if (tasks.length > 0) {
     bodyLines.push(`- Open tasks: ${tasks.join(" | ")}`);
   }
+  const partialTasks = openTasksOmitted || (Array.isArray(openTasks) && openTasks.length > tasks.length)
+    || tasks.some(t => t.endsWith("…"));
+  if (partialTasks) bodyLines.unshift("- Partial task list. Check task.md for remaining items.");
 
   const safeResumeSessionId = resolveSafeAnchorResumeSessionId(sessionId, redactFn);
   const resumeCall = safeResumeSessionId
@@ -1829,6 +1833,7 @@ async function main() {
               userConstraintsOmitted: Boolean(recovery?.userConstraintsOmitted),
               hasUserDecision: recovery?.userConstraints?.some(text => ["grant", "scope", "revocation", "test-status", "phase-status"].includes(recoveryInstructionKind(text))),
               openTasks: recovery?.openTasks || [],
+              openTasksOmitted: Boolean(recovery?.openTasksOmitted),
               checkpoint: cp,
               maxBytes: effectiveCfg.postCompactAnchorMaxBytes ?? 1500,
               redactFn: (s) => redactSecrets(s).text,

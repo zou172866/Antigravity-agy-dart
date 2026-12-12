@@ -2223,6 +2223,8 @@ export function extractSessionRecoveryAnchors(
     const MAX_OPEN_TASKS_COUNT = 5;
     const MAX_OPEN_TASKS_TOTAL_BYTES = 400;
     const rawTasks = Array.isArray(brainInfo.tasks?.openItems) ? brainInfo.tasks.openItems : [];
+    const sampledTasks = brainInfo.tasks?.totalOpenInSample ?? rawTasks.length;
+    let tasksClipped = Boolean(brainInfo.tasks?.partial);
     for (const item of rawTasks) {
       if (openTasks.length >= MAX_OPEN_TASKS_COUNT) break;
       if (!item || typeof item !== "object" || !item.text) continue;
@@ -2230,6 +2232,7 @@ export function extractSessionRecoveryAnchors(
       const formatted = `[${marker}] ${item.text}`;
       const remaining = MAX_OPEN_TASKS_TOTAL_BYTES - tBytes;
       if (remaining < 16) break;
+      if (Buffer.byteLength(formatted) > remaining || /(?:…|\.\.\.)$/.test(item.text)) tasksClipped = true;
       const clean = redactAndFlatten(formatted, remaining);
       if (!clean) continue;
       const b = Buffer.byteLength(clean, "utf8");
@@ -2239,6 +2242,7 @@ export function extractSessionRecoveryAnchors(
     }
 
     return { userConstraints, openTasks,
+      ...(tasksClipped || sampledTasks > openTasks.length ? { openTasksOmitted: true } : {}),
       ...(incomplete || recovered.length > userConstraints.length ? { userConstraintsOmitted: true } : {}),
       ...(constraintDetail ? { fullUserConstraints: recovered.map(item => item.text),
         ...(incomplete ? { userConstraintsIncomplete: true } : {}) } : {}) };

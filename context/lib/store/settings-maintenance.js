@@ -4884,14 +4884,22 @@ export class SettingsMaintenanceMethods {
         });
       };
 
+      // An in-flight snapshot can later be superseded by an existing,
+      // deduplicated source. Keep these bounded separately so neither the
+      // first write nor the final archive can evict an extra durable source.
+      const oldSnapshots = this.db.prepare(
+        "SELECT id FROM sources WHERE kind = 'execution-snapshot' ORDER BY created_ts DESC, rowid DESC LIMIT -1 OFFSET 32"
+      ).all();
+      deleteSourceIds(oldSnapshots.map(r => r.id));
+
       // 1. Prune sources exceeding per-session cap (LRU by accessed_ts; preserve cross-window memory bank sources)
       const excessSessionSources = this.db
         .prepare(`
           SELECT id FROM sources
-          WHERE kind != 'memory'
+          WHERE kind NOT IN ('memory', 'execution-snapshot')
             AND id NOT IN (
             SELECT id FROM sources s2
-            WHERE s2.kind != 'memory'
+            WHERE s2.kind NOT IN ('memory', 'execution-snapshot')
               AND s2.session_id = sources.session_id
             ORDER BY s2.accessed_ts DESC, s2.created_ts DESC
             LIMIT ?
@@ -4904,11 +4912,11 @@ export class SettingsMaintenanceMethods {
       }
 
       // 2. Prune global total sources if over cap (LRU by accessed_ts; preserve memory bank sources)
-      const totalCountRow = this.db.prepare("SELECT count(*) as count FROM sources WHERE kind != 'memory'").get();
+      const totalCountRow = this.db.prepare("SELECT count(*) as count FROM sources WHERE kind NOT IN ('memory', 'execution-snapshot')").get();
       if (totalCountRow && totalCountRow.count > maxTotalSources) {
         const deleteCount = totalCountRow.count - maxTotalSources;
         const oldest = this.db
-          .prepare("SELECT id FROM sources WHERE kind != 'memory' ORDER BY accessed_ts ASC, created_ts ASC LIMIT ?")
+          .prepare("SELECT id FROM sources WHERE kind NOT IN ('memory', 'execution-snapshot') ORDER BY accessed_ts ASC, created_ts ASC LIMIT ?")
           .all(deleteCount);
 
         if (oldest.length > 0) {

@@ -8,6 +8,9 @@ import { createOutputPemFilter } from "./output-pem-filter.js";
 const require = createRequire(import.meta.url);
 const SEGMENT = 256 * 1024;
 const DEFAULT_MAX_TOTAL_ARCHIVE_BYTES = 64 * 1024 * 1024;
+// Follow the assignment suffixes in security.js even when a preceding
+// environment prefix is outside the captured window. "monkey" is ordinary.
+const CREDENTIAL_PREFIX = /(?:authorization|bearer|(?:api|secret|access|auth|private|encryption|master)[_-]?key|(?:auth|access|refresh|session|bearer|api|secret)[_-]?token|(?:client|api|signing|jwt|webhook|session|cookie|app|token)[_-]?secret|(?:db|database|redis|mysql|postgres(?:ql)?|mongo(?:db)?|smtp|admin|root|auth|app|master)[_-]?pass(?:word|wd)?)[\s"'=:]*$/i;
 
 function formatArchiveCap(bytes) {
   if (bytes >= 1024 * 1024) {
@@ -24,8 +27,7 @@ export function safeLineBreak(text) {
   while (boundary >= 0) {
     const prev = boundary ? text.lastIndexOf("\n", boundary - 1) : -1;
     const line = text.slice(prev + 1, boundary).trim();
-    if (line && !/^[\s"'=:]+$/.test(line) &&
-        !/(?:authorization|bearer|api_?key|secret_?key|access_?key|auth_?token|private_?key|client_?secret|db_?password|api_?secret|signing_?secret|access_?token|refresh_?token)[\s"'=:]*$/i.test(line)) return boundary + 1;
+    if (line && !/^[\s"'=:]+$/.test(line) && !CREDENTIAL_PREFIX.test(line)) return boundary + 1;
     boundary = prev;
   }
   return 0;
@@ -43,6 +45,31 @@ export function safeArchiveTail(text) {
     start = end;
   }
   return "";
+}
+
+// A giant single record has no newline to cut on. Keep complete words at
+// either edge only. Never emit a fragment of the token spanning the gap.
+// The tail can begin inside an assignment or Authorization prefix. Skip
+// the damaged first word and its possible continuation, except when the
+// damaged word is already too long to be a credential label.
+export function retainedOutputEdges(head, tail, gap) {
+  let first = head.slice(0, safeLineBreak(head));
+  let last = safeArchiveTail(tail);
+  if (!first && !head.includes("\n")) {
+    const sample = head.slice(0, 32768);
+    const end = Math.max(sample.lastIndexOf(" "), sample.lastIndexOf("\t"));
+    if (end > 0) first = redactSecrets(sample.slice(0, end), { force: true }).text;
+  }
+  if (!last && !tail.trimEnd().includes("\n")) {
+    for (const match of tail.matchAll(/\S+/g)) {
+      const word = match[0];
+      if (!match.index && word.length < 128) continue;
+      if (!safeLineBreak(word + "\n")) continue;
+      last = redactSecrets(tail.slice(match.index + word.length).trimStart(), { force: true }).text;
+      break;
+    }
+  }
+  return first + gap + last;
 }
 
 // The empty SQLite filename creates a private temporary database which SQLite

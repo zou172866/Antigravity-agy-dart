@@ -463,7 +463,7 @@ export function isLikelyEsmCode(src) {
 
 // Keep the original prefix for programmatic callers and a bounded rolling tail
 // for diagnostic previews when a process outgrows its capture limit.
-function captureStream(stream, maxBytes, archiveBudget) {
+function captureStream(stream, maxBytes, archiveBudget, name) {
   const chunks = [];
   const tailLimit = Math.min(32768, Math.ceil(maxBytes / 2));
   let total = 0;
@@ -476,6 +476,7 @@ function captureStream(stream, maxBytes, archiveBudget) {
   let cursor = 0;
   const retain = (chunk) => {
     if (!chunk.length) return;
+    if (pem) archiveBudget.snapshot?.push(name, chunk);
     const archiveTake = archiveBudget ? Math.min(chunk.length, archiveBudget.remaining) : 0;
     if (archiveBudget) archiveBudget.remaining -= archiveTake;
     // The prefix and optional searchable extension share the same buffers.
@@ -575,8 +576,8 @@ export function runProcess({
     child.stdin?.on("error", () => {});
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
-    const readStdout = captureStream(child.stdout, effMaxBytes, archiveBudget);
-    const readStderr = captureStream(child.stderr, effMaxBytes, archiveBudget);
+    const readStdout = captureStream(child.stdout, effMaxBytes, archiveBudget, "stdout");
+    const readStderr = captureStream(child.stderr, effMaxBytes, archiveBudget, "stderr");
 
     const onFinish = (exitCode, signal) => {
       if (finished) return;

@@ -281,6 +281,7 @@ const CORE_LIB_ENTRIES = [
   ["context/lib/read-history.js", "检索当前会话压缩前的逐次读取及已交付的子会话回包，核对历史证据的归属和顺序"],
   ["context/lib/instruction-recovery.js", "按当前会话分页恢复仍然有效的用户指令与完整路径"],
   ["context/lib/large-output-archive.js", "分段暂存超出内存窗口的执行输出，供同一来源的全文检索"],
+  ["context/lib/execution-snapshot.js", "保存执行中的脱敏输出片段，供服务异常退出后回查"],
   ["context/lib/output-pem-filter.js", "跨输出分段识别并遮蔽多行私钥，保留前后的日志记录"],
   ["context/lib/store.js", "`ContextModeStore` 门面类：统一导出与原型聚合（下拆 `context/lib/store/` 5 个职责子模块）"],
   ["context/lib/store/schema.js", "SQLite WAL + FTS5 DDL、幂等列迁移（`content_hash`/`full_read_ts`/`full_read_seq`）、常量与路径解析"],

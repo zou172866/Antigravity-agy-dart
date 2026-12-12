@@ -804,15 +804,18 @@ rl.on("line", async (line) => {
           params?._meta?.sessionId,
           params?.sessionId
         ];
-        const argumentIds = [toolArgs.sessionId, toolArgs.conversationId];
+        // An instruction handle cannot supersede the host's identity. Ordinary
+        // indexed sources retain explicit cross-session lookup support.
+        const instructionLookup = toolName === "ctx_search" && typeof toolArgs.sourceId === "string"
+          && toolArgs.sourceId.trim().startsWith("user-instructions:");
+        const argumentIds = instructionLookup ? [] : [toolArgs.sessionId, toolArgs.conversationId];
         // The host owns execution/index/batch attribution. Other tools support explicit cross-session queries.
         const isHostAttributed = toolName === "ctx_execute" || toolName === "ctx_index" || toolName === "ctx_batch";
         const candidates = isHostAttributed ? [...hostIds, ...argumentIds] : [...argumentIds, ...hostIds];
         const callSessionId = candidates.map(normalizeSessionId).find(Boolean) ?? null;
         const callDirectConvId =
           [
-            toolArgs.conversationId,
-            toolArgs.sessionId,
+            ...argumentIds.slice().reverse(),
             params?._meta?.conversationId,
             params?._meta?.sessionId,
             params?.sessionId

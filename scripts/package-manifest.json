@@ -31,6 +31,7 @@
     "context/lib/store/settings-maintenance.js",
     "context/lib/executor.js",
     "context/lib/large-output-archive.js",
+    "context/lib/execution-snapshot.js",
     "context/lib/output-pem-filter.js",
     "context/lib/tools.js",
     "context/lib/execution-receipts.js",

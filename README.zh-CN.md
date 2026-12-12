@@ -90,13 +90,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.19/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.20/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.19/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.20/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -104,13 +104,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.19 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.20 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.19 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.20 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -224,6 +224,25 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.21.20
+
+- 压缩后能继续展开未显示的禁改指令。待办列表有省略时，会提醒你查看完整清单。
+- 超长单行输出超过归档上限时，尽量保留可安全显示的首尾片段。命令执行期间会暂存已脱敏的部分输出，方便服务意外退出后回查。
+- 改善跨块错误名的检索，支持逐段读完含大量引号、反斜杠或换行的内容。空的密钥字段下方有明确报错时，减少误遮盖。
+
+**升级** 在 Antigravity 右侧 agy-dart Context 面板点击「检查更新」→「立即更新」，或重新运行安装命令。
+
+**English** After compaction, expand omitted instructions and see when a task list is incomplete. Search across log boundaries, page through heavily escaped text, and recover partial redacted output after an interruption. Some long records can still exceed storage limits.
+
+<details>
+<summary>技术说明 / Technical notes</summary>
+
+- `ctx_resume` 在需要展开指令时返回会话标识。调用 `ctx_search` 可同时传入 `sessionId`、`sourceId` 和 `ord`。恢复前会校验工作区及指令内容，指令变化后需要重新获取。
+- 展开单块时若收到 `nextByteOffset`，沿用 `sourceId` 和 `ord`，将该值传给 `byteOffset` 继续读取。现有调用方式仍可使用。
+- 执行中的快照仅保留部分经过脱敏的完整行。进程过早退出、没有完整行或磁盘不可用时，可能没有快照。超限输出也可能缺失中间内容。需要完整保留的命令请同时写入日志文件。
+
+</details>
 
 ### v1.21.19
 

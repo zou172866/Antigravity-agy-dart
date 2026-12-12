@@ -33,6 +33,66 @@ function alignUtf8End(buf, pos) {
   return i;
 }
 
+// Prefer an existing separator to splitting a word. Only inspect a short tail,
+// and leave a dense line at its original byte cut if there isn't a separator.
+function wordSafeCut(buf, cut) {
+  const separator = b => b < 128 && !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) || b === 95 || b === 45);
+  if (separator(buf[cut]) || separator(buf[cut - 1])) return cut;
+  const floor = Math.max(cut - 256, Math.ceil(cut * 0.75));
+  for (let i = cut - 1; i >= floor; i--) {
+    if (separator(buf[i])) return i + 1;
+  }
+  return cut;
+}
+
+// For old or undelimited single-line captures, one half of a split keyword
+// must still occur in the trigram index. Bound both index candidates and the
+// number of chunk bodies read. Never invent a match by joining lines or files:
+// only consider a source whose exact original bytes can be reconstructed.
+function splitWordHits(db, query, { filters, params }) {
+  const word = typeof query === "string" ? query.trim().toLowerCase() : "";
+  if (!/^[\p{L}\p{N}_-]{5,128}$/u.test(word)) return [];
+  const chars = Array.from(word);
+  const half = Math.ceil(chars.length / 2);
+  const probe = '"' + chars.slice(0, half).join("") + '" OR "' + chars.slice(-half).join("") + '"';
+  const chunkBudget = 256;
+  const candidates = db.prepare(`
+    WITH recent AS MATERIALIZED (
+      SELECT rowid AS rid, source_id, session_id, ord FROM chunks_tri
+      WHERE chunks_tri MATCH ? ORDER BY rowid DESC LIMIT 128
+    )
+    SELECT c.rid - c.ord AS firstRow, s.id, s.session_id, s.label, s.content_hash, s.chunk_count
+    FROM recent c JOIN sources s ON s.id = c.source_id AND s.session_id = c.session_id
+    WHERE s.chunk_count BETWEEN 2 AND ? AND s.bytes_total <= ?
+    ${filters.length ? "AND " + filters.join(" AND ") : ""}
+  `).all(probe, chunkBudget, chunkBudget * MAX_CHUNK_BYTES, ...params);
+  if (!candidates.length) return [];
+  const read = db.prepare(
+    "SELECT ord, body FROM chunks_tri WHERE rowid BETWEEN ? AND ? AND source_id = ? AND session_id = ? ORDER BY rowid"
+  );
+  const seen = new Set(), hits = [];
+  let remaining = chunkBudget;
+  for (const row of candidates) {
+    if (seen.has(row.id) || row.chunk_count > remaining) continue;
+    seen.add(row.id);
+    remaining -= row.chunk_count;
+    const chunks = read.all(row.firstRow, row.firstRow + row.chunk_count - 1, row.id, row.session_id);
+    if (chunks.length !== row.chunk_count || chunks.some((c, i) => c.ord !== i)) continue;
+    const hash = createHash("sha256");
+    for (const chunk of chunks) hash.update(chunk.body);
+    if (hash.digest("hex") !== row.content_hash) continue;
+    for (let ord = 0; ord < chunks.length - 1; ord++) {
+      const left = chunks[ord].body, right = chunks[ord + 1].body;
+      const seam = left.slice(1 - word.length) + right.slice(0, word.length - 1);
+      if (!seam.toLowerCase().includes(word)) continue;
+      hits.push({ sourceId: row.id, ord, title: row.label, body: left + right,
+        porterRowid: null, triRowid: null, rrfScore: 1 / (RRF_K + 1), matches: 1 });
+    }
+  }
+  return hits;
+}
+
 /**
  * Extract a UTF-8-safe snippet centered around the densest query match in `body`
  * along with explicit head/tail truncation metadata so callers can hoist a single
@@ -319,6 +379,7 @@ export class FtsMethods {
         cut -= 1;
       }
       if (cut === 0) cut = Math.min(buf.length, limit);
+      else cut = wordSafeCut(buf, cut);
       parts.push(buf.subarray(0, cut).toString("utf8"));
       buf = buf.subarray(cut);
     }
@@ -824,12 +885,14 @@ export class FtsMethods {
     // in SQLite, and fetch bodies only for the small page returned to the caller.
     const rankedStreams = [];
     const bindings = [];
+    let trigramScope;
     for (const [table, sanitize] of [["chunks", sanitizeFtsQuery], ["chunks_tri", sanitizeTrigramQuery]]) {
       const terms = queryList.map(sanitize).filter(Boolean);
       if (terms.length === 0) continue;
       const isPorter = table === "chunks";
       const conditions = [`${table} MATCH q.value`];
       bindings.push(JSON.stringify(terms));
+      const scopeStart = bindings.length;
       if (!allowMemory) conditions.push("c.session_id NOT LIKE 'memory:%'");
       if (sourceId) {
         conditions.push("c.source_id = ?");
@@ -866,6 +929,7 @@ export class FtsMethods {
           conditions.push(sessionCondition([effSid]));
         }
       }
+      if (!isPorter) trigramScope = { filters: conditions.slice(1), params: bindings.slice(scopeStart) };
       rankedStreams.push(`
         SELECT c.source_id, c.ord, ${isPorter ? "c.rowid" : "NULL"} AS porter_id,
                ${isPorter ? "NULL" : "c.rowid"} AS tri_id,
@@ -979,8 +1043,13 @@ export class FtsMethods {
       ORDER BY ${orderBy}
     `).all(...bindings, RRF_K, maxHits, skipHits);
     // LEFT JOIN keeps the total even for an empty or out-of-range page.
-    const totalMatches = pageRows[0].totalMatches;
-    const paginated = pageRows.filter((row) => row.sourceId !== null);
+    let totalMatches = pageRows[0].totalMatches;
+    let paginated = pageRows.filter((row) => row.sourceId !== null);
+    if (totalMatches === 0 && trigramScope && queryList.length === 1) {
+      const extra = splitWordHits(this.db, queryList[0], trigramScope);
+      totalMatches = extra.length;
+      paginated = extra.slice(skipHits, skipHits + maxHits);
+    }
 
     const lookupChunkByRowidStmt = this.db.prepare("SELECT body, title FROM chunks WHERE rowid = ? LIMIT 1");
     const lookupTriByRowidStmt = this.db.prepare("SELECT body FROM chunks_tri WHERE rowid = ? LIMIT 1");

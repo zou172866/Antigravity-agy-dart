@@ -10,7 +10,8 @@ import { compactFailureWithErrorAnchors, isFailureAnchorLine, truncateTailUtf8Sa
 import { truncateUtf8Safe as truncateUtf8 } from "./stable-json.js";
 import { getConfigSnapshot } from "./config.js";
 import { executeCode, inferLanguageFromFile, resolveExecTimeoutMs, runProcess, OUTPUT_CAP } from "./executor.js";
-import { LargeOutputArchive, safeArchiveTail, safeLineBreak } from "./large-output-archive.js";
+import { LargeOutputArchive, retainedOutputEdges } from "./large-output-archive.js";
+import { createExecutionSnapshot } from "./execution-snapshot.js";
 import { isWorkspacePathIgnored, loadAntigravityIgnore, matchPathGlob } from "./ignore-rules.js";
 import { DEFAULT_EXEMPT_EXTENSIONS, SNIPPET_MAX_BYTES } from "./store.js";
 import {
@@ -518,7 +519,7 @@ async function getJsonCrusher() {
 const OUTPUT_GAP = "\n... [middle output omitted] ...\n";
 const CAPTURE_GAP = "\n... [capture limit: middle bytes not retained] ...\n";
 function archiveGapNotice(archive) {
-  return `${archive.failureReason || "complete archive unavailable"}; captured heads and tails are searchable, intervening bytes cannot be recovered from this archive`;
+  return `${archive.failureReason || "complete archive unavailable"}; only safely retained excerpts are searchable, omitted bytes cannot be recovered from this archive`;
 }
 
 function executionPreview(text, budget) {
@@ -562,7 +563,7 @@ function executionPreview(text, budget) {
 function capturedStream(prefix, tail, budget) {
   if (!tail) return prefix || "";
   const head = truncateUtf8(prefix, budget - Buffer.byteLength(tail));
-  return head.slice(0, safeLineBreak(head)) + CAPTURE_GAP + safeArchiveTail(tail);
+  return retainedOutputEdges(head, tail, CAPTURE_GAP);
 }
 
 function executionArchive(result) {
@@ -584,8 +585,11 @@ function withOutputArchive(fn) {
   return async (args) => {
     const archive = new LargeOutputArchive(MAX_INDEX_FILE_BYTES);
     try {
-      return await fn(args, archive);
+      const result = await fn(args, archive);
+      if (!archive.notSaved) archive.snapshot?.discard();
+      return result;
     } finally {
+      archive.snapshot?.stop();
       archive.close();
     }
   };
@@ -1401,6 +1405,9 @@ export function createTools({
 }) {
   ensureMcpEventLoopMonitor();
   const recoveryOptions = { brainRoots: recoveryBrainRoots || [], includeDefaultRoots: includeDefaultBrainRoots !== false };
+  // Older clients echo just the opaque sourceId and ord. Only remember handles
+  // issued by this server, never a "last session" shared by unrelated calls.
+  const issuedInstructions = new Map();
   const resolveWs = () => {
     if (typeof getWorkspaceState === "function") {
       const st = getWorkspaceState();
@@ -1467,6 +1474,7 @@ export function createTools({
           : argTimeoutMs;
       const effTimeoutMs = resolveExecTimeoutMs(requestedTimeoutMs, cfgTimeoutMs);
 
+      archiveBudget.snapshot = createExecutionSnapshot(store, sessionId, cwd);
       const result = await executeCode({
         language: effectiveLanguage,
         code: effectiveCode,
@@ -1666,6 +1674,7 @@ export function createTools({
       const spills = new Map();
       const effTimeoutMs = resolveExecTimeoutMs(undefined, getConfigSnapshot().values.execTimeoutMs);
 
+      archiveBudget.snapshot = createExecutionSnapshot(store, sessionId, cwd);
       for (const cmd of cmdList) {
         if (!cmd) continue;
         const res = await executeCode({ language: "shell", code: cmd, cwd, timeoutMs: effTimeoutMs, archiveBudget });
@@ -2011,6 +2020,8 @@ export function createTools({
       queries = [],
       sourceId = null,
       ord = null,
+      byteOffset = 0,
+      sessionId: lookupSession = null,
       contextChunks = 0,
       scope = "session",
       limit = 5,
@@ -2022,13 +2033,26 @@ export function createTools({
         requireConfirmedWorkspace: scope === "worktree",
         workspaceConfirmed: ws.confirmed
       });
-      const sessionId = scope === "all" || scope === "worktree" ? null : getSessionId(cwd);
       const historySource = typeof sourceId === "string" && sourceId.trim().startsWith("read-history:");
       const instructionHandle = typeof sourceId === "string" && sourceId.trim().startsWith("user-instructions:");
-      const directId = typeof getDirectConversationId === "function" ? getDirectConversationId() : null;
+      // Instruction windows never read ordinary FTS rows. Their digest and
+      // workspace marker establish the binding even on a host without roots.
+      const instructionWindowOnly = instructionHandle && ord != null && String(ord).trim() !== "";
+      const sessionId = scope === "all" || scope === "worktree" || instructionWindowOnly ? null : getSessionId(cwd);
+      const hostId = getDirectConversationId?.() || null;
+      let directId = hostId;
+      if (instructionHandle) {
+        const requestedId = normalizeSessionId(lookupSession);
+        const issued = issuedInstructions.get(sourceId.trim());
+        if (lookupSession !== null && (!requestedId || (hostId && requestedId !== hostId))) {
+          directId = null;
+        } else {
+          directId = hostId || requestedId || (issued?.expires > Date.now() ? issued.id : null);
+        }
+      }
       let cachedMarker;
       const recoveryMarker = () => {
-        if (scope !== "session" || !directId || !ws.confirmed || path.relative(ws.cwd, cwd)) return null;
+        if (scope !== "session" || !directId || (!ws.confirmed && !instructionWindowOnly) || path.relative(ws.cwd, cwd)) return null;
         if (cachedMarker !== undefined) return cachedMarker;
         try {
           cachedMarker = JSON.parse(store.getTimedMeta("read_history:" + directId, null));
@@ -2070,6 +2094,9 @@ export function createTools({
       // Chunk-window drill-down mode: ctx_search({ sourceId, ord, contextChunks? })
       const hasOrd =
         ord !== null && ord !== undefined && (typeof ord !== "string" || ord.trim() !== "");
+      if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || (byteOffset && !hasOrd)) {
+        throw new Error("byteOffset must be a non-negative integer used with sourceId and ord");
+      }
       if (hasOrd) {
         const cleanSourceId = typeof sourceId === "string" ? sourceId.trim() : "";
         if (!cleanSourceId) {
@@ -2108,7 +2135,6 @@ export function createTools({
 
         // Enforce <= 8.8 KB double-encoded MCP JSON-RPC wire cap while prioritizing target `ord` first
         const MAX_WINDOW_WIRE_BYTES = MAX_MCP_JSON_BYTES - 150;
-        const capSuffix = "\n... [capped <=8.8KB]";
         const orderedCandidates = [...win.chunks].sort(
           (a, b) => Math.abs(a.ord - win.ord) - Math.abs(b.ord - win.ord) || a.ord - b.ord
         );
@@ -2130,6 +2156,7 @@ export function createTools({
         };
         const measureWindow = () => measureToolResult(payload);
         for (const chunk of orderedCandidates) {
+          if (byteOffset && chunk.ord !== parsedOrd) break;
           const entry = {
             ord: chunk.ord,
             title:
@@ -2138,21 +2165,36 @@ export function createTools({
                 : chunk.title,
             body: typeof chunk.body === "string" ? chunk.body : ""
           };
+          if (byteOffset) {
+            const bytes = Buffer.from(entry.body);
+            if (byteOffset > bytes.length || (bytes[byteOffset] & 0xc0) === 0x80) {
+              throw new Error("byteOffset must point to a UTF-8 boundary within this chunk");
+            }
+            entry.body = bytes.subarray(byteOffset).toString("utf8");
+            payload.byteOffset = byteOffset;
+          }
           kept.push(entry);
           payload.returned = kept.length;
           if (measureWindow() <= MAX_WINDOW_WIRE_BYTES) {
             continue;
           }
-          // Account for `truncated: true` BEFORE binary-searching remaining wire budget
+          // Never return an unmarked partial neighbor. A short target page
+          // contains only original bytes and continues within the same ord.
           payload.truncated = true;
+          if (chunk.ord !== parsedOrd) {
+            kept.pop();
+            break;
+          }
           const origBody = entry.body;
+          payload.nextByteOffset = byteOffset + Buffer.byteLength(origBody);
+          payload.hint = "Repeat ctx_search with the same sourceId and ord, setting byteOffset to nextByteOffset.";
           let lo = 0;
           let hi = Buffer.byteLength(origBody, "utf8");
           let best = null;
           while (lo <= hi) {
             const mid = (lo + hi) >> 1;
-            const cand = executionPreview(origBody, mid);
-            entry.body = `${cand}${capSuffix}`;
+            const cand = truncateUtf8(origBody, mid);
+            entry.body = cand;
             if (measureWindow() <= MAX_WINDOW_WIRE_BYTES) {
               best = cand;
               lo = mid + 1;
@@ -2161,11 +2203,10 @@ export function createTools({
             }
           }
           if (best === null || (origBody.length > 0 && best.length === 0)) {
-            kept.pop();
-            payload.returned = kept.length;
-            break;
+            throw new Error("Chunk metadata exceeds the response budget");
           }
-          entry.body = `${best}${capSuffix}`;
+          entry.body = best;
+          payload.nextByteOffset = byteOffset + Buffer.byteLength(best);
           break;
         }
         kept.sort((a, b) => a.ord - b.ord);
@@ -2174,7 +2215,7 @@ export function createTools({
           payload.startOrd = kept[0].ord;
           payload.endOrd = kept[kept.length - 1].ord;
           payload.hasPrev = payload.startOrd > 0;
-          payload.hasNext = payload.endOrd < win.chunkCount - 1;
+          payload.hasNext = payload.nextByteOffset !== undefined || payload.endOrd < win.chunkCount - 1;
         }
         return payload;
       }
@@ -2351,6 +2392,7 @@ export function createTools({
             const preview = instructionPreview(rules, recoveryInstructionKind);
             if (preview.length) resumePayload.userConstraints = preview;
             if (preview.length < rules.length || anchors.userConstraintsIncomplete) {
+              resumePayload.userConstraintCount = rules.length;
               resumePayload.userConstraintsOmitted = true;
               resumePayload.userConstraintLookup = "Review the remaining user instructions in the original conversation before acting.";
             }
@@ -2359,6 +2401,7 @@ export function createTools({
           if (Array.isArray(anchors?.openTasks) && anchors.openTasks.length > 0) {
             resumePayload.openTasks = [...anchors.openTasks];
           }
+          if (anchors?.openTasksOmitted) resumePayload.openTasksOmitted = true;
           const ws = resolveWs();
           const cwd = resolveCallCwd(argCwd, ws.cwd);
           if (ws.confirmed && !path.relative(ws.cwd, cwd) && getDirectConversationId?.() === confirmedConvCandidate) {
@@ -2372,8 +2415,10 @@ export function createTools({
               if (marker?.hasUserInstructions && marker.ws === workspaceKey(cwd)) {
                 const { instructionSource } = await import("./instruction-recovery.js");
                 const { sourceId } = instructionSource(confirmedConvCandidate, marker.ws, anchors);
-                resumePayload.userConstraintLookup = { sourceId, ord: 0,
-                  hint: "Use ctx_search with this sourceId and ord. Read successive ordinals before acting." };
+                if (issuedInstructions.size >= 64) issuedInstructions.delete(issuedInstructions.keys().next().value);
+                issuedInstructions.set(sourceId, { id: confirmedConvCandidate, expires: Date.now() + 600_000 });
+                resumePayload.userConstraintLookup = { sourceId, ord: 0, sessionId: confirmedConvCandidate,
+                  hint: "Pass sessionId, sourceId and ord to ctx_search. Read successive ordinals before acting." };
                 if (anchors.userConstraintsIncomplete) resumePayload.userConstraintLookup.hint += " Evidence is incomplete. Confirm missing instructions with the user.";
               }
             }
@@ -2418,6 +2463,7 @@ export function createTools({
       if (overBudget() && Array.isArray(resumePayload.openTasks)) {
         while (overBudget() && resumePayload.openTasks.length > 1) {
           resumePayload.openTasks.pop();
+          resumePayload.openTasksOmitted = true;
         }
       }
 
@@ -2438,6 +2484,7 @@ export function createTools({
       // A bounded instruction preview stays intact even for older checkpoint shapes.
       if (overBudget() && Array.isArray(resumePayload.openTasks)) {
         delete resumePayload.openTasks;
+        resumePayload.openTasksOmitted = true;
       }
 
       return resumePayload;
