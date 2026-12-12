@@ -1027,8 +1027,7 @@ test("successful compact test checks retain diagnostics within their batch budge
     assert.ok(batch.text.includes(note));
     assert.ok(batch.text.includes("承运仓库：青岛"));
     assert.match(batch.text, /omitted|compacted/);
-    assert.match(batch.text, /other-last/);
-    assert.doesNotMatch(batch.text, /other-hidden/);
+    assert.match(batch.text, /other-hidden\nother-middle\nother-last/);
     assert.ok(batch.text.length <= 2000);
     assert.ok(Buffer.byteLength(batch.text) <= 8800);
 

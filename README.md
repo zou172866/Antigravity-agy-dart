@@ -90,13 +90,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.21/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.22/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.21/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.22/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -104,13 +104,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 Send this to Antigravity:
 
 ```text
-Clone tag v1.21.21 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.21.22 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.21.21 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.22 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -224,6 +224,25 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## Changelog
+
+### v1.21.22
+
+After compaction, agy-dart recognizes more conversational Chinese corrections to editing and release permissions. Batch checks keep short multi-line results, including rollout flags. Filtered test logs retain skip and to-do reasons. Update from the agy-dart Context panel or rerun the installer.
+
+- 会话压缩后，能识别更多口语化更正，例如“先别发版了，等我点头”和“源码先别动了，只能改测试”。撤销指定文件或版本的许可时，会保留其他文件或版本的独立许可。
+- 批量检查会保留预算内的多行短回执，方便核对服务名、上线开关和检查数量。超长输出会提示省略，并优先保留诊断和布尔值。
+- 测试日志会保留跳过和待办的原因，便于区分哪些用例已通过、哪些仍需处理。
+
+**升级** 在 Antigravity 的 agy-dart Context 面板点击「检查更新」→「立即更新」，或重新运行安装命令。
+
+<details>
+<summary>技术说明 / Technical notes</summary>
+
+- 压缩后的提示和 `ctx_resume` 使用相同的授权判断规则。涉及修改和发布时，仍应核对用户的最新指令。
+- `run_checks` 和 `apply_edits` 的验证输出受字符数和字节数限制。命令退出成功仅表示退出码为零，上线许可仍需核对业务字段。
+- 测试过滤保留 TAP 的 `# SKIP` 和 `# TODO` 原因以及实际失败信息。超长日志仍可能部分省略。
+
+</details>
 
 ### v1.21.21
 

@@ -2256,6 +2256,7 @@ var ALWAYS_NOISE_LINE_PATTERNS = [
   /^\(Use `node --trace-warnings/
 ];
 var FAILURE_PROTECT_PATTERN = /\b(?:error|fail(?:ed|ure|ing)?|exception|fatal|assert(?:ion)?|panic|traceback)\b|[A-Za-z]+(?:Error|Exception)\b|\berr!|✖|✗/i;
+const TAP_DIRECTIVE_PATTERN = /#\s*(?:SKIP|TODO)\b/i;
 var PASS_PROGRESS_NOISE_PATTERNS = [
   /^\s*[✔✓]\s*/,
   /^\s*---\s*PASS:/,
@@ -2268,7 +2269,7 @@ function isFailureNoiseLine(line) {
   if (JSON_INFO_LOG_PATTERNS.some((re) => re.test(line))) {
     return !/"statusCode"\s*:\s*5\d\d|\b(?:error|exception|failed|fatal)\b/i.test(line);
   }
-  if (FAILURE_PROTECT_PATTERN.test(line)) return false;
+  if (FAILURE_PROTECT_PATTERN.test(line) || TAP_DIRECTIVE_PATTERN.test(line)) return false;
   if (PASS_PROGRESS_NOISE_PATTERNS.some((re) => re.test(line))) return true;
   return false;
 }
@@ -2280,18 +2281,64 @@ function getPassingOutputFormatter(command, cwd, filterMod = null) {
   return formatGenericPassingOutput;
 }
 function formatGenericPassingOutput(output, maxBytes, maxChars) {
+  // A zero exit status says nothing about the values a custom check printed.
+  // Use the same limits for the first pass and the final per-command allocation.
+  if (output.length <= maxChars && escapedTextBytes(output) <= maxBytes) return output;
   const lines = output.split("\n").map(line => line.trim()).filter(Boolean);
-  const diagnostics = lines.filter(line =>
-    /\bwarn(?:ing)?\b|\bdeprecated\b|警告|错误/i.test(line) || isFailureAnchorLineFast(line)
-  );
-  if (diagnostics.length) {
-    const last = lines.at(-1);
-    if (last !== diagnostics.at(-1)) diagnostics.push(last);
-    return fitToolText(diagnostics.join("\n"), maxChars, maxBytes, true);
+  const limit = Math.min(maxChars, maxBytes);
+  const notice = limit >= 120 ? "[output omitted, run_checks outputMode=full if safe]\n" :
+    limit >= 40 ? "[omitted]\n" : "...";
+  const chars = maxChars - notice.length;
+  const bytes = maxBytes - escapedTextBytes(notice);
+  const priority = new Set([lines.length - 1]);
+  const latest = new Map();
+  const summaries = [];
+  const selected = lines.filter((line, i) => {
+    const field = /^([^\s:=]{1,128})\s*[:=]/.exec(line);
+    if (field) latest.set(field[1], i);
+    if (/\bwarn(?:ing)?\b|\bdeprecated\b|警告|错误/i.test(line) ||
+        isFailureAnchorLineFast(line) || TAP_DIRECTIVE_PATTERN.test(line) ||
+        (field && /[:=]\s*(?:true|false)\b/i.test(line))) {
+      priority.add(i);
+    } else if (SUMMARY_LINE_PATTERN.test(line)) {
+      summaries.push(i);
+      return true;
+    }
+    return i === 0 || field || priority.has(i);
+  });
+  const fits = text => text.length <= chars && escapedTextBytes(text) <= bytes;
+  const body = selected.join("\n");
+  if (fits(body)) return notice + body;
+  // Collapse repeated progress fields before trimming diagnostics or boolean decisions.
+  const reduced = new Set([0, ...priority, ...summaries.slice(-2), ...latest.values()]);
+  const compact = lines.filter((_, i) => reduced.has(i)).join("\n");
+  if (fits(compact)) return notice + compact;
+  const anchors = lines.filter((_, i) => priority.has(i)).join("\n");
+  return notice + fitToolText(priority.size > 1 ? anchors : compact, chars, bytes, true);
+}
+// Fit TAP failures only after the batch has assigned this command its final
+// share. A long run of skipped tests on either side must not hide a failure.
+function fitCompactFailure(text, maxChars, maxBytes, filterMod) {
+  const fits = value => value.length <= maxChars && escapedTextBytes(value) <= maxBytes;
+  if (fits(text)) return text;
+  if (filterMod && TAP_DIRECTIVE_PATTERN.test(text)) {
+    const directives = text.split("\n").filter(filterMod.isTapDirectiveResultLine);
+    if (directives.length) {
+      const failures = filterMod.stripTapDirectiveBlocks(text);
+      const marker = "\n... [TAP details omitted]";
+      const primary = fits(failures + marker) ? failures : filterMod.extractFailureExcerpt(failures) || failures;
+      if (primary) {
+        if (!fits(primary + marker)) return fitToolText(primary, maxChars, maxBytes, true);
+        let result = primary + marker;
+        for (const line of directives) {
+          if (!fits(result + "\n" + line)) break;
+          result += "\n" + line;
+        }
+        return result;
+      }
+    }
   }
-  const summaries = lines.filter(line => SUMMARY_LINE_PATTERN.test(line));
-  const picked = summaries.length ? summaries.slice(-2) : lines.length <= 2 ? lines : lines.slice(-1);
-  return truncateWithNotice(picked.join(" | "), Math.min(maxChars, 320));
+  return fitToolText(text, maxChars, maxBytes, true);
 }
 function formatCompactCommandOutput(params) {
   const out = normalizeTerminalOutput(params.stdout);
@@ -2318,7 +2365,8 @@ ${tail}` : "TIMED OUT (no output)",
   const filteredLines = rawLines.filter((line) => !isFailureNoiseLine(line));
   const lines = filteredLines.length > 0 ? filteredLines : rawLines;
   const cleanedCombined = lines.join("\n");
-  if (cleanedCombined.length <= params.maxChars) {
+  if (cleanedCombined.length <= params.maxChars ||
+      (params.retainFailureEnds && params.filterMod && lines.some(params.filterMod.isTapDirectiveResultLine))) {
     return cleanedCombined || `Exited with code ${params.exitCode ?? "unknown"}`;
   }
   const keepIndices = /* @__PURE__ */ new Set();
@@ -3685,7 +3733,8 @@ ${summaryLines.join("\n")}`];
       BATCH_SEARCH_CACHE.clear();
       const status = res.timedOut ? "TIMEOUT" : res.exitCode === 0 ? "PASS" : `FAIL (exit ${res.exitCode ?? "err"})`;
       const textBytes = toolTextByteBudget(options.rpcId);
-      const lazyFilterMod = res.exitCode === 0 ? await loadFastFilterRulesMod() : null;
+      const lazyFilterMod = res.exitCode === 0 || TAP_DIRECTIVE_PATTERN.test(res.stdout) || TAP_DIRECTIVE_PATTERN.test(res.stderr)
+        ? await loadFastFilterRulesMod() : null;
       const formatted = formatCompactCommandOutput({
         stdout: res.stdout,
         stderr: res.stderr,
@@ -3694,6 +3743,7 @@ ${summaryLines.join("\n")}`];
         error: res.error,
         maxChars: maxVerifyChars,
         maxBytes: textBytes,
+        filterMod: lazyFilterMod,
         retainFailureEnds: true,
         formatPassingOutput: res.exitCode === 0 && getPassingOutputFormatter(verifySpec.command, verifyCwd, lazyFilterMod)
       });
@@ -3717,14 +3767,17 @@ ${summaryLines.join("\n")}`];
       const prefix = `\nVerify [${status} in ${res.durationMs}ms] \``;
       const suffix = "\`:\n" + (res.truncated ? "[middle process output omitted]\n" : "");
       const command = verifySpec.command.replace(/[\r\n]+/g, " ");
-      const verifyBody = fitToolText(formatted, maxVerifyChars, textBytes, true);
+      const fitVerification = bytes => res.exitCode === 0 ? fitToolText(formatted, maxVerifyChars, bytes, true) :
+        fitCompactFailure(formatted, maxVerifyChars, bytes, lazyFilterMod);
+      const verifyBody = fitVerification(textBytes);
       const verifyBytes = computeWaterFillBudgets([
         escapedTextBytes(parts[0]), escapedTextBytes(prefix + command + suffix + verifyBody)
       ], textBytes - escapedTextBytes("\n"))[1];
       const available = verifyBytes - escapedTextBytes(prefix + suffix);
       const commandBytes = available - Math.min(escapedTextBytes(verifyBody), Math.floor(available / 2));
       const echo = fitToolText(command, commandBytes, commandBytes, true, true);
-      parts.push(prefix + echo + suffix + fitToolText(verifyBody, maxVerifyChars, available - escapedTextBytes(echo), true));
+      const bodyBytes = available - escapedTextBytes(echo);
+      parts.push(prefix + echo + suffix + (escapedTextBytes(verifyBody) <= bodyBytes ? verifyBody : fitVerification(bodyBytes)));
     }
   }
   const finalText = fitSectionsToByteBudget(parts, DEFAULT_INLINE_MAX_BYTES, toolTextByteBudget(options.rpcId), "\n");
@@ -6707,7 +6760,9 @@ async function runChecks(input, options = {}) {
   const failedCount = outcomes.length - passedCount;
   const summaryHeader = failedCount === 0 ? `Checks: ${passedCount}/${outcomes.length} passed (wall: ${wallMs}ms)` : `Checks: ${passedCount}/${outcomes.length} passed, ${failedCount} failed (wall: ${wallMs}ms)`;
   const usableChars = Math.max(200, maxChars - summaryHeader.length - 4);
-  const lazyFilterMod = outputMode !== "full" && passedCount > 0 ? await loadFastFilterRulesMod() : null;
+  const lazyFilterMod = outputMode !== "full" && (passedCount > 0 || outcomes.some(({ result }) =>
+    TAP_DIRECTIVE_PATTERN.test(result.stdout) || TAP_DIRECTIVE_PATTERN.test(result.stderr)))
+    ? await loadFastFilterRulesMod() : null;
   const preFormatted = outcomes.map(({ spec, skippedForBudget, result, passed }) => {
     if (skippedForBudget) {
       const msg = `[NOT RUN: ${budgetSecDisplay}s MCP call budget exhausted]`;
@@ -6741,6 +6796,7 @@ async function runChecks(input, options = {}) {
       error: result.error,
       maxChars: usableChars,
       maxBytes,
+      filterMod: lazyFilterMod,
       retainFailureEnds: !passed,
       formatPassingOutput
     });
@@ -6783,7 +6839,9 @@ async function runChecks(input, options = {}) {
     const body = pre.formatPassingOutput ? formatCompactCommandOutput({
       ...outcomes[idx].result, formatPassingOutput: pre.formatPassingOutput, maxChars: bodyCharLimit, maxBytes: bodyByteLimit
     }) : pre.rawBody;
-    return prefix + fitToolText(body, bodyCharLimit, bodyByteLimit, true);
+    return prefix + (outputMode !== "full" && !pre.passed
+      ? fitCompactFailure(body, bodyCharLimit, bodyByteLimit, lazyFilterMod)
+      : fitToolText(body, bodyCharLimit, bodyByteLimit, true));
   });
   let totalCheckRawBytes = 0;
   for (const { skippedForBudget, result } of outcomes) {
@@ -6824,7 +6882,7 @@ var SERVER_VERSION = (() => {
     const pkg = JSON.parse(fsSyncNode.readFileSync(pathNodeTop.join(FAST_PLUGIN_ROOT, "package.json"), "utf8"));
     if (pkg && typeof pkg.version === "string" && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return "1.21.21";
+  return "1.21.22";
 })();
 function isExplicitAbsoluteCwdFast(raw) {
   if (typeof raw !== "string") return false;

@@ -55,7 +55,7 @@ const TAP_YAML_SKIP_KEYS = new Set(["duration_ms", "type", "location", "failuret
 const TAP_YAML_SUPPLEMENT_KEYS = new Set(["code", "name", "expected", "actual"]);
 
 export function isTapDirectiveResultLine(line) {
-  if (typeof line !== "string" || !line) return false;
+  if (typeof line !== "string" || !line.includes("#")) return false;
   const prefixMatch = line.match(TAP_DIRECTIVE_PREFIX_RE);
   if (!prefixMatch) return false;
   const rest = line.slice(prefixMatch[0].length);
@@ -537,7 +537,7 @@ function isRedundantPeriodicSlice(arr, start, len) {
  *      keeps first block verbatim and folds repeats into `... [similar block repeated ×N total]`.
  *   2. Non-contiguous single-line template clustering (occurrences >= 4):
  *      keeps first verbatim + last verbatim (if distinct) + `... [×N similar lines folded]`.
- *   3. Protects unique failure anchor lines (`isFailureAnchorLine` first hits) and test totals (`TEST_TOTAL_LINE`).
+ *   3. Protects unique failure anchor lines (`isFailureAnchorLine` first hits), test totals and TAP directives.
  *   4. Anti-bloat guard: only applies when UTF-8 byte size strictly decreases AND saves >= 128 B
  *      (or folds >= 3 redundant items); otherwise returns the input verbatim.
  */
@@ -596,7 +596,7 @@ export function collapseRepetitiveLogTemplates(
 
   for (let i = 0; i < n; i++) {
     const raw = rawLines[i];
-    const total = TEST_TOTAL_LINE.test(raw);
+    const total = TEST_TOTAL_LINE.test(raw) || isTapDirectiveResultLine(raw);
     const anchor = !total && isFailureAnchorLine(raw, { includeTimeout: true });
     isTotal[i] = total ? 1 : 0;
     isAnchor[i] = anchor ? 1 : 0;
@@ -1888,7 +1888,7 @@ export function compactPassingTestOutput(text, maxBytes, maxChars = maxBytes) {
   if (!fits(header)) return truncateUtf8Safe(header.slice(0, maxChars), maxBytes);
   const withoutReporter = lines.filter(line =>
     !(PASS_REPORTER_LINE.test(line) || TAP_TEST_METADATA.test(line)) ||
-    /\bwarn(?:ing)?\b/i.test(line) || isFailureAnchorLine(line)
+    isTapDirectiveResultLine(line) || /\bwarn(?:ing)?\b/i.test(line) || isFailureAnchorLine(line)
   );
   const diagnostics = withoutReporter.length ? withoutReporter : lines;
   let body = diagnostics.join("\n");
@@ -1896,7 +1896,7 @@ export function compactPassingTestOutput(text, maxBytes, maxChars = maxBytes) {
 
   const kept = [];
   for (let start = 0; start < diagnostics.length;) {
-    const end = repeatedRunEnd(diagnostics, start);
+    const end = isTapDirectiveResultLine(diagnostics[start]) ? start + 1 : repeatedRunEnd(diagnostics, start);
     if (end - start >= 4) {
       kept.push(diagnostics[start], `... [${end - start - 2} repeated lines omitted] ...`, diagnostics[end - 1]);
     } else {
@@ -1907,11 +1907,11 @@ export function compactPassingTestOutput(text, maxBytes, maxChars = maxBytes) {
   body = kept.join("\n");
   if (fits(header + body)) return header + body;
 
-  // Keep warnings and the final counts visible even when unique diagnostics overflow.
+  // Keep TAP reasons, warnings and final counts visible even when unique diagnostics overflow.
   const summaries = [];
   const other = [];
   for (const line of kept) {
-    if (TEST_TOTAL_LINE.test(line) || /\bwarn(?:ing)?\b/i.test(line) || isFailureAnchorLine(line)) summaries.push(line);
+    if (TEST_TOTAL_LINE.test(line) || isTapDirectiveResultLine(line) || /\bwarn(?:ing)?\b/i.test(line) || isFailureAnchorLine(line)) summaries.push(line);
     else other.push(line);
   }
   const marker = "\n... [middle output omitted] ...\n";
@@ -1938,7 +1938,7 @@ function filterTestRunner(combined, exitCode, ctx) {
   const passNoiseRe = /^\s*(?:✔|✓|ok\s+\d+|PASS\s+|test\s+\S+\s+\.\.\.\s+ok\s*$|---\s+PASS:|passed\b.*\[100%\]|\.\s*$)/i;
   const kept = [];
   for (const line of lines) {
-    if (passNoiseRe.test(line)) continue;
+    if (passNoiseRe.test(line) && !isTapDirectiveResultLine(line)) continue;
     kept.push(line);
   }
   const collapsed = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -2099,7 +2099,7 @@ function filterTerraform(combined, exitCode, ctx) {
 function filterPlaywright(combined, exitCode, ctx) {
   const lines = combined.split("\n").map((l) => l.trimEnd());
   const passLineRe = /^\s*(?:✓|✔|ok\s+\d+)\s+\d+\s+\[[^\]]+\]/i;
-  const kept = lines.filter((line) => !passLineRe.test(line));
+  const kept = lines.filter((line) => !passLineRe.test(line) || isTapDirectiveResultLine(line));
   const collapsed = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
   if (exitCode === 0) return compactPassingTestOutput(collapsed || combined, ctx.maxBytes);
   return collapsed || combined;
@@ -2915,14 +2915,45 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
   }
   if (Buffer.byteLength(filtered, "utf8") > bodyBudget) {
     if (exitCode !== 0) {
-      const anchored = compactFailureWithErrorAnchors(filtered, bodyBudget);
+      // A skipped case can be far from every failure window. Keep a small allowance
+      // for its reason without treating SKIP/TODO as errors or displacing the root cause.
+      const directives = (ruleId === "test-runner" || ruleId === "playwright") && /#\s*(?:TODO|SKIP)\b/i.test(filtered)
+        ? filtered.split("\n").filter(isTapDirectiveResultLine)
+        : [];
+      // A TODO may itself contain "not ok", an error and a stack. Select real
+      // failures separately, then spend spare space on whole directive lines.
+      const directiveText = directives.join("\n");
+      const directiveBytes = Buffer.byteLength(directiveText);
+      if (directives.length) filtered = stripTapDirectiveBlocks(filtered);
+      const reserve = directives.length
+        ? Math.max(0, Math.min(bodyBudget - 450, Math.floor(bodyBudget / 5), directiveBytes + 1))
+        : 0;
+      const failureBudget = bodyBudget - reserve;
+      const anchored = compactFailureWithErrorAnchors(filtered, failureBudget);
       if (anchored !== null) {
         filtered = anchored;
         noteParts.push("error-anchors");
       } else {
         filtered = keepTail
-          ? truncateHeadTailUtf8Safe(filtered, bodyBudget)
-          : truncateUtf8Safe(filtered, bodyBudget);
+          ? truncateHeadTailUtf8Safe(filtered, failureBudget)
+          : truncateUtf8Safe(filtered, failureBudget);
+      }
+      if (directives.length) {
+        const available = bodyBudget - Buffer.byteLength(filtered) - 1;
+        const marker = "... [TAP directives omitted] ...";
+        let extra = directiveText;
+        if (directiveBytes > available) {
+          let remaining = available - marker.length;
+          const sample = [];
+          for (const line of directives) {
+            const size = Buffer.byteLength(line) + 1;
+            if (size > remaining) continue;
+            sample.push(line);
+            remaining -= size;
+          }
+          extra = available >= marker.length ? [...sample, marker].join("\n") : "";
+        }
+        if (extra) filtered = filtered ? filtered + "\n" + extra : extra;
       }
     } else if (ruleId === "build-lint" && !crushedJson) {
       filtered = fitBuildOutputEnds(filtered, bodyBudget);

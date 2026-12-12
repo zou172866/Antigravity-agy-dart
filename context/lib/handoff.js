@@ -1234,6 +1234,7 @@ function extractCandidatesFromRawText(rawText) {
   let openFence = null;
   let inConstraintList = false;
   let inReportedBlock = false;
+  let conditionalScopeStart = Infinity;
 
   const shouldCollectDecision = (decision, triggerText) => {
     if (!decision) return false;
@@ -1283,6 +1284,13 @@ function extractCandidatesFromRawText(rawText) {
       inConstraintList = false;
     }
     if (inReportedBlock) continue;
+
+    // A prerequisite may introduce the next line or a list. It must not
+    // qualify an earlier scope ("Only edit X. If it fails, tell me.").
+    const header = trimmed.match(CONSTRAINT_LIST_ITEM_RE)?.[1] || trimmed;
+    if (/^(?:如果|假如|若是|倘若|if\b)/i.test(restrictionBody(header)) && !/[。！？.!?]$/.test(header)) {
+      conditionalScopeStart = Math.min(conditionalScopeStart, tier1Prohibitions.length);
+    }
 
     if (inConstraintList) {
       const itemMatch = trimmed.match(CONSTRAINT_LIST_ITEM_RE);
@@ -1336,8 +1344,9 @@ function extractCandidatesFromRawText(rawText) {
 
   // "If anything fails, tell me" does not qualify an editing scope. Explicit
   // prerequisites, however, must never be stripped from a permission.
-  const conditionalScope = conditionalOnly || /前提|仅当|除非|须先|\b(?:only if|unless|provided that|conditional on)\b/i.test(rawText);
-  return { tier1Prohibitions, tier2ListItems, conditionalScope };
+  if (conditionalOnly || /前提|仅当|除非|须先|\b(?:only if|unless|provided that|conditional on)\b/i.test(rawText))
+    conditionalScopeStart = 0;
+  return { tier1Prohibitions, tier2ListItems, conditionalScopeStart };
 }
 
 const CONSTRAINT_TRAILING_PUNCT_CHARS = new Set(["。", "！", "？", "；", ";", ".", "!", "?"]);
@@ -1352,6 +1361,15 @@ function normalizeConstraintDedupKey(text) {
   return end === s.length ? s : s.slice(0, end).trimEnd();
 }
 
+// Use this view only for restrictions. Keep the user's wording for display and
+// never strip arbitrary introductory clauses (they may express a condition).
+function restrictionBody(text) {
+  return text.replace(/^(?:宝宝|宝贝|亲|你好|麻烦你)(?:[，,]\s*|\s+|(?=请|先|别|撤销|撤回|收回|取消|暂时|不要|禁止))/u, "")
+    .replace(/^(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)[，,：:\s]*/u, "");
+}
+
+const CODE_PAUSE_RE = /^(?:(?:源码|源代码|代码)也?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)|(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)(?:源码|源代码|代码))了?(?=$|[，,])/u;
+
 // Keep decisions scoped to their operation and path unless the user explicitly
 // withdraws all access to that file or puts editing on hold altogether.
 function explicitFileDecision(text) {
@@ -1362,19 +1380,29 @@ function explicitFileDecision(text) {
   const grant = /^(?:现在|现已)?(?:允许|可以)(?:编辑|修改|改动|改|读取|查看)\s*|^(?:you (?:may|can) (?:now )?|you are (?:now )?(?:allowed|authorized) to )(?:edit|modify|read|view)\s+/i;
   const only = /^(?:(?:现在|目前)?(?:只|仅)(?:允许|可以|能|可)?(?:编辑|修改|改动|改)\s*|(?:you (?:may|can) )?(?:only (?:edit|modify)|(?:edit|modify) only)\s+)/i;
   const ban = /^(?:现在|请)?(?:禁止|严禁|不要|不得|切勿|不能|不再允许|不允许|不可以|不可)(?:再)?(?:编辑|修改|改动|改|动|读取|查看)\s*|^(?:(?:please|now)\s+)?(?:you )?(?:do not|don't|never|must not|may no longer|are no longer (?:allowed|authorized) to|are not allowed to) (?:edit|modify|touch|read|view)\s+/i;
-  const zhWithdraw = clean.match(/^(?:请)?(?:我(?:现在|已)?|现在)?(?:撤销|撤回|收回|取消)(?:刚才|刚刚|之前|此前|先前)?(?:你)?(?:对)?\s*(\S(?:.*\S)?)\s*的(编辑|修改|读取|查看|读|写)?(?:权限|许可|授权)$/u) ||
-    clean.match(/^(\S(?:.*\S)?)\s*的(编辑|修改|读取|查看|读|写)?(?:权限|许可|授权)(?:现已|已|已经)(?:撤销|撤回|收回|取消)$/u);
+  const body = restrictionBody(clean);
+  const codePause = body.match(CODE_PAUSE_RE);
+  const scope = codePause ? body.slice(codePause[0].length).replace(/^[，,]\s*/u, "") : body;
+  const exclusive = only.test(scope);
+  // Only a scope may follow a code pause. Ordinary grants must still match the
+  // original sentence, not a fragment extracted after an introductory clause.
+  const permitted = exclusive || grant.test(clean);
+  const directive = exclusive ? scope : permitted ? clean : body;
+  const prefix = directive.match(exclusive ? only : permitted ? grant : ban);
+  const zhWithdraw = body.match(/^(?:请)?(?:我(?:现在|已)?|现在)?(?:撤销|撤回|收回|取消)(?:刚才|刚刚|之前|此前|先前)?(?:你)?(?:对)?\s*(\S(?:.*\S)?)\s*的(编辑|修改|读取|查看|读|写)?(?:权限|许可|授权)$/u) ||
+    body.match(/^(\S(?:.*\S)?)\s*的(编辑|修改|读取|查看|读|写)?(?:权限|许可|授权)(?:现已|已|已经)(?:撤销|撤回|收回|取消)$/u);
   const enWithdraw = clean.match(/^(?:I (?:now )?|please )?(?:revoke|withdraw|rescind) (?:your |the )?(?:permission|authorization) to (edit|modify|read|view) (.+)$/i) ||
     clean.match(/^(edit|read|view) (?:access|permission|authorization) (?:to|for) (.+?) (?:is|has been) (?:revoked|withdrawn)$/i);
-  const exclusive = only.test(clean);
-  const prefix = clean.match(only) || clean.match(grant) || clean.match(ban);
-  if (!prefix && !zhWithdraw && !enWithdraw) return null;
-  const permitted = exclusive || grant.test(clean);
-  const operation = zhWithdraw ? zhWithdraw[2] : enWithdraw?.[1] ?? prefix[0];
+  const pausedFile = !permitted && !codePause && (
+    body.match(/^(.+?)(?:[，,]\s*)?也?(?:先|暂时)?(?:别|不要)(?:再)?(?:修改|改动|改|动)了?$/u) ||
+    body.match(/^(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:修改|改动|改|动)\s*(.+?)了?$/u)
+  );
+  if (!prefix && !zhWithdraw && !enWithdraw && !pausedFile) return null;
+  const operation = zhWithdraw ? zhWithdraw[2] : enWithdraw?.[1] ?? (pausedFile ? "edit" : prefix[0]);
   const action = !operation ? "file" : /读|查看|\b(?:read|view)\b/i.test(operation) ? "read" : "edit";
   const kind = zhWithdraw || enWithdraw ? "revocation" : exclusive ? "scope" : permitted ? "grant" : "restriction";
   // A follow-up test request does not qualify the grant; an arbitrary trailing condition might.
-  const target = (zhWithdraw?.[1] ?? enWithdraw?.[2] ?? clean.slice(prefix[0].length)).trim()
+  const target = (zhWithdraw?.[1] ?? enWithdraw?.[2] ?? pausedFile?.[1] ?? directive.slice(prefix[0].length)).trim()
     .replace(/(?:，|,)\s*(?:(?:改完|完成后|然后|再)\s*(?:请)?(?:跑|运行)(?:一下)?测试|then run (?:the )?tests)$/i, "");
   const wrapper = QUOTE_CLOSE_MAP.get(target[0]);
   const quoted = Boolean(wrapper && target.endsWith(wrapper.close));
@@ -1409,8 +1437,16 @@ function classifyRecoveryInstruction(text) {
   if (file) return file;
   const s = normalizeConstraintDedupKey(text);
   if (!s || s.length > 1024 || /[?？]/.test(text)) return null;
-  if (/^(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?文件$/.test(s) ||
-      /^(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?$/.test(s) ||
+  const body = restrictionBody(s);
+  const codePause = body.match(CODE_PAUSE_RE);
+  if (codePause) {
+    const rest = body.slice(codePause[0].length);
+    if (/^[，,]\s*(?:帮我)?(?:只|就)?(?:看看|看一下|检查一下|只读检查)(?:就行|即可|就好)?$/u.test(rest))
+      return { kind: "restriction", action: "edit", file: null, exclusive: true, grant: false };
+    if (!rest) return { kind: "revocation", action: "previous-source-edit" };
+  }
+  if (/^(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?文件$/.test(body) ||
+      /^(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?$/.test(body) ||
       /^(?:please )?(?:(?:switch to |stay |remain )?read[- ]only(?: mode| review)?|(?:do not|don't|never|you must not) (?:edit|modify|change|touch) (?:any )?files)$/i.test(s)) {
     return { kind: "restriction", action: "edit", file: null, exclusive: true, grant: false };
   }
@@ -1428,11 +1464,13 @@ function classifyRecoveryInstruction(text) {
     s.match(/^(?:only (?:while|after|before)|while|until|after|before) (?:the )?(batch|phase)\s+([\w.+-]{1,100})(?=\s|,)/i);
   if (condition && /(?:允许|可以|禁止|不得|授权|\b(?:may|authorized|allowed|must not|do not)\b)/i.test(s))
     return { kind: "scope-condition", action: "phase", target: phaseKey(condition) };
-  const pauseRelease = s.match(/^(?:请)?(?:先|暂时|现在|目前)?(?:不要|别|取消|暂停)发布(?:(候选版本|版本)\s+([\w.+-]{1,128}))?(?:[，,]\s*(?:请)?等(?:待)?(?:我|我的)?(?:再次|进一步)?(?:确认|批准|通知)(?:后再发(?:布)?)?)?$/u);
+  // Bare 发 can also mean sending a message. Require a version in that form.
+  const pauseRelease = body.match(/^(?:请)?(?:先|暂时|现在|目前)?(?:不要|别|取消|暂停|不)(?:发布|发版|发(?=\s*[vV]?\d+\.\d))(?:(候选版本|版本)\s+([\w.+-]{1,128})|\s*([vV]?\d+\.\d[\w.+-]{0,120}))?(?:\s*了)?(?:[，,]\s*(?:请)?等(?:待)?(?:我|我的)?(?:再次|进一步)?(?:确认|批准|通知|点头)(?:后再发(?:布)?)?)?$/u);
   if (pauseRelease) {
-    const [, type, id] = pauseRelease;
+    const [, type, label, version] = pauseRelease;
+    const id = label || version;
     return { kind: "revocation", action: "release", target: id ? "named:" + id : "",
-      releaseType: !type ? undefined : type === "候选版本" ? "candidate" : "version" };
+      releaseType: !id ? undefined : type === "候选版本" ? "candidate" : "version" };
   }
   const zhNamedRelease =
     s.match(/^(?:我(?:现在|现已|已)?(?:明确|正式)?(批准|授权|同意|允许|没有批准|没有授权|未批准|未授权|不批准|不允许|撤销授权|撤销批准|撤回授权|撤回批准)|(?:现在)?(禁止|不得|严禁|不要|撤销授权|撤销批准|撤回授权|撤回批准))发布(候选版本|版本)\s+([\w.+-]{1,128})$/u) ||
@@ -1647,7 +1685,7 @@ function selectNewestUserConstraints(
     const msgKey = entry.normKey || redactSecrets(rawText.trim()).text.replace(/\s+/g, " ").trim();
     const excluded = excludeStepIndices?.has(stepIndex) || excludeDedupKeys.has(msgKey) ||
       excludeDedupKeys.has(normalizeConstraintDedupKey(msgKey));
-    const { tier1Prohibitions, tier2ListItems, conditionalScope } = extractCandidatesFromRawText(rawText);
+    const { tier1Prohibitions, tier2ListItems, conditionalScopeStart } = extractCandidatesFromRawText(rawText);
     // Keep the order of independent constraints, but resolve repeated decisions right-to-left,
     // including two opposite instructions in the same user turn.
     let revokedSourceInThisTurn = false;
@@ -1656,7 +1694,7 @@ function selectNewestUserConstraints(
       if (historical && replyOnlyInstruction(seg)) { tier1Prohibitions[i] = null; continue; }
       const decision = classifyRecoveryInstruction(seg);
       if (!decision) continue;
-      if (decision.kind === "scope" && conditionalScope) {
+      if (decision.kind === "scope" && i >= conditionalScopeStart) {
         // Retire obsolete grants without overriding bans on the target file.
         newerExclusiveScope = true;
         tier1Prohibitions[i] = null;

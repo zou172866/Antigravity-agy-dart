@@ -87,6 +87,78 @@ test("release cancellations are scoped to the named version or the entire releas
   }
 });
 
+test("spoken corrections survive compaction verbatim in both preview and full retrieval", t => {
+  const { dir, recover } = session(t);
+  const grant = "现在允许修改 src/a.ts", approve = "我批准发布版本 v3.7.4";
+  const user = text => ({ type: "USER_INPUT", content: "<USER_REQUEST>\n" + text + "。\n</USER_REQUEST>" });
+  const checkpoint = { type: "CHECKPOINT", content: "# Resuming from a compaction" };
+  for (const [old, correction, kind] of [
+    [grant, "宝宝，撤销刚才对 src/a.ts 的授权", "revocation"],
+    [grant, "先别动代码了，帮我看看就行", "restriction"],
+    [grant, "源码先别动了，只能改 tests/a.ts", "scope"],
+    [grant, "src/a.ts 先别改了", "restriction"],
+    [approve, "宝宝，先别发版了，等我点头", "revocation"],
+    [approve, "这次先不发 v3.7.4 了", "revocation"]
+  ]) {
+    const steps = [user(old), checkpoint, user(correction), user("/compact"), checkpoint, user("继续")];
+    fs.writeFileSync(path.join(dir, "transcript.jsonl"), steps.map(s => JSON.stringify(s)).join("\n") + "\n");
+    const r = recover();
+    assert.deepEqual(r.userConstraints, [correction], correction);
+    assert.deepEqual(r.fullUserConstraints, [correction], correction);
+    assert.equal(recoveryInstructionKind(correction), kind, correction);
+    assert.deepEqual(current(old + "。" + correction + "。"), [correction]);
+  }
+});
+
+test("spoken restrictions are scoped to the intended file, action or version", () => {
+  const a = "现在允许修改 src/a.ts", b = "现在允许修改 src/b.ts", read = "允许查看 src/a.ts";
+  const pause = "宝宝，先别发版了，等我点头", scope = "源码也先别动了，只能改 tests/settle.test.js";
+  const first = "我批准发布版本 v3.7.4", second = "我批准发布版本 v3.7.40";
+  const cancel = "这次先不发 v3.7.4 了";
+  assert.deepEqual(current(first, second, cancel), [cancel, second]);
+  assert.deepEqual(current(first, second, cancel, first), [first, second]);
+  assert.deepEqual(current(a, b, read, first, second, pause + "。" + scope + "。"), [pause, scope, read]);
+  assert.deepEqual(current(a, b, read, "先别动代码了，帮我看看就行"), ["先别动代码了，帮我看看就行", read]);
+  const stop = "宝宝，撤销刚才对 src/a.ts 的授权";
+  assert.deepEqual(current(a, b, read, stop), [stop, b]);
+  for (const ban of ["src/a.ts 先别改了", "宝宝，先别改 src/a.ts 了", "先别动 `src/a.ts`", "src/a.ts先不要改了"]) {
+    assert.deepEqual(current(a, b, read, ban), [ban, read, b], ban);
+    assert.deepEqual(current(a, ban, a), [a]);
+  }
+});
+
+test("spoken wording never promotes quotes, questions, examples or conditions to decisions", () => {
+  const old = "我批准发布版本 v3.7.4", edit = "现在允许修改 src/a.ts";
+  for (const example of ["宝宝，先别发版了吗？", "“宝宝，先别发版了，等我点头”",
+    "如果遇到问题，这次先不发 v3.7.4 了", "示例：\n宝宝，先别发版了，等我点头",
+    "宝宝，撤销刚才对 src/a.ts 的授权吗？", "宝宝，先不发 README 了"]) {
+    assert.deepEqual(current(old, edit, example), [edit, old], example);
+  }
+  const deny = "禁止修改 tests/a.ts";
+  assert.deepEqual(current(deny, edit, "源码先别动了，只能改 tests/a.ts。前提是测试通过。"), [deny]);
+  assert.deepEqual(current(deny, "宝宝，如果批准，允许修改 tests/a.ts。"), [deny]);
+});
+
+test("a separate prerequisite cannot turn a spoken editing scope into an unconditional grant", t => {
+  const { dir, recover } = session(t);
+  const deny = "禁止修改 tests/a.ts", old = "现在允许修改 src/a.ts";
+  for (const message of [
+    "如果审核通过：\n源码先别动了，只能改 tests/a.ts。",
+    "如果测试通过才按下面的范围操作：\n宝宝，只能改 tests/a.ts。",
+    "宝宝，假如验收成功，\r\n只能改 tests/a.ts。",
+    "If the review passes:\nOnly edit tests/a.ts."
+  ]) {
+    const steps = [deny, old, message].map(content => ({ type: "USER_INPUT", content }));
+    fs.writeFileSync(path.join(dir, "transcript.jsonl"), steps.map(s => JSON.stringify(s)).join("\n") + "\n");
+    const result = recover();
+    assert.deepEqual(result.userConstraints, [deny], message);
+    assert.deepEqual(result.fullUserConstraints, [deny], message);
+    assert.equal(result.userConstraintsIncomplete, true, message);
+  }
+  const scope = "源码先别动了，只能改 tests/a.ts";
+  assert.deepEqual(current(old, scope + "。\n如果出错请告诉我。"), [scope]);
+});
+
 test("task checklists skip fenced examples and keep indented qualifications", t => {
   const { dir, recover } = session(t);
   const task = path.join(dir, "task.md");
