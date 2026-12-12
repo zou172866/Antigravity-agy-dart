@@ -90,13 +90,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.20/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.21/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.20/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.21/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -104,13 +104,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.20 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.21.21 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.20 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.21.21 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -224,6 +224,26 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.21.21
+
+- 压缩后更准确地保留“撤销授权”“改为只读”和“先不要发布”等更正。单条指令过长时，恢复结果会保留遗漏提示和其他待办。
+- 从任务清单中排除代码块里的示例，并保留缩进续行里的操作限制。
+- 改善跨段报错和中文短语的检索。指定来源时，其他项目的日志不再挤占补查名额。标签过长时优先显示正文。
+- 批量命令的结果有省略时会标明命中总数和续查位置。筛选后无匹配也会提示命令失败。执行中的快照会分开相邻命令的输出。
+
+**升级** 在 Antigravity 的 agy-dart Context 面板点击「检查更新」→「立即更新」，或重新运行安装命令。
+
+**English** Compaction now handles more permission withdrawals and preserves task qualifications. Log search recovers more split terms, including short Chinese phrases. Batch previews show omitted matches and command failures. Upgrade from the agy-dart Context panel or run the installer again.
+
+<details>
+<summary>技术说明 / Technical notes</summary>
+
+- `ctx_resume` 在无法完整恢复用户约束时保留提示。执行涉及授权的操作前，仍应核对用户最新原话。
+- `ctx_batch` 提示还有匹配时，沿用原查询和来源，把提示中的 `offset` 传给 `ctx_search`。原有工具参数和索引格式不变。
+- 跨段补查只用于普通检索没有命中的单个关键词。检索有候选数和字节上限，仅在能校验原文的情况下跨段匹配。
+
+</details>
 
 ### v1.21.20
 

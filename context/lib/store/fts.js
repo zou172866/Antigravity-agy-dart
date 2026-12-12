@@ -46,27 +46,67 @@ function wordSafeCut(buf, cut) {
   return cut;
 }
 
-// For old or undelimited single-line captures, one half of a split keyword
-// must still occur in the trigram index. Bound both index candidates and the
-// number of chunk bodies read. Never invent a match by joining lines or files:
-// only consider a source whose exact original bytes can be reconstructed.
-function splitWordHits(db, query, { filters, params }) {
+// The chunker normalizes CRLF and drops line breaks between records, but not
+// between slices of one oversized line. Only search joins whose reconstructed
+// source has the original digest. A full-length line ending at a real newline
+// can look just like a cut, so the length of the left chunk alone is not proof.
+function verifiedLineJoins(chunks, row) {
+  if (!row.content_hash) return null;
+  const matches = text => Buffer.byteLength(text) === row.bytes_total &&
+    createHash("sha256").update(text).digest("hex") === row.content_hash;
+  const bodies = chunks.map(c => c.body);
+  if (matches(bodies.join(""))) return bodies.map(() => true);
+
+  const joins = bodies.map((left, i) => {
+    const right = bodies[i + 1];
+    if (!right || left.includes("\n") || right.includes("\n")) return false;
+    const pair = Buffer.from(left + right);
+    if (pair.length <= MAX_CHUNK_BYTES) return false;
+    const cut = alignUtf8End(pair, MAX_CHUNK_BYTES);
+    const bytes = Buffer.byteLength(left);
+    return bytes === cut || bytes === wordSafeCut(pair, cut);
+  });
+  const valid = () => {
+    const lf = bodies.map((body, i) => i && !joins[i - 1] ? "\n" + body : body).join("");
+    if (Buffer.byteLength(lf) > row.bytes_total) return false;
+    // Markdown's last empty line is omitted by its heading-aware chunker.
+    if (matches(lf) || matches(lf + "\n")) return true;
+    const crlf = lf.replaceAll("\n", "\r\n");
+    return matches(crlf) || matches(crlf + "\r\n");
+  };
+  if (valid()) return joins;
+  // A line ending at exactly a full block can precede another record. Check
+  // a bounded number of alternative endings, never combinations of cuts.
+  let attempts = 0;
+  for (let i = joins.length - 2; i >= 0 && attempts < 8; i--) {
+    if (!joins[i]) continue;
+    attempts++;
+    joins[i] = false;
+    if (valid()) return joins;
+    joins[i] = true;
+  }
+  return null;
+}
+
+// One half of a long split keyword must occur in the trigram index. For short
+// CJK words neither half may reach three characters. Consider each eligible
+// source once via its first row in that case. Apply scope before both budgets.
+function splitWordHits(db, query, { filters, params, singleSource }) {
   const word = typeof query === "string" ? query.trim().toLowerCase() : "";
-  if (!/^[\p{L}\p{N}_-]{5,128}$/u.test(word)) return [];
+  const shortCjk = /^[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]{2,4}$/.test(word);
+  if (!shortCjk && !/^[\p{L}\p{N}_-]{5,128}$/u.test(word)) return [];
   const chars = Array.from(word);
   const half = Math.ceil(chars.length / 2);
   const probe = '"' + chars.slice(0, half).join("") + '" OR "' + chars.slice(-half).join("") + '"';
   const chunkBudget = 256;
   const candidates = db.prepare(`
-    WITH recent AS MATERIALIZED (
-      SELECT rowid AS rid, source_id, session_id, ord FROM chunks_tri
-      WHERE chunks_tri MATCH ? ORDER BY rowid DESC LIMIT 128
-    )
-    SELECT c.rid - c.ord AS firstRow, s.id, s.session_id, s.label, s.content_hash, s.chunk_count
-    FROM recent c JOIN sources s ON s.id = c.source_id AND s.session_id = c.session_id
-    WHERE s.chunk_count BETWEEN 2 AND ? AND s.bytes_total <= ?
+    SELECT c.rowid - c.ord AS firstRow, s.id, s.session_id, s.label, s.content_hash, s.chunk_count, s.bytes_total
+    FROM chunks_tri c JOIN sources s ON s.id = c.source_id AND s.session_id = c.session_id
+    WHERE ${shortCjk ? "c.ord = 0" : "chunks_tri MATCH ?"}
+      AND s.chunk_count BETWEEN 2 AND ? AND s.bytes_total <= ?
     ${filters.length ? "AND " + filters.join(" AND ") : ""}
-  `).all(probe, chunkBudget, chunkBudget * MAX_CHUNK_BYTES, ...params);
+    ORDER BY c.rowid DESC LIMIT ?
+  `).all(...(shortCjk ? [] : [probe]), chunkBudget, chunkBudget * MAX_CHUNK_BYTES, ...params, singleSource ? 1 : 128);
   if (!candidates.length) return [];
   const read = db.prepare(
     "SELECT ord, body FROM chunks_tri WHERE rowid BETWEEN ? AND ? AND source_id = ? AND session_id = ? ORDER BY rowid"
@@ -79,13 +119,14 @@ function splitWordHits(db, query, { filters, params }) {
     remaining -= row.chunk_count;
     const chunks = read.all(row.firstRow, row.firstRow + row.chunk_count - 1, row.id, row.session_id);
     if (chunks.length !== row.chunk_count || chunks.some((c, i) => c.ord !== i)) continue;
-    const hash = createHash("sha256");
-    for (const chunk of chunks) hash.update(chunk.body);
-    if (hash.digest("hex") !== row.content_hash) continue;
+    let joins;
     for (let ord = 0; ord < chunks.length - 1; ord++) {
       const left = chunks[ord].body, right = chunks[ord + 1].body;
       const seam = left.slice(1 - word.length) + right.slice(0, word.length - 1);
       if (!seam.toLowerCase().includes(word)) continue;
+      joins ??= verifiedLineJoins(chunks, row);
+      if (!joins) break;
+      if (!joins[ord]) continue;
       hits.push({ sourceId: row.id, ord, title: row.label, body: left + right,
         porterRowid: null, triRowid: null, rrfScore: 1 / (RRF_K + 1), matches: 1 });
     }
@@ -888,24 +929,23 @@ export class FtsMethods {
     let trigramScope;
     for (const [table, sanitize] of [["chunks", sanitizeFtsQuery], ["chunks_tri", sanitizeTrigramQuery]]) {
       const terms = queryList.map(sanitize).filter(Boolean);
-      if (terms.length === 0) continue;
       const isPorter = table === "chunks";
+      if (terms.length === 0 && isPorter) continue;
       const conditions = [`${table} MATCH q.value`];
-      bindings.push(JSON.stringify(terms));
-      const scopeStart = bindings.length;
+      const params = [];
       if (!allowMemory) conditions.push("c.session_id NOT LIKE 'memory:%'");
       if (sourceId) {
         conditions.push("c.source_id = ?");
-        bindings.push(sourceId);
+        params.push(sourceId);
       }
       if (effSinceTs !== null) {
         conditions.push("s.created_ts >= ?");
-        bindings.push(effSinceTs);
+        params.push(effSinceTs);
       }
 
       let joinSources = effSinceTs !== null;
       const sessionCondition = (ids) => {
-        bindings.push(...ids);
+        params.push(...ids);
         return `c.session_id IN (${ids.map(() => "?").join(",")})`;
       };
       if (effScope === "session") {
@@ -913,7 +953,7 @@ export class FtsMethods {
           joinSources = true;
           const sessionMatch = sessionCondition([effSid, ...memorySessionIds]);
           conditions.push(`(${sessionMatch} OR (s.origin_session_id = ? AND (? = '' OR ${wtMatchSources})))`);
-          bindings.push(effSid, effWorktreeNorm, effWorktreeNorm);
+          params.push(effSid, effWorktreeNorm, effWorktreeNorm);
         } else {
           conditions.push(sessionCondition(effectiveFamilyIds));
         }
@@ -921,7 +961,7 @@ export class FtsMethods {
         if (effWorktreeNorm) {
           if (!isPorter) joinSources = true;
           const matchWorkspace = isPorter ? worktreeMatchExpr("c.worktree") : wtMatchSources;
-          bindings.push(effWorktreeNorm);
+          params.push(effWorktreeNorm);
           conditions.push(memorySessionIds.length
             ? `(${matchWorkspace} OR ${sessionCondition(memorySessionIds)})`
             : matchWorkspace);
@@ -929,7 +969,11 @@ export class FtsMethods {
           conditions.push(sessionCondition([effSid]));
         }
       }
-      if (!isPorter) trigramScope = { filters: conditions.slice(1), params: bindings.slice(scopeStart) };
+      // Two-character CJK words have no trigram MATCH stream, but their
+      // boundary lookup must still use the same source/session restrictions.
+      if (!isPorter) trigramScope = { filters: conditions.slice(1), params, singleSource: Boolean(sourceId) };
+      if (terms.length === 0) continue;
+      bindings.push(JSON.stringify(terms), ...params);
       rankedStreams.push(`
         SELECT c.source_id, c.ord, ${isPorter ? "c.rowid" : "NULL"} AS porter_id,
                ${isPorter ? "NULL" : "c.rowid"} AS tri_id,

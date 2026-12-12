@@ -118,6 +118,7 @@ test("ctx_batch query previews deliver complete matches on the serialized wire",
   assert.ok(hits.length > 0);
   for (const hit of hits) assert.ok(hit.includes("QUERY_NEEDLE"));
   assert.match(result.content, /ctx_search/);
+  assert.equal(Number(result.content.match(/offset: (\d+)/)?.[1]), hits.length);
 });
 
 test("ctx_execute structured previews remain parseable after JSON-in-JSON escaping", async t => {

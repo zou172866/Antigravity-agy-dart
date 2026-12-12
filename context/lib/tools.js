@@ -461,6 +461,12 @@ function expandArgPath(raw) {
 
 const MAX_INTENT_LABEL_BYTES = 240;
 
+function searchLabel(text) {
+  return typeof text === "string" && Buffer.byteLength(text) > MAX_INTENT_LABEL_BYTES
+    ? truncateUtf8(text, MAX_INTENT_LABEL_BYTES - 3) + "..."
+    : text;
+}
+
 function resolveIntentText(...candidates) {
   for (const candidate of candidates) {
     if (typeof candidate === "string") {
@@ -1666,8 +1672,9 @@ export function createTools({
         workspaceConfirmed: ws.confirmed
       });
       const sessionId = getSessionId(cwd);
-      const cmdList = Array.isArray(commands) ? commands : [commands];
+      const cmdList = (Array.isArray(commands) ? commands : [commands]).filter(Boolean);
       const outputs = [];
+      let failures = 0, firstFailure = "";
       let captureByteDelta = 0;
       let pemRedactions = 0;
       let archiveIncomplete = false;
@@ -1676,8 +1683,12 @@ export function createTools({
 
       archiveBudget.snapshot = createExecutionSnapshot(store, sessionId, cwd);
       for (const cmd of cmdList) {
-        if (!cmd) continue;
         const res = await executeCode({ language: "shell", code: cmd, cwd, timeoutMs: effTimeoutMs, archiveBudget });
+        archiveBudget.snapshot?.endCommand();
+        if (!res.ok) {
+          failures++;
+          firstFailure ||= `command ${outputs.length + 1} (exit: ${res.exitCode})`;
+        }
         pemRedactions += res.pemRedactions || 0;
         const { stdout, stderr, incomplete } = executionArchive(res);
         const spill = spilledOutput(res, stdout, stderr, "\n[stderr]\n");
@@ -1717,42 +1728,6 @@ export function createTools({
       archiveIncomplete &&= !spills.size || archiveBudget.failed;
       const deduplicated = Boolean(indexed.deduplicated);
 
-      const queryPreview = Boolean(!archiveBudget.notSaved && queries && queries.length > 0);
-      let previewSections = sections;
-      let sectionSeparator = "\n";
-      let previewBudget = EXEC_PREVIEW_BYTES;
-      if (queryPreview) {
-        const searchRes = store.search({
-          queries,
-          sourceId: indexed.sourceId,
-          sessionId,
-          limit: 10
-        });
-        previewSections = searchRes.hits.map((h) => `[ord ${h.ord}] ${h.snippet}`);
-        sectionSeparator = "\n\n---\n\n";
-        previewBudget = MAX_INLINE_PREVIEW_BYTES;
-      }
-      const previewParts = previewSections.map(part => executionPreview(part, previewBudget));
-      const renderBatch = (_, limit) => {
-        if (!queryPreview) return batchPreview(previewParts, limit, sectionSeparator);
-        // A prefix or head/tail sample of a search excerpt can remove the
-        // very match it was selected for. Page further hits via ctx_search.
-        const wholeHits = [];
-        let remaining = limit;
-        for (const part of previewParts) {
-          const bytes = Buffer.byteLength(part) + (wholeHits.length ? sectionSeparator.length : 0);
-          if (bytes > remaining) break;
-          wholeHits.push(part);
-          remaining -= bytes;
-        }
-        return wholeHits.join(sectionSeparator);
-      };
-      let returnedContent = renderBatch("", previewBudget);
-      const batchTruncated = Buffer.byteLength(previewSections.join(sectionSeparator)) > previewBudget;
-
-      const batchSuffix = archiveBudget.notSaved
-        ? "\n\n... [archive not saved: insufficient local storage; only this preview is available]"
-        : `\n\n... [${archiveIncomplete ? archiveGapNotice(archiveBudget) + ". " : ""}truncated to stay <=8.8 KB inline; use ctx_search(queries: [...], sourceId: "${indexed.sourceId}") to query captured output]`;
       const batchResp = {
         ...(executionReceipt ? { executionReceipt } : {}),
         commandsRun: cmdList.length,
@@ -1763,24 +1738,37 @@ export function createTools({
         ...(redactedBatch.redactedCount > 0 ? { redactedSecrets: redactedBatch.redactedCount } : {}),
         content: ""
       };
-      const cappedBatch = capSerializedJsonField(
-        batchResp,
-        "content",
-        returnedContent,
-        batchTruncated || archiveIncomplete || archiveBudget.notSaved ? batchSuffix : "",
-        MAX_MCP_JSON_BYTES, renderBatch
-      );
-      if (cappedBatch.truncatedForJson && !batchTruncated && !archiveIncomplete && !archiveBudget.notSaved) {
-        const reCapped = capSerializedJsonField(
-          batchResp,
-          "content",
-          returnedContent,
-          batchSuffix,
-          MAX_MCP_JSON_BYTES, renderBatch
-        );
-        returnedContent = reCapped.keptBody;
+      let returnedContent;
+      if (!archiveBudget.notSaved && queries?.length) {
+        const { hits, totalMatches } = store.search({ queries, sourceId: indexed.sourceId, sessionId, limit: 10 });
+        const parts = hits.map(h => `[ord ${h.ord}] ${h.snippet}`);
+        // Keep whole hits and count the notice itself against the wire cap. A
+        // limit or JSON escaping can both hide hits on an otherwise short page.
+        for (;;) {
+          const notices = [];
+          if (failures) notices.push(`${failures} failed, first ${firstFailure}`);
+          if (archiveIncomplete) notices.push(archiveGapNotice(archiveBudget));
+          if (parts.length < totalMatches) {
+            notices.push(`Showing ${parts.length} of ${totalMatches} matches. Repeat the same queries with ` +
+              `ctx_search(queries: [...], sourceId: "${indexed.sourceId}", offset: ${parts.length})`);
+          }
+          returnedContent = parts.join("\n\n---\n\n");
+          batchResp.content = [returnedContent, ...notices.map(msg => "[" + msg + "]")].filter(Boolean).join("\n\n");
+          if (!parts.length || (Buffer.byteLength(batchResp.content) <= MAX_INLINE_PREVIEW_BYTES &&
+              measureToolResult(batchResp) <= MAX_MCP_JSON_BYTES)) break;
+          parts.pop();
+        }
       } else {
-        returnedContent = cappedBatch.keptBody;
+        const parts = sections.map(part => executionPreview(part, EXEC_PREVIEW_BYTES));
+        const render = (_, limit) => batchPreview(parts, limit, "\n");
+        const preview = render("", EXEC_PREVIEW_BYTES);
+        const suffix = archiveBudget.notSaved
+          ? "\n\n... [archive not saved: insufficient local storage; only this preview is available]"
+          : `\n\n... [${archiveIncomplete ? archiveGapNotice(archiveBudget) + ". " : ""}truncated to stay <=8.8 KB inline; use ctx_search(queries: [...], sourceId: "${indexed.sourceId}") to query captured output]`;
+        const needsNotice = archiveBudget.notSaved || archiveIncomplete || Buffer.byteLength(combined) > EXEC_PREVIEW_BYTES;
+        const cap = notice => capSerializedJsonField(batchResp, "content", preview, notice, MAX_MCP_JSON_BYTES, render);
+        const capped = cap(needsNotice ? suffix : "");
+        returnedContent = (capped.truncatedForJson && !needsNotice ? cap(suffix) : capped).keptBody;
       }
 
       const returnedBytes = Buffer.byteLength(batchResp.content, "utf8");
@@ -1793,7 +1781,7 @@ export function createTools({
         tool: "ctx_batch",
         executionReceipt,
         sourceId: indexed.sourceId,
-        ok: 1,
+        ok: failures ? 0 : 1,
         bytes: totalRawBytes,
         body: returnedContent,
         sandboxBytes: totalRawBytes,
@@ -2142,7 +2130,7 @@ export function createTools({
         const payload = {
           mode: "chunk_window",
           sourceId: win.sourceId,
-          label: win.label,
+          label: searchLabel(win.label),
           kind: win.kind,
           found: true,
           ord: win.ord,
@@ -2159,10 +2147,7 @@ export function createTools({
           if (byteOffset && chunk.ord !== parsedOrd) break;
           const entry = {
             ord: chunk.ord,
-            title:
-              typeof chunk.title === "string" && Buffer.byteLength(chunk.title, "utf8") > 240
-                ? `${truncateUtf8(chunk.title, 236)}...`
-                : chunk.title,
+            title: searchLabel(chunk.title),
             body: typeof chunk.body === "string" ? chunk.body : ""
           };
           if (byteOffset) {
@@ -2271,9 +2256,7 @@ export function createTools({
           ? Boolean(res.truncatedHits[i])
           : Boolean(hit?.truncated);
         const entry = { ...hit };
-        if (typeof entry.title === "string" && Buffer.byteLength(entry.title, "utf8") > 240) {
-          entry.title = `${truncateUtf8(entry.title, 236)}...`;
-        }
+        entry.title = searchLabel(entry.title);
         const prevAnyTruncated = anyTruncated;
         if (hitTruncated) {
           anyTruncated = true;
@@ -2386,7 +2369,7 @@ export function createTools({
           const anchors = extractSessionRecoveryAnchors(confirmedConvCandidate, {
             ...recoveryOptions, constraintDetail: true
           });
-          const rules = anchors.fullUserConstraints;
+          const rules = anchors.fullUserConstraints ?? [];
           if (rules.length || anchors.userConstraintsIncomplete) {
             const { instructionPreview } = await import("./instruction-recovery.js");
             const preview = instructionPreview(rules, recoveryInstructionKind);

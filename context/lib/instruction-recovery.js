@@ -41,7 +41,7 @@ export function instructionPreview(rules, kindOf) {
   const selected = new Set();
   let bytes = 0;
   const take = (i) => {
-    if (i < 0 || selected.has(i) || selected.size >= 3) return;
+    if (i < 0 || i >= rules.length || selected.has(i) || selected.size >= 3) return;
     const size = Buffer.byteLength(rules[i]);
     if (size + bytes <= 320) { selected.add(i); bytes += size; }
   };

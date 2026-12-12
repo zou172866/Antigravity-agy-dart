@@ -140,3 +140,62 @@ test("Escaped and multibyte chunks resume by byte without lost, inserted or repe
   assert.ok(pages > 1);
   assert.equal(body, content);
 });
+
+test("an oversized instruction still reports omitted evidence and retains unrelated tasks", async t => {
+  const { client, gemini } = isolatedHost(t);
+  const { call } = await client();
+  for (const size of [8192, 8193]) {
+    const sid = "long-rule-" + size;
+    const dir = path.join(gemini, "antigravity", "brain", sid);
+    const logs = path.join(dir, ".system_generated", "logs");
+    fs.mkdirSync(logs, { recursive: true });
+    const rule = "禁止修改 src/" + "z".repeat(size - Buffer.byteLength("禁止修改 src/.ts")) + ".ts";
+    const steps = [{ type: "USER_INPUT", content: rule }, { type: "USER_INPUT", content: "/compact" },
+      { type: "CHECKPOINT", content: "# Resuming from a compaction\nContinue." }];
+    fs.writeFileSync(path.join(logs, "transcript.jsonl"), steps.map((row, i) =>
+      JSON.stringify({ ...row, step_index: i + 1, created_at: new Date().toISOString() })).join("\n") + "\n");
+    fs.writeFileSync(path.join(dir, "task.md"), "- [ ] KEEP_THIS_TASK\n");
+    const r = await call("ctx_resume", { sessionId: sid }, sid);
+    assert.deepEqual(r.openTasks, ["[ ] KEEP_THIS_TASK"]);
+    assert.equal(r.userConstraintsOmitted, true);
+    if (size === 8192) {
+      assert.equal(r.userConstraintCount, 1);
+      const { sourceId } = r.userConstraintLookup;
+      let body = "";
+      for (let ord = 0; ord < 8; ord++) {
+        const page = await call("ctx_search", { sourceId, ord, sessionId: sid }, sid);
+        body += page.chunks[0].body;
+        if (!page.hasNext) break;
+      }
+      assert.equal(body, rule);
+    } else {
+      assert.equal(r.userConstraintCount, 0);
+      assert.equal(r.userConstraintsIncomplete, true);
+      assert.match(r.userConstraintLookup, /original conversation/);
+      assert.equal(r.userConstraints, undefined);
+    }
+  }
+});
+
+test("long labels cannot crowd out chunk text or continuation offsets on the wire", async t => {
+  const { client } = isolatedHost(t);
+  const { call } = await client();
+  for (const [label, content] of [
+    ["文".repeat(2700), "UNITLABELFAIL2700"],
+    ['"'.repeat(3000), '"'.repeat(1900) + "🐟LABELTAIL" + "\\".repeat(2000)]
+  ]) {
+    const { sourceId } = await call("ctx_index", { content, label }, "label-check");
+    let restored = "";
+    for (let i = 0; i < 10; i++) {
+      const page = await call("ctx_search", { sourceId, ord: 0, byteOffset: Buffer.byteLength(restored) }, "label-check");
+      assert.ok(Buffer.byteLength(page.label) <= 240);
+      assert.match(page.label, /\.\.\.$/);
+      assert.doesNotMatch(page.label, /\ufffd/);
+      assert.ok(page.chunks[0].body.length > 0);
+      restored += page.chunks[0].body;
+      if (page.nextByteOffset === undefined) break;
+      assert.equal(page.nextByteOffset, Buffer.byteLength(restored));
+    }
+    assert.equal(restored, content);
+  }
+});

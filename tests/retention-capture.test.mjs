@@ -142,3 +142,49 @@ test("in-flight captures never displace the 50 existing session sources on redel
   assert.equal(counts.find(row => row.kind === "execution").n, 50);
   assert.equal(counts.find(row => row.kind === "execution-snapshot").n, 32);
 });
+
+test("batch snapshots complete unterminated lines at command EOF on both streams", async t => {
+  const { store, cwd } = fixture(t);
+  const sessionId = "retain-alpha";
+  const snap = createExecutionSnapshot(store, sessionId, cwd);
+  snap.push("stdout", Buffer.from("OLDPREFIX"));
+  snap.push("stderr", Buffer.from("OLDDIAG"));
+  snap.endCommand();
+  snap.push("stdout", Buffer.from("NEWFAILURE\n"));
+  snap.push("stderr", Buffer.from("NEWDIAG\nPENDINGFRAGMENT"));
+  await wait(350);
+  snap.stop();
+  const count = term => store.search({ queries: [term], worktree: cwd, sessionId }).totalMatches;
+  for (const term of ["OLDPREFIX", "NEWFAILURE", "OLDDIAG", "NEWDIAG"]) assert.equal(count(term), 1, term);
+  for (const term of ["OLDPREFIXNEWFAILURE", "OLDDIAGNEWDIAG", "PENDINGFRAGMENT"]) assert.equal(count(term), 0, term);
+  snap.discard();
+});
+
+test("batch queries report the first unshown hit, even when ten short hits fit", async t => {
+  const { tools, cwd } = fixture(t);
+  fs.writeFileSync(path.join(cwd, "series.cjs"), [
+    "for (let i = 1; i <= 12; i++) {",
+    "  console.log('BUILDFAIL MODULE' + i);",
+    "  console.log('x'.repeat(4098));",
+    "}"
+  ].join("\n"));
+  const queries = ["BUILDFAIL"];
+  const batch = await tools.ctx_batch({ commands: ["node series.cjs", ""], queries });
+  assert.equal(batch.commandsRun, 1);
+  assert.equal(batch.returnedBytes, Buffer.byteLength(batch.content));
+  assert.match(batch.content, /Showing 10 of 12 matches/);
+  assert.match(batch.content, /ctx_search\(.*offset: 10\)/);
+  const shown = [...batch.content.matchAll(/\[ord (\d+)\]/g)].map(m => Number(m[1]));
+  assert.equal(shown.length, 10);
+  const rest = await tools.ctx_search({ queries, sourceId: batch.sourceId, offset: shown.length });
+  assert.equal(rest.returned, 2);
+  assert.equal(new Set([...shown, ...rest.hits.map(h => h.ord)]).size, 12);
+});
+
+test("a batch filter with zero hits still reports the failed command", async t => {
+  const { tools, cwd } = fixture(t);
+  fs.writeFileSync(path.join(cwd, "failed.cjs"), "console.log('NORESULT'); process.exitCode = 2;");
+  const batch = await tools.ctx_batch({ commands: ["node failed.cjs"], queries: ["ABSENT_SEARCH_TERM"] });
+  assert.match(batch.content, /1 failed.*command 1 \(exit: 2\)/);
+  assert.doesNotMatch(batch.content, /NORESULT/);
+});

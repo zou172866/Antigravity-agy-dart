@@ -3,6 +3,7 @@ import { safeArchiveTail, safeLineBreak } from "./large-output-archive.js";
 import { redactSecrets } from "./security.js";
 
 const EDGE_BYTES = 32768;
+const LF = Buffer.from("\n");
 
 // A single fixed-size allocation per active stream. The first half is a
 // prefix, the second half a ring, even when stdout arrives byte by byte.
@@ -62,7 +63,15 @@ export function createExecutionSnapshot(store, sessionId, cwd) {
   return {
     push(name, chunk) {
       append(streams[name], chunk);
+      streams[name].openLine = chunk.at(-1) !== 10;
       timer ??= setTimeout(flush, saved ? 1000 : 150).unref();
+    },
+    endCommand() {
+      // EOF completes an unterminated line. Keep both streams separate across
+      // commands while retaining batch-wide redaction and the same byte caps.
+      for (const [name, stream] of Object.entries(streams)) {
+        if (stream.openLine) this.push(name, LF);
+      }
     },
     stop() {
       clearTimeout(timer);

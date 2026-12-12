@@ -1188,7 +1188,7 @@ function splitMaskedLineSentences(maskedLine) {
 function expandFileDecision(sentence, { allowGrants = true } = {}) {
   const scopePrefix = "(?:(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)(?:先)?[，,：:\\s]*|(?:for|in) (?:this|the current) (?:round|turn|task)[,:]?\\s+)?";
   const banRe = new RegExp(
-    `^(${scopePrefix}(?:(?:现在|请)?(?:禁止|严禁|不要|不得|切勿|不能|不再允许|不允许|不可以|不可)(?:再)?(?:编辑|修改|改动|改|动|读取|查看)\\s*|(?:(?:please|now)\\s+)?(?:you )?(?:do not|don't|never|must not|may no longer|are no longer authorized to|are not allowed to) (?:edit|modify|touch|read|view)\\s+|(?:I (?:now )?)?(?:revoke|withdraw|rescind) (?:your |the )?(?:permission|authorization) to (?:edit|modify|read|view)\\s+))(.+)$`,
+    `^(${scopePrefix}(?:(?:现在|请)?(?:禁止|严禁|不要|不得|切勿|不能|不再允许|不允许|不可以|不可)(?:再)?(?:编辑|修改|改动|改|动|读取|查看)\\s*|(?:(?:please|now)\\s+)?(?:you )?(?:do not|don't|never|must not|may no longer|are no longer (?:allowed|authorized) to|are not allowed to) (?:edit|modify|touch|read|view)\\s+|(?:I (?:now )?)?(?:revoke|withdraw|rescind) (?:your |the )?(?:permission|authorization) to (?:edit|modify|read|view)\\s+))(.+)$`,
     "i"
   );
   const grantRe = new RegExp(
@@ -1334,7 +1334,10 @@ function extractCandidatesFromRawText(rawText) {
     collectProhibitionSentences(trimmed, lineMask);
   }
 
-  return { tier1Prohibitions, tier2ListItems };
+  // "If anything fails, tell me" does not qualify an editing scope. Explicit
+  // prerequisites, however, must never be stripped from a permission.
+  const conditionalScope = conditionalOnly || /前提|仅当|除非|须先|\b(?:only if|unless|provided that|conditional on)\b/i.test(rawText);
+  return { tier1Prohibitions, tier2ListItems, conditionalScope };
 }
 
 const CONSTRAINT_TRAILING_PUNCT_CHARS = new Set(["。", "！", "？", "；", ";", ".", "!", "?"]);
@@ -1349,24 +1352,26 @@ function normalizeConstraintDedupKey(text) {
   return end === s.length ? s : s.slice(0, end).trimEnd();
 }
 
-// A decision supersedes an earlier one only for the same operation and exact file.
+// Keep decisions scoped to their operation and path unless the user explicitly
+// withdraws all access to that file or puts editing on hold altogether.
 function explicitFileDecision(text) {
   const trimmed = normalizeConstraintDedupKey(text);
   const clean = (trimmed.match(CONSTRAINT_LIST_ITEM_RE)?.[1]?.trim() || trimmed)
     .replace(/^(?:(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)(?:先)?[，,：:\s]*|(?:for|in) (?:this|the current) (?:round|turn|task)[,:]?\s+)/i, "");
   if (!clean || clean.length > 4608 || /[\r\n?？]/u.test(text) || /(?:吗|么|呢)$/u.test(clean)) return null;
   const grant = /^(?:现在|现已)?(?:允许|可以)(?:编辑|修改|改动|改|读取|查看)\s*|^(?:you (?:may|can) (?:now )?|you are (?:now )?(?:allowed|authorized) to )(?:edit|modify|read|view)\s+/i;
-  const only = /^(?:(?:只|仅)(?:允许|可以|能|可)?(?:编辑|修改|改动|改)\s*|(?:you (?:may|can) )?(?:only (?:edit|modify)|(?:edit|modify) only)\s+)/i;
-  const ban = /^(?:现在|请)?(?:禁止|严禁|不要|不得|切勿|不能|不再允许|不允许|不可以|不可)(?:再)?(?:编辑|修改|改动|改|动|读取|查看)\s*|^(?:(?:please|now)\s+)?(?:you )?(?:do not|don't|never|must not|may no longer|are no longer authorized to|are not allowed to) (?:edit|modify|touch|read|view)\s+/i;
-  const zhWithdraw = clean.match(/^(?:我(?:现在|已)?|现在)?(?:撤销|撤回|收回|取消)(?:你)?(?:对)?\s*(.+?)\s*的(编辑|修改|读取|查看|读|写)(?:权限|许可|授权)$/u) ||
-    clean.match(/^(.+?)\s*的(编辑|修改|读取|查看|读|写)(?:权限|许可|授权)(?:现已|已|已经)(?:撤销|撤回|收回|取消)$/u);
-  const enWithdraw = clean.match(/^(?:I (?:now )?)?(?:revoke|withdraw|rescind) (?:your |the )?(?:permission|authorization) to (edit|modify|read|view) (.+)$/i) ||
+  const only = /^(?:(?:现在|目前)?(?:只|仅)(?:允许|可以|能|可)?(?:编辑|修改|改动|改)\s*|(?:you (?:may|can) )?(?:only (?:edit|modify)|(?:edit|modify) only)\s+)/i;
+  const ban = /^(?:现在|请)?(?:禁止|严禁|不要|不得|切勿|不能|不再允许|不允许|不可以|不可)(?:再)?(?:编辑|修改|改动|改|动|读取|查看)\s*|^(?:(?:please|now)\s+)?(?:you )?(?:do not|don't|never|must not|may no longer|are no longer (?:allowed|authorized) to|are not allowed to) (?:edit|modify|touch|read|view)\s+/i;
+  const zhWithdraw = clean.match(/^(?:请)?(?:我(?:现在|已)?|现在)?(?:撤销|撤回|收回|取消)(?:刚才|刚刚|之前|此前|先前)?(?:你)?(?:对)?\s*(\S(?:.*\S)?)\s*的(编辑|修改|读取|查看|读|写)?(?:权限|许可|授权)$/u) ||
+    clean.match(/^(\S(?:.*\S)?)\s*的(编辑|修改|读取|查看|读|写)?(?:权限|许可|授权)(?:现已|已|已经)(?:撤销|撤回|收回|取消)$/u);
+  const enWithdraw = clean.match(/^(?:I (?:now )?|please )?(?:revoke|withdraw|rescind) (?:your |the )?(?:permission|authorization) to (edit|modify|read|view) (.+)$/i) ||
     clean.match(/^(edit|read|view) (?:access|permission|authorization) (?:to|for) (.+?) (?:is|has been) (?:revoked|withdrawn)$/i);
   const exclusive = only.test(clean);
   const prefix = clean.match(only) || clean.match(grant) || clean.match(ban);
   if (!prefix && !zhWithdraw && !enWithdraw) return null;
   const permitted = exclusive || grant.test(clean);
-  const action = /读|查看|\b(?:read|view)\b/i.test(zhWithdraw?.[2] ?? enWithdraw?.[1] ?? prefix[0]) ? "read" : "edit";
+  const operation = zhWithdraw ? zhWithdraw[2] : enWithdraw?.[1] ?? prefix[0];
+  const action = !operation ? "file" : /读|查看|\b(?:read|view)\b/i.test(operation) ? "read" : "edit";
   const kind = zhWithdraw || enWithdraw ? "revocation" : exclusive ? "scope" : permitted ? "grant" : "restriction";
   // A follow-up test request does not qualify the grant; an arbitrary trailing condition might.
   const target = (zhWithdraw?.[1] ?? enWithdraw?.[2] ?? clean.slice(prefix[0].length)).trim()
@@ -1374,6 +1379,17 @@ function explicitFileDecision(text) {
   const wrapper = QUOTE_CLOSE_MAP.get(target[0]);
   const quoted = Boolean(wrapper && target.endsWith(wrapper.close));
   const file = quoted ? target.slice(1, -1) : target;
+  if (zhWithdraw && !quoted && /^(?:这[个份]|该|此)(?:文件|路径)$/.test(file)) {
+    return { kind, action, unresolved: true };
+  }
+  // Multiple files comprise one exclusive scope. Splitting them into
+  // independent exclusive decisions would make the last cancel the first.
+  if (exclusive && !quoted) {
+    const files = target.split(/\s*[、,，]\s*|\s+(?:和|与|及|and|or)\s+/i);
+    if (files.length > 1 && files.every(p => p && explicitFileDecision("允许修改 " + p)?.file)) {
+      return { kind, action, file: null, grant: true, exclusive };
+    }
+  }
   if (exclusive && /^(?:测试(?:文件|代码)?|(?:the )?tests?|test files?)$/i.test(file)) {
     return { kind, action, file: null, grant: true, exclusive };
   }
@@ -1393,6 +1409,11 @@ function classifyRecoveryInstruction(text) {
   if (file) return file;
   const s = normalizeConstraintDedupKey(text);
   if (!s || s.length > 1024 || /[?？]/.test(text)) return null;
+  if (/^(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?文件$/.test(s) ||
+      /^(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?$/.test(s) ||
+      /^(?:please )?(?:(?:switch to |stay |remain )?read[- ]only(?: mode| review)?|(?:do not|don't|never|you must not) (?:edit|modify|change|touch) (?:any )?files)$/i.test(s)) {
+    return { kind: "restriction", action: "edit", file: null, exclusive: true, grant: false };
+  }
   if (/^(?:(?:上一轮|之前|此前|先前|上次)的?(?:源码|源文件|源代码)(?:修改)?授权(?:到此结束|已撤销|已失效)|(?:the )?(?:previous|prior) (?:source(?:[- ]code)?|source[- ]file) (?:edit )?(?:authorization|permission) (?:has ended|is revoked|is withdrawn))$/i.test(s))
     return { kind: "revocation", action: "previous-source-edit" };
   if (/^(?:(?:我(?:已|已经)?)?确认(?:验收)?测试(?:已|已经)?(?:通过|失败)|(?:i confirm(?: that)? |confirmed[: ,]+)?(?:the )?(?:acceptance )?tests? (?:have |has )?(?:passed|failed))$/i.test(s))
@@ -1407,6 +1428,12 @@ function classifyRecoveryInstruction(text) {
     s.match(/^(?:only (?:while|after|before)|while|until|after|before) (?:the )?(batch|phase)\s+([\w.+-]{1,100})(?=\s|,)/i);
   if (condition && /(?:允许|可以|禁止|不得|授权|\b(?:may|authorized|allowed|must not|do not)\b)/i.test(s))
     return { kind: "scope-condition", action: "phase", target: phaseKey(condition) };
+  const pauseRelease = s.match(/^(?:请)?(?:先|暂时|现在|目前)?(?:不要|别|取消|暂停)发布(?:(候选版本|版本)\s+([\w.+-]{1,128}))?(?:[，,]\s*(?:请)?等(?:待)?(?:我|我的)?(?:再次|进一步)?(?:确认|批准|通知)(?:后再发(?:布)?)?)?$/u);
+  if (pauseRelease) {
+    const [, type, id] = pauseRelease;
+    return { kind: "revocation", action: "release", target: id ? "named:" + id : "",
+      releaseType: !type ? undefined : type === "候选版本" ? "candidate" : "version" };
+  }
   const zhNamedRelease =
     s.match(/^(?:我(?:现在|现已|已)?(?:明确|正式)?(批准|授权|同意|允许|没有批准|没有授权|未批准|未授权|不批准|不允许|撤销授权|撤销批准|撤回授权|撤回批准)|(?:现在)?(禁止|不得|严禁|不要|撤销授权|撤销批准|撤回授权|撤回批准))发布(候选版本|版本)\s+([\w.+-]{1,128})$/u) ||
     s.match(/^(?:我(?:现在|现已|已)?(?:明确|正式)?)?(撤销|撤回|收回|取消)(?:对)?(?:发布)?(候选版本|版本)\s+([\w.+-]{1,128})\s*的(?:发布)?(?:授权|批准|许可)$/u) ||
@@ -1559,6 +1586,7 @@ function selectNewestUserConstraints(
   const conditionalPhases = new Set();
   const maxSubjects = Math.max(32, itemLimit * 2);
   let newerExclusiveScope = false;
+  const unresolvedWithdrawals = new Set();
   let previousSourceAuthorityRevoked = false;
   let previousSourceAuthorityRevokedPriorTurns = false;
   let newerTestStatus = false;
@@ -1619,7 +1647,7 @@ function selectNewestUserConstraints(
     const msgKey = entry.normKey || redactSecrets(rawText.trim()).text.replace(/\s+/g, " ").trim();
     const excluded = excludeStepIndices?.has(stepIndex) || excludeDedupKeys.has(msgKey) ||
       excludeDedupKeys.has(normalizeConstraintDedupKey(msgKey));
-    const { tier1Prohibitions, tier2ListItems } = extractCandidatesFromRawText(rawText);
+    const { tier1Prohibitions, tier2ListItems, conditionalScope } = extractCandidatesFromRawText(rawText);
     // Keep the order of independent constraints, but resolve repeated decisions right-to-left,
     // including two opposite instructions in the same user turn.
     let revokedSourceInThisTurn = false;
@@ -1628,6 +1656,13 @@ function selectNewestUserConstraints(
       if (historical && replyOnlyInstruction(seg)) { tier1Prohibitions[i] = null; continue; }
       const decision = classifyRecoveryInstruction(seg);
       if (!decision) continue;
+      if (decision.kind === "scope" && conditionalScope) {
+        // Retire obsolete grants without overriding bans on the target file.
+        newerExclusiveScope = true;
+        tier1Prohibitions[i] = null;
+        onIncomplete?.();
+        continue;
+      }
       if (decision.action === "phase") {
         if (decision.kind === "scope-condition") {
           conditionalPhases.add(decision.target);
@@ -1670,7 +1705,14 @@ function selectNewestUserConstraints(
         tier1Prohibitions[i] = null;
         continue;
       }
-      if (decision.action !== "edit" && decision.action !== "read") continue;
+      if (decision.action !== "edit" && decision.action !== "read" && decision.action !== "file") continue;
+      if (decision.unresolved) {
+        // A reference such as "this file" needs confirmation. Do not guess a
+        // path or replay older grants as current while the reference is unclear.
+        unresolvedWithdrawals.add(decision.action);
+        onIncomplete?.();
+        continue;
+      }
       const edit = decision.action === "edit";
       const subject = decision.action + "\0" + decision.file;
       const lowerSubject = latestFilesLower && decision.file ? subject.toLowerCase() : null;
@@ -1688,7 +1730,14 @@ function selectNewestUserConstraints(
           ? latestFilesLower.has(lowerSubject)
           : latestNegativeFilesLower.has(lowerSubject))
       );
-      if (supersededByExact || supersededByWinCase || (edit && newerExclusiveScope && decision.grant) || revokedBySourceWithdrawal) {
+      // An unqualified withdrawal invalidates both older read and edit grants.
+      // It cannot lift an independent prohibition on either operation.
+      const revokedFile = decision.grant && (
+        unresolvedWithdrawals.has("file") || unresolvedWithdrawals.has(decision.action) ||
+        (decision.file && (latestFiles.has("file\0" + decision.file) ||
+          latestFilesLower?.has("file\0" + decision.file.toLowerCase())))
+      );
+      if (supersededByExact || supersededByWinCase || revokedFile || (edit && newerExclusiveScope && decision.grant) || revokedBySourceWithdrawal) {
         tier1Prohibitions[i] = null;
       }
       if (decision.file) {
@@ -1952,9 +2001,30 @@ function readTaskMdPartial(filePath) {
     const activeCandidates = [];
     const pendingCandidates = [];
     const lines = rawText.replace(/\r\n/g, "\n").split("\n");
+    let openFence = null;
+    let currentTask = null;
     for (let i = 0; i < lines.length; i++) {
-      const m = lines[i].match(/^\s*(?:[-*+]|\d+[.)])\s*\[([ xX/])\]\s+(.*)$/);
-      if (!m) continue;
+      const line = lines[i];
+      const trimmed = line.trimStart();
+      const indent = line.length - trimmed.length;
+      const fence = stepFenceState(openFence, trimmed);
+      openFence = fence.open;
+      if (fence.isFenceBoundary || openFence) {
+        if (currentTask && indent <= currentTask.indent) currentTask = null;
+        continue;
+      }
+      const m = trimmed.match(/^(?:[-*+]|\d+[.)])\s*\[([ xX/])\]\s+(.*)$/);
+      if (!m) {
+        // Keep indented qualifications with the item before applying its byte
+        // budget. A heading, a quote or a sibling list item starts a new block.
+        if (currentTask && trimmed) {
+          if (indent > currentTask.indent && !/^(?:>|#{1,6}\s|(?:[-*+]|\d+[.)])\s)/.test(trimmed)) {
+            currentTask.raw += " " + trimmed;
+          } else currentTask = null;
+        }
+        continue;
+      }
+      currentTask = null;
       const mark = m[1];
       if (mark === "x" || mark === "X") {
         doneCount += 1;
@@ -1962,22 +2032,14 @@ function readTaskMdPartial(filePath) {
       }
       const rawBody = m[2];
       const hasBody = rawBody.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, " ").trim().length > 0;
-      if (mark === "/") {
-        inProgressCount += 1;
-        if (hasBody) {
-          totalOpenInSample += 1;
-          if (activeCandidates.length < MAX_TASK_ITEMS) {
-            activeCandidates.push({ marker: "/", raw: rawBody, lineIdx: i });
-          }
-        }
-      } else {
-        pendingCount += 1;
-        if (hasBody) {
-          totalOpenInSample += 1;
-          if (pendingCandidates.length < MAX_TASK_ITEMS) {
-            pendingCandidates.push({ marker: " ", raw: rawBody, lineIdx: i });
-          }
-        }
+      if (mark === "/") inProgressCount += 1;
+      else pendingCount += 1;
+      if (!hasBody) continue;
+      totalOpenInSample += 1;
+      const candidates = mark === "/" ? activeCandidates : pendingCandidates;
+      if (candidates.length < MAX_TASK_ITEMS) {
+        currentTask = { marker: mark, raw: rawBody, lineIdx: i, indent };
+        candidates.push(currentTask);
       }
     }
     const remainingSlots = Math.max(0, MAX_TASK_ITEMS - activeCandidates.length);
