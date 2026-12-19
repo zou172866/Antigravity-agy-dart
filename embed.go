@@ -1,0 +1,61 @@
+package agydart
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+	"regexp"
+	"strconv"
+)
+
+//go:embed all:sidecars/dashboard/index.html all:sidecars/dashboard/ui sidecars/dashboard/popout-island-win.ps1 sidecars/dashboard/popout-island-mac.js
+var dashboard embed.FS
+
+//go:embed context/ui/diagnostics.html
+var diagnostics []byte
+
+//go:embed all:skills all:rules dsh/plugin.mjs plugin.json
+var bundle embed.FS
+
+var diagnosticsAppInfoRe = regexp.MustCompile(`appInfo:\s*\{\s*name:\s*"agy-dart-diagnostics",\s*version:\s*"[^"]+"\s*\}`)
+
+func Dashboard() fs.FS {
+	sub, err := fs.Sub(dashboard, "sidecars/dashboard")
+	if err != nil {
+		panic(fmt.Sprintf("agydart: sub sidecars/dashboard: %v", err))
+	}
+	return sub
+}
+
+func Diagnostics(version string) []byte {
+	matches := diagnosticsAppInfoRe.FindAllIndex(diagnostics, -1)
+	if len(matches) != 1 {
+		panic(fmt.Sprintf("agydart: expected 1 appInfo.version match in diagnostics.html, got %d", len(matches)))
+	}
+	replacement := []byte(fmt.Sprintf(`appInfo: { name: "agy-dart-diagnostics", version: %s }`, strconv.Quote(version)))
+	out := make([]byte, 0, len(diagnostics)+len(replacement))
+	out = append(out, diagnostics[:matches[0][0]]...)
+	out = append(out, replacement...)
+	out = append(out, diagnostics[matches[0][1]:]...)
+	return out
+}
+
+func Bundle() fs.FS {
+	return bundle
+}
+
+func PopoutIslandWinScript() []byte {
+	data, err := dashboard.ReadFile("sidecars/dashboard/popout-island-win.ps1")
+	if err != nil {
+		panic(fmt.Sprintf("agydart: read popout-island-win.ps1: %v", err))
+	}
+	return data
+}
+
+func PopoutIslandMacScript() []byte {
+	data, err := dashboard.ReadFile("sidecars/dashboard/popout-island-mac.js")
+	if err != nil {
+		panic(fmt.Sprintf("agydart: read popout-island-mac.js: %v", err))
+	}
+	return data
+}

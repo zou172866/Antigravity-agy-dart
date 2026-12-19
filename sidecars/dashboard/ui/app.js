@@ -2697,8 +2697,8 @@
       if (cachedStats) {
         updateCutoffDropdown(cachedStats);
         updateExemptionsList(cachedStats);
-        updateFeaturePill('toggle-cli-filter-btn', t('cliFilterLabel'), cachedStats.cliFilterEnabled !== false);
-        updateFeaturePill('toggle-read-dedup-btn', t('readDedupLabel'), cachedStats.readDedupEnabled !== false);
+        updateFeaturePill('toggle-cli-filter-btn', t('cliFilterLabel'), (cachedStats.cliFilter ?? cachedStats.cliFilterEnabled) !== false);
+        updateFeaturePill('toggle-read-dedup-btn', t('readDedupLabel'), (cachedStats.readDedup ?? cachedStats.readDedupEnabled) !== false);
         renderCoreSettingsOverrides(cachedStats);
         renderStorageHealth(cachedDoctor?.storageHealth || cachedStats.storageHealth);
         renderGhostEfficiency(cachedStats.ghost);
@@ -2984,8 +2984,9 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (mySeq !== activeToggleSeq || hostSwitchEpoch !== reqHostEpoch) return;
-        if (currentScope === mutScope && data && data.isPaused !== undefined) {
-          updateActiveBadge(data.isPaused);
+        const nextPausedVal = data?.paused ?? data?.isPaused;
+        if (currentScope === mutScope && nextPausedVal !== undefined) {
+          updateActiveBadge(nextPausedVal);
         }
       } catch (e) {
         console.error('Failed to toggle active state', e);
@@ -3996,11 +3997,12 @@
 
             updateCutoffDropdown(s);
             updateExemptionsList(s);
-            if (s.isPaused !== undefined) {
-              updateActiveBadge(s.isPaused);
+            const srvPaused = s.paused ?? s.isPaused;
+            if (srvPaused !== undefined) {
+              updateActiveBadge(srvPaused);
             }
-            updateFeaturePill('toggle-cli-filter-btn', t('cliFilterLabel'), s.cliFilterEnabled !== false);
-            updateFeaturePill('toggle-read-dedup-btn', t('readDedupLabel'), s.readDedupEnabled !== false);
+            updateFeaturePill('toggle-cli-filter-btn', t('cliFilterLabel'), (s.cliFilter ?? s.cliFilterEnabled) !== false);
+            updateFeaturePill('toggle-read-dedup-btn', t('readDedupLabel'), (s.readDedup ?? s.readDedupEnabled) !== false);
             renderCoreSettingsOverrides(s);
             if (s.storageHealth) {
               renderStorageHealth(s.storageHealth);
@@ -4747,9 +4749,13 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json().catch(() => null);
         if (mySeq !== cliFilterToggleSeq || hostSwitchEpoch !== reqHostEpoch) return;
-        if (currentScope === mutScope && data && typeof data.cliFilterEnabled === 'boolean') {
-          updateFeaturePill('toggle-cli-filter-btn', t('cliFilterLabel'), data.cliFilterEnabled);
-          if (cachedStats) cachedStats.cliFilterEnabled = data.cliFilterEnabled;
+        const cliEnabled = typeof data?.enabled === 'boolean' ? data.enabled : data?.cliFilterEnabled;
+        if (currentScope === mutScope && typeof cliEnabled === 'boolean') {
+          updateFeaturePill('toggle-cli-filter-btn', t('cliFilterLabel'), cliEnabled);
+          if (cachedStats) {
+            cachedStats.cliFilter = cliEnabled;
+            cachedStats.cliFilterEnabled = cliEnabled;
+          }
         }
         refreshData(false);
       } catch (e) {
@@ -4778,9 +4784,13 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json().catch(() => null);
         if (mySeq !== readDedupToggleSeq || hostSwitchEpoch !== reqHostEpoch) return;
-        if (currentScope === mutScope && data && typeof data.readDedupEnabled === 'boolean') {
-          updateFeaturePill('toggle-read-dedup-btn', t('readDedupLabel'), data.readDedupEnabled);
-          if (cachedStats) cachedStats.readDedupEnabled = data.readDedupEnabled;
+        const dedupEnabled = typeof data?.enabled === 'boolean' ? data.enabled : data?.readDedupEnabled;
+        if (currentScope === mutScope && typeof dedupEnabled === 'boolean') {
+          updateFeaturePill('toggle-read-dedup-btn', t('readDedupLabel'), dedupEnabled);
+          if (cachedStats) {
+            cachedStats.readDedup = dedupEnabled;
+            cachedStats.readDedupEnabled = dedupEnabled;
+          }
         }
         refreshData(false);
       } catch (e) {

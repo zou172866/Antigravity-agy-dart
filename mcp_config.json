@@ -1,9 +1,10 @@
 {
   "mcpServers": {
     "fast": {
-      "command": "node",
+      "command": "${PLUGIN_ROOT}/bin/agy-dart",
       "args": [
-        "${PLUGIN_ROOT}/fast/mcp-server.mjs"
+        "mcp",
+        "fast"
       ],
       "tools": {
         "apply_edits": {
@@ -21,9 +22,10 @@
       }
     },
     "context": {
-      "command": "node",
+      "command": "${PLUGIN_ROOT}/bin/agy-dart",
       "args": [
-        "${PLUGIN_ROOT}/context/server.js"
+        "mcp",
+        "context"
       ],
       "timeoutSeconds": 310
     }

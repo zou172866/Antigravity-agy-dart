@@ -572,6 +572,7 @@ tr:last-child td { border-bottom: none; }
   function renderDoctor(data) {
     activeTool = "ctx_doctor";
     const doc = data.doctor || {};
+    const dh = doc.health || {};
     const feat = data.features || {};
     const rg = data.readGuard || {};
     const rd = data.readDedup || {};
@@ -588,7 +589,7 @@ tr:last-child td { border-bottom: none; }
         "agy-dart Runtime Health",
         [
           { text: isHealthy ? "Healthy" : (doc.status || "Check Failed"), cls: isHealthy ? "ok" : "err" },
-          { text: [rt.node, rt.platform, rt.arch].filter(Boolean).join(" · "), cls: "mono" }
+          { text: [rt.node || rt.go, rt.platform, rt.arch].filter(Boolean).join(" · "), cls: "mono" }
         ],
         true
       )
@@ -598,13 +599,13 @@ tr:last-child td { border-bottom: none; }
     const cards = [
       {
         label: "SQLite Store",
-        val: fmtBytes(doc.dbSizeBytes || 0),
-        sub: "SQLite " + (doc.sqliteVersion || "?") + " · WAL " + fmtBytes(doc.walSizeBytes || 0) + " · schema v" + (doc.schemaVersion || "?")
+        val: fmtBytes(doc.dbSizeBytes ?? dh.dbSizeBytes ?? 0),
+        sub: (doc.sqliteVersion ? "SQLite " + doc.sqliteVersion : "integrity " + (doc.integrity || "?")) + " · WAL " + fmtBytes(doc.walSizeBytes ?? dh.walSizeBytes ?? 0) + " · schema v" + (doc.schemaVersion || "?")
       },
       {
         label: "Read Guard",
         val: String(rg.mode || "soft"),
-        sub: "cutoff " + fmtBytes(rg.sourceCutoffBytes || 0) + " (" + (rg.sourceCutoffSource || "default") + ")"
+        sub: "cutoff " + fmtBytes(rg.sourceCutoffBytes ?? rg.noiseMaxReadBytes ?? 0) + " (" + (rg.sourceCutoffSource || rg.modeSource || "default") + ")"
       },
       {
         label: "Indexed Data",
