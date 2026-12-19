@@ -638,7 +638,7 @@ export function evaluateCacheAlerts(
         const costHint = estimateColdReprefillHint(diag, isZh);
         alerts.push(
           isZh
-            ? `**${formatK(diag.currentContextTokens)} tokens** 热缓存将在 **${remLabel}** 后过期${costHint}——尽快发送下一句可续热，或在过期后复制右侧面板「**交接简报**」执行 \`/compact <focus>\`。`
+            ? `**${formatK(diag.currentContextTokens)} tokens** 热缓存将在 **${remLabel}** 后过期${costHint}——尽快发送下一句可续热，或在过期前复制右侧面板「**交接简报**」执行 \`/compact <focus>\`。`
             : `KV-cache expiring in **${remLabel}** at **${formatK(diag.currentContextTokens)} tokens**${costHint} — send your next turn soon to stay warm, or copy Sidecar **Handoff Brief** before \`/compact <focus>\`.`
         );
       }

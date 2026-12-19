@@ -574,10 +574,18 @@ export function buildSanitizedRemoteAlertPayload({
     const used = Math.max(0, Math.floor(Number(m.usedCount || 0)));
     const max = Math.max(1, Math.floor(Number(m.maxCount || 1)));
     const remSec = Math.max(0, Math.floor(Number(m.remSec || 0)));
+    const ctxTokens = Math.max(0, Math.floor(Number(m.contextTokens || 0)));
+    const ctxK = ctxTokens >= 1000 ? Math.round(ctxTokens / 1000) : 0;
+    const compactTail =
+      ctxTokens >= 100_000
+        ? isZh
+          ? `（${ctxK}k），建议过期前 /compact`
+          : ` (${ctxK}k); /compact before expiry`
+        : "";
     title = isZh ? `agy-dart [${project}] 自动续温已耗尽` : `agy-dart [${project}] Auto-Keepalive Exhausted`;
     statusText = isZh
-      ? `状态: 自动续温已达上限（${used}/${max}），热缓存约 ${remSec}s 后过期`
-      : `Status: Auto-keepalive exhausted (${used}/${max}), warm cache expires in ~${remSec}s`;
+      ? `状态: 自动续温已达上限（${used}/${max}），热缓存约 ${remSec}s 后过期${compactTail}`
+      : `Status: Auto-keepalive exhausted (${used}/${max}), warm cache expires in ~${remSec}s${compactTail}`;
   }
 
   const finalTitle = cleanSingleLine(title, 80);

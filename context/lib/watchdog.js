@@ -4049,14 +4049,19 @@ export class WatchdogMonitor {
         : isZh
           ? `agy-dart${titleTag}：缓存即将过期`
           : `agy-dart${titleTag}: KV-Cache Expiring`;
+      const highCtxCompactUrgent = Boolean(exhaustedInfo && ctxTokens >= 100_000);
       const body = sanitizeWatchdogText(
         exhaustedInfo
-          ? isZh
-            ? `${bodyPrefix}已完成 ${exhaustedInfo.usedCount}/${exhaustedInfo.maxCount} 次自动续温，${ctxLabel}热缓存约 ${remSec} 秒后过期（TTL ${fmtDur(effectiveTtlSec)}）。继续发消息可保热，或等过期后执行 /compact。`
-            : `${bodyPrefix}Used ${exhaustedInfo.usedCount}/${exhaustedInfo.maxCount} auto-keepalives; ${ctxLabel}warm cache expires in ~${remSec}s (TTL ${fmtDur(effectiveTtlSec)}). Reply to keep warm or /compact after expiry.`
+          ? highCtxCompactUrgent
+            ? isZh
+              ? `${bodyPrefix}已完成 ${exhaustedInfo.usedCount}/${exhaustedInfo.maxCount} 次自动续温，${ctxLabel}热缓存约 ${remSec} 秒后过期（TTL ${fmtDur(effectiveTtlSec)}）。建议过期前执行 /compact 避免冷重算，或发消息保热。`
+              : `${bodyPrefix}Used ${exhaustedInfo.usedCount}/${exhaustedInfo.maxCount} auto-keepalives; ${ctxLabel}warm cache expires in ~${remSec}s (TTL ${fmtDur(effectiveTtlSec)}). Run /compact before expiry to avoid a cold re-prefill, or reply to keep warm.`
+            : isZh
+              ? `${bodyPrefix}已完成 ${exhaustedInfo.usedCount}/${exhaustedInfo.maxCount} 次自动续温，${ctxLabel}热缓存约 ${remSec} 秒后过期（TTL ${fmtDur(effectiveTtlSec)}）。继续发消息可保热，或过期前执行 /compact。`
+              : `${bodyPrefix}Used ${exhaustedInfo.usedCount}/${exhaustedInfo.maxCount} auto-keepalives; ${ctxLabel}warm cache expires in ~${remSec}s (TTL ${fmtDur(effectiveTtlSec)}). Reply to keep warm or /compact before expiry.`
           : isZh
-            ? `${bodyPrefix}${Math.round(ctxTokens / 1000)}k 上下文热缓存约 ${remSec} 秒后过期（TTL ${fmtDur(effectiveTtlSec)}）。继续发消息可保热，或等过期后执行 /compact。`
-            : `${bodyPrefix}${Math.round(ctxTokens / 1000)}k context warm cache expires in ~${remSec}s (TTL ${fmtDur(effectiveTtlSec)}). Reply to keep warm or /compact after expiry.`,
+            ? `${bodyPrefix}${Math.round(ctxTokens / 1000)}k 上下文热缓存约 ${remSec} 秒后过期（TTL ${fmtDur(effectiveTtlSec)}）。继续发消息可保热，或过期前执行 /compact。`
+            : `${bodyPrefix}${Math.round(ctxTokens / 1000)}k context warm cache expires in ~${remSec}s (TTL ${fmtDur(effectiveTtlSec)}). Reply to keep warm or /compact before expiry.`,
         220
       );
       this._ttlNotifiedKeys.set(lease.conversationId, dedupKey);
@@ -4195,7 +4200,8 @@ export class WatchdogMonitor {
           metrics: {
             usedCount: exhaustedInfo.usedCount,
             maxCount: exhaustedInfo.maxCount,
-            remSec: timing.remSec
+            remSec: timing.remSec,
+            ...(Number(lease.contextTokens || 0) > 0 ? { contextTokens: Number(lease.contextTokens) } : {})
           },
           uiLang
         },
