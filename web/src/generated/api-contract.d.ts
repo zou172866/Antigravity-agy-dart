@@ -162,18 +162,32 @@ export interface HandoffBriefDTO {
   truncated: boolean;
 }
 
+export interface HandoffLocalizedTextDTO {
+  zh: string;
+  en: string;
+}
+
 export interface HandoffRequest {
   scope?: SearchScope;
   conversationId?: string;
   sessionId?: string;
   cwd?: string;
   mode?: string;
+  conversationConfirmed?: boolean | null;
+  includeHandoffPrompt?: boolean | null;
 }
 
 export interface HandoffResponse {
   ok: boolean;
+  scope: string;
+  conversationId?: string;
   sessionId: string;
   mode: string;
+  confirmedConversation: boolean;
+  markdown: string;
+  anchors?: PromptAnchors | null;
+  handoffPrompt?: HandoffLocalizedTextDTO | null;
+  compactCommand?: HandoffLocalizedTextDTO | null;
   brief: HandoffBriefDTO;
 }
 
@@ -238,18 +252,6 @@ export interface HostSendMessageRequest {
   message: string;
   title?: string;
   projectId?: string;
-}
-
-export interface IslandAsset {
-  version?: string;
-  tag?: string;
-  platform?: string;
-  assetName: string;
-  assetUrl: string;
-  assetSha256: string;
-  signatureAlg: string;
-  signatureKeyId: string;
-  signature: string;
 }
 
 export interface IslandKeepaliveDTO {
@@ -341,6 +343,46 @@ export interface PopoutStatus {
   focusSeq: number;
   suppressedInTest?: boolean;
   error?: string;
+}
+
+export interface PromptAnchors {
+  confirmed: boolean;
+  conversationId?: string;
+  sessionId?: string;
+  workspace?: string;
+  branch?: string;
+  sampledAt?: string;
+  gitHeadStatus?: string;
+  gitHead?: string;
+  gitDirtyEntries?: number | null;
+  artifacts?: PromptArtifact[];
+  nextTasks?: string[];
+  modifiedFiles?: string[];
+  modifiedFileCount?: number | null;
+  failingChecks?: PromptCheck[];
+  passingChecks?: PromptCheck[];
+  recentSources?: PromptSource[];
+  stallSummary?: string;
+  resumeSameWindow?: string;
+  resumeCrossWindow?: string;
+}
+
+export interface PromptArtifact {
+  name: string;
+  path: string;
+}
+
+export interface PromptCheck {
+  kind: string;
+  command?: string;
+  firstErrorLine?: string;
+  summary?: string;
+  sourceId?: string;
+}
+
+export interface PromptSource {
+  id: string;
+  label: string;
 }
 
 export interface PurgeRequest {
@@ -626,7 +668,6 @@ export interface UpdateRelease {
   signature?: string;
   releaseUrl?: string;
   singleBinary?: boolean;
-  islandWinX64?: IslandAsset | null;
 }
 
 export interface UpdateRequest {
@@ -701,6 +742,8 @@ export interface WatchdogActionRequest {
   action: WatchdogAction;
   conversationId?: string;
   snoozeSec?: number | null;
+  reason?: string;
+  source?: string;
   themeMode?: UIThemeMode;
   theme?: UIThemeMode;
   palette?: UIPalette;

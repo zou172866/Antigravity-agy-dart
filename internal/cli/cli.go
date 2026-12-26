@@ -24,6 +24,7 @@ const (
 	RoleVersion
 	RoleAudit
 	RoleBenchmark
+	RoleIsland
 )
 
 func (r Role) String() string {
@@ -56,6 +57,8 @@ func (r Role) String() string {
 		return "audit"
 	case RoleBenchmark:
 		return "benchmark"
+	case RoleIsland:
+		return "island"
 	default:
 		return "unknown"
 	}
@@ -158,6 +161,11 @@ func Parse(args []string) (Command, error) {
 		cmd.Role = RoleBenchmark
 		cmd.BenchmarkTarget = "cache"
 		cmd.Recent = 10
+	case "island":
+		// The island owns its flags (--dock=...) and ignores unknown ones, so
+		// a newer launcher never keeps an older island from starting.
+		cmd.Role = RoleIsland
+		return cmd, nil
 	default:
 		return Command{Role: RoleUnknown}, fmt.Errorf("unknown command %q", sub)
 	}

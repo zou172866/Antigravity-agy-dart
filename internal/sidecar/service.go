@@ -291,7 +291,7 @@ func parseAutoFollowFlag(raw any) bool {
 }
 
 func resolveSessionScope(data map[string]any) (scope string, sess identity.SessionID) {
-	rawScope := strField(data, "scope")
+	rawScope := strings.ToLower(strField(data, "scope"))
 	convID := strField(data, "conversationId")
 	sessID := strField(data, "sessionId")
 	switch rawScope {
@@ -299,6 +299,8 @@ func resolveSessionScope(data map[string]any) (scope string, sess identity.Sessi
 		return "lifetime", identity.SessionID("all")
 	case "app", "session":
 		return "app", identity.SessionID("app")
+	case "global":
+		return "global", identity.SessionID("all")
 	case "":
 		if sessID == "all" {
 			return "lifetime", identity.SessionID("all")
@@ -528,6 +530,107 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 	}, nil
 }
 
+func buildHandoffPromptAnchors(b handoff.Brief, convID string, confirmed bool) *handoff.PromptAnchors {
+	if !confirmed {
+		return &handoff.PromptAnchors{
+			Confirmed: false,
+		}
+	}
+	cp := b.Checkpoint
+	var failing, passing []handoff.PromptCheck
+	appendSlot := func(kind string, slot *store.VerificationSlot) {
+		if slot == nil {
+			return
+		}
+		chk := handoff.PromptCheck{
+			Kind:     kind,
+			Command:  slot.Command,
+			Summary:  slot.Summary,
+			SourceID: slot.SourceID,
+		}
+		if slot.OK {
+			passing = append(passing, chk)
+		} else {
+			failing = append(failing, chk)
+		}
+	}
+	appendSlot("test", cp.LastTest)
+	appendSlot("build", cp.LastBuild)
+
+	var sources []handoff.PromptSource
+	for i, src := range b.RecentSources {
+		if i >= 6 {
+			break
+		}
+		sources = append(sources, handoff.PromptSource{ID: src.ID, Label: src.Label})
+	}
+	modFiles := cp.ModifiedFiles
+	if len(modFiles) > 12 {
+		modFiles = modFiles[:12]
+	}
+	var modCount *int
+	if cp.ModifiedFileCount > 0 || len(modFiles) > 0 {
+		n := cp.ModifiedFileCount
+		if n < len(modFiles) {
+			n = len(modFiles)
+		}
+		modCount = &n
+	}
+	tasks := b.OpenTasks
+	if len(tasks) > 5 {
+		tasks = tasks[:5]
+	}
+	resumeSame := ""
+	if b.SessionID != "" {
+		resumeSame = fmt.Sprintf("ctx_resume(sessionId='%s')", b.SessionID)
+	}
+	return &handoff.PromptAnchors{
+		Confirmed:         confirmed,
+		ConversationID:    convID,
+		SessionID:         b.SessionID,
+		Workspace:         b.Workspace,
+		Branch:            b.Branch,
+		ModifiedFiles:     modFiles,
+		ModifiedFileCount: modCount,
+		FailingChecks:     failing,
+		PassingChecks:     passing,
+		RecentSources:     sources,
+		NextTasks:         tasks,
+		ResumeSameWindow:  resumeSame,
+	}
+}
+
+func buildHandoffCompactCommand(b handoff.Brief) HandoffLocalizedTextDTO {
+	var parts []string
+	if b.Branch != "" {
+		parts = append(parts, "branch="+b.Branch)
+	}
+	if len(b.Checkpoint.ModifiedFiles) > 0 {
+		files := b.Checkpoint.ModifiedFiles
+		if len(files) > 6 {
+			files = files[:6]
+		}
+		parts = append(parts, "files="+strings.Join(files, ","))
+	}
+	if b.Checkpoint.LastTest != nil && !b.Checkpoint.LastTest.OK && b.Checkpoint.LastTest.Command != "" {
+		parts = append(parts, "failingTest="+b.Checkpoint.LastTest.Command)
+	}
+	if b.Checkpoint.LastBuild != nil && !b.Checkpoint.LastBuild.OK && b.Checkpoint.LastBuild.Command != "" {
+		parts = append(parts, "failingBuild="+b.Checkpoint.LastBuild.Command)
+	}
+	if b.SessionID != "" {
+		parts = append(parts, fmt.Sprintf("ctx_resume(%s)", b.SessionID))
+	}
+	suffix := ""
+	if len(parts) > 0 {
+		suffix = " [" + strings.Join(parts, " | ") + "]"
+	}
+	return HandoffLocalizedTextDTO{
+		Zh: "/compact 保留红线约束、已改文件、失败报错与待办，压缩后使用 ctx_resume 恢复" + suffix,
+		En: "/compact preserve constraints, modified files, failing checks & open tasks, then recover via ctx_resume" + suffix,
+	}
+}
+
 func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[string]any) (any, error) {
 	if err := validateStringFields(data, "scope", "conversationId", "sessionId", "cwd", "mode"); err != nil {
 		return nil, err
@@ -536,20 +639,90 @@ func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[s
 	if mode == "agent" && r.Method != http.MethodPost {
 		return nil, badRequest("mode=agent requires POST")
 	}
-	_, sess := resolveSessionScope(data)
+	includePrompt, hasIncludePrompt, err := boolField(data, "includeHandoffPrompt")
+	if err != nil {
+		return nil, err
+	}
+	reqConfirmed, hasReqConfirmed, err := boolField(data, "conversationConfirmed")
+	if err != nil {
+		return nil, err
+	}
+
+	resolvedScope, sess := resolveSessionScope(data)
+	convID := strField(data, "conversationId")
+	if convID == "" && resolvedScope == "conversation" {
+		convID = strField(data, "sessionId")
+	}
+	respScope := "global"
+	if resolvedScope == "conversation" && convID != "" && !isReservedIslandConvID(convID) && isSafeConvIDValue(convID) {
+		respScope = "conversation"
+	}
+	confirmedConv := respScope == "conversation"
+	if hasReqConfirmed && !reqConfirmed {
+		confirmedConv = false
+	}
+
 	var q store.Q
-	if s.deps.DB != nil {
+	if confirmedConv && s.deps.DB != nil {
 		q = s.deps.DB.Q
 	}
+	briefSess := sess
+	if !confirmedConv {
+		briefSess = ""
+	}
 	brief := handoff.BuildBrief(ctx, q, handoff.BriefOptions{
-		SessionID: sess,
-		Workspace: strField(data, "cwd"),
+		SessionID:             briefSess,
+		Workspace:             strField(data, "cwd"),
+		ConversationConfirmed: &confirmedConv,
 	})
+	anchors := buildHandoffPromptAnchors(brief, convID, confirmedConv)
+	var compactCmd *HandoffLocalizedTextDTO
+	if confirmedConv {
+		cmd := buildHandoffCompactCommand(brief)
+		compactCmd = &cmd
+	}
+
+	var promptDTO *HandoffLocalizedTextDTO
+	if confirmedConv && (!hasIncludePrompt || includePrompt) {
+		redaction := true
+		promptDTO = &HandoffLocalizedTextDTO{
+			Zh: handoff.FormatSemanticPrompt(handoff.PromptInput{
+				ConfirmedConversation:  true,
+				SecretRedactionEnabled: &redaction,
+				Lang:                   "zh",
+				Greeting:               handoff.GreetingPref{Mode: "none"},
+				Anchors:                anchors,
+			}),
+			En: handoff.FormatSemanticPrompt(handoff.PromptInput{
+				ConfirmedConversation:  true,
+				SecretRedactionEnabled: &redaction,
+				Lang:                   "en",
+				Greeting:               handoff.GreetingPref{Mode: "none"},
+				Anchors:                anchors,
+			}),
+		}
+	}
+
+	respConvID := ""
+	if respScope == "conversation" {
+		respConvID = convID
+	}
+	markdown := ""
+	if confirmedConv {
+		markdown = brief.Markdown
+	}
 	return HandoffResponse{
-		OK:        true,
-		SessionID: string(sess),
-		Mode:      mode,
-		Brief:     handoffBriefFromDomain(brief),
+		OK:                    true,
+		Scope:                 respScope,
+		ConversationID:        respConvID,
+		SessionID:             string(briefSess),
+		Mode:                  mode,
+		ConfirmedConversation: confirmedConv,
+		Markdown:              markdown,
+		Anchors:               anchors,
+		HandoffPrompt:         promptDTO,
+		CompactCommand:        compactCmd,
+		Brief:                 handoffBriefFromDomain(brief),
 	}, nil
 }
 

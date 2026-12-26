@@ -189,11 +189,13 @@ type SourceChunksRequest struct {
 }
 
 type HandoffRequest struct {
-	Scope          SearchScope `json:"scope,omitempty"`
-	ConversationID string      `json:"conversationId,omitempty"`
-	SessionID      string      `json:"sessionId,omitempty"`
-	Cwd            string      `json:"cwd,omitempty"`
-	Mode           string      `json:"mode,omitempty"`
+	Scope                 SearchScope `json:"scope,omitempty"`
+	ConversationID        string      `json:"conversationId,omitempty"`
+	SessionID             string      `json:"sessionId,omitempty"`
+	Cwd                   string      `json:"cwd,omitempty"`
+	Mode                  string      `json:"mode,omitempty"`
+	ConversationConfirmed *bool       `json:"conversationConfirmed,omitempty"`
+	IncludeHandoffPrompt  *bool       `json:"includeHandoffPrompt,omitempty"`
 }
 
 type SafetyAuditRequest struct {
@@ -265,6 +267,8 @@ type WatchdogActionRequest struct {
 	Action         watchdog.UserActionKind `json:"action"`
 	ConversationID string                  `json:"conversationId,omitempty"`
 	SnoozeSec      *int                    `json:"snoozeSec,omitempty"`
+	Reason         string                  `json:"reason,omitempty"`
+	Source         string                  `json:"source,omitempty"`
 	ThemeMode      UIThemeMode             `json:"themeMode,omitempty"`
 	Theme          UIThemeMode             `json:"theme,omitempty"`
 	Palette        UIPalette               `json:"palette,omitempty"`
@@ -483,11 +487,23 @@ func handoffBriefFromDomain(b handoff.Brief) HandoffBriefDTO {
 	}
 }
 
+type HandoffLocalizedTextDTO struct {
+	Zh string `json:"zh"`
+	En string `json:"en"`
+}
+
 type HandoffResponse struct {
-	OK        bool            `json:"ok"`
-	SessionID string          `json:"sessionId"`
-	Mode      string          `json:"mode"`
-	Brief     HandoffBriefDTO `json:"brief"`
+	OK                    bool                     `json:"ok"`
+	Scope                 string                   `json:"scope"`
+	ConversationID        string                   `json:"conversationId,omitempty"`
+	SessionID             string                   `json:"sessionId"`
+	Mode                  string                   `json:"mode"`
+	ConfirmedConversation bool                     `json:"confirmedConversation"`
+	Markdown              string                   `json:"markdown"`
+	Anchors               *handoff.PromptAnchors   `json:"anchors,omitempty"`
+	HandoffPrompt         *HandoffLocalizedTextDTO `json:"handoffPrompt,omitempty"`
+	CompactCommand        *HandoffLocalizedTextDTO `json:"compactCommand,omitempty"`
+	Brief                 HandoffBriefDTO          `json:"brief"`
 }
 
 type WatchdogResponse struct {

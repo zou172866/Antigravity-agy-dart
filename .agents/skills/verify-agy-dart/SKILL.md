@@ -18,7 +18,7 @@ Use this skill to verify `agy-dart` end-to-end against real compiled `agy-dart` 
 
 ## Launch
 
-`agy-dart` compiles to a single `CGO_ENABLED=0` Go binary (`./cmd/agy-dart`) exposing stdio JSON-RPC MCP servers (`agy-dart mcp fast`, `agy-dart mcp context`), lifecycle hooks (`agy-dart hook <event>`), `cli-filter`, HTTP/UI sidecar (`agy-dart sidecar`), and CLI audit/installer subcommands.
+`agy-dart` compiles to a single `CGO_ENABLED=0` Go binary (`./cmd/agy-dart`) exposing stdio JSON-RPC MCP servers (`agy-dart mcp fast`, `agy-dart mcp context`), lifecycle hooks (`agy-dart hook <event>`), `cli-filter`, HTTP/UI sidecar (`agy-dart sidecar`), the Windows Dynamic Island (`agy-dart island`), and CLI audit/installer subcommands.
 
 ### Backend / MCP / CLI Launch
 
@@ -67,6 +67,7 @@ Follow [features/index.md](./features/index.md) for baseline preconditions, conv
 - [Invariants, Sidecar, and Installer](./features/invariants-and-packaging.md): `gofmt`, `go vet`, `go test`, `audit prefix-budget`, `audit cache`, `sidecar` HTTP/Host/Origin/token guards (SidecarApp and Standalone), and fake-HOME `install`/`doctor`/`uninstall`.
 - [Sidecar Dashboard UI](./features/sidecar-dashboard-ui.md): live headless Chromium CDP verification of `sidecars/dashboard/`.
 - [MCP App Diagnostics UI](./features/mcp-app-diagnostics-ui.md): `ui://agy-dart/diagnostics.html` resource delivery (live) and external MCP App host iframe UI (`verified-unreachable` without an external MCP App host).
+- [Windows Dynamic Island](./features/windows-dynamic-island.md) covers native launch, isolated demo and the real handoff controller. Check the uppercase global finding separately from the web dashboard result.
 
 ### Frontend Driver Tier Order & Multi-Tab Selection
 
@@ -105,4 +106,4 @@ Common flags:
 - `--workspace <path>`: `agy-dart` repo root to test (defaults to the current working directory).
 - `--prefix <label>`: filename prefix for saved evidence files (default: `verify`).
 - `--browser <path>` (`drive-ui.go` only): explicit Chromium/Chrome/Edge executable (overrides `AGY_VERIFY_BROWSER` and auto-detection).
-- `--bin <path>` (`drive-ui.go` only): optional prebuilt `agy-dart` binary.
+- `--bin <path>` selects the same optional prebuilt `agy-dart` binary for either driver. Keep the sibling `devtools` and `httpcheck` packages in place.

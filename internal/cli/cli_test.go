@@ -22,6 +22,7 @@ func TestSilentStderrContract(t *testing.T) {
 		RoleVersion,
 		RoleAudit,
 		RoleBenchmark,
+		RoleIsland,
 		RoleUnknown,
 	}
 	for _, r := range loud {
@@ -195,6 +196,24 @@ func TestParseRolesAndFlags(t *testing.T) {
 			name:    "benchmark unknown target",
 			args:    []string{"benchmark", "bogus"},
 			wantErr: true,
+		},
+		{
+			name: "island",
+			args: []string{"island"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleIsland || c.Role.String() != "island" || len(c.RawArgs) != 1 {
+					t.Fatalf("unexpected island cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "island passes its own flags through",
+			args: []string{"island", "--dock=top-right", "--future-flag", "x"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleIsland || len(c.RawArgs) != 4 || c.RawArgs[1] != "--dock=top-right" {
+					t.Fatalf("unexpected island cmd: %+v", c)
+				}
+			},
 		},
 		{
 			name:    "invalid schema-profile",

@@ -25,9 +25,9 @@
 
 ## 2. 架构与控制流总览
 
-- **单一二进制入口（`cmd/agy-dart/main.go`）**：通过子命令分发至 `hook`、`cli-filter`、`mcp`（`fast` / `context` / `unified`）、`sidecar`、`install` / `uninstall` / `doctor` / `status` / `mode` / `tool-loading`、`outline`、`audit`（`cache` / `quota` / `memory` / `prefix-budget`）、`benchmark`、`version`。
+- **单一二进制入口（`cmd/agy-dart/main.go`）**：通过子命令分发至 `hook`、`cli-filter`、`mcp`（`fast` / `context` / `unified`）、`sidecar`、`island`、`install` / `uninstall` / `doctor` / `status` / `mode` / `tool-loading`、`outline`、`audit`（`cache` / `quota` / `memory` / `prefix-budget`）、`benchmark`、`version`。
 - **内嵌静态资源（`embed.go`）**：将 `sidecars/dashboard/index.html`、`sidecars/dashboard/ui/*`、`popout-island-mac.js`、`context/ui/diagnostics.html`、`skills/`、`rules/`、`dsh/plugin.mjs`、`plugin.json` 直接打包进 Go 二进制。
-- **独立原生伴侣进程**：Windows C++20 `/MT` 软件 Direct2D 灵动岛（`native/island-win/`）与 macOS JXA AppKit/WKWebView 灵动岛（`sidecars/dashboard/popout-island-mac.js`）。
+- **独立伴侣进程**：Windows 纯 Go 软件 Direct2D 灵动岛（`internal/islandwin/`，由 Sidecar 以 `agy-dart island` 子进程启动，支持 `amd64` 与 `arm64`，零下载）与 macOS JXA AppKit/WKWebView 灵动岛（`sidecars/dashboard/popout-island-mac.js`）。
 
 ---
 
@@ -35,7 +35,7 @@
 
 | 包路径 | 职责 |
 | :--- | :--- |
-| `cmd/agy-dart/` | CLI 分发入口与黑盒 E2E 测试（`TestE2EBinary`、`TestE2ESidecarAppMode`、`TestE2EHookContract`、`TestE2EAuditAndBenchmark`） |
+| `cmd/agy-dart/` | CLI 分发入口与黑盒 E2E 测试（`TestE2EBinary`、`TestE2ESidecarAppMode`、`TestE2EHookContract`、`TestE2EAuditAndBenchmark`、`TestE2EIsland`） |
 | `internal/cli/` | 命令行参数解析与 `SilentStderr()` 角色隔离 |
 | `internal/hooks/` | `session-start`、`pre-tool-use`（含 N1 复合命令拦截与敏感文件防护）、`post-tool-use`、`pre-invocation`、`stop` |
 | `internal/clifilter/` & `internal/filters/` | 声明式 CLI 输出压缩规则与自调用防重入（F7） |
@@ -43,6 +43,7 @@
 | `internal/contexttools/` & `internal/mcp/` | `ctx_batch`、`ctx_execute`、`ctx_index`、`ctx_search`、`ctx_stats`、`ctx_doctor`、`ctx_purge`、`ctx_resume` |
 | `internal/store/` | 纯 Go SQLite WAL + FTS5（Porter + Trigram RRF，schema v3 / `user_version = 156`） |
 | `internal/sidecar/` & `internal/watchdog/` & `internal/quota/` | Sidecar Web UI 服务器、Stall Watchdog、配额监测與灵动岛联动 |
+| `internal/islandwin/` | Windows 纯 Go 软件 Direct2D 灵动岛核心域、渲染器与 Win32 宿主（`amd64`/`arm64`） |
 | `internal/devtools/` & `internal/transcript/` | `audit`（`cache`/`quota`/`memory`/`prefix-budget`）與 `benchmark`（`cache`） |
 | `internal/installer/` | 跨宿主安装器（Antigravity、DeepSeek Harness、Claude Code、Codex） |
 | `internal/archtest/` | 架构边界与包依赖不变量静态测试 |

@@ -32,6 +32,8 @@ Preconditions:
 
 ## Gotchas
 
+- `batch_search` may wait up to 150 ms for a persisted workspace before taking the cold path. A warm lookup syncs before testing the cache. Check [index coherence](../../formal-index-coherence/SKILL.md) for AGYFST04 reload, binary-to-text edits and pool eviction. A repeat query alone cannot distinguish a snapshot hit from a rebuild.
+
 - `agy-dart mcp fast` detects `Content-Length` vs NDJSON per inbound message and replies in that message's framing; send one `\n`-terminated JSON object per line when driving NDJSON.
 - `run_checks` returns `isError: false` even when a child command exits non-zero or times out; inspect the `Checks: X/Y passed, Z failed` summary text rather than relying solely on `isError`.
 - Always pass `cwd: "<TMP_DIR>/fixture"` so the server never scans the repo or `~/.agy-dart/`.

@@ -8,16 +8,11 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/rand"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,10 +24,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"agy-dart/.agents/skills/verify-agy-dart/scripts/devtools"
 )
 
 const (
-	cdpCallTimeout  = 15 * time.Second
 	uiWaitTimeout   = 10 * time.Second
 	browserBootWait = 12 * time.Second
 )
@@ -465,626 +461,6 @@ func (b *browserProc) stop() {
 	_ = b.cmd.Wait()
 }
 
-type cdpTarget struct {
-	ID                   string `json:"id"`
-	Type                 string `json:"type"`
-	Title                string `json:"title"`
-	URL                  string `json:"url"`
-	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-}
-
-func listCDPTargets(port int) ([]cdpTarget, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("/json/list HTTP %d", resp.StatusCode)
-	}
-	var targets []cdpTarget
-	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
-		return nil, err
-	}
-	return targets, nil
-}
-
-func selectCDPTarget(targets []cdpTarget, positiveURLPrefix string) (*cdpTarget, error) {
-	skipPrefixes := []string{"devtools://", "chrome-extension://", "edge://", "chrome://"}
-	var fallback *cdpTarget
-	for i := range targets {
-		t := &targets[i]
-		if t.Type != "page" || t.WebSocketDebuggerURL == "" {
-			continue
-		}
-		skip := false
-		for _, pre := range skipPrefixes {
-			if strings.HasPrefix(t.URL, pre) {
-				skip = true
-				break
-			}
-		}
-		if skip {
-			continue
-		}
-		if positiveURLPrefix != "" && strings.HasPrefix(t.URL, positiveURLPrefix) {
-			return t, nil
-		}
-		if fallback == nil && t.URL == "about:blank" {
-			fallback = t
-		}
-	}
-	if fallback != nil && positiveURLPrefix == "" {
-		return fallback, nil
-	}
-	return nil, fmt.Errorf("no matching page target for prefix %q; candidates=%+v", positiveURLPrefix, targets)
-}
-
-// Pure Go RFC6455 WebSocket client for CDP.
-type wsConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	wmu  sync.Mutex
-}
-
-func dialWS(rawURL string) (*wsConn, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		host += ":80"
-	}
-	conn, err := net.DialTimeout("tcp", host, 5*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	keyBytes := make([]byte, 16)
-	if _, err := rand.Read(keyBytes); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	wsKey := base64.StdEncoding.EncodeToString(keyBytes)
-	reqPath := u.RequestURI()
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		reqPath, u.Host, wsKey)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	br := bufio.NewReaderSize(conn, 64*1024)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if !strings.Contains(statusLine, "101") {
-		_ = conn.Close()
-		return nil, fmt.Errorf("websocket upgrade failed: %q", strings.TrimSpace(statusLine))
-	}
-	var acceptHdr string
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			break
-		}
-		if k, v, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Sec-WebSocket-Accept") {
-			acceptHdr = strings.TrimSpace(v)
-		}
-	}
-	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	expectedAccept := base64.StdEncoding.EncodeToString(sum[:])
-	if acceptHdr != expectedAccept {
-		_ = conn.Close()
-		return nil, fmt.Errorf("invalid Sec-WebSocket-Accept %q != %q", acceptHdr, expectedAccept)
-	}
-	return &wsConn{conn: conn, br: br}, nil
-}
-
-func (w *wsConn) close() {
-	if w != nil && w.conn != nil {
-		_ = w.conn.Close()
-	}
-}
-
-func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
-	w.wmu.Lock()
-	defer w.wmu.Unlock()
-
-	var hdr [14]byte
-	hdr[0] = 0x80 | (opcode & 0x0f)
-	n := len(payload)
-	idx := 2
-	switch {
-	case n <= 125:
-		hdr[1] = 0x80 | byte(n)
-	case n <= 65535:
-		hdr[1] = 0x80 | 126
-		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
-		idx = 4
-	default:
-		hdr[1] = 0x80 | 127
-		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
-		idx = 10
-	}
-	var mask [4]byte
-	if _, err := rand.Read(mask[:]); err != nil {
-		return err
-	}
-	copy(hdr[idx:idx+4], mask[:])
-	idx += 4
-
-	masked := make([]byte, n)
-	for i := 0; i < n; i++ {
-		masked[i] = payload[i] ^ mask[i%4]
-	}
-	buf := make([]byte, idx+n)
-	copy(buf[:idx], hdr[:idx])
-	copy(buf[idx:], masked)
-	_, err := w.conn.Write(buf)
-	return err
-}
-
-func (w *wsConn) readMessage() (byte, []byte, error) {
-	var msgBuf bytes.Buffer
-	var msgOpcode byte
-	for {
-		var head [2]byte
-		if _, err := io.ReadFull(w.br, head[:]); err != nil {
-			return 0, nil, err
-		}
-		fin := (head[0] & 0x80) != 0
-		opcode := head[0] & 0x0f
-		masked := (head[1] & 0x80) != 0
-		plen := uint64(head[1] & 0x7f)
-		switch plen {
-		case 126:
-			var ext [2]byte
-			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
-				return 0, nil, err
-			}
-			plen = uint64(binary.BigEndian.Uint16(ext[:]))
-		case 127:
-			var ext [8]byte
-			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
-				return 0, nil, err
-			}
-			plen = binary.BigEndian.Uint64(ext[:])
-		}
-		var mask [4]byte
-		if masked {
-			if _, err := io.ReadFull(w.br, mask[:]); err != nil {
-				return 0, nil, err
-			}
-		}
-		payload := make([]byte, plen)
-		if plen > 0 {
-			if _, err := io.ReadFull(w.br, payload); err != nil {
-				return 0, nil, err
-			}
-			if masked {
-				for i := range payload {
-					payload[i] ^= mask[i%4]
-				}
-			}
-		}
-
-		if opcode == 0x8 {
-			return opcode, payload, io.EOF
-		}
-		if opcode == 0x9 {
-			_ = w.writeFrame(0xA, payload)
-			continue
-		}
-		if opcode == 0xA {
-			continue
-		}
-		if opcode != 0x0 {
-			msgOpcode = opcode
-		}
-		msgBuf.Write(payload)
-		if fin {
-			return msgOpcode, msgBuf.Bytes(), nil
-		}
-	}
-}
-
-type cdpError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-type cdpReply struct {
-	Result json.RawMessage `json:"result"`
-	Err    *cdpError       `json:"error"`
-}
-
-type cdpClient struct {
-	ws      *wsConn
-	mu      sync.Mutex
-	nextID  int
-	pending map[int]chan cdpReply
-	done    chan struct{}
-
-	telMu          sync.Mutex
-	consoleErrors  []string
-	logErrors      []string
-	exceptions     []string
-	failedRequests []string
-	httpErrors     []map[string]any
-	requests       map[string]map[string]any
-	loadEvents     int
-}
-
-func newCDPClient(wsURL string) (*cdpClient, error) {
-	ws, err := dialWS(wsURL)
-	if err != nil {
-		return nil, err
-	}
-	c := &cdpClient{
-		ws:       ws,
-		pending:  make(map[int]chan cdpReply),
-		done:     make(chan struct{}),
-		requests: make(map[string]map[string]any),
-	}
-	go c.readLoop()
-	return c, nil
-}
-
-func (c *cdpClient) close() {
-	c.ws.close()
-	<-c.done
-}
-
-func (c *cdpClient) readLoop() {
-	defer close(c.done)
-	for {
-		_, data, err := c.ws.readMessage()
-		if err != nil {
-			c.mu.Lock()
-			for id, ch := range c.pending {
-				ch <- cdpReply{Err: &cdpError{Code: -1, Message: err.Error()}}
-				delete(c.pending, id)
-			}
-			c.mu.Unlock()
-			return
-		}
-		var frame struct {
-			ID     int             `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-			Result json.RawMessage `json:"result"`
-			Error  *cdpError       `json:"error"`
-		}
-		if json.Unmarshal(data, &frame) != nil {
-			continue
-		}
-		if frame.ID != 0 {
-			c.mu.Lock()
-			ch := c.pending[frame.ID]
-			delete(c.pending, frame.ID)
-			c.mu.Unlock()
-			if ch != nil {
-				ch <- cdpReply{Result: frame.Result, Err: frame.Error}
-			}
-			continue
-		}
-		if frame.Method != "" {
-			c.handleEvent(frame.Method, frame.Params)
-		}
-	}
-}
-
-func (c *cdpClient) handleEvent(method string, params json.RawMessage) {
-	c.telMu.Lock()
-	defer c.telMu.Unlock()
-
-	switch method {
-	case "Page.loadEventFired":
-		c.loadEvents++
-	case "Runtime.consoleAPICalled":
-		var p struct {
-			Type string `json:"type"`
-			Args []struct {
-				Type        string `json:"type"`
-				Value       any    `json:"value"`
-				Description string `json:"description"`
-			} `json:"args"`
-		}
-		if json.Unmarshal(params, &p) == nil && p.Type == "error" {
-			var parts []string
-			for _, a := range p.Args {
-				if a.Description != "" {
-					parts = append(parts, a.Description)
-				} else if a.Value != nil {
-					parts = append(parts, fmt.Sprint(a.Value))
-				}
-			}
-			c.consoleErrors = append(c.consoleErrors, strings.Join(parts, " "))
-		}
-	case "Log.entryAdded":
-		var p struct {
-			Entry struct {
-				Source string `json:"source"`
-				Level  string `json:"level"`
-				Text   string `json:"text"`
-				URL    string `json:"url"`
-			} `json:"entry"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			txt := strings.TrimSpace(p.Entry.Text)
-			lower := strings.ToLower(txt)
-			isCSP := strings.Contains(lower, "content security policy") || strings.Contains(lower, "refused to execute") || strings.Contains(lower, "refused to apply")
-			if p.Entry.Level == "error" || p.Entry.Source == "security" || isCSP {
-				msg := fmt.Sprintf("[%s/%s] %s", p.Entry.Source, p.Entry.Level, txt)
-				if p.Entry.URL != "" {
-					msg += " (" + p.Entry.URL + ")"
-				}
-				c.logErrors = append(c.logErrors, msg)
-			}
-		}
-	case "Runtime.exceptionThrown":
-		var p struct {
-			ExceptionDetails struct {
-				Text      string `json:"text"`
-				Exception struct {
-					Description string `json:"description"`
-				} `json:"exception"`
-			} `json:"exceptionDetails"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			msg := p.ExceptionDetails.Text
-			if p.ExceptionDetails.Exception.Description != "" {
-				msg += ": " + p.ExceptionDetails.Exception.Description
-			}
-			c.exceptions = append(c.exceptions, msg)
-		}
-	case "Network.requestWillBeSent":
-		var p struct {
-			RequestID string `json:"requestId"`
-			Request   struct {
-				URL    string `json:"url"`
-				Method string `json:"method"`
-			} `json:"request"`
-			Type string `json:"type"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			c.requests[p.RequestID] = map[string]any{
-				"url":    p.Request.URL,
-				"method": p.Request.Method,
-				"type":   p.Type,
-			}
-		}
-	case "Network.responseReceived":
-		var p struct {
-			RequestID string `json:"requestId"`
-			Response  struct {
-				URL    string `json:"url"`
-				Status int    `json:"status"`
-			} `json:"response"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			if rec := c.requests[p.RequestID]; rec != nil {
-				rec["status"] = p.Response.Status
-			}
-			if p.Response.Status >= 400 {
-				c.httpErrors = append(c.httpErrors, map[string]any{
-					"url":    p.Response.URL,
-					"status": p.Response.Status,
-				})
-			}
-		}
-	case "Network.loadingFailed":
-		var p struct {
-			RequestID string `json:"requestId"`
-			ErrorText string `json:"errorText"`
-			Canceled  bool   `json:"canceled"`
-		}
-		if json.Unmarshal(params, &p) == nil && !p.Canceled {
-			urlStr := p.RequestID
-			if rec := c.requests[p.RequestID]; rec != nil {
-				if u, _ := rec["url"].(string); u != "" {
-					urlStr = u
-				}
-			}
-			c.failedRequests = append(c.failedRequests, fmt.Sprintf("%s: %s", urlStr, p.ErrorText))
-		}
-	}
-}
-
-func (c *cdpClient) call(method string, params any) (json.RawMessage, error) {
-	c.mu.Lock()
-	c.nextID++
-	id := c.nextID
-	ch := make(chan cdpReply, 1)
-	c.pending[id] = ch
-	c.mu.Unlock()
-
-	payload, err := json.Marshal(map[string]any{
-		"id":     id,
-		"method": method,
-		"params": params,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := c.ws.writeFrame(0x1, payload); err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return nil, err
-	}
-	select {
-	case rep := <-ch:
-		if rep.Err != nil {
-			return nil, fmt.Errorf("CDP %s error %d: %s", method, rep.Err.Code, rep.Err.Message)
-		}
-		return rep.Result, nil
-	case <-time.After(cdpCallTimeout):
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return nil, fmt.Errorf("CDP %s timed out", method)
-	}
-}
-
-func (c *cdpClient) eval(expr string) (any, error) {
-	raw, err := c.call("Runtime.evaluate", map[string]any{
-		"expression":    expr,
-		"returnByValue": true,
-		"awaitPromise":  true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Result struct {
-			Type        string `json:"type"`
-			Value       any    `json:"value"`
-			Description string `json:"description"`
-		} `json:"result"`
-		ExceptionDetails *struct {
-			Text      string `json:"text"`
-			Exception struct {
-				Description string `json:"description"`
-			} `json:"exception"`
-		} `json:"exceptionDetails"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, err
-	}
-	if resp.ExceptionDetails != nil {
-		return nil, fmt.Errorf("JS eval exception: %s %s", resp.ExceptionDetails.Text, resp.ExceptionDetails.Exception.Description)
-	}
-	return resp.Result.Value, nil
-}
-
-func (c *cdpClient) waitUntil(desc string, expr string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	var lastVal any
-	for time.Now().Before(deadline) {
-		val, err := c.eval(expr)
-		if err == nil {
-			lastVal = val
-			if b, ok := val.(bool); ok && b {
-				return nil
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("timed out waiting for %s (last=%v)", desc, lastVal)
-}
-
-func (c *cdpClient) captureScreenshot(outPath string) error {
-	raw, err := c.call("Page.captureScreenshot", map[string]any{
-		"format":                "png",
-		"captureBeyondViewport": false,
-	})
-	if err != nil {
-		return err
-	}
-	var resp struct {
-		Data string `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return err
-	}
-	pngBytes, err := base64.StdEncoding.DecodeString(resp.Data)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(outPath, pngBytes, 0o644)
-}
-
-type axNode struct {
-	NodeID  string `json:"nodeId"`
-	Ignored bool   `json:"ignored"`
-	Role    struct {
-		Value any `json:"value"`
-	} `json:"role"`
-	Name struct {
-		Value any `json:"value"`
-	} `json:"name"`
-	ChildIDs []string `json:"childIds"`
-}
-
-func (c *cdpClient) captureARIASnapshot(outPath string) error {
-	raw, err := c.call("Accessibility.getFullAXTree", map[string]any{})
-	if err != nil {
-		return err
-	}
-	var resp struct {
-		Nodes []axNode `json:"nodes"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return err
-	}
-	byID := make(map[string]axNode, len(resp.Nodes))
-	for _, n := range resp.Nodes {
-		byID[n.NodeID] = n
-	}
-	var buf strings.Builder
-	visited := make(map[string]bool)
-	var walk func(id string, depth int)
-	walk = func(id string, depth int) {
-		if visited[id] {
-			return
-		}
-		visited[id] = true
-		n, ok := byID[id]
-		if !ok {
-			return
-		}
-		role := fmt.Sprint(n.Role.Value)
-		if n.Role.Value == nil {
-			role = ""
-		}
-		name := ""
-		if n.Name.Value != nil {
-			name = strings.TrimSpace(fmt.Sprint(n.Name.Value))
-		}
-		nextDepth := depth
-		if !n.Ignored && role != "" && role != "none" && role != "generic" {
-			buf.WriteString(strings.Repeat("  ", depth))
-			buf.WriteString("- ")
-			buf.WriteString(role)
-			if name != "" {
-				buf.WriteString(" ")
-				buf.WriteString(strconv.Quote(name))
-			}
-			buf.WriteByte('\n')
-			nextDepth++
-		}
-		for _, cid := range n.ChildIDs {
-			walk(cid, nextDepth)
-		}
-	}
-	if len(resp.Nodes) > 0 {
-		walk(resp.Nodes[0].NodeID, 0)
-	}
-	return os.WriteFile(outPath, []byte(buf.String()), 0o644)
-}
-
-func (c *cdpClient) telemetrySnapshot() (consoleErrs, logErrs, exceptions, failedReqs []string, httpErrs []map[string]any, reqCount int) {
-	c.telMu.Lock()
-	defer c.telMu.Unlock()
-	consoleErrs = append([]string(nil), c.consoleErrors...)
-	logErrs = append([]string(nil), c.logErrors...)
-	exceptions = append([]string(nil), c.exceptions...)
-	failedReqs = append([]string(nil), c.failedRequests...)
-	httpErrs = append([]map[string]any(nil), c.httpErrors...)
-	reqCount = len(c.requests)
-	return
-}
-
 func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[string]any, error) {
 	profileDir := filepath.Join(tmpDir, "browser-profile-app")
 	bp, err := startHeadlessBrowser(browserBin, profileDir)
@@ -1093,30 +469,30 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	}
 	defer bp.stop()
 
-	targets, err := listCDPTargets(bp.cdpPort)
+	targets, err := devtools.ListTargets(bp.cdpPort)
 	if err != nil {
 		return nil, err
 	}
-	target, err := selectCDPTarget(targets, "")
+	target, err := devtools.SelectTarget(targets, "")
 	if err != nil {
 		return nil, err
 	}
-	cdp, err := newCDPClient(target.WebSocketDebuggerURL)
+	cdp, err := devtools.Dial(target.WebSocketDebuggerURL)
 	if err != nil {
 		return nil, err
 	}
-	defer cdp.close()
+	defer cdp.Close()
 
 	for _, dom := range []string{"Page.enable", "Runtime.enable", "Network.enable", "Log.enable"} {
-		if _, err := cdp.call(dom, map[string]any{}); err != nil {
+		if _, err := cdp.Call(dom, map[string]any{}); err != nil {
 			return nil, err
 		}
 	}
 	appURL := baseURL + "/?token=" + url.QueryEscape(token)
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": appURL}); err != nil {
+	if _, err := cdp.Call("Page.navigate", map[string]any{"url": appURL}); err != nil {
 		return nil, err
 	}
-	if err := cdp.waitUntil("SidecarApp DOM readiness", `(() => {
+	if err := cdp.WaitUntil("SidecarApp DOM readiness", `(() => {
 		const ver = document.getElementById('dashboard-version')?.textContent?.trim() || '';
 		const last = document.getElementById('last-updated-text')?.textContent?.trim() || '';
 		const doc = document.getElementById('doctor-status')?.textContent?.trim() || '';
@@ -1130,12 +506,22 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 		return nil, err
 	}
 
-	statsStatus, err := cdp.eval(`(async () => {
+	statsStatus, err := cdp.Eval(`(async () => {
 		const r = await window.apiFetch('/api/stats', { method: 'POST', body: '{}' });
 		return r.status;
 	})()`)
 	if err != nil {
 		return nil, err
+	}
+	// The fixture has no host session. Send an explicit conversation target.
+	reset, err := cdp.Eval(`(async () => {
+   const action='resetTtlKeepalive', conversationId='conv-verify-ttl';
+   const r=await window.apiFetch('/api/watchdog/action',{method:'POST',body:JSON.stringify({action,conversationId})});
+   const data=await r.json();
+   return r.status===200 && data.ok===true && data.action===action && data.conversationId===conversationId;
+ })()`)
+	if err != nil || reset != true {
+		return nil, fmt.Errorf("resetTtlKeepalive failed: result=%v err=%v", reset, err)
 	}
 	unauthRes, err := (&http.Client{Timeout: 5 * time.Second}).Post(baseURL+"/api/stats", "application/json", strings.NewReader("{}"))
 	if err != nil {
@@ -1153,10 +539,11 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	if streamRes.StatusCode != 404 {
 		return nil, fmt.Errorf("SidecarApp GET /api/island-stream status=%d, want 404", streamRes.StatusCode)
 	}
-	consoleErrs, logErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.telemetrySnapshot()
+	consoleErrs, logErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.TelemetrySnapshot()
 	return map[string]any{
 		"url":                  baseURL + "/?token=***",
 		"apiStatsStatus":       statsStatus,
+		"resetTtlKeepalive":    reset,
 		"unauthApiStatsStatus": unauthRes.StatusCode,
 		"islandStreamStatus":   streamRes.StatusCode,
 		"requestCount":         reqCount,
@@ -1197,13 +584,13 @@ func runUI() (retErr error) {
 		"interactions":      interactions,
 		"artifacts":         artifacts,
 	}
-	var activeCDP *cdpClient
+	var activeCDP *devtools.Client
 	var stdStderr, appStderr int
 	wroteRuntime := false
 	writeRuntime := func(status string) error {
 		runtimeReport["status"] = status
 		if activeCDP != nil {
-			cErrs, lErrs, ex, fReqs, hErrs, rCount := activeCDP.telemetrySnapshot()
+			cErrs, lErrs, ex, fReqs, hErrs, rCount := activeCDP.TelemetrySnapshot()
 			runtimeReport["requestCount"] = rCount
 			runtimeReport["consoleErrors"] = cErrs
 			runtimeReport["logErrors"] = lErrs
@@ -1278,27 +665,27 @@ func runUI() (retErr error) {
 	}
 	defer bp.stop()
 
-	targets, err := listCDPTargets(bp.cdpPort)
+	targets, err := devtools.ListTargets(bp.cdpPort)
 	if err != nil {
 		return err
 	}
-	target, err := selectCDPTarget(targets, "")
+	target, err := devtools.SelectTarget(targets, "")
 	if err != nil {
 		return err
 	}
-	cdp, err := newCDPClient(target.WebSocketDebuggerURL)
+	cdp, err := devtools.Dial(target.WebSocketDebuggerURL)
 	if err != nil {
 		return err
 	}
 	activeCDP = cdp
-	defer cdp.close()
+	defer cdp.Close()
 
 	for _, dom := range []string{"Page.enable", "Runtime.enable", "Network.enable", "Log.enable", "DOM.enable", "Accessibility.enable"} {
-		if _, err := cdp.call(dom, map[string]any{}); err != nil {
+		if _, err := cdp.Call(dom, map[string]any{}); err != nil {
 			return err
 		}
 	}
-	if _, err := cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
+	if _, err := cdp.Call("Emulation.setDeviceMetricsOverride", map[string]any{
 		"width":             1280,
 		"height":            800,
 		"deviceScaleFactor": 1,
@@ -1318,8 +705,9 @@ func runUI() (retErr error) {
 	inlineHandlerRe := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
 	hasInlineHandler := inlineHandlerRe.Match(rootHTMLBytes)
 	cspHasScriptSelf := strings.Contains(rootCSP, "script-src 'self'")
+	cspHasStyleSelf := strings.Contains(rootCSP, "style-src 'self'")
 	cspHasUnsafeInline := strings.Contains(rootCSP, "'unsafe-inline'")
-	cspPassed := rootResp.StatusCode == http.StatusOK && !hasInlineHandler && cspHasScriptSelf && !cspHasUnsafeInline
+	cspPassed := rootResp.StatusCode == http.StatusOK && !hasInlineHandler && cspHasScriptSelf && cspHasStyleSelf && !cspHasUnsafeInline
 	if !cspPassed {
 		assertionFailures = append(assertionFailures, fmt.Sprintf("csp_and_no_inline_handlers: status=%d hasInlineHandler=%v csp=%q", rootResp.StatusCode, hasInlineHandler, rootCSP))
 	}
@@ -1327,16 +715,17 @@ func runUI() (retErr error) {
 		"step":               "csp_and_no_inline_handlers",
 		"csp":                rootCSP,
 		"hasInlineHandlers":  hasInlineHandler,
+		"cspHasStyleSelf":    cspHasStyleSelf,
 		"cspHasScriptSelf":   cspHasScriptSelf,
 		"cspHasUnsafeInline": cspHasUnsafeInline,
 		"passed":             cspPassed,
 	})
 
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": sidecar.baseURL + "/"}); err != nil {
+	if _, err := cdp.Call("Page.navigate", map[string]any{"url": sidecar.baseURL + "/"}); err != nil {
 		return err
 	}
 
-	if err := cdp.waitUntil("dashboard root readiness", `(() => {
+	if err := cdp.WaitUntil("dashboard root readiness", `(() => {
 		const html = document.documentElement;
 		const metaTok = document.querySelector('meta[name="agy-dart-token"]')?.getAttribute('content') || '';
 		const ver = document.getElementById('dashboard-version')?.textContent?.trim() || '';
@@ -1357,7 +746,7 @@ func runUI() (retErr error) {
 	}
 
 	// Verify .shell computed fontFamily stays 'Source Han Sans CN' even when preload.js sets body.style.fontFamily
-	shellFontVal, err := cdp.eval(`(() => {
+	shellFontVal, err := cdp.Eval(`(() => {
 		const prev = document.body.style.fontFamily;
 		document.body.style.fontFamily = 'Arial, sans-serif';
 		const shell = document.querySelector('.shell');
@@ -1381,45 +770,45 @@ func runUI() (retErr error) {
 	})
 
 	// Verify positive/negative markers on /json/list after navigation.
-	navTargets, err := listCDPTargets(bp.cdpPort)
+	navTargets, err := devtools.ListTargets(bp.cdpPort)
 	if err != nil {
 		return err
 	}
-	if _, err := selectCDPTarget(navTargets, sidecar.baseURL+"/"); err != nil {
+	if _, err := devtools.SelectTarget(navTargets, sidecar.baseURL+"/"); err != nil {
 		return fmt.Errorf("post-navigate target verification failed: %w", err)
 	}
 
 	beforePNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-before-action.png")
 	beforeARIA := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-before-aria.txt")
-	if err := cdp.captureScreenshot(beforePNG); err != nil {
+	if err := cdp.CaptureScreenshot(beforePNG); err != nil {
 		return fmt.Errorf("before-action screenshot: %w", err)
 	}
 	artifacts["beforeScreenshot"] = beforePNG
-	if err := cdp.captureARIASnapshot(beforeARIA); err != nil {
+	if err := cdp.CaptureARIASnapshot(beforeARIA); err != nil {
 		return fmt.Errorf("before-action ARIA snapshot: %w", err)
 	}
 	artifacts["beforeAria"] = beforeARIA
 
 	// 1. Language Toggle (handles either initial 'zh' or 'en' OS locale)
-	initZh, _ := cdp.eval(`document.getElementById('lang-zh-btn')?.classList.contains('is-active') === true`)
+	initZh, _ := cdp.Eval(`document.getElementById('lang-zh-btn')?.classList.contains('is-active') === true`)
 	firstBtn, firstLang := "lang-zh-btn", "zh"
 	secondBtn, secondLang := "lang-en-btn", "en"
 	if b, ok := initZh.(bool); ok && b {
 		firstBtn, firstLang = "lang-en-btn", "en"
 		secondBtn, secondLang = "lang-zh-btn", "zh"
 	}
-	beforeTitle, _ := cdp.eval(`document.querySelector('[data-i18n="appTitle"]')?.textContent?.trim()`)
-	if _, err := cdp.eval(fmt.Sprintf(`document.getElementById(%q).click()`, firstBtn)); err != nil {
+	beforeTitle, _ := cdp.Eval(`document.querySelector('[data-i18n="appTitle"]')?.textContent?.trim()`)
+	if _, err := cdp.Eval(fmt.Sprintf(`document.getElementById(%q).click()`, firstBtn)); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("language switched to "+firstLang, fmt.Sprintf(`localStorage.getItem('agy-dart-ui-lang') === %q && document.getElementById(%q)?.classList.contains('is-active')`, firstLang, firstBtn), uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("language switched to "+firstLang, fmt.Sprintf(`localStorage.getItem('agy-dart-ui-lang') === %q && document.getElementById(%q)?.classList.contains('is-active')`, firstLang, firstBtn), uiWaitTimeout); err != nil {
 		return err
 	}
-	switchedTitle, _ := cdp.eval(`document.querySelector('[data-i18n="appTitle"]')?.textContent?.trim()`)
-	if _, err := cdp.eval(fmt.Sprintf(`document.getElementById(%q).click()`, secondBtn)); err != nil {
+	switchedTitle, _ := cdp.Eval(`document.querySelector('[data-i18n="appTitle"]')?.textContent?.trim()`)
+	if _, err := cdp.Eval(fmt.Sprintf(`document.getElementById(%q).click()`, secondBtn)); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("language restored to "+secondLang, fmt.Sprintf(`localStorage.getItem('agy-dart-ui-lang') === %q && document.getElementById(%q)?.classList.contains('is-active')`, secondLang, secondBtn), uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("language restored to "+secondLang, fmt.Sprintf(`localStorage.getItem('agy-dart-ui-lang') === %q && document.getElementById(%q)?.classList.contains('is-active')`, secondLang, secondBtn), uiWaitTimeout); err != nil {
 		return err
 	}
 	langPassed := switchedTitle != beforeTitle && switchedTitle != nil && beforeTitle != nil
@@ -1436,19 +825,19 @@ func runUI() (retErr error) {
 	})
 
 	// 2. Appearance Menu (Open popover, capture screenshot, sweep all 8 palettes x 2 themes for opaque surfaces, then set sakura + mocha)
-	if _, err := cdp.eval(`document.getElementById('appearance-menu-btn').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('appearance-menu-btn').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("appearance menu opened for palette", `Boolean(document.getElementById('appearance-palette-sakura'))`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("appearance menu opened for palette", `Boolean(document.getElementById('appearance-palette-sakura'))`, uiWaitTimeout); err != nil {
 		return err
 	}
 	appearancePNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-appearance-menu.png")
-	if err := cdp.captureScreenshot(appearancePNG); err != nil {
+	if err := cdp.CaptureScreenshot(appearancePNG); err != nil {
 		return fmt.Errorf("appearance menu screenshot: %w", err)
 	}
 	artifacts["appearanceMenuScreenshot"] = appearancePNG
 
-	surfaceSweepRaw, err := cdp.eval(`(() => {
+	surfaceSweepRaw, err := cdp.Eval(`(() => {
 		const isOpaque = (color) => {
 			if (!color || color === 'transparent') return false;
 			const m = color.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
@@ -1525,22 +914,22 @@ func runUI() (retErr error) {
 		assertionFailures = append(assertionFailures, fmt.Sprintf("surface_opacity_and_palettes: unexpected eval result %T", surfaceSweepRaw))
 	}
 
-	if _, err := cdp.eval(`document.getElementById('appearance-palette-sakura').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('appearance-palette-sakura').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("palette=sakura", `document.documentElement.getAttribute('data-palette') === 'sakura'`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("palette=sakura", `document.documentElement.getAttribute('data-palette') === 'sakura'`, uiWaitTimeout); err != nil {
 		return err
 	}
-	if _, err := cdp.eval(`if (!document.getElementById('appearance-theme-mocha')) document.getElementById('appearance-menu-btn').click()`); err != nil {
+	if _, err := cdp.Eval(`if (!document.getElementById('appearance-theme-mocha')) document.getElementById('appearance-menu-btn').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("appearance menu opened for theme", `Boolean(document.getElementById('appearance-theme-mocha'))`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("appearance menu opened for theme", `Boolean(document.getElementById('appearance-theme-mocha'))`, uiWaitTimeout); err != nil {
 		return err
 	}
-	if _, err := cdp.eval(`document.getElementById('appearance-theme-mocha').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('appearance-theme-mocha').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("palette=sakura and theme=mocha", `document.documentElement.getAttribute('data-palette') === 'sakura' && document.documentElement.getAttribute('data-theme') === 'mocha'`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("palette=sakura and theme=mocha", `document.documentElement.getAttribute('data-palette') === 'sakura' && document.documentElement.getAttribute('data-theme') === 'mocha'`, uiWaitTimeout); err != nil {
 		return err
 	}
 	interactions = append(interactions, map[string]any{
@@ -1551,10 +940,10 @@ func runUI() (retErr error) {
 	})
 
 	// 3. Section Jump Navigation -> #gates-health-accordion
-	if _, err := cdp.eval(`document.querySelector('[data-nav-target="gates-health-accordion"]').click()`); err != nil {
+	if _, err := cdp.Eval(`document.querySelector('[data-nav-target="gates-health-accordion"]').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("section jump nav active", `document.querySelector('[data-nav-target="gates-health-accordion"]')?.getAttribute('aria-current') === 'true' && document.getElementById('gates-health-accordion')?.open === true`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("section jump nav active", `document.querySelector('[data-nav-target="gates-health-accordion"]')?.getAttribute('aria-current') === 'true' && document.getElementById('gates-health-accordion')?.open === true`, uiWaitTimeout); err != nil {
 		return err
 	}
 	interactions = append(interactions, map[string]any{
@@ -1564,21 +953,21 @@ func runUI() (retErr error) {
 	})
 
 	// 4. Lifecycle Gate Toggle (#toggle-cli-filter-btn)
-	beforeCli, _ := cdp.eval(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled')`)
-	if _, err := cdp.eval(`document.getElementById('toggle-cli-filter-btn').click()`); err != nil {
+	beforeCli, _ := cdp.Eval(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled')`)
+	if _, err := cdp.Eval(`document.getElementById('toggle-cli-filter-btn').click()`); err != nil {
 		return err
 	}
 	wantFlip := "0"
 	if beforeCli == "0" {
 		wantFlip = "1"
 	}
-	if err := cdp.waitUntil("cli-filter gate toggled", fmt.Sprintf(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled') === %q`, wantFlip), uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("cli-filter gate toggled", fmt.Sprintf(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled') === %q`, wantFlip), uiWaitTimeout); err != nil {
 		return err
 	}
-	if _, err := cdp.eval(`document.getElementById('toggle-cli-filter-btn').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('toggle-cli-filter-btn').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("cli-filter gate restored", fmt.Sprintf(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled') === %q`, beforeCli), uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("cli-filter gate restored", fmt.Sprintf(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled') === %q`, beforeCli), uiWaitTimeout); err != nil {
 		return err
 	}
 	interactions = append(interactions, map[string]any{
@@ -1589,17 +978,17 @@ func runUI() (retErr error) {
 	})
 
 	// 5. Handoff Brief Drawer (#kv-handoff-btn -> #kv-handoff-drawer -> #kv-handoff-close-btn)
-	if _, err := cdp.eval(`document.getElementById('kv-handoff-btn').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('kv-handoff-btn').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("handoff drawer populated", `!document.getElementById('kv-handoff-drawer')?.classList.contains('hidden') && (document.getElementById('kv-handoff-preview')?.textContent?.trim()?.length || 0) > 0`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("handoff drawer populated", `!document.getElementById('kv-handoff-drawer')?.classList.contains('hidden') && (document.getElementById('kv-handoff-preview')?.textContent?.trim()?.length || 0) > 0`, uiWaitTimeout); err != nil {
 		return err
 	}
-	handoffLen, _ := cdp.eval(`document.getElementById('kv-handoff-preview')?.textContent?.trim()?.length || 0`)
-	if _, err := cdp.eval(`document.getElementById('kv-handoff-close-btn').click()`); err != nil {
+	handoffLen, _ := cdp.Eval(`document.getElementById('kv-handoff-preview')?.textContent?.trim()?.length || 0`)
+	if _, err := cdp.Eval(`document.getElementById('kv-handoff-close-btn').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("handoff drawer closed", `document.getElementById('kv-handoff-drawer')?.classList.contains('hidden')`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("handoff drawer closed", `document.getElementById('kv-handoff-drawer')?.classList.contains('hidden')`, uiWaitTimeout); err != nil {
 		return err
 	}
 	interactions = append(interactions, map[string]any{
@@ -1609,7 +998,7 @@ func runUI() (retErr error) {
 	})
 
 	// 6. Local FTS5 Search (#search-input + #search-submit-btn [data-testid="search-submit"])
-	if _, err := cdp.eval(`(() => {
+	if _, err := cdp.Eval(`(() => {
 		const inp = document.getElementById('search-input');
 		inp.value = 'agyDartVerifyToken';
 		inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1619,15 +1008,15 @@ func runUI() (retErr error) {
 	})()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("search completed", `(() => {
+	if err := cdp.WaitUntil("search completed", `(() => {
 		const el = document.getElementById('search-results');
 		const txt = el?.textContent?.trim() || '';
 		return txt !== '' && !txt.startsWith('Searching') && !txt.startsWith('正在检索');
 	})()`, uiWaitTimeout); err != nil {
 		return err
 	}
-	searchText, _ := cdp.eval(`document.getElementById('search-results')?.textContent?.trim()`)
-	searchHitCountRaw, _ := cdp.eval(`document.querySelectorAll('#search-results .result-item').length`)
+	searchText, _ := cdp.Eval(`document.getElementById('search-results')?.textContent?.trim()`)
+	searchHitCountRaw, _ := cdp.Eval(`document.querySelectorAll('#search-results .result-item').length`)
 	searchHitCount := 0
 	if n, ok := searchHitCountRaw.(float64); ok {
 		searchHitCount = int(n)
@@ -1645,26 +1034,26 @@ func runUI() (retErr error) {
 	})
 
 	// 7. Source Chunks Inspect (/api/source-chunks via #sources-list in lifetime scope)
-	if _, err := cdp.eval(`document.getElementById('scope-lifetime-btn').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('scope-lifetime-btn').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("recent seeded source visible in #sources-list", `Boolean(document.querySelector('#sources-list button.source-row.is-clickable[data-source-id]'))`, uiWaitTimeout); err != nil {
+	if err := cdp.WaitUntil("recent seeded source visible in #sources-list", `Boolean(document.querySelector('#sources-list button.source-row.is-clickable[data-source-id]'))`, uiWaitTimeout); err != nil {
 		return err
 	}
-	clickedSourceLabel, _ := cdp.eval(`(() => {
+	clickedSourceLabel, _ := cdp.Eval(`(() => {
 		const btn = document.querySelector('#sources-list button.source-row.is-clickable[data-source-id]');
 		const label = btn?.getAttribute('data-source-label') || '';
 		btn.click();
 		return label;
 	})()`)
-	if err := cdp.waitUntil("source chunks rendered", `(() => {
+	if err := cdp.WaitUntil("source chunks rendered", `(() => {
 		const el = document.getElementById('search-results');
 		const txt = el?.textContent?.trim() || '';
 		return txt !== '' && !txt.startsWith('Loading') && !txt.startsWith('正在加载') && txt.includes('agyDartVerifyToken');
 	})()`, uiWaitTimeout); err != nil {
 		return err
 	}
-	chunkCountRaw, _ := cdp.eval(`document.querySelectorAll('#search-results .result-item').length`)
+	chunkCountRaw, _ := cdp.Eval(`document.querySelectorAll('#search-results .result-item').length`)
 	chunkCount := 0
 	if n, ok := chunkCountRaw.(float64); ok {
 		chunkCount = int(n)
@@ -1682,20 +1071,20 @@ func runUI() (retErr error) {
 
 	afterPNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-after-action.png")
 	afterARIA := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-after-aria.txt")
-	if err := cdp.captureScreenshot(afterPNG); err != nil {
+	if err := cdp.CaptureScreenshot(afterPNG); err != nil {
 		return fmt.Errorf("after-action screenshot: %w", err)
 	}
 	artifacts["afterScreenshot"] = afterPNG
-	if err := cdp.captureARIASnapshot(afterARIA); err != nil {
+	if err := cdp.CaptureARIASnapshot(afterARIA); err != nil {
 		return fmt.Errorf("after-action ARIA snapshot: %w", err)
 	}
 	artifacts["afterAria"] = afterARIA
 
 	// 8. Frameless Dynamic Island Mode (?popout=1&frameless=1)
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": sidecar.baseURL + "/?popout=1&frameless=1"}); err != nil {
+	if _, err := cdp.Call("Page.navigate", map[string]any{"url": sidecar.baseURL + "/?popout=1&frameless=1"}); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("frameless island mounted", `(() => {
+	if err := cdp.WaitUntil("frameless island mounted", `(() => {
 		const html = document.documentElement;
 		return document.readyState === 'complete' &&
 			html.getAttribute('data-popout') === '1' &&
@@ -1705,10 +1094,10 @@ func runUI() (retErr error) {
 	})()`, uiWaitTimeout); err != nil {
 		return err
 	}
-	if _, err := cdp.eval(`document.getElementById('island-capsule-bar').click()`); err != nil {
+	if _, err := cdp.Eval(`document.getElementById('island-capsule-bar').click()`); err != nil {
 		return err
 	}
-	if err := cdp.waitUntil("frameless island expanded", `(() => {
+	if err := cdp.WaitUntil("frameless island expanded", `(() => {
 		const html = document.documentElement;
 		const strip = document.getElementById('island-frameless-strip');
 		const r = strip ? strip.getBoundingClientRect() : null;
@@ -1717,7 +1106,7 @@ func runUI() (retErr error) {
 		return err
 	}
 	popoutPNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-popout.png")
-	if err := cdp.captureScreenshot(popoutPNG); err != nil {
+	if err := cdp.CaptureScreenshot(popoutPNG); err != nil {
 		return fmt.Errorf("popout screenshot: %w", err)
 	}
 	artifacts["popoutScreenshot"] = popoutPNG
@@ -1727,7 +1116,7 @@ func runUI() (retErr error) {
 		"passed":     true,
 	})
 
-	consoleErrs, logErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.telemetrySnapshot()
+	consoleErrs, logErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.TelemetrySnapshot()
 	runtimeReport["requestCount"] = reqCount
 	runtimeReport["consoleErrors"] = consoleErrs
 	runtimeReport["logErrors"] = logErrs
@@ -1735,7 +1124,7 @@ func runUI() (retErr error) {
 	runtimeReport["failedRequests"] = failedReqs
 	runtimeReport["httpErrors"] = httpErrs
 	activeCDP = nil
-	cdp.close()
+	cdp.Close()
 	bp.stop()
 	stdStderr = sidecar.stop()
 

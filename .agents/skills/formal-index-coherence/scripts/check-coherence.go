@@ -1,6 +1,9 @@
 package main
 
 import (
+	"agy-dart/internal/index"
+	"agy-dart/internal/pathutil"
+
 	"bufio"
 	"bytes"
 	"encoding/json"
@@ -1020,7 +1023,155 @@ func runPoolEvictionCheck(client *mcpClient, root string, seed uint32, steps int
 	return comparisons, nil
 }
 
-func main() {
+// Exercise the publication boundary directly. A later batch_search would
+// call Sync again and mask a stale WaitBrief result.
+func checkSnapshots(root string) error {
+	dir := filepath.Join(root, "persist")
+	snapDir := filepath.Join(root, "snapshot")
+	for _, d := range []string{dir, snapDir} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			return err
+		}
+	}
+	confirmed, err := pathutil.ConfirmRoot(dir)
+	if err != nil {
+		return err
+	}
+	real := confirmed.Real()
+	write := func(name, body string) error { return os.WriteFile(filepath.Join(dir, name), []byte(body), 0600) }
+	for name, body := range map[string]string{"a.txt": "OriginalA", "drop.txt": "VanishingB", "binary.txt": "\x00\x00\x00\x00"} {
+		if err := write(name, body); err != nil {
+			return err
+		}
+	}
+	pool := func() *index.Pool {
+		p := index.NewPool(2, index.DefaultFullBudgetBytes)
+		p.SetSnapshotDir(snapDir)
+		return p
+	}
+	p := pool()
+	if p.WaitBrief(confirmed, time.Second) != nil {
+		return fmt.Errorf("cold WaitBrief returned a workspace without a snapshot")
+	}
+	first, err := p.GetOrBuild(real)
+	p.Close()
+	if err != nil {
+		return err
+	}
+	if p.Get(real) != nil {
+		return fmt.Errorf("Close retained a workspace")
+	}
+	files, err := filepath.Glob(filepath.Join(snapDir, "*.agyfst"))
+	if err != nil || len(files) != 1 {
+		return fmt.Errorf("expected one snapshot after Close, got %v (%v)", files, err)
+	}
+	file := files[0]
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(data, []byte("AGYFST04")) {
+		return fmt.Errorf("expected AGYFST04")
+	}
+	loaded, err := index.LoadSnapshot(file, real, index.DefaultFullBudgetBytes)
+	if err != nil {
+		return fmt.Errorf("decode v4: %w", err)
+	}
+	if loaded.ID() == first.ID() {
+		return fmt.Errorf("snapshot reused workspace ID")
+	}
+	if _, err := index.LoadSnapshot(file, pathutil.Abs(snapDir), index.DefaultFullBudgetBytes); err == nil {
+		return fmt.Errorf("accepted foreign root")
+	}
+
+	check := func(ws *index.Workspace, rel, needle string) error {
+		ids, ok := ws.LookupCandidates(needle, true)
+		if ok {
+			for _, id := range ids {
+				rec, text, fresh := ws.ReadFreshContent(int(id))
+				if fresh && rec.RelPosix == rel && string(text) == needle {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("SnapshotCoherence: missing %s = %q in fresh candidates %v", rel, needle, ids)
+	}
+	if err := check(loaded, "a.txt", "OriginalA"); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(dir, "drop.txt")); err != nil {
+		return err
+	}
+	changes := map[string]string{"a.txt": "OmegaReplacementZZ", "new.txt": "QQNewFile", "binary.txt": "FormerBinaryXX"}
+	for rel, body := range changes {
+		if err := write(rel, body); err != nil {
+			return err
+		}
+	}
+	p = pool()
+	defer p.Close()
+	ws := p.WaitBrief(confirmed, 5*time.Second)
+	if ws == nil || ws.Mode() != index.ModeTrigramOnly || ws.ID() == first.ID() || p.WaitBrief(confirmed, 0) != ws {
+		return fmt.Errorf("WaitBrief failed to publish a fresh v4 workspace")
+	}
+	for rel, body := range changes {
+		if err := check(ws, rel, body); err != nil {
+			return err
+		}
+	}
+	if id, ok := ws.LookupByRel("drop.txt"); ok {
+		if _, _, live := ws.ReadFreshContent(id); live {
+			return fmt.Errorf("deleted file still readable")
+		}
+	}
+	gen := ws.Generation()
+	const edited = "EditedAfterPublish"
+	if err := write("a.txt", edited); err != nil {
+		return err
+	}
+	if err := p.Invalidate(real, []pathutil.Abs{pathutil.Abs(filepath.Join(string(real), "a.txt"))}); err != nil {
+		return err
+	}
+	if ws.Generation() <= gen {
+		return fmt.Errorf("invalidated without advancing generation")
+	}
+	if err := check(ws, "a.txt", edited); err != nil {
+		return err
+	}
+	p.Close()
+	if p.Get(real) != nil {
+		return fmt.Errorf("publication survived Close")
+	}
+	if got, err := p.GetOrBuild(real); err == nil || got != nil || p.Get(real) != nil {
+		return fmt.Errorf("NoPublishAfterClose: closed pool published a flight")
+	}
+
+	data[len(data)-1] ^= 1
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		return err
+	}
+	if _, err := index.LoadSnapshot(file, real, index.DefaultFullBudgetBytes); err == nil {
+		return fmt.Errorf("accepted corrupted v4 body")
+	}
+	rebuilt := pool()
+	defer rebuilt.Close()
+	fresh, err := rebuilt.GetOrBuild(real)
+	if err != nil {
+		return err
+	}
+	if err := check(fresh, "a.txt", edited); err != nil {
+		return err
+	}
+	rebuilt.Close()
+	if _, err := index.LoadSnapshot(file, real, index.DefaultFullBudgetBytes); err != nil {
+		return fmt.Errorf("failed to replace corrupt snapshot: %w", err)
+	}
+	fmt.Println("  AGYFST04: round trip, WaitBrief, invalidate, Close and corruption fallback PASS")
+	return nil
+}
+
+func main() { os.Exit(run()) }
+func run() int {
 	var (
 		seedFlag  int64
 		stepsFlag int
@@ -1039,7 +1190,7 @@ func main() {
 
 	if stepsFlag < 1 {
 		fmt.Println("check-coherence could not run: --steps must be >= 1")
-		os.Exit(2)
+		return 2
 	}
 	var seed uint32
 	if seedFlag < 0 {
@@ -1051,7 +1202,7 @@ func main() {
 	root, err := os.MkdirTemp("", "agy-dart-coherence-*")
 	if err != nil {
 		fmt.Printf("check-coherence could not run: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 	defer func() {
 		if keep {
@@ -1079,15 +1230,19 @@ func main() {
 		buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := buildCmd.CombinedOutput(); err != nil {
 			fmt.Printf("check-coherence could not run: go build failed: %v\n%s\n", err, string(out))
-			os.Exit(2)
+			return 2
 		}
 	}
 
+	if err := checkSnapshots(root); err != nil {
+		fmt.Println("FAIL:", err)
+		return 1
+	}
 	env := isolatedEnv(home, dbPath, cfgPath)
 	client, err := startFastMCP(binPath, env, root)
 	if err != nil {
 		fmt.Printf("check-coherence could not run: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 	defer func() { _ = client.close() }()
 
@@ -1107,10 +1262,10 @@ func main() {
 			if errors.As(err, &mm) {
 				fmt.Println(mm.Error())
 				fmt.Println("FAIL")
-				os.Exit(1)
+				return 1
 			}
 			fmt.Printf("check-coherence could not run: %v\n", err)
-			os.Exit(2)
+			return 2
 		}
 		keys := make([]string, 0, len(opCounts))
 		for k := range opCounts {
@@ -1130,17 +1285,18 @@ func main() {
 		if errors.As(err, &mm) {
 			fmt.Println(mm.Error())
 			fmt.Println("FAIL")
-			os.Exit(1)
+			return 1
 		}
 		fmt.Printf("check-coherence could not run: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 	fmt.Printf("  pool-eviction: %d comparisons, 0 mismatches\n", evictComparisons)
 
 	if client.errBuf.Len() > 0 {
 		fmt.Printf("check-coherence could not run: fast MCP wrote to stderr: %s\n", client.errBuf.String())
-		os.Exit(2)
+		return 2
 	}
 
 	fmt.Println("PASS: every batch_search and read_slices answer matched a fresh scan of the disk")
+	return 0
 }

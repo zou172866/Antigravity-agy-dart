@@ -1,6 +1,6 @@
 # MCP App Diagnostics UI (`context/ui/diagnostics.html`)
 
-`context/ui/diagnostics.html` is an embedded MCP App HTML view (`ui://agy-dart/diagnostics.html`, registered on both `agy-dart mcp context` and `agy-dart mcp unified`) that displays `ctx_doctor` and `ctx_stats` diagnostics inside a host iframe when a client advertises `io.modelcontextprotocol/ui` (`text/html;profile=mcp-app`).
+`context/ui/diagnostics.html` is an embedded typed Preact MCP App HTML view (`ui://agy-dart/diagnostics.html`, registered on both `agy-dart mcp context` and `agy-dart mcp unified`) that displays `ctx_doctor` and `ctx_stats` diagnostics inside a host iframe when a client advertises `io.modelcontextprotocol/ui` (`text/html;profile=mcp-app`).
 
 ## Sub-features
 
@@ -22,6 +22,8 @@ Preconditions:
 - **Interactive iframe UI (`verified-unreachable`).** Tried paths: (1) `agy-dart sidecar` HTTP routes (`GET /diagnostics.html`, `GET /ui/diagnostics.html`) return `404` (`"Not Found"` in Standalone, `"Not found"` in SidecarApp) because `internal/sidecar/front.go` only serves `sidecars/dashboard/`; (2) opening `context/ui/diagnostics.html` standalone without an MCP App parent frame causes `ui/initialize` over `window.parent.postMessage` to time out after 15s and leaves `#root` at `"Connecting to agy-dart diagnostics…"`. Unmet precondition: requires an external MCP App host frame implementing the `io.modelcontextprotocol/ui` `postMessage` handshake and forwarding `tools/call` back to `agy-dart mcp context`.
 
 ## Gotchas
+
+- `web/scripts/build-diagnostics.mjs` bundles `web/src/diagnostics/main.tsx` and CSS into the HTML resource. The sidecar's self-only script and style CSP applies to dashboard pages. The external MCP App host supplies the iframe environment for this resource.
 
 - Do not fake an external MCP App host harness inside `drive-ui.go` to claim the interactive iframe UI was live-verified; keep `mcp-app-resource-read` verified via `drive-verify.go` and `mcp-app-iframe-ui` explicitly marked `verified-unreachable`.
 - `AGY_DART_MCP_APP_HTML` overrides the embedded `context/ui/diagnostics.html` if set to a regular `.html`/`.htm` file `<= 2 MiB`; always strip `AGY_DART_*` in isolated verification runs.

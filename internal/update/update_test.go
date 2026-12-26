@@ -465,3 +465,28 @@ func TestDefaultSignatureAndURLValidation(t *testing.T) {
 		t.Fatalf("expected Check to reject javascript: releaseUrl, got %v", err)
 	}
 }
+
+func TestRepoLatestJSONMatchesSchema(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "latest.json"))
+	if err != nil {
+		t.Fatalf("read repo latest.json: %v", err)
+	}
+	var manifest struct {
+		Release
+		PublishedAt  string          `json:"publishedAt"`
+		AssetFormat  string          `json:"assetFormat"`
+		IslandWinX64 json.RawMessage `json:"islandWinX64,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&manifest); err != nil {
+		t.Fatalf("latest.json does not match the update schema: %v", err)
+	}
+	var release Release
+	if err := json.Unmarshal(raw, &release); err != nil {
+		t.Fatalf("Release must ignore legacy islandWinX64 field: %v", err)
+	}
+	if err := VerifyManifestSignature(release, DefaultPublicKeyPEM, ManifestKeyID); err != nil {
+		t.Fatalf("latest.json signature: %v", err)
+	}
+}

@@ -719,19 +719,22 @@ func TestE2EBinary(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start sidecar: %v", err)
 		}
-		waitCh := make(chan error, 1)
+		var waitErr error
+		waitDone := make(chan struct{})
 		go func() {
-			waitCh <- cmd.Wait()
+			waitErr = cmd.Wait()
+			close(waitDone)
 		}()
-		waited := false
 		t.Cleanup(func() {
-			if waited {
+			select {
+			case <-waitDone:
 				return
+			default:
 			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			<-waitCh
+			<-waitDone
 		})
 
 		sc := bufio.NewScanner(outR)
@@ -813,15 +816,13 @@ func TestE2EBinary(t *testing.T) {
 		client.CloseIdleConnections()
 		if runtime.GOOS == "windows" {
 			_ = cmd.Process.Kill()
-			<-waitCh
-			waited = true
+			<-waitDone
 		} else {
 			_ = cmd.Process.Signal(os.Interrupt)
 			select {
-			case err := <-waitCh:
-				waited = true
-				if err != nil {
-					t.Fatalf("sidecar clean shutdown error: %v", err)
+			case <-waitDone:
+				if waitErr != nil {
+					t.Fatalf("sidecar clean shutdown error: %v", waitErr)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatalf("sidecar did not shut down cleanly")
@@ -1345,5 +1346,103 @@ func TestE2EAuditAndBenchmark(t *testing.T) {
 		if rep.Target != "cache" || !rep.Local || rep.RecentLimit != 5 {
 			t.Fatalf("unexpected benchmark report: %+v", rep)
 		}
+	})
+}
+
+// islandE2EBinary builds agy-dart.exe and returns a starter for
+// "agy-dart island" runs with isolated settings and their crash log path.
+func islandE2EBinary(t *testing.T) func(t *testing.T, mutexSuffix string, extra ...string) (cmd *exec.Cmd, stderr *syncBuffer, crashLog string) {
+	t.Helper()
+	if runtime.GOOS != "windows" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
+		t.Skip("the Go island supports only windows/amd64 and windows/arm64")
+	}
+	bin, _ := buildE2EBinary(t)
+	return func(t *testing.T, mutexSuffix string, extra ...string) (*exec.Cmd, *syncBuffer, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		crashLog := filepath.Join(tmp, "island-crash.log")
+		var env []string
+		for _, kv := range isolatedEnv(tmp, filepath.Join(tmp, "context.db"), filepath.Join(tmp, "config.json")) {
+			if !strings.HasPrefix(strings.ToUpper(kv), "AGY_DART_ISLAND_") {
+				env = append(env, kv)
+			}
+		}
+		cmd := exec.Command(bin, "island", "--dock=top-right")
+		cmd.Dir = tmp
+		cmd.Env = append(env,
+			"AGY_DART_ISLAND_LOG_PATH="+crashLog,
+			fmt.Sprintf("AGY_DART_ISLAND_MUTEX_SUFFIX=e2e-%d-%s", os.Getpid(), mutexSuffix))
+		cmd.Env = append(cmd.Env, extra...)
+		stderr := &syncBuffer{}
+		cmd.Stderr = stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start island: %v", err)
+		}
+		timeout := time.AfterFunc(30*time.Second, func() { _ = cmd.Process.Kill() })
+		t.Cleanup(func() {
+			timeout.Stop()
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
+		return cmd, stderr, crashLog
+	}
+}
+
+func TestE2EIsland(t *testing.T) {
+	start := islandE2EBinary(t)
+	exitCode := func(cmd *exec.Cmd) int {
+		_ = cmd.Wait()
+		return cmd.ProcessState.ExitCode()
+	}
+	wantCleanRun := func(t *testing.T, code int, stderr *syncBuffer, crashLog string) {
+		t.Helper()
+		if code != 0 || stderr.Len() != 0 {
+			t.Errorf("exit code %d, stderr %q; want 0 and no output", code, stderr.String())
+		}
+		if b, err := os.ReadFile(crashLog); err != nil || len(b) != 0 {
+			t.Errorf("crash log: err=%v content=%q, want an empty file", err, b)
+		}
+	}
+
+	t.Run("rejects a non-loopback API base", func(t *testing.T) {
+		const base = "http://example.com:9999"
+		cmd, stderr, _ := start(t, "guard", "AGY_DART_ISLAND_API_BASE="+base, "AGY_DART_ISLAND_TOKEN=secret-token")
+		if code := exitCode(cmd); code != 2 {
+			t.Errorf("exit code %d, want 2", code)
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "AGY_DART_ISLAND_API_BASE") || strings.Contains(msg, base) || strings.Contains(msg, "secret-token") {
+			t.Errorf("stderr %q must name the variable but not its value or the token", msg)
+		}
+	})
+
+	t.Run("demo run exits cleanly", func(t *testing.T) {
+		cmd, stderr, crashLog := start(t, "demo", "AGY_DART_ISLAND_DEMO=1", "AGY_DART_ISLAND_SMOKE_EXIT_MS=1200")
+		began := time.Now()
+		code := exitCode(cmd)
+		wantCleanRun(t, code, stderr, crashLog)
+		if ran := time.Since(began); ran < time.Second {
+			t.Errorf("exited after %v, before AGY_DART_ISLAND_SMOKE_EXIT_MS", ran)
+		}
+	})
+
+	t.Run("second instance reports already running", func(t *testing.T) {
+		first, firstErr, crashLog := start(t, "shared", "AGY_DART_ISLAND_DEMO=1", "AGY_DART_ISLAND_SMOKE_EXIT_MS=8000")
+		// The crash log is created right after the mutex is taken.
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(crashLog); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("first instance never started: %q", firstErr.String())
+			}
+		}
+		second, secondErr, _ := start(t, "shared", "AGY_DART_ISLAND_DEMO=1", "AGY_DART_ISLAND_SMOKE_EXIT_MS=100")
+		if code := exitCode(second); code != 11 {
+			t.Errorf("second instance: exit code %d, want 11 (stderr %q)", code, secondErr.String())
+		}
+		wantCleanRun(t, exitCode(first), firstErr, crashLog)
 	})
 }

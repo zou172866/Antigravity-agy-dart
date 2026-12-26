@@ -23,6 +23,10 @@ var guards = map[string]string{
 	"MonotonicWsID":          "SearchCacheCoherence",
 	"PreReadStat":            "SearchCacheCoherence",
 	"CacheEpochGuard":        "SearchCacheCoherence",
+	"RejectClosed":           "NoPublishAfterClose",
+	"DrainInvalidates":       "SnapshotCoherence",
+	"SweepSnapshot":          "SnapshotCoherence",
+	"ValidateSnapshot":       "SnapshotCoherence",
 }
 
 var guardOrder = []string{
@@ -38,6 +42,10 @@ var guardOrder = []string{
 	"MonotonicWsID",
 	"PreReadStat",
 	"CacheEpochGuard",
+	"RejectClosed",
+	"DrainInvalidates",
+	"SweepSnapshot",
+	"ValidateSnapshot",
 }
 
 var guardCfg = map[string]string{
@@ -53,6 +61,10 @@ var guardCfg = map[string]string{
 	"MonotonicWsID":          "IndexCoherenceCache.cfg",
 	"PreReadStat":            "IndexCoherenceCache.cfg",
 	"CacheEpochGuard":        "IndexCoherenceCache.cfg",
+	"RejectClosed":           "SnapshotPool.cfg",
+	"DrainInvalidates":       "SnapshotPool.cfg",
+	"SweepSnapshot":          "SnapshotPool.cfg",
+	"ValidateSnapshot":       "SnapshotPool.cfg",
 }
 
 func die(msg string) {
@@ -68,17 +80,51 @@ type tlcResult struct {
 
 var violatedRe = regexp.MustCompile(`Error: Invariant (\w+) is violated`)
 
+var coverage = flag.Int("coverage", 0, "TLC action coverage interval in minutes (1 enables final coverage check)")
+
+// TLC prints distinct successors first and total successors last. A callback
+// that only reaches previously visited states is still exercised.
+var actionLine = regexp.MustCompile(`(?m)^<([^>]+)>:\s*([0-9,]+)(?::([0-9,]+))?\s*$`)
+
+func checkCoverage(out string) bool {
+	matches := actionLine.FindAllStringSubmatch(out, -1)
+	if len(matches) == 0 {
+		fmt.Println("FAIL: missing TLC action coverage")
+		return false
+	}
+	zero := 0
+	for _, m := range matches {
+		hits := m[3]
+		if hits == "" {
+			hits = m[2]
+		}
+		if hits == "0" {
+			zero++
+			fmt.Println("uncovered:", m[1])
+		}
+	}
+	fmt.Printf("coverage: %d entries, %d zero-hit\n", len(matches), zero)
+	return zero == 0
+}
+
 func runTLC(workDir, jarPath, cfgName, workers string) tlcResult {
 	metaDir := filepath.Join(workDir, "states-"+cfgName)
-	cmd := exec.Command("java",
+	args := []string{
 		"-XX:+UseParallelGC",
 		"-cp", jarPath,
 		"tlc2.TLC",
 		"-workers", workers,
 		"-metadir", metaDir,
 		"-config", cfgName,
-		"IndexCoherence.tla",
-	)
+	}
+	if *coverage > 0 {
+		args = append(args, "-coverage", fmt.Sprint(*coverage))
+	}
+	module := "IndexCoherence.tla"
+	if cfgName == "SnapshotPool.cfg" || guardCfg[strings.TrimSuffix(strings.TrimPrefix(cfgName, "Broken-"), ".cfg")] == "SnapshotPool.cfg" {
+		module = "SnapshotPool.tla"
+	}
+	cmd := exec.Command("java", append(args, module)...)
 	cmd.Dir = workDir
 	outBytes, err := cmd.CombinedOutput()
 	if err != nil && cmd.ProcessState == nil {
@@ -91,7 +137,7 @@ func runTLC(workDir, jarPath, cfgName, workers string) tlcResult {
 	}
 	return tlcResult{
 		out:      out,
-		passed:   strings.Contains(out, "Model checking completed. No error has been found."),
+		passed:   err == nil && strings.Contains(out, "Model checking completed. No error has been found."),
 		violated: violated,
 	}
 }
@@ -125,7 +171,8 @@ func defaultJarPath() string {
 	return strings.TrimSpace(os.Getenv("TLA2TOOLS"))
 }
 
-func main() {
+func main() { os.Exit(run()) }
+func run() int {
 	var (
 		jarPath    string
 		mutants    bool
@@ -213,11 +260,11 @@ func main() {
 			fmt.Println("\nFAIL: a broken variant slipped through; the spec no longer tests that guard")
 		}
 	default:
-		for _, cfg := range []string{"IndexCoherence.cfg", "IndexCoherenceDeep.cfg", "IndexCoherenceCache.cfg"} {
+		for _, cfg := range []string{"IndexCoherence.cfg", "IndexCoherenceDeep.cfg", "IndexCoherenceCache.cfg", "SnapshotPool.cfg"} {
 			fmt.Println("=== " + cfg)
 			res := runTLC(workDir, absJar, cfg, "auto")
 			fmt.Println(strings.TrimRight(res.out, "\r\n"))
-			if !res.passed {
+			if !res.passed || (*coverage > 0 && !checkCoverage(res.out)) {
 				code = 1
 			}
 		}
@@ -228,5 +275,5 @@ func main() {
 		}
 	}
 
-	os.Exit(code)
+	return code
 }

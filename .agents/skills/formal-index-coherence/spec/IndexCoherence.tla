@@ -353,6 +353,8 @@ CachePoolEvict ==
                    cNeedVer, cNeedBin>>
     /\ UNCHANGED <<fileVars, dbVars>>
 
+\* SnapshotPool checks the flight before this publication boundary.
+\* WaitBrief returning nil leaves cWsPresent false for the cold query.
 CachePoolBuild ==
     /\ ~cWsPresent
     /\ cWsPresent' = TRUE

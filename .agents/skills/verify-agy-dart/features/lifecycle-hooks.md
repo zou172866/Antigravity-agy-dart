@@ -8,7 +8,7 @@
 - `hook-pre-tool-use-paged-allow`: Allows bounded/paged commands (`echo hi && cat big.log | head -n 50`).
 - `hook-agents-md-zero-sqlite`: Allows benign reads (`AGENTS.md`, `SKILL.md`, `/.agents/skills/`, `/attachments/`, and likely binary heads) without creating a SQLite DB (`0-SQLite` fast path) when `SensitiveFileGuard` is empty/off.
 - `hook-session-start-post-preinv`: Exercises `session-start` (`injectSteps`), `post-tool-use` (`{}`, read-cache invalidation, positive-pass verification gating requiring line-1 `Checks:` receipt/blocks for `run_checks` and `Verify [...]` banner for `apply_edits`), and `pre-invocation` (`{}`, idle-wakeup guard, context-watermark UI alerts, or sealed `[agy-dart post-compact anchor]` when `PostCompactAutoInject && isTurn0` recovering `userInput` / redlines via `handoff.RecoverSession`).
-- `hook-stop-zero-sqlite`: Evaluates `stop` payloads with no existing DB and emits exact `{"decision":"allow"}` with no `reason` field, no DB created, and 0-byte `stderr` (when DB exists, evaluates context watermarks and optional memory auto-distill).
+- `hook-stop-zero-sqlite`: Evaluates `stop` payloads with no existing DB and emits exact `{"decision":"allow"}` with no `reason` field, no DB created, and 0-byte `stderr`. With a DB and an empty or default direct conversation ID, the fast path also allows without opening the store. Other sessions can evaluate context watermarks and optional memory auto-distill.
 - `hook-fail-open`: Malformed stdin JSON to `pre-tool-use` exits `0` with `{}` and `0`-byte `stderr`.
 - `cli-filter-generic`: Runs `agy-dart cli-filter --rule generic --b64 <base64url>` and returns bounded child output (`<= 8800` B, FTS indexing, verification rules for `test-runner`/`playwright`/`build-lint`/`docker-build`) with child exit code preserved (`drive-verify.go` exercises exit-0 `echo` only).
 
@@ -34,6 +34,8 @@ Preconditions:
 - **Evidence.** Save inputs, outputs, `stderrByteLength: 0`, and `exitCode: 0` for all hook and `cli-filter` cases to `<evidence-dir>/<prefix>--lifecycle-hooks.json`.
 
 ## Gotchas
+
+- The stop hook consumes lease and keepalive state. Exercise `resetTtlKeepalive` through the [dashboard](./sidecar-dashboard-ui.md) watchdog API. That action is separate from the five hook events.
 
 - Never omit `HOME`, `USERPROFILE`, `AGY_DART_DB_PATH`, or `AGY_DART_CONFIG_PATH` when invoking hooks or `cli-filter` manually, or `agy-dart` may read/write `~/.agy-dart/`.
 - There is no `pre-compact` hook subcommand; compaction detection and `[agy-dart post-compact anchor]` injection live inside `agy-dart hook pre-invocation`.

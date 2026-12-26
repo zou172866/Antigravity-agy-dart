@@ -23,6 +23,7 @@ import (
 	"agy-dart/internal/hostapi"
 	"agy-dart/internal/index"
 	"agy-dart/internal/installer"
+	"agy-dart/internal/islandwin"
 	"agy-dart/internal/mcp"
 	"agy-dart/internal/outline"
 	"agy-dart/internal/pathutil"
@@ -75,6 +76,8 @@ func runWithEnv(args []string, io proc.Stdio, env config.Env) int {
 			Pin:     cmd.Pin,
 			Browser: browser,
 		})
+	case cli.RoleIsland:
+		return islandwin.Main(cmd.RawArgs[1:], io, env)
 	case cli.RoleInstall, cli.RoleUninstall, cli.RoleDoctor, cli.RoleStatus, cli.RoleMode, cli.RoleToolLoading:
 		return runInstaller(cmd, io, env)
 	case cli.RoleOutline:
@@ -378,6 +381,7 @@ func runAudit(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	case "prefix-budget":
 		cfgProv := config.NewProvider(env)
 		pool := index.NewPool(0, 0)
+		defer pool.Close()
 		ws := workspace.NewResolver(cfgProv, env)
 		host := hostapi.New(hostapi.Options{})
 		fastTools := fasttools.Tools(fasttools.Deps{

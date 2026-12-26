@@ -13,12 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	agydart "agy-dart"
 	"agy-dart/internal/config"
 	"agy-dart/internal/store"
-	"agy-dart/internal/update"
 )
 
 type PopoutRequest struct {
@@ -333,7 +331,7 @@ func (m *PopoutManager) Close() {
 	srv := m.companionSv
 	m.companionSv = nil
 	m.companionLn = nil
-	if m.mode == ModeSidecarApp || srv != nil {
+	if srv != nil {
 		m.baseURL = ""
 		m.token = ""
 	}
@@ -343,7 +341,7 @@ func (m *PopoutManager) Close() {
 	}
 }
 
-func (m *PopoutManager) Handle(ctx context.Context, req PopoutRequest) PopoutStatus {
+func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatus {
 	action := strings.ToLower(strings.TrimSpace(string(req.Action)))
 	if action == "" {
 		action = "status"
@@ -447,6 +445,25 @@ func (m *PopoutManager) Handle(ctx context.Context, req PopoutRequest) PopoutSta
 		m.Close()
 		return m.Status()
 	case "open":
+		if req.AlwaysOnTop != nil || req.FocusOnly != nil || req.ShowQuota != nil || req.AutoLaunch != nil {
+			m.mu.Lock()
+			if req.AlwaysOnTop != nil {
+				m.alwaysOnTop = *req.AlwaysOnTop
+			}
+			if req.FocusOnly != nil {
+				v := *req.FocusOnly
+				m.hostOnly = &v
+			}
+			if req.ShowQuota != nil {
+				v := *req.ShowQuota
+				m.showQuota = &v
+			}
+			if req.AutoLaunch != nil {
+				v := *req.AutoLaunch
+				m.autoLaunch = &v
+			}
+			m.mu.Unlock()
+		}
 		baseURL, token, err := m.EnsureCompanion()
 		if err != nil {
 			return PopoutStatus{OK: false, Error: err.Error()}
@@ -455,23 +472,6 @@ func (m *PopoutManager) Handle(ctx context.Context, req PopoutRequest) PopoutSta
 		if !isLoopbackHTTPURL(popURL) {
 			return PopoutStatus{OK: false, Error: "non_loopback_popout_url"}
 		}
-		m.mu.Lock()
-		if req.AlwaysOnTop != nil {
-			m.alwaysOnTop = *req.AlwaysOnTop
-		}
-		if req.FocusOnly != nil {
-			v := *req.FocusOnly
-			m.hostOnly = &v
-		}
-		if req.ShowQuota != nil {
-			v := *req.ShowQuota
-			m.showQuota = &v
-		}
-		if req.AutoLaunch != nil {
-			v := *req.AutoLaunch
-			m.autoLaunch = &v
-		}
-		m.mu.Unlock()
 		if v, ok := m.env.Lookup("AGY_DART_DISABLE_POPOUT_SPAWN"); ok && v == "1" {
 			m.mu.Lock()
 			if m.popoutMode == "island" {
@@ -485,7 +485,7 @@ func (m *PopoutManager) Handle(ctx context.Context, req PopoutRequest) PopoutSta
 			st.SuppressedInTest = true
 			return st
 		}
-		browserName, launchErr := m.launchCompanionProcess(ctx, baseURL, popURL, token, req)
+		browserName, launchErr := m.launchCompanionProcess(baseURL, popURL, token, req)
 		if launchErr != nil {
 			return PopoutStatus{OK: false, PopoutURL: popURL, Error: launchErr.Error()}
 		}
@@ -519,7 +519,7 @@ func bool01(v bool) string {
 	return "0"
 }
 
-// buildWindowsIslandEnv produces the exact environment contract read by native/island-win/src/config.cpp.
+// buildWindowsIslandEnv produces the exact environment contract read by internal/islandwin/config.go.
 // Tokens and API base URLs are passed strictly via process environment, never CLI argv.
 func buildWindowsIslandEnv(baseURL, token string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
 	theme := st.Theme
@@ -617,29 +617,60 @@ func buildMacOSIslandEnv(baseURL, _ string, st PopoutStatus, req PopoutRequest, 
 	return env
 }
 
-func (m *PopoutManager) launchCompanionProcess(ctx context.Context, baseURL, popURL, token string, req PopoutRequest) (string, error) {
-	home := m.env.Home()
+// nativeWindowsIslandSupported mirrors the build constraint of
+// internal/islandwin/run_windows.go: elsewhere "agy-dart island" only prints
+// an unsupported-platform error, so the launcher must use a browser instead.
+func nativeWindowsIslandSupported(goos, goarch string) bool {
+	return goos == "windows" && (goarch == "amd64" || goarch == "arm64")
+}
+
+var strippedInheritedIslandEnvKeys = map[string]bool{
+	"AGY_DART_ISLAND_DEMO":          true,
+	"AGY_DART_ISLAND_DEMO_DUMP_DIR": true,
+	"AGY_DART_ISLAND_SMOKE_EXIT_MS": true,
+	"AGY_DART_ISLAND_CONV_ID":       true,
+}
+
+func filterIslandParentEnv(parentEnv, islandEnv []string) []string {
+	overrideKeys := make(map[string]bool, len(islandEnv))
+	for _, kv := range islandEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrideKeys[strings.ToUpper(k)] = true
+		}
+	}
+	out := make([]string, 0, len(parentEnv)+len(islandEnv))
+	for _, kv := range parentEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			upper := strings.ToUpper(k)
+			if strippedInheritedIslandEnvKeys[upper] || overrideKeys[upper] {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return append(out, islandEnv...)
+}
+
+// windowsIslandCommand runs the island built into exe without a console
+// window. The API URL and token stay in islandEnv because argv is readable by
+// other processes.
+func windowsIslandCommand(exe string, islandEnv []string) *exec.Cmd {
+	cmd := exec.Command(exe, "island")
+	cmd.Env = filterIslandParentEnv(os.Environ(), islandEnv)
+	hideConsoleWindow(cmd)
+	return cmd
+}
+
+func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, req PopoutRequest) (string, error) {
 	st := m.Status()
 	parentPID := os.Getpid()
 
-	if runtime.GOOS == "windows" && strings.ToLower(req.Browser) != "browser" {
-		if home != "" && runtime.GOARCH == "amd64" {
-			nativeExe := filepath.Join(home, ".agy-dart", "bin", update.IslandWinX64AssetName)
-			if _, err := os.Stat(nativeExe); err != nil {
-				if v, ok := m.env.Lookup("AGY_DART_DISABLE_ISLAND_DOWNLOAD"); !ok || v != "1" {
-					dlCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-					coord := update.NewCoordinator(update.WithLang(st.Lang))
-					_, _ = coord.EnsureIslandWinX64(dlCtx, nativeExe, update.SourceAuto)
-					cancel()
-				}
-			}
-			if _, err := os.Stat(nativeExe); err == nil {
-				// Never pass tokens or API URLs via CLI argv; config.cpp reads AGY_DART_ISLAND_* env vars.
-				cmd := exec.Command(nativeExe)
-				cmd.Env = append(os.Environ(), buildWindowsIslandEnv(baseURL, token, st, req, parentPID)...)
-				if err := cmd.Start(); err == nil {
-					return "native-island-win", nil
-				}
+	if nativeWindowsIslandSupported(runtime.GOOS, runtime.GOARCH) && strings.ToLower(req.Browser) != "browser" {
+		if exe, err := os.Executable(); err == nil {
+			cmd := windowsIslandCommand(exe, buildWindowsIslandEnv(baseURL, token, st, req, parentPID))
+			if err := cmd.Start(); err == nil {
+				_ = cmd.Process.Release() // the island watches the parent PID itself
+				return "native-island-win", nil
 			}
 		}
 	}
