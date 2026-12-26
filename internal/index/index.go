@@ -44,6 +44,7 @@ type FileRecord struct {
 	AbsPath     pathutil.Abs
 	Size        int64
 	ModTime     int64
+	ChangeTime  int64
 	Sensitive   bool
 	HasNonASCII bool
 	Content     []byte
@@ -67,27 +68,42 @@ type fileStatKey struct {
 	size    int64
 }
 
+type ignoreStatKey struct {
+	modTime    int64
+	size       int64
+	changeTime int64
+}
+
+func ignoreStatChanged(prev, cur ignoreStatKey) bool {
+	if prev.modTime != cur.modTime || prev.size != cur.size {
+		return true
+	}
+	return prev.changeTime != 0 && cur.changeTime != 0 && prev.changeTime != cur.changeTime
+}
+
 type Workspace struct {
-	rebuildMu     sync.Mutex
-	mu            sync.RWMutex
-	id            uint64
-	root          pathutil.Abs
-	budgetBytes   int64
-	mode          Mode
-	files         []FileRecord
-	byRel         map[string]int
-	skippedBinary map[string]fileStatKey
-	postings      map[uint32][]uint32
-	nonASCIIFids  []uint32
-	asciiFoldFids []uint32
-	orderDirty    bool
-	corpusBytes   int64
-	buildMs       float64
-	walkMs        float64
-	cacheHits     uint64
-	lastSeq       uint64
-	generation    uint64
-	matcher       *ignore.Matcher
+	rebuildMu         sync.Mutex
+	mu                sync.RWMutex
+	id                uint64
+	root              pathutil.Abs
+	budgetBytes       int64
+	mode              Mode
+	files             []FileRecord
+	byRel             map[string]int
+	skippedBinary     map[string]fileStatKey
+	ignoreFiles       map[string]ignoreStatKey
+	postings          map[uint32][]uint32
+	nonASCIIFids      []uint32
+	asciiFoldFids     []uint32
+	orderDirty        bool
+	corpusBytes       int64
+	buildMs           float64
+	walkMs            float64
+	cacheHits         uint64
+	lastSeq           uint64
+	generation        uint64
+	snapHasChangeTime bool
+	matcher           *ignore.Matcher
 }
 
 var nextWorkspaceID atomic.Uint64
@@ -132,14 +148,91 @@ func isSensitivePath(relPosix string) bool {
 	return strings.Contains(base, "credentials") || strings.Contains(base, "secrets.")
 }
 
+const gitInfoExcludeRel = ".git/info/exclude"
+
+func statGitInfoExclude(root string) (ignoreStatKey, bool) {
+	abs := filepath.Join(root, ".git", "info", "exclude")
+	info, err := os.Stat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return ignoreStatKey{}, false
+	}
+	return ignoreStatKey{
+		modTime:    info.ModTime().UnixNano(),
+		size:       info.Size(),
+		changeTime: fileChangeTime(abs, info),
+	}, true
+}
+
+func hasHiddenDirSegment(relPosix string) bool {
+	dir := path.Dir(relPosix)
+	if dir == "." || dir == "" {
+		return false
+	}
+	for _, seg := range strings.Split(dir, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func collectIgnoreFiles(root string, matcher *ignore.Matcher) map[string]ignoreStatKey {
+	out := make(map[string]ignoreStatKey)
+	if key, ok := statGitInfoExclude(root); ok {
+		out[gitInfoExcludeRel] = key
+	}
+	pruned := ignore.Pruned(ignore.ProfileWalk)
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || p == root {
+			return nil
+		}
+		base := d.Name()
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return nil
+		}
+		relPosix := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if _, skip := pruned[base]; skip || strings.HasPrefix(base, ".") || (matcher != nil && matcher.Ignored(relPosix, true)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if ignore.IsIgnoreFile(base) {
+			if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
+				out[relPosix] = ignoreStatKey{
+					modTime:    info.ModTime().UnixNano(),
+					size:       info.Size(),
+					changeTime: fileChangeTime(p, info),
+				}
+			}
+		}
+		return nil
+	})
+	return out
+}
+
 func WalkWorkspaceFiles(root pathutil.Abs, includeHidden bool) ([]string, *ignore.Matcher, error) {
+	rels, matcher, _, err := walkWorkspaceFilesAndIgnore(root, includeHidden, false)
+	return rels, matcher, err
+}
+
+func walkWorkspaceFilesAndIgnore(root pathutil.Abs, includeHidden, collectIgnore bool) ([]string, *ignore.Matcher, map[string]ignoreStatKey, error) {
 	absRoot, err := pathutil.Resolve("", string(root))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	rootStr := string(absRoot)
 	matcher := ignore.Load(rootStr, ignore.ProfileWalk)
 	matcher.SetIncludeHidden(includeHidden)
+
+	var ignoreFiles map[string]ignoreStatKey
+	if collectIgnore {
+		ignoreFiles = make(map[string]ignoreStatKey)
+		if key, ok := statGitInfoExclude(rootStr); ok {
+			ignoreFiles[gitInfoExcludeRel] = key
+		}
+	}
 
 	var rels []string
 	err = filepath.WalkDir(rootStr, func(p string, d fs.DirEntry, walkErr error) error {
@@ -164,6 +257,15 @@ func WalkWorkspaceFiles(root pathutil.Abs, includeHidden bool) ([]string, *ignor
 		if !d.Type().IsRegular() {
 			return nil
 		}
+		if collectIgnore && ignore.IsIgnoreFile(name) && !hasHiddenDirSegment(relPosix) {
+			if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
+				ignoreFiles[relPosix] = ignoreStatKey{
+					modTime:    info.ModTime().UnixNano(),
+					size:       info.Size(),
+					changeTime: fileChangeTime(p, info),
+				}
+			}
+		}
 		if !includeHidden && strings.HasPrefix(name, ".") {
 			return nil
 		}
@@ -174,7 +276,7 @@ func WalkWorkspaceFiles(root pathutil.Abs, includeHidden bool) ([]string, *ignor
 		return nil
 	})
 	sort.Strings(rels)
-	return rels, matcher, err
+	return rels, matcher, ignoreFiles, err
 }
 
 func hasNonASCIIBytes(b []byte) bool {
@@ -295,19 +397,20 @@ func BuildWorkspace(root pathutil.Abs, budgetBytes int64) (*Workspace, error) {
 		return nil, err
 	}
 	t0 := time.Now()
-	rels, matcher, err := WalkWorkspaceFiles(absRoot, false)
+	rels, matcher, ignoreFiles, err := walkWorkspaceFilesAndIgnore(absRoot, false, true)
 	if err != nil {
 		return nil, err
 	}
 	tWalk := time.Since(t0)
 
 	type fileMeta struct {
-		rel       string
-		abs       pathutil.Abs
-		size      int64
-		modTime   int64
-		valid     bool
-		sensitive bool
+		rel        string
+		abs        pathutil.Abs
+		size       int64
+		modTime    int64
+		changeTime int64
+		valid      bool
+		sensitive  bool
 	}
 	metas := make([]fileMeta, len(rels))
 	var totalEstimated int64
@@ -318,12 +421,13 @@ func BuildWorkspace(root pathutil.Abs, budgetBytes int64) (*Workspace, error) {
 			continue
 		}
 		metas[i] = fileMeta{
-			rel:       rel,
-			abs:       abs,
-			size:      st.Size(),
-			modTime:   st.ModTime().UnixNano(),
-			valid:     true,
-			sensitive: isSensitivePath(rel),
+			rel:        rel,
+			abs:        abs,
+			size:       st.Size(),
+			modTime:    st.ModTime().UnixNano(),
+			changeTime: fileChangeTime(string(abs), st),
+			valid:      true,
+			sensitive:  isSensitivePath(rel),
 		}
 		totalEstimated += st.Size()
 	}
@@ -392,6 +496,7 @@ func BuildWorkspace(root pathutil.Abs, budgetBytes int64) (*Workspace, error) {
 					AbsPath:     m.abs,
 					Size:        int64(len(data)),
 					ModTime:     m.modTime,
+					ChangeTime:  m.changeTime,
 					Sensitive:   m.sensitive,
 					HasNonASCII: hasNonASCIIBytes(data),
 				}
@@ -468,6 +573,7 @@ func BuildWorkspace(root pathutil.Abs, budgetBytes int64) (*Workspace, error) {
 		files:         compact,
 		byRel:         byRel,
 		skippedBinary: skippedBinary,
+		ignoreFiles:   ignoreFiles,
 		postings:      postings,
 		nonASCIIFids:  nonASCIIFids,
 		asciiFoldFids: asciiFoldFids,
@@ -691,7 +797,8 @@ func (ws *Workspace) ReadFreshContent(fid int) (FileRecord, []byte, bool) {
 	if err != nil || !st.Mode().IsRegular() || st.Size() > MaxFileBytes {
 		return rec, nil, false
 	}
-	if rec.Content != nil && st.Size() == rec.Size && st.ModTime().UnixNano() == rec.ModTime {
+	if rec.Content != nil && st.Size() == rec.Size && st.ModTime().UnixNano() == rec.ModTime &&
+		(rec.ChangeTime == 0 || fileChangeTime(string(rec.AbsPath), st) == rec.ChangeTime) {
 		return rec, rec.Content, true
 	}
 	data, err := os.ReadFile(string(rec.AbsPath))
@@ -779,7 +886,10 @@ func joinCleanRel(rootPrefix, cleanRoot, relPosix string) string {
 }
 
 func (ws *Workspace) syncFullWalk() error {
-	changed := ws.collectFullWalkChanges()
+	changed, ignoreChanged := ws.collectFullWalkChanges()
+	if ignoreChanged {
+		return ws.Invalidate(nil)
+	}
 	if len(changed) == 0 {
 		return nil
 	}
@@ -789,7 +899,7 @@ func (ws *Workspace) syncFullWalk() error {
 	return ws.Invalidate(changed)
 }
 
-func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
+func (ws *Workspace) collectFullWalkChanges() ([]pathutil.Abs, bool) {
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
 
@@ -798,17 +908,36 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 	files := ws.files
 	byRel := ws.byRel
 	skippedBin := ws.skippedBinary
+	ignoreFiles := ws.ignoreFiles
 	pruned := ignore.Pruned(ignore.ProfileWalk)
 
-	seen := make([]atomic.Bool, len(files))
+	seenIgnoreCount := 0
+	if key, ok := statGitInfoExclude(root); ok {
+		prev, existed := ignoreFiles[gitInfoExcludeRel]
+		if !existed || ignoreStatChanged(prev, key) {
+			return nil, true
+		}
+		seenIgnoreCount++
+	} else if _, existed := ignoreFiles[gitInfoExcludeRel]; existed {
+		return nil, true
+	}
 
-	walkOneDir := func(task walkDirTask, localChanged *[]pathutil.Abs, localSkipped *[]string) []walkDirTask {
+	seen := make([]atomic.Bool, len(files))
+	var ignoreChanged atomic.Bool
+
+	walkOneDir := func(task walkDirTask, localChanged *[]pathutil.Abs, localSkipped *[]string, localIgnoreCount *int) []walkDirTask {
+		if ignoreChanged.Load() {
+			return nil
+		}
 		entries, err := readDirUnsorted(task.absDir)
 		if err != nil && len(entries) == 0 {
 			return nil
 		}
 		var childDirs []walkDirTask
 		for _, d := range entries {
+			if ignoreChanged.Load() {
+				return nil
+			}
 			base := d.Name()
 			var relPosix string
 			if task.relDir == "" {
@@ -824,6 +953,24 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 					absDir: joinAbsChild(task.absDir, base),
 					relDir: relPosix,
 				})
+				continue
+			}
+			if ignore.IsIgnoreFile(base) {
+				info, iErr := d.Info()
+				if iErr == nil && info.Mode().IsRegular() {
+					absChild := joinAbsChild(task.absDir, base)
+					cur := ignoreStatKey{
+						modTime:    info.ModTime().UnixNano(),
+						size:       info.Size(),
+						changeTime: fileChangeTime(absChild, info),
+					}
+					prev, existed := ignoreFiles[relPosix]
+					if !existed || ignoreStatChanged(prev, cur) {
+						ignoreChanged.Store(true)
+						return nil
+					}
+					*localIgnoreCount++
+				}
 				continue
 			}
 			if strings.HasPrefix(base, ".") || (matcher != nil && matcher.Ignored(relPosix, false)) {
@@ -854,6 +1001,11 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 					*localChanged = append(*localChanged, pathutil.Abs(joinAbsChild(task.absDir, base)))
 				} else if files[fid].ModTime != mt || files[fid].Size != sz {
 					*localChanged = append(*localChanged, pathutil.Abs(joinAbsChild(task.absDir, base)))
+				} else if files[fid].ChangeTime != 0 {
+					absChild := joinAbsChild(task.absDir, base)
+					if ct := fileChangeTime(absChild, info); ct != 0 && ct != files[fid].ChangeTime {
+						*localChanged = append(*localChanged, pathutil.Abs(absChild))
+					}
 				}
 			} else {
 				if sk, isBin := skippedBin[relPosix]; isBin {
@@ -870,9 +1022,9 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 
 	var changed []pathutil.Abs
 	var allSeenSkipped []string
-	rootDirs := walkOneDir(walkDirTask{absDir: root, relDir: ""}, &changed, &allSeenSkipped)
+	rootDirs := walkOneDir(walkDirTask{absDir: root, relDir: ""}, &changed, &allSeenSkipped, &seenIgnoreCount)
 
-	if len(rootDirs) > 0 {
+	if len(rootDirs) > 0 && !ignoreChanged.Load() {
 		workers := runtime.NumCPU()
 		if workers > 8 {
 			workers = 8
@@ -882,7 +1034,10 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 		}
 		if workers == 1 {
 			for head := 0; head < len(rootDirs); head++ {
-				sub := walkOneDir(rootDirs[head], &changed, &allSeenSkipped)
+				if ignoreChanged.Load() {
+					break
+				}
+				sub := walkOneDir(rootDirs[head], &changed, &allSeenSkipped, &seenIgnoreCount)
 				if len(sub) > 0 {
 					rootDirs = append(rootDirs, sub...)
 				}
@@ -897,6 +1052,7 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 			)
 			workerChanged := make([][]pathutil.Abs, workers)
 			workerSkipped := make([][]string, workers)
+			workerIgnoreCount := make([]int, workers)
 			var wg sync.WaitGroup
 			wg.Add(workers)
 			for w := 0; w < workers; w++ {
@@ -904,6 +1060,7 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 					defer wg.Done()
 					var localChanged []pathutil.Abs
 					var localSkipped []string
+					var localIgnoreCount int
 					for {
 						qMu.Lock()
 						for head >= len(queue) && pending > 0 {
@@ -927,7 +1084,7 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 						}
 						qMu.Unlock()
 
-						sub := walkOneDir(task, &localChanged, &localSkipped)
+						sub := walkOneDir(task, &localChanged, &localSkipped, &localIgnoreCount)
 
 						qMu.Lock()
 						if len(sub) > 0 {
@@ -946,14 +1103,20 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 					}
 					workerChanged[wid] = localChanged
 					workerSkipped[wid] = localSkipped
+					workerIgnoreCount[wid] = localIgnoreCount
 				}(w)
 			}
 			wg.Wait()
 			for w := 0; w < workers; w++ {
 				changed = append(changed, workerChanged[w]...)
 				allSeenSkipped = append(allSeenSkipped, workerSkipped[w]...)
+				seenIgnoreCount += workerIgnoreCount[w]
 			}
 		}
+	}
+
+	if ignoreChanged.Load() || seenIgnoreCount != len(ignoreFiles) {
+		return nil, true
 	}
 
 	for fid, rec := range files {
@@ -979,7 +1142,7 @@ func (ws *Workspace) collectFullWalkChanges() []pathutil.Abs {
 			}
 		}
 	}
-	return changed
+	return changed, false
 }
 
 func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
@@ -996,6 +1159,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 		ws.files = rebuilt.files
 		ws.byRel = rebuilt.byRel
 		ws.skippedBinary = rebuilt.skippedBinary
+		ws.ignoreFiles = rebuilt.ignoreFiles
 		ws.postings = rebuilt.postings
 		ws.nonASCIIFids = rebuilt.nonASCIIFids
 		ws.asciiFoldFids = rebuilt.asciiFoldFids
@@ -1026,6 +1190,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 				ws.files[fid].Content = nil
 				ws.files[fid].Size = -1
 				ws.files[fid].ModTime = 0
+				ws.files[fid].ChangeTime = 0
 				changedAny = true
 			}
 			if _, wasBin := ws.skippedBinary[relPosix]; wasBin {
@@ -1041,6 +1206,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 				ws.files[fid].Content = nil
 				ws.files[fid].Size = -1
 				ws.files[fid].ModTime = 0
+				ws.files[fid].ChangeTime = 0
 				changedAny = true
 			}
 			if _, wasBin := ws.skippedBinary[relPosix]; wasBin {
@@ -1055,6 +1221,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 				ws.files[fid].Content = nil
 				ws.files[fid].Size = -1
 				ws.files[fid].ModTime = 0
+				ws.files[fid].ChangeTime = 0
 				changedAny = true
 			}
 			continue
@@ -1069,6 +1236,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 				ws.files[fid].Content = nil
 				ws.files[fid].Size = -1
 				ws.files[fid].ModTime = 0
+				ws.files[fid].ChangeTime = 0
 				changedAny = true
 			}
 			continue
@@ -1076,6 +1244,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 		delete(ws.skippedBinary, relPosix)
 		changedAny = true
 		nonASCII := hasNonASCIIBytes(data)
+		ct := fileChangeTime(string(abs), st)
 		if !exists {
 			fid = len(ws.files)
 			ws.byRel[relPosix] = fid
@@ -1085,12 +1254,14 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 				AbsPath:     abs,
 				Size:        int64(len(data)),
 				ModTime:     st.ModTime().UnixNano(),
+				ChangeTime:  ct,
 				Sensitive:   isSensitivePath(relPosix),
 				HasNonASCII: nonASCII,
 			})
 		} else {
 			ws.files[fid].Size = int64(len(data))
 			ws.files[fid].ModTime = st.ModTime().UnixNano()
+			ws.files[fid].ChangeTime = ct
 			ws.files[fid].HasNonASCII = nonASCII
 		}
 		if nonASCII {
@@ -1583,6 +1754,7 @@ func LoadSnapshot(filePath string, expectedRoot pathutil.Abs, budgetBytes int64)
 	if budgetBytes <= 0 {
 		budgetBytes = DefaultBudgetFromEnv()
 	}
+	matcher := ignore.Load(string(root), ignore.ProfileWalk)
 	return &Workspace{
 		id:            nextWorkspaceID.Add(1),
 		root:          root,
@@ -1591,12 +1763,13 @@ func LoadSnapshot(filePath string, expectedRoot pathutil.Abs, budgetBytes int64)
 		files:         files,
 		byRel:         byRel,
 		skippedBinary: skippedBinary,
+		ignoreFiles:   collectIgnoreFiles(string(root), matcher),
 		postings:      postings,
 		nonASCIIFids:  nonASCIIFids,
 		asciiFoldFids: nonASCIIFids,
 		corpusBytes:   corpusBytes,
 		generation:    1,
-		matcher:       ignore.Load(string(root), ignore.ProfileWalk),
+		matcher:       matcher,
 	}, nil
 }
 
@@ -1694,6 +1867,27 @@ func snapshotPathForKey(dir, key string) string {
 	return filepath.Join(dir, hex.EncodeToString(sum[:8])+".agyfst")
 }
 
+func (ws *Workspace) hasSnapChangeTime() bool {
+	ws.mu.RLock()
+	defer ws.mu.RUnlock()
+	return ws.snapHasChangeTime
+}
+
+func (ws *Workspace) hasIgnoredIndexedFile() bool {
+	ws.mu.RLock()
+	defer ws.mu.RUnlock()
+	if ws.matcher == nil {
+		return false
+	}
+	for i := range ws.files {
+		rec := &ws.files[i]
+		if rec.Size >= 0 && ws.matcher.Ignored(rec.RelPosix, false) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pool) saveSnapshotAsync(ws *Workspace, snapDir, snapPath string) {
 	p.mu.Lock()
 	if p.closed {
@@ -1726,13 +1920,17 @@ func (p *Pool) startFlightLocked(key string, root pathutil.Abs) (*buildFlight, b
 		)
 		if snapDir != "" {
 			snapPath = snapshotPathForKey(snapDir, key)
-			if loaded, loadErr := LoadSnapshot(snapPath, root, budget); loadErr == nil && loaded != nil {
+			if loaded, loadErr := LoadSnapshot(snapPath, root, budget); loadErr == nil && loaded != nil && loaded.hasSnapChangeTime() {
 				ws = loaded
 				fromSnap = true
 				now := time.Now()
 				_ = os.Chtimes(snapPath, now, now)
-				_ = ws.syncFullWalk()
-				if isLegacySnapshotFile(snapPath) {
+				if ws.hasIgnoredIndexedFile() {
+					err = ws.Invalidate(nil)
+				} else {
+					_ = ws.syncFullWalk()
+				}
+				if err == nil && ws.Generation() > 1 {
 					p.saveSnapshotAsync(ws, snapDir, snapPath)
 				}
 			}

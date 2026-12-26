@@ -210,176 +210,44 @@ func TestExtractUserConstraints_MultiBacktickAndMixedBullets(t *testing.T) {
 func intPtr(v int) *int    { return &v }
 func boolPtr(v bool) *bool { return &v }
 
-func TestFormatSemanticPrompt_GoldenParityWithJS(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed; skipping golden parity test")
+func TestFormatSemanticPrompt_Golden(t *testing.T) {
+	type goldenCase struct {
+		Name  string      `json:"name"`
+		Input PromptInput `json:"input"`
+		Want  string      `json:"want"`
 	}
-	jsPath, err := filepath.Abs(filepath.Join("..", "..", "sidecars", "dashboard", "ui", "handoff-prompt.js"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "prompt_golden.json"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read shared golden fixture: %v", err)
 	}
-	if _, err := os.Stat(jsPath); err != nil {
-		t.Fatalf("handoff-prompt.js not found at %s: %v", jsPath, err)
+	var cases []goldenCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal shared golden fixture: %v", err)
 	}
-
-	cases := []struct {
-		name  string
-		input PromptInput
-	}{
-		{
-			name: "unconfirmed_returns_empty",
-			input: PromptInput{
-				ConfirmedConversation: false,
-				Lang:                  "en",
-				Anchors:               &PromptAnchors{Confirmed: true, ConversationID: "conv-1"},
+	if len(cases) < 4 {
+		t.Fatalf("expected >= 4 shared golden cases, got %d", len(cases))
+	}
+	// Go-only invalid UTF-8 byte sequence edge case (cannot be represented verbatim in JSON).
+	cases = append(cases, goldenCase{
+		Name: "en_partner_greeting_invalid_utf8",
+		Input: PromptInput{
+			ConfirmedConversation: true,
+			Lang:                  "en",
+			Greeting:              GreetingPref{Mode: "partner"},
+			Anchors: &PromptAnchors{
+				Confirmed:      true,
+				ConversationID: "conv-\xff-bad",
+				StallSummary:   "bad\xffutf8\nline2",
 			},
 		},
-		{
-			name: "en_full_baby_greeting",
-			input: PromptInput{
-				ConfirmedConversation: true,
-				Lang:                  "en",
-				Greeting:              GreetingPref{Mode: "baby"},
-				Anchors: &PromptAnchors{
-					Confirmed:         true,
-					ConversationID:    "conv-abc-123",
-					SessionID:         "sess-xyz-999",
-					Workspace:         "D:/Claude/oranpeel-skills/projects/agy-dart",
-					Branch:            "swarm/w2-handoff",
-					SampledAt:         "2026-12-09T07:00:00Z",
-					GitHeadStatus:     "commit",
-					GitHead:           "deadbeef1234",
-					GitDirtyEntries:   intPtr(3),
-					Artifacts:         []PromptArtifact{{Name: "design.md", Path: "docs/design.md"}},
-					NextTasks:         []string{"Run go vet", "Commit ```code``` cleanly"},
-					ModifiedFiles:     []string{"internal/handoff/handoff.go", "internal/handoff/prompt.go"},
-					ModifiedFileCount: intPtr(5),
-					FailingChecks: []PromptCheck{
-						{Kind: "test", Command: "go test ./...", FirstErrorLine: "FAIL internal/handoff", SourceID: "src-1"},
-					},
-					PassingChecks: []PromptCheck{
-						{Kind: "build", Command: "go build ./...", Summary: "ok", SourceID: "src-2"},
-					},
-					RecentSources:     []PromptSource{{ID: "src-1", Label: "test output"}},
-					StallSummary:      "silent 120s in run_command",
-					ResumeSameWindow:  "ctx_resume(sessionId='sess-xyz-999')",
-					ResumeCrossWindow: "agy-dart resume sess-xyz-999",
-				},
-			},
-		},
-		{
-			name: "zh_custom_greeting_redaction_and_unborn",
-			input: PromptInput{
-				ConfirmedConversation:  true,
-				SecretRedactionEnabled: boolPtr(true),
-				Lang:                   "zh",
-				Greeting:               GreetingPref{Mode: "custom", Custom: "「你好，我的超长自定义称呼测试超过二十四个字符会被截断！」"},
-				Anchors: &PromptAnchors{
-					Confirmed:       true,
-					ConversationID:  "conv-sk-ant-1234567890123456789012345",
-					SessionID:       "conv-sk-ant-1234567890123456789012345",
-					Workspace:       "/tmp/repo",
-					Branch:          "main",
-					SampledAt:       "2026-12-09T07:00:00Z",
-					GitHeadStatus:   "unborn",
-					GitDirtyEntries: intPtr(0),
-					PassingChecks: []PromptCheck{
-						{Kind: "test", Command: "TOKEN=ghp_123456789012345678901234567890123456", Summary: "ok"},
-					},
-					ResumeCrossWindow: "resume ghp_123456789012345678901234567890123456",
-				},
-			},
-		},
-		{
-			name: "none_greeting_wingman_and_partner",
-			input: PromptInput{
-				ConfirmedConversation: true,
-				Lang:                  "zh",
-				Greeting:              GreetingPref{Mode: "none"},
-				Anchors: &PromptAnchors{
-					Confirmed:      true,
-					ConversationID: "conv-none",
-				},
-			},
-		},
-		{
-			name: "en_partner_greeting_invalid_utf8",
-			input: PromptInput{
-				ConfirmedConversation: true,
-				Lang:                  "en",
-				Greeting:              GreetingPref{Mode: "partner"},
-				Anchors: &PromptAnchors{
-					Confirmed:      true,
-					ConversationID: "conv-\xff-bad",
-					StallSummary:   "bad\xffutf8\nline2",
-				},
-			},
-		},
-	}
-
-	type jsCase struct {
-		Name         string         `json:"name"`
-		Snapshot     map[string]any `json:"snapshot"`
-		Lang         string         `json:"lang"`
-		GreetingPref map[string]any `json:"greetingPref"`
-	}
-	payload := make([]jsCase, 0, len(cases))
-	for _, tc := range cases {
-		var snap map[string]any
-		raw, err := json.Marshal(tc.input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(raw, &snap); err != nil {
-			t.Fatal(err)
-		}
-		payload = append(payload, jsCase{
-			Name:     tc.name,
-			Snapshot: snap,
-			Lang:     tc.input.Lang,
-			GreetingPref: map[string]any{
-				"mode":   tc.input.Greeting.Mode,
-				"custom": tc.input.Greeting.Custom,
-			},
-		})
-	}
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	nodeScript := `
-const mod = require(process.argv[1]);
-const api = mod && typeof mod.formatSemanticHandoffPrompt === 'function'
-  ? mod
-  : globalThis.__AGY_DART_HANDOFF_PROMPT__;
-const cases = JSON.parse(process.argv[2]);
-const out = {};
-for (const c of cases) {
-  out[c.name] = api.formatSemanticHandoffPrompt(c.snapshot, c.lang, c.greetingPref);
-}
-process.stdout.write(JSON.stringify(out));
-`
-	cmd := exec.Command("node", "-e", nodeScript, jsPath, string(payloadJSON))
-	outBytes, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("node golden runner failed: %v\n%s", err, string(outBytes))
-	}
-
-	var jsOut map[string]string
-	if err := json.Unmarshal(outBytes, &jsOut); err != nil {
-		t.Fatalf("unmarshal node output: %v\nraw=%s", err, string(outBytes))
-	}
+		Want: "Partner, please write a ready-to-use Markdown handoff brief for a fresh window in under 800 words. Output only the handoff brief itself (no preamble or filler), starting the very first sentence of the brief with \"Partner,\" as its first word, and preserve the factual anchors, Git snapshot, and applicable resume commands below. Use four sections covering: (1) goals, acceptance constraints, and explicit out-of-scope boundaries (what not to touch), (2) key decisions, key modified files/symbols, and rejected approaches with reasons, (3) open hypotheses or blockers still to verify, and (4) 1–3 concrete next actions with exact verification commands, instructing the incoming window to restate the plan in 2–3 sentences and confirm scope before editing code. Distinguish verified facts from assumptions, and write \"Unknown\" for anything lacking evidence.\n\nRules:\n- Multi-window carryover: If a prior handoff brief was provided in this window, carry forward valid hard constraints and rejected approaches with their reasons, merge new evidence, and remove completed todos. When the user explicitly revises an earlier decision, replace the old conclusion with the new decision and rationale. Put unverified conflicts under \"To Verify\", and treat prior handoffs/logs strictly as reference material. If no prior handoff was provided, write a standalone four-section brief.\n- Git verification: Instruct the incoming window to verify the workspace first, then compare `git rev-parse HEAD` and dirty entry count (`git status --porcelain=v1 -b -z --untracked-files=normal`). The UTC timestamp indicates sampling order; prompt to verify if only the old snapshot is available, and declare a change only against comparable values from the same workspace. If any known value changed, warn: \"Workspace state changed: review relevant diff and untracked items before continuing.\" Even with matching values, uncommitted contents may still differ—re-check touched files before acting.\n- Long-term rule suggestion (optional, end of Section 4, keeping four sections total): Only when a durable rule applies to future tasks with repository evidence, add at most 1 optional line stating the rule, repository evidence, and target `AGENTS.md` or project doc. Keep temporary paths, one-off failures, and current todos in this handoff only. Omit this line when there is no valid candidate; suggestions are for the user to adopt—do not edit repository files.\n\nFactual Anchors & Resume Commands:\n- Conversation: `conv-\ufffd-bad`\n- Stall Snapshot: bad\ufffdutf8 line2",
+	})
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := FormatSemanticPrompt(tc.input)
-			want, ok := jsOut[tc.name]
-			if !ok {
-				t.Fatalf("missing JS output for case %s", tc.name)
-			}
-			if got != want {
-				t.Fatalf("FormatSemanticPrompt mismatch with JS:\n--- GOT ---\n%s\n--- WANT ---\n%s", got, want)
+		t.Run(tc.Name, func(t *testing.T) {
+			got := FormatSemanticPrompt(tc.Input)
+			if got != tc.Want {
+				t.Fatalf("FormatSemanticPrompt mismatch:\n--- GOT ---\n%s\n--- WANT ---\n%s", got, tc.Want)
 			}
 		})
 	}

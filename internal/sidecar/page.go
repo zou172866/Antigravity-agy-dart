@@ -2,6 +2,7 @@ package sidecar
 
 import (
 	"bytes"
+	"fmt"
 	"html"
 	"io/fs"
 	"strings"
@@ -11,101 +12,197 @@ import (
 
 const PopoutWindowTitle = "agy-dart Dynamic Island"
 
-var (
-	htmlMarkerBytes  = []byte(`<html lang="en">`)
-	titleMarkerBytes = []byte(`<title>agy-dart Context Inspector</title>`)
-	headMarkerBytes  = []byte(`</head>`)
+const (
+	versionMetaPlaceholder = `<meta name="agy-dart-version" content="__AGY_DART_VERSION__">`
+	htmlOpenMarker         = `<html lang="en">`
+	titleMarker            = `<title>agy-dart Context Inspector</title>`
+	headCloseMarker        = `</head>`
+)
+
+type pageMarkerKind uint8
+
+const (
+	markerHTMLOpen pageMarkerKind = iota
+	markerTitle
+	markerHeadClose
 )
 
 type PageRenderer struct {
-	index            []byte
-	beforeHTML       []byte
-	betweenHTMLTitle []byte
-	betweenTitleHead []byte
-	afterHead        []byte
-	baseLen          int
-	hasMarkers       bool
-	version          string
+	index   []byte
+	version string
+	parts   [4][]byte
+	order   [3]pageMarkerKind
+	split   bool
+}
+
+func validateExactOnceMarkers(raw []byte, markers []string) error {
+	for _, m := range markers {
+		if n := bytes.Count(raw, []byte(m)); n != 1 {
+			return fmt.Errorf("index.html expected marker %q exactly once, found %d", m, n)
+		}
+	}
+	return nil
+}
+
+func splitPageMarkers(raw []byte) ([4][]byte, [3]pageMarkerKind, error) {
+	type markerSpan struct {
+		pos  int
+		end  int
+		kind pageMarkerKind
+	}
+	spans := [3]markerSpan{
+		{pos: bytes.Index(raw, []byte(htmlOpenMarker)), end: 0, kind: markerHTMLOpen},
+		{pos: bytes.Index(raw, []byte(titleMarker)), end: 0, kind: markerTitle},
+		{pos: bytes.Index(raw, []byte(headCloseMarker)), end: 0, kind: markerHeadClose},
+	}
+	lens := [3]int{len(htmlOpenMarker), len(titleMarker), len(headCloseMarker)}
+	for i := range spans {
+		if spans[i].pos < 0 {
+			return [4][]byte{}, [3]pageMarkerKind{}, fmt.Errorf("index.html missing marker %d", spans[i].kind)
+		}
+		spans[i].end = spans[i].pos + lens[i]
+	}
+	for i := 0; i < len(spans)-1; i++ {
+		for j := i + 1; j < len(spans); j++ {
+			if spans[j].pos < spans[i].pos {
+				spans[i], spans[j] = spans[j], spans[i]
+			}
+		}
+	}
+	for i := 1; i < len(spans); i++ {
+		if spans[i].pos < spans[i-1].end {
+			return [4][]byte{}, [3]pageMarkerKind{}, fmt.Errorf("index.html markers overlap")
+		}
+	}
+	parts := [4][]byte{
+		raw[:spans[0].pos],
+		raw[spans[0].end:spans[1].pos],
+		raw[spans[1].end:spans[2].pos],
+		raw[spans[2].end:],
+	}
+	order := [3]pageMarkerKind{spans[0].kind, spans[1].kind, spans[2].kind}
+	return parts, order, nil
 }
 
 func NewPageRenderer(assets fs.FS, version string) (PageRenderer, error) {
 	raw, err := fs.ReadFile(assets, "index.html")
 	if err != nil {
+		return PageRenderer{}, fmt.Errorf("read index.html: %w", err)
+	}
+	if err := validateExactOnceMarkers(raw, []string{
+		htmlOpenMarker,
+		titleMarker,
+		versionMetaPlaceholder,
+		headCloseMarker,
+	}); err != nil {
 		return PageRenderer{}, err
 	}
+	prefixedVer := "v" + strings.TrimPrefix(version, "v")
 	withVer := bytes.Replace(
 		raw,
-		[]byte(`id="dashboard-version">--</span>`),
-		[]byte(`id="dashboard-version">v`+html.EscapeString(version)+`</span>`),
+		[]byte(versionMetaPlaceholder),
+		[]byte(`<meta name="agy-dart-version" content="`+html.EscapeString(prefixedVer)+`">`),
 		1,
 	)
-	pr := PageRenderer{
+	parts, order, err := splitPageMarkers(withVer)
+	if err != nil {
+		return PageRenderer{}, err
+	}
+
+	return PageRenderer{
 		index:   withVer,
 		version: version,
-	}
-	htmlIdx := bytes.Index(withVer, htmlMarkerBytes)
-	titleIdx := bytes.Index(withVer, titleMarkerBytes)
-	headIdx := bytes.Index(withVer, headMarkerBytes)
-	if htmlIdx >= 0 && titleIdx >= htmlIdx+len(htmlMarkerBytes) && headIdx >= titleIdx+len(titleMarkerBytes) {
-		pr.beforeHTML = withVer[:htmlIdx]
-		pr.betweenHTMLTitle = withVer[htmlIdx+len(htmlMarkerBytes) : titleIdx]
-		pr.betweenTitleHead = withVer[titleIdx+len(titleMarkerBytes) : headIdx]
-		pr.afterHead = withVer[headIdx+len(headMarkerBytes):]
-		pr.baseLen = len(withVer)
-		pr.hasMarkers = true
-	}
-	return pr, nil
+		parts:   parts,
+		order:   order,
+		split:   true,
+	}, nil
 }
 
-func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance bool, token Token, popout bool) []byte {
-	if p.hasMarkers {
-		escapedTok := html.EscapeString(string(token))
-		var themeEsc, palEsc string
-		if hasSQLiteAppearance {
-			if appearance.Theme != "" {
-				themeEsc = html.EscapeString(appearance.Theme)
-			}
-			if appearance.Palette != "" {
-				palEsc = html.EscapeString(appearance.Palette)
-			}
+func renderSplitTemplate(
+	baseLen int,
+	parts [4][]byte,
+	order [3]pageMarkerKind,
+	appearance store.UIAppearance,
+	hasSQLiteAppearance bool,
+	token Token,
+	popout bool,
+) []byte {
+	var themeEsc, paletteEsc string
+	if hasSQLiteAppearance {
+		if appearance.Theme != "" {
+			themeEsc = html.EscapeString(appearance.Theme)
 		}
-		extra := 64 + len(escapedTok) + len(themeEsc) + len(palEsc)
-		if popout {
-			extra += 64
+		if appearance.Palette != "" {
+			paletteEsc = html.EscapeString(appearance.Palette)
 		}
-		var buf bytes.Buffer
-		buf.Grow(p.baseLen + extra)
-		buf.Write(p.beforeHTML)
-		buf.WriteString(`<html lang="en"`)
-		if popout {
-			buf.WriteString(` data-popout="1"`)
-		}
-		if themeEsc != "" {
-			buf.WriteString(` data-saved-theme-mode="`)
-			buf.WriteString(themeEsc)
-			buf.WriteByte('"')
-		}
-		if palEsc != "" {
-			buf.WriteString(` data-saved-palette="`)
-			buf.WriteString(palEsc)
-			buf.WriteByte('"')
-		}
-		buf.WriteByte('>')
-		buf.Write(p.betweenHTMLTitle)
-		if popout {
-			buf.WriteString(`<title>` + PopoutWindowTitle + `</title>`)
-		} else {
-			buf.Write(titleMarkerBytes)
-		}
-		buf.Write(p.betweenTitleHead)
-		buf.WriteString(`  <meta name="agy-dart-token" content="`)
-		buf.WriteString(escapedTok)
-		buf.WriteString("\">\n</head>")
-		buf.Write(p.afterHead)
-		return buf.Bytes()
 	}
+	tokenEsc := html.EscapeString(string(token))
 
-	out := string(p.index)
+	const (
+		htmlOpenPrefix = `<html lang="en"`
+		popoutAttr     = ` data-popout="1"`
+		themePrefix    = ` data-saved-theme-mode="`
+		palettePrefix  = ` data-saved-palette="`
+		popoutTitleTag = `<title>` + PopoutWindowTitle + `</title>`
+		tokenPrefix    = `  <meta name="agy-dart-token" content="`
+		tokenSuffix    = "\">\n</head>"
+	)
+
+	extra := len(tokenPrefix) + len(tokenEsc) + len(tokenSuffix) - len(headCloseMarker)
+	if popout {
+		extra += len(popoutAttr) + len(popoutTitleTag) - len(titleMarker)
+	}
+	if themeEsc != "" {
+		extra += len(themePrefix) + len(themeEsc) + 1
+	}
+	if paletteEsc != "" {
+		extra += len(palettePrefix) + len(paletteEsc) + 1
+	}
+	var buf bytes.Buffer
+	buf.Grow(baseLen + extra)
+	buf.Write(parts[0])
+	for i := 0; i < 3; i++ {
+		switch order[i] {
+		case markerHTMLOpen:
+			buf.WriteString(htmlOpenPrefix)
+			if popout {
+				buf.WriteString(popoutAttr)
+			}
+			if themeEsc != "" {
+				buf.WriteString(themePrefix)
+				buf.WriteString(themeEsc)
+				buf.WriteByte('"')
+			}
+			if paletteEsc != "" {
+				buf.WriteString(palettePrefix)
+				buf.WriteString(paletteEsc)
+				buf.WriteByte('"')
+			}
+			buf.WriteByte('>')
+		case markerTitle:
+			if popout {
+				buf.WriteString(popoutTitleTag)
+			} else {
+				buf.WriteString(titleMarker)
+			}
+		case markerHeadClose:
+			buf.WriteString(tokenPrefix)
+			buf.WriteString(tokenEsc)
+			buf.WriteString(tokenSuffix)
+		}
+		buf.Write(parts[i+1])
+	}
+	return buf.Bytes()
+}
+
+func renderTemplate(raw []byte, appearance store.UIAppearance, hasSQLiteAppearance bool, token Token, popout bool) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	if parts, order, err := splitPageMarkers(raw); err == nil {
+		return renderSplitTemplate(len(raw), parts, order, appearance, hasSQLiteAppearance, token, popout)
+	}
+	out := string(raw)
 	var attrs []string
 	if popout {
 		attrs = append(attrs, `data-popout="1"`)
@@ -119,14 +216,21 @@ func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance 
 		}
 	}
 	if len(attrs) > 0 {
-		out = strings.Replace(out, `<html lang="en">`, `<html lang="en" `+strings.Join(attrs, " ")+`>`, 1)
+		out = strings.Replace(out, htmlOpenMarker, `<html lang="en" `+strings.Join(attrs, " ")+`>`, 1)
 	}
 	if popout {
-		out = strings.Replace(out, `<title>agy-dart Context Inspector</title>`, `<title>`+PopoutWindowTitle+`</title>`, 1)
+		out = strings.Replace(out, titleMarker, `<title>`+PopoutWindowTitle+`</title>`, 1)
 	}
 	tokenMeta := "  <meta name=\"agy-dart-token\" content=\"" + html.EscapeString(string(token)) + "\">\n</head>"
-	if strings.Contains(out, "</head>") {
-		out = strings.Replace(out, "</head>", tokenMeta, 1)
+	if strings.Contains(out, headCloseMarker) {
+		out = strings.Replace(out, headCloseMarker, tokenMeta, 1)
 	}
 	return []byte(out)
+}
+
+func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance bool, token Token, popout bool) []byte {
+	if !p.split {
+		return renderTemplate(p.index, appearance, hasSQLiteAppearance, token, popout)
+	}
+	return renderSplitTemplate(len(p.index), p.parts, p.order, appearance, hasSQLiteAppearance, token, popout)
 }

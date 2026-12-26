@@ -309,3 +309,35 @@ jobs:
             exit 1
           fi
           echo "Smoke (c) passed: duplicate flock exited with code 11 and first exited with code 0"
+
+  verify-ui:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Regenerate TypeScript API contract
+        shell: bash
+        run: go run ./cmd/gen-ui-types
+
+      - name: Install UI dependencies and verify build
+        working-directory: web
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run verify
+
+      - name: Enforce zero drift on generated and embedded UI outputs
+        shell: bash
+        run: git diff --exit-code -- web/src/generated/api-contract.d.ts sidecars/dashboard/index.html sidecars/dashboard/ui context/ui/diagnostics.html

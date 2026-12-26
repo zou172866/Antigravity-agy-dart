@@ -791,8 +791,30 @@ func driveContextServer(binPath string, env []string, fixtureDir, tmpDir, expect
 	if err != nil {
 		return nil, err
 	}
-	if err := assert(strings.Contains(string(resReadRaw), "agy-dart-diagnostics"), "resources/read missing diagnostics HTML payload"); err != nil {
+	var resRead struct {
+		Result struct {
+			Contents []struct {
+				Text string `json:"text"`
+			} `json:"contents"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(resReadRaw, &resRead); err != nil {
 		return nil, err
+	}
+	diagHTML := ""
+	if len(resRead.Result.Contents) > 0 {
+		diagHTML = resRead.Result.Contents[0].Text
+	}
+	if err := assert(strings.Contains(diagHTML, "agy-dart-diagnostics"), "resources/read missing diagnostics HTML payload"); err != nil {
+		return nil, err
+	}
+	if err := assert(!strings.Contains(diagHTML, "__AGY_DART_VERSION__"), "resources/read still contains unreplaced __AGY_DART_VERSION__"); err != nil {
+		return nil, err
+	}
+	if srvVer, _ := initResp.Result.ServerInfo["version"].(string); srvVer != "" {
+		if err := assert(strings.Contains(diagHTML, fmt.Sprintf(`"version":%q`, srvVer)) || strings.Contains(diagHTML, srvVer), "resources/read missing injected server version "+srvVer); err != nil {
+			return nil, err
+		}
 	}
 	uiStderrLen, _, _, err := uiClient.closeAndCheck()
 	if err != nil {

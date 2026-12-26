@@ -2,9 +2,12 @@ package index
 
 import (
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -781,4 +784,555 @@ func TestPoolWaitBriefSnapshotGated(t *testing.T) {
 			t.Fatalf("expected nil with no snapshotDir configured, got %v", got)
 		}
 	})
+}
+
+func TestSnapshotV4DetectsIdenticalStatWriteAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	testFile := filepath.Join(dir, "test.txt")
+	const (
+		firstContent = "firstword"
+		otherContent = "otherword"
+	)
+	if len(firstContent) != len(otherContent) {
+		t.Fatalf("test contents must have equal length: %d vs %d", len(firstContent), len(otherContent))
+	}
+	if err := os.WriteFile(testFile, []byte(firstContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Stat(testFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := absPath(t, dir)
+	snapDir := t.TempDir()
+
+	pool1 := NewPool(2, DefaultFullBudgetBytes)
+	pool1.SetSnapshotDir(snapDir)
+	ws1, err := pool1.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cands, ok := ws1.LookupCandidates(firstContent, true); !ok || len(cands) != 1 {
+		t.Fatalf("initial build missing %q: ok=%v cands=%v", firstContent, ok, cands)
+	}
+	pool1.Close()
+
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(testFile, []byte(otherContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(testFile, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(testFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() != origInfo.Size() || !afterInfo.ModTime().Equal(origInfo.ModTime()) {
+		t.Fatalf("expected identical size/mtime: orig=(%d,%v) after=(%d,%v)",
+			origInfo.Size(), origInfo.ModTime(), afterInfo.Size(), afterInfo.ModTime())
+	}
+
+	pool2 := NewPool(2, DefaultFullBudgetBytes)
+	pool2.SetSnapshotDir(snapDir)
+	ws2, err := pool2.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cands2, ok2 := ws2.LookupCandidates(otherContent, true)
+	if !ok2 || len(cands2) != 1 {
+		pool2.Close()
+		t.Fatalf("1st restart missed identical-stat overwrite %q: ok=%v cands=%v gen=%d", otherContent, ok2, cands2, ws2.Generation())
+	}
+	rec2, data2, fresh2 := ws2.ReadFreshContent(int(cands2[0]))
+	if !fresh2 || rec2.RelPosix != "test.txt" || string(data2) != otherContent {
+		pool2.Close()
+		t.Fatalf("1st restart ReadFreshContent mismatch: fresh=%v rec=%+v data=%q", fresh2, rec2, string(data2))
+	}
+	if ws2.Generation() <= 1 {
+		pool2.Close()
+		t.Fatalf("expected 1st restart reconciliation to bump generation > 1, got %d", ws2.Generation())
+	}
+	pool2.Close()
+
+	pool3 := NewPool(2, DefaultFullBudgetBytes)
+	pool3.SetSnapshotDir(snapDir)
+	ws3, err := pool3.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool3.Close()
+	cands3, ok3 := ws3.LookupCandidates(otherContent, true)
+	if !ok3 || len(cands3) != 1 {
+		t.Fatalf("2nd restart missed %q: ok=%v cands=%v gen=%d", otherContent, ok3, cands3, ws3.Generation())
+	}
+	rec3, data3, fresh3 := ws3.ReadFreshContent(int(cands3[0]))
+	if !fresh3 || rec3.RelPosix != "test.txt" || string(data3) != otherContent {
+		t.Fatalf("2nd restart ReadFreshContent mismatch: fresh=%v rec=%+v data=%q", fresh3, rec3, string(data3))
+	}
+	if ws3.Generation() != 1 {
+		t.Fatalf("expected 2nd restart to load reconciled snapshot cleanly (gen=1), got %d", ws3.Generation())
+	}
+}
+
+func TestWarmSyncRebuildsMatcherOnExternalGitignore(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test.txt"), []byte("secondword"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "nested.txt"), []byte("thirdword"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := BuildWorkspace(absPath(t, dir), DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws.LookupByRel("test.txt"); !ok {
+		t.Fatal("expected test.txt indexed initially")
+	}
+	if _, ok := ws.LookupByRel("sub/nested.txt"); !ok {
+		t.Fatal("expected sub/nested.txt indexed initially")
+	}
+
+	gi := filepath.Join(dir, ".gitignore")
+	if err := os.WriteFile(gi, []byte("test.txt\nsub/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws.LookupByRel("test.txt"); ok {
+		t.Fatal("expected test.txt removed after external .gitignore creation")
+	}
+	if _, ok := ws.LookupByRel("sub/nested.txt"); ok {
+		t.Fatal("expected sub/nested.txt removed after external .gitignore creation")
+	}
+	if cands, ok := ws.LookupCandidates("secondword", true); !ok || len(cands) != 0 {
+		t.Fatalf("expected no candidates for secondword after .gitignore creation, got ok=%v cands=%v", ok, cands)
+	}
+	if cands, ok := ws.LookupCandidates("thirdword", true); !ok || len(cands) != 0 {
+		t.Fatalf("expected no candidates for thirdword after .gitignore creation, got ok=%v cands=%v", ok, cands)
+	}
+
+	if err := os.Remove(gi); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws.LookupByRel("test.txt"); !ok {
+		t.Fatal("expected test.txt re-indexed after external .gitignore deletion")
+	}
+	if _, ok := ws.LookupByRel("sub/nested.txt"); !ok {
+		t.Fatal("expected sub/nested.txt re-indexed after external .gitignore deletion")
+	}
+	if cands, ok := ws.LookupCandidates("secondword", true); !ok || len(cands) != 1 {
+		t.Fatalf("expected 1 candidate for secondword after .gitignore deletion, got ok=%v cands=%v", ok, cands)
+	}
+	if cands, ok := ws.LookupCandidates("thirdword", true); !ok || len(cands) != 1 {
+		t.Fatalf("expected 1 candidate for thirdword after .gitignore deletion, got ok=%v cands=%v", ok, cands)
+	}
+}
+
+func stripCT01FromSnapshotV4(t *testing.T, snapPath string) {
+	t.Helper()
+	raw, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := len(snapshotMagicV4)
+	rootLen := binary.LittleEndian.Uint32(raw[pos:])
+	pos += 4 + int(rootLen) + 4
+	header := raw[:pos]
+	body := raw[pos:]
+
+	bpos := 0
+	for i := 0; i < 4; i++ {
+		if _, err := readUvarint(body, &bpos); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metaLenPos := bpos
+	metaCompLen, err := readUvarint(body, &bpos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaComp := body[bpos : bpos+int(metaCompLen)]
+	bicStream := body[bpos+int(metaCompLen):]
+
+	fr := flate.NewReader(bytes.NewReader(metaComp))
+	metaRaw, err := io.ReadAll(fr)
+	_ = fr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.LastIndex(metaRaw, []byte(snapshotChangeTimeID))
+	if idx < 0 {
+		t.Fatalf("expected %s block in snapshot metadata", snapshotChangeTimeID)
+	}
+	stripped := metaRaw[:idx]
+	var metaBuf bytes.Buffer
+	fw, err := flate.NewWriter(&metaBuf, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(stripped); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	newMetaComp := metaBuf.Bytes()
+
+	newBody := make([]byte, 0, metaLenPos+10+len(newMetaComp)+len(bicStream))
+	newBody = append(newBody, body[:metaLenPos]...)
+	newBody = appendUvarint(newBody, uint64(len(newMetaComp)))
+	newBody = append(newBody, newMetaComp...)
+	newBody = append(newBody, bicStream...)
+
+	out := make([]byte, len(header)+len(newBody))
+	copy(out, header)
+	binary.LittleEndian.PutUint32(out[len(header)-4:], crc32.ChecksumIEEE(newBody))
+	copy(out[len(header):], newBody)
+	if err := os.WriteFile(snapPath, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPoolDiscardsPreCT01SnapshotWithIdenticalStatWrite(t *testing.T) {
+	dir := t.TempDir()
+	testFile := filepath.Join(dir, "test.txt")
+	const (
+		firstContent = "firstword"
+		otherContent = "otherword"
+	)
+	if err := os.WriteFile(testFile, []byte(firstContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Stat(testFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := absPath(t, dir)
+	snapDir := t.TempDir()
+	snapPath := snapshotPathForKey(snapDir, NormalizeRoot(root))
+
+	wsInit, err := BuildWorkspace(root, DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wsInit.SaveSnapshot(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	stripCT01FromSnapshotV4(t, snapPath)
+
+	direct, err := LoadSnapshot(snapPath, root, DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatalf("LoadSnapshot must stay backward-compatible for pre-CT01 AGYFST04: %v", err)
+	}
+	if direct.hasSnapChangeTime() {
+		t.Fatal("expected stripped pre-CT01 snapshot to report hasSnapChangeTime=false")
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(testFile, []byte(otherContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(testFile, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(testFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() != origInfo.Size() || !afterInfo.ModTime().Equal(origInfo.ModTime()) {
+		t.Fatalf("expected identical size/mtime: orig=(%d,%v) after=(%d,%v)",
+			origInfo.Size(), origInfo.ModTime(), afterInfo.Size(), afterInfo.ModTime())
+	}
+
+	pool1 := NewPool(2, DefaultFullBudgetBytes)
+	pool1.SetSnapshotDir(snapDir)
+	ws1, err := pool1.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws1.Mode() != ModeFull {
+		pool1.Close()
+		t.Fatalf("expected pool to discard pre-CT01 snapshot and run BuildWorkspace (ModeFull), got %q", ws1.Mode())
+	}
+	if cands, ok := ws1.LookupCandidates(otherContent, true); !ok || len(cands) != 1 {
+		pool1.Close()
+		t.Fatalf("expected %q indexed after pre-CT01 migration, got ok=%v cands=%v", otherContent, ok, cands)
+	}
+	if cands, ok := ws1.LookupCandidates(firstContent, true); !ok || len(cands) != 0 {
+		pool1.Close()
+		t.Fatalf("expected stale %q absent after pre-CT01 rebuild, got ok=%v cands=%v", firstContent, ok, cands)
+	}
+	pool1.Close()
+
+	reloaded, err := LoadSnapshot(snapPath, root, DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.hasSnapChangeTime() {
+		t.Fatal("expected rewritten snapshot after migration to contain CT01")
+	}
+
+	pool2 := NewPool(2, DefaultFullBudgetBytes)
+	pool2.SetSnapshotDir(snapDir)
+	defer pool2.Close()
+	ws2, err := pool2.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws2.Mode() != ModeTrigramOnly || ws2.Generation() != 1 {
+		t.Fatalf("expected 2nd restart to load clean CT01 snapshot (trigram-only, gen=1), got mode=%q gen=%d", ws2.Mode(), ws2.Generation())
+	}
+	if cands, ok := ws2.LookupCandidates(otherContent, true); !ok || len(cands) != 1 {
+		t.Fatalf("expected %q in 2nd restart snapshot, got ok=%v cands=%v", otherContent, ok, cands)
+	}
+	if cands, ok := ws2.LookupCandidates(firstContent, true); !ok || len(cands) != 0 {
+		t.Fatalf("expected stale %q absent in 2nd restart snapshot, got ok=%v cands=%v", firstContent, ok, cands)
+	}
+}
+
+func TestWarmSyncDetectsPreservedStatGitignoreEdit(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "test.txt"), []byte("secondword"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fake.txt"), []byte("fourthword"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gi := filepath.Join(dir, ".gitignore")
+	const (
+		ignoreFake = "fake.txt\n"
+		ignoreTest = "test.txt\n"
+	)
+	if len(ignoreFake) != len(ignoreTest) {
+		t.Fatalf("gitignore contents must have equal length: %d vs %d", len(ignoreFake), len(ignoreTest))
+	}
+	if err := os.WriteFile(gi, []byte(ignoreFake), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	giOrig, err := os.Stat(gi)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := BuildWorkspace(absPath(t, dir), DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws.LookupByRel("test.txt"); !ok {
+		t.Fatal("expected test.txt indexed initially")
+	}
+	if _, ok := ws.LookupByRel("fake.txt"); ok {
+		t.Fatal("expected fake.txt ignored initially")
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(gi, []byte(ignoreTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(gi, giOrig.ModTime(), giOrig.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	giAfter, err := os.Stat(gi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if giAfter.Size() != giOrig.Size() || !giAfter.ModTime().Equal(giOrig.ModTime()) {
+		t.Fatalf("expected identical .gitignore size/mtime: orig=(%d,%v) after=(%d,%v)",
+			giOrig.Size(), giOrig.ModTime(), giAfter.Size(), giAfter.ModTime())
+	}
+
+	if err := ws.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws.LookupByRel("test.txt"); ok {
+		t.Fatal("expected test.txt excluded after preserved-mtime .gitignore edit")
+	}
+	if cands, ok := ws.LookupCandidates("secondword", true); !ok || len(cands) != 0 {
+		t.Fatalf("expected no candidates for secondword after preserved-mtime .gitignore edit, got ok=%v cands=%v", ok, cands)
+	}
+	if _, ok := ws.LookupByRel("fake.txt"); !ok {
+		t.Fatal("expected fake.txt indexed after preserved-mtime .gitignore edit")
+	}
+	if cands, ok := ws.LookupCandidates("fourthword", true); !ok || len(cands) != 1 {
+		t.Fatalf("expected 1 candidate for fourthword after preserved-mtime .gitignore edit, got ok=%v cands=%v", ok, cands)
+	}
+}
+
+func TestPoolRebuildsWhenGitignoreCreatedOfflineBeforeSnapshotLoad(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test.txt"), []byte("secondword"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "nested.txt"), []byte("thirdword"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := absPath(t, dir)
+	snapDir := t.TempDir()
+
+	pool1 := NewPool(2, DefaultFullBudgetBytes)
+	pool1.SetSnapshotDir(snapDir)
+	ws1, err := pool1.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws1.LookupByRel("test.txt"); !ok {
+		pool1.Close()
+		t.Fatal("expected test.txt indexed initially")
+	}
+	pool1.Close()
+
+	gi := filepath.Join(dir, ".gitignore")
+	if err := os.WriteFile(gi, []byte("test.txt\nsub/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pool2 := NewPool(2, DefaultFullBudgetBytes)
+	pool2.SetSnapshotDir(snapDir)
+	ws2, err := pool2.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ws2.LookupByRel("test.txt"); ok {
+		pool2.Close()
+		t.Fatal("expected test.txt removed after offline .gitignore creation")
+	}
+	if _, ok := ws2.LookupByRel("sub/nested.txt"); ok {
+		pool2.Close()
+		t.Fatal("expected sub/nested.txt removed after offline .gitignore creation")
+	}
+	if cands, ok := ws2.LookupCandidates("secondword", true); !ok || len(cands) != 0 {
+		pool2.Close()
+		t.Fatalf("expected no candidates for secondword after offline .gitignore creation, got ok=%v cands=%v", ok, cands)
+	}
+	if cands, ok := ws2.LookupCandidates("thirdword", true); !ok || len(cands) != 0 {
+		pool2.Close()
+		t.Fatalf("expected no candidates for thirdword after offline .gitignore creation, got ok=%v cands=%v", ok, cands)
+	}
+	pool2.Close()
+
+	pool3 := NewPool(2, DefaultFullBudgetBytes)
+	pool3.SetSnapshotDir(snapDir)
+	ws3, err := pool3.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws3.Generation() != 1 {
+		pool3.Close()
+		t.Fatalf("expected clean rewritten snapshot (gen=1) on next restart, got %d", ws3.Generation())
+	}
+	if cands, ok := ws3.LookupCandidates("secondword", true); !ok || len(cands) != 0 {
+		pool3.Close()
+		t.Fatalf("expected no candidates for secondword on restart after offline .gitignore, got ok=%v cands=%v", ok, cands)
+	}
+	pool3.Close()
+
+	if err := os.Remove(gi); err != nil {
+		t.Fatal(err)
+	}
+	pool4 := NewPool(2, DefaultFullBudgetBytes)
+	pool4.SetSnapshotDir(snapDir)
+	defer pool4.Close()
+	ws4, err := pool4.GetOrBuild(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cands, ok := ws4.LookupCandidates("secondword", true); !ok || len(cands) != 1 {
+		t.Fatalf("expected test.txt restored after offline .gitignore deletion, got ok=%v cands=%v", ok, cands)
+	}
+	if cands, ok := ws4.LookupCandidates("thirdword", true); !ok || len(cands) != 1 {
+		t.Fatalf("expected sub/nested.txt restored after offline .gitignore deletion, got ok=%v cands=%v", ok, cands)
+	}
+}
+
+func appendTrailingBodyWithRecomputedCRC(t *testing.T, raw []byte, extra ...byte) []byte {
+	t.Helper()
+	pos := len(snapshotMagicV4)
+	if len(raw)-pos < 4 {
+		t.Fatalf("snapshot too short: %d", len(raw))
+	}
+	rootLen := int(binary.LittleEndian.Uint32(raw[pos:]))
+	crcOffset := pos + 4 + rootLen
+	if crcOffset+4 > len(raw) {
+		t.Fatalf("snapshot header truncated: crcOffset=%d len=%d", crcOffset, len(raw))
+	}
+	body := append([]byte(nil), raw[crcOffset+4:]...)
+	body = append(body, extra...)
+	tampered := make([]byte, crcOffset+4+len(body))
+	copy(tampered[:crcOffset], raw[:crcOffset])
+	binary.LittleEndian.PutUint32(tampered[crcOffset:], crc32.ChecksumIEEE(body))
+	copy(tampered[crcOffset+4:], body)
+	return tampered
+}
+
+func TestSnapshotV4RejectsTrailingPostingsBytesWithRecomputedCRC(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("alpha beta gamma\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("beta gamma delta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := absPath(t, dir)
+	ws, err := BuildWorkspace(root, DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath := filepath.Join(t.TempDir(), "snap.bin")
+	if err := ws.SaveSnapshot(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := appendTrailingBodyWithRecomputedCRC(t, raw, 0x21)
+	tamperedPath := filepath.Join(t.TempDir(), "tampered.bin")
+	if err := os.WriteFile(tamperedPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(tamperedPath, root, DefaultFullBudgetBytes); err == nil || !strings.Contains(err.Error(), "trailing bytes in snapshot postings") {
+		t.Fatalf("expected trailing postings error with recomputed CRC, got %v", err)
+	}
+
+	// Also verify triCount == 0 rejects trailing postings bytes.
+	emptyDir := t.TempDir()
+	emptyRoot := absPath(t, emptyDir)
+	emptyWS, err := BuildWorkspace(emptyRoot, DefaultFullBudgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptySnap := filepath.Join(t.TempDir(), "empty.bin")
+	if err := emptyWS.SaveSnapshot(emptySnap); err != nil {
+		t.Fatal(err)
+	}
+	emptyRaw, err := os.ReadFile(emptySnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyTampered := appendTrailingBodyWithRecomputedCRC(t, emptyRaw, 0x00)
+	emptyTamperedPath := filepath.Join(t.TempDir(), "empty-tampered.bin")
+	if err := os.WriteFile(emptyTamperedPath, emptyTampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSnapshot(emptyTamperedPath, emptyRoot, DefaultFullBudgetBytes); err == nil || !strings.Contains(err.Error(), "trailing bytes in snapshot postings") {
+		t.Fatalf("expected trailing postings error on empty postings stream, got %v", err)
+	}
 }

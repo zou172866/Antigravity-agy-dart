@@ -106,17 +106,19 @@ type KeepaliveSnapshot struct {
 type UserActionKind string
 
 const (
-	ActionSnooze           UserActionKind = "snooze"
-	ActionMarkIdle         UserActionKind = "markIdle"
-	ActionClearAllActive   UserActionKind = "clearAllActive"
-	ActionManualKeepalive  UserActionKind = "manualKeepalive"
-	ActionSetConvKeepalive UserActionKind = "setConvKeepalive"
-	ActionSetTTLKeepalive  UserActionKind = "setTtlKeepalive"
-	ActionSetGlobalKA      UserActionKind = "setGlobalKeepalive"
-	ActionSetDesktopNotify UserActionKind = "setDesktopNotify"
-	ActionSetUIAppearance  UserActionKind = "setUiAppearance"
-	ActionSetUILang        UserActionKind = "setUiLang"
-	ActionFocus            UserActionKind = "focus"
+	ActionSnooze                    UserActionKind = "snooze"
+	ActionMarkIdle                  UserActionKind = "markIdle"
+	ActionClearAllActive            UserActionKind = "clearAllActive"
+	ActionManualKeepalive           UserActionKind = "manualKeepalive"
+	ActionSetConvKeepalive          UserActionKind = "setConvKeepalive"
+	ActionSetTTLKeepalive           UserActionKind = "setTtlKeepalive"
+	ActionResetTTLKeepalive         UserActionKind = "resetTtlKeepalive"
+	ActionResetTTLKeepaliveOverride UserActionKind = "resetTtlKeepaliveOverride"
+	ActionSetGlobalKA               UserActionKind = "setGlobalKeepalive"
+	ActionSetDesktopNotify          UserActionKind = "setDesktopNotify"
+	ActionSetUIAppearance           UserActionKind = "setUiAppearance"
+	ActionSetUILang                 UserActionKind = "setUiLang"
+	ActionFocus                     UserActionKind = "focus"
 )
 
 type UserAction struct {
@@ -890,6 +892,37 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 		m.kaOverrides[a.ConversationID] = st
 		m.mu.Unlock()
 		return ActionResult{OK: true, ConversationID: a.ConversationID}, nil
+
+	case ActionResetTTLKeepaliveOverride:
+		targetConv := a.ConversationID
+		if targetConv.IsDefaultOrEmpty() {
+			targetConv = identity.ConvID("__unbound__")
+		}
+		m.kaMu.Lock()
+		defer m.kaMu.Unlock()
+		if m.deps.DB != nil {
+			if err := store.DelMeta(m.deps.DB.Q, store.KeyKeepaliveConv(targetConv)); err != nil {
+				return ActionResult{OK: false, Error: err.Error()}, err
+			}
+		}
+		m.mu.Lock()
+		delete(m.kaOverrides, targetConv)
+		m.mu.Unlock()
+		return ActionResult{OK: true, ConversationID: targetConv}, nil
+
+	case ActionResetTTLKeepalive:
+		targetConv := a.ConversationID
+		if targetConv.IsDefaultOrEmpty() {
+			targetConv = identity.ConvID("__unbound__")
+		}
+		m.mu.Lock()
+		if cm, ok := m.convMem[targetConv]; ok {
+			cm.Keepalive.UsedCount = 0
+			cm.Keepalive.PendingAck = false
+			cm.Keepalive.LastIdleAnchorTs = 0
+		}
+		m.mu.Unlock()
+		return ActionResult{OK: true, ConversationID: targetConv}, nil
 
 	case ActionSetTTLKeepalive:
 		targetConv := a.ConversationID

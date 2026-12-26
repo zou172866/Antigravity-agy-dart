@@ -1,0 +1,26 @@
+{
+  "name": "agy-dart-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.2",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "go test -C .. -count=1 -run \"TestWebNoUnsafeHTML|TestWebCSSVarsAndLayerOrder\" ./internal/archtest",
+    "check:licenses": "go test -C .. -count=1 -run TestWebLockfileAndNoticesAudit ./internal/archtest",
+    "test": "vitest run",
+    "build:diagnostics": "bun scripts/build-diagnostics.mjs",
+    "build:dashboard": "bun scripts/build-dashboard.mjs",
+    "build": "bun run build:diagnostics && bun run build:dashboard",
+    "verify": "bun run typecheck && bun run lint && bun run check:licenses && bun run test && bun run build"
+  },
+  "dependencies": {
+    "preact": "^10.25.4"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.1"
+  }
+}

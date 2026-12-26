@@ -222,6 +222,23 @@ func (m *Matcher) normalizeRelDir(dir string) (string, bool) {
 	return dir, true
 }
 
+func (m *Matcher) readIgnoreFileLocked(p string) []rule {
+	if m.totalRules >= maxTotalRules {
+		return nil
+	}
+	info, err := os.Stat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxIgnoreFileBytes {
+		return nil
+	}
+	data, err := os.ReadFile(p)
+	if err != nil || len(data) == 0 || len(data) > MaxIgnoreFileBytes {
+		return nil
+	}
+	parsed := parseIgnoreContent(string(data), m.caseInsensitive, maxTotalRules-m.totalRules)
+	m.totalRules += len(parsed)
+	return parsed
+}
+
 func (m *Matcher) loadDirLocked(relDir string) {
 	if m.loadedDirs[relDir] {
 		return
@@ -235,23 +252,17 @@ func (m *Matcher) loadDirLocked(relDir string) {
 		fsDir = filepath.Join(m.root, filepath.FromSlash(relDir))
 	}
 	var rules []rule
+	if relDir == "" {
+		if parsed := m.readIgnoreFileLocked(filepath.Join(m.root, ".git", "info", "exclude")); len(parsed) > 0 {
+			rules = append(rules, parsed...)
+		}
+	}
 	for _, name := range ignoreFileNames {
 		if m.totalRules >= maxTotalRules {
 			break
 		}
-		p := filepath.Join(fsDir, name)
-		info, err := os.Stat(p)
-		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxIgnoreFileBytes {
-			continue
-		}
-		data, err := os.ReadFile(p)
-		if err != nil || len(data) == 0 || len(data) > MaxIgnoreFileBytes {
-			continue
-		}
-		parsed := parseIgnoreContent(string(data), m.caseInsensitive, maxTotalRules-m.totalRules)
-		if len(parsed) > 0 {
+		if parsed := m.readIgnoreFileLocked(filepath.Join(fsDir, name)); len(parsed) > 0 {
 			rules = append(rules, parsed...)
-			m.totalRules += len(parsed)
 		}
 	}
 	if len(rules) > 0 {

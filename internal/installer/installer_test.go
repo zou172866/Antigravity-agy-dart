@@ -152,7 +152,6 @@ func TestAgyRoundTripModeToolLoadingAndLocalRules(t *testing.T) {
 		"plugin.json",
 		filepath.Join("bin", binaryFileName()),
 		filepath.Join("sidecars", "dashboard", "sidecar.json"),
-		filepath.Join("sidecars", "dashboard", "popout-island-win.ps1"),
 		filepath.Join("sidecars", "dashboard", "popout-island-mac.js"),
 		filepath.Join("skills", "agy-dart", "SKILL.md"),
 		filepath.Join("rules", "AGENTS.md"),

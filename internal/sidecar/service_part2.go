@@ -15,14 +15,6 @@ import (
 	"time"
 )
 
-func isAllowedKeepaliveConvID(rawConv string) bool {
-	lowConv := strings.ToLower(strings.TrimSpace(rawConv))
-	if lowConv == "" || lowConv == "default" || lowConv == "__unbound__" {
-		return true
-	}
-	return !isReservedIslandConvID(rawConv) && isSafeConvIDValue(rawConv)
-}
-
 func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
 	if err := validateStringFields(data, "action", "conversationId"); err != nil {
 		return nil, err
@@ -77,13 +69,13 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 		ua.UIAppearance = &app
 		if s.deps.Watchdog == nil {
-			return map[string]any{
-				"ok":     true,
-				"action": action,
-				"uiAppearance": map[string]any{
-					"themeMode": app.Theme,
-					"palette":   app.Palette,
-					"source":    "sqlite",
+			return WatchdogUIAppearanceResponse{
+				OK:     true,
+				Action: action,
+				UIAppearance: UIAppearancePayload{
+					ThemeMode: app.Theme,
+					Palette:   app.Palette,
+					Source:    "sqlite",
 				},
 			}, nil
 		}
@@ -97,12 +89,12 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			}
 			s.deps.Popout.SyncAppearance(eff, app.Palette, "", true)
 		}
-		return map[string]any{
-			"ok": true,
-			"uiAppearance": map[string]any{
-				"themeMode": app.Theme,
-				"palette":   app.Palette,
-				"source":    "sqlite",
+		return WatchdogUIAppearanceResponse{
+			OK: true,
+			UIAppearance: UIAppearancePayload{
+				ThemeMode: app.Theme,
+				Palette:   app.Palette,
+				Source:    "sqlite",
 			},
 		}, nil
 
@@ -111,7 +103,7 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			return nil, err
 		}
 		lang := strings.ToLower(strField(data, "lang"))
-		if lang != "zh" && lang != "en" {
+		if !validUILocales[lang] {
 			return nil, badRequest("Invalid 'lang' value: expected 'zh' or 'en'")
 		}
 		app := s.currentUIAppearance()
@@ -121,7 +113,7 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			if s.deps.Popout != nil {
 				s.deps.Popout.SyncAppearance("", "", lang, true)
 			}
-			return map[string]any{"ok": true, "action": action, "uiLang": lang}, nil
+			return WatchdogUILangResponse{OK: true, Action: action, UILang: lang}, nil
 		}
 		if _, err := s.deps.Watchdog.Act(ctx, ua); err != nil {
 			return nil, err
@@ -129,10 +121,36 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		if s.deps.Popout != nil {
 			s.deps.Popout.SyncAppearance("", "", lang, true)
 		}
-		return map[string]any{
-			"ok":           true,
-			"uiLang":       lang,
-			"uiLangSource": "sqlite",
+		return WatchdogUILangResponse{
+			OK:           true,
+			UILang:       lang,
+			UILangSource: "sqlite",
+		}, nil
+
+	case watchdog.ActionResetTTLKeepalive, watchdog.ActionResetTTLKeepaliveOverride:
+		if !isAllowedKeepaliveConvID(strField(data, "conversationId")) {
+			return nil, badRequest("Invalid 'conversationId' value")
+		}
+		if s.deps.Watchdog == nil {
+			return WatchdogKeepaliveResponse{OK: true, Action: action, ConversationID: string(ua.ConversationID)}, nil
+		}
+		res, err := s.deps.Watchdog.Act(ctx, ua)
+		if err != nil {
+			return nil, badRequest(err.Error())
+		}
+		ka := s.deps.Watchdog.KeepaliveInfo(res.ConversationID)
+		isCustom := ka.IsCustomOverride
+		kaEn := ka.Enabled
+		kaMax := ka.MaxCount
+		kaIv := ka.IntervalSec
+		return WatchdogKeepaliveResponse{
+			OK:                      true,
+			Action:                  action,
+			ConversationID:          string(res.ConversationID),
+			IsCustomOverride:        &isCustom,
+			TTLKeepaliveEnabled:     &kaEn,
+			TTLKeepaliveMaxCount:    &kaMax,
+			TTLKeepaliveIntervalSec: &kaIv,
 		}, nil
 
 	case watchdog.ActionSetGlobalKA:
@@ -155,19 +173,27 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 		if s.deps.Watchdog == nil {
 			maxVal := 0
-			if ua.MaxCount != nil {
+			if ua.Enabled != nil && !*ua.Enabled {
+				maxVal = 0
+			} else if ua.MaxCount != nil {
 				maxVal = *ua.MaxCount
+			} else if ua.Enabled != nil && *ua.Enabled {
+				maxVal = 1
 			}
-			return map[string]any{"ok": true, "action": action, "globalTtlKeepaliveMaxCount": maxVal}, nil
+			return WatchdogGlobalKeepaliveResponse{
+				OK:                         true,
+				Action:                     action,
+				GlobalTtlKeepaliveMaxCount: maxVal,
+			}, nil
 		}
 		if _, err := s.deps.Watchdog.Act(ctx, ua); err != nil {
 			return nil, badRequest(err.Error())
 		}
 		snap := s.deps.Watchdog.Snapshot()
-		return map[string]any{
-			"ok":                         true,
-			"action":                     action,
-			"globalTtlKeepaliveMaxCount": snap.GlobalKeepaliveMax,
+		return WatchdogGlobalKeepaliveResponse{
+			OK:                         true,
+			Action:                     action,
+			GlobalTtlKeepaliveMaxCount: snap.GlobalKeepaliveMax,
 		}, nil
 
 	case watchdog.ActionSetTTLKeepalive:
@@ -214,51 +240,55 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			ua.ResetCount = rc
 		}
 		if s.deps.Watchdog == nil {
-			return map[string]any{"ok": true, "action": action, "conversationId": string(ua.ConversationID)}, nil
+			return WatchdogKeepaliveResponse{OK: true, Action: action, ConversationID: string(ua.ConversationID)}, nil
 		}
 		res, err := s.deps.Watchdog.Act(ctx, ua)
 		if err != nil {
 			return nil, badRequest(err.Error())
 		}
 		ka := s.deps.Watchdog.KeepaliveInfo(res.ConversationID)
-		return map[string]any{
-			"ok":                      true,
-			"action":                  action,
-			"conversationId":          string(res.ConversationID),
-			"isCustomOverride":        ka.IsCustomOverride,
-			"ttlKeepaliveEnabled":     ka.Enabled,
-			"ttlKeepaliveMaxCount":    ka.MaxCount,
-			"ttlKeepaliveIntervalSec": ka.IntervalSec,
+		isCustom := ka.IsCustomOverride
+		kaEn := ka.Enabled
+		kaMax := ka.MaxCount
+		kaIv := ka.IntervalSec
+		return WatchdogKeepaliveResponse{
+			OK:                      true,
+			Action:                  action,
+			ConversationID:          string(res.ConversationID),
+			IsCustomOverride:        &isCustom,
+			TTLKeepaliveEnabled:     &kaEn,
+			TTLKeepaliveMaxCount:    &kaMax,
+			TTLKeepaliveIntervalSec: &kaIv,
 		}, nil
-
 	case watchdog.ActionSetDesktopNotify:
-		en, hasEn, err := boolField(data, "enabled")
-		if err != nil {
-			return nil, err
-		}
-		if hasEn {
+		if rawEnabled, exists := data["enabled"]; exists {
+			if rawEnabled == nil {
+				return nil, badRequest("Field 'enabled' must be a boolean")
+			}
+			en, _, err := boolField(data, "enabled")
+			if err != nil {
+				return nil, err
+			}
 			ua.Enabled = &en
 		}
 
 	case watchdog.ActionSnooze:
-		if rawSec, exists := data["snoozeSec"]; exists && rawSec != nil {
-			sec, err := parseStrictKeepaliveInt(rawSec, 1, 86400, "Invalid 'snoozeSec' value: expected integer between 1 and 86400")
+		if rawSnooze, exists := data["snoozeSec"]; exists && rawSnooze != nil {
+			n, err := parseStrictKeepaliveInt(rawSnooze, 0, 86400, "Invalid 'snoozeSec' value: expected integer between 0 and 86400")
 			if err != nil {
 				return nil, err
 			}
-			ua.SnoozeSec = sec
+			ua.SnoozeSec = n
 		}
-		if err := validateStringFields(data, "reason", "source"); err != nil {
-			return nil, err
-		}
-		ua.Reason = strField(data, "reason")
-		ua.Source = strField(data, "source")
 
 	case watchdog.ActionSetConvKeepalive:
-		if ua.ConversationID.IsDefaultOrEmpty() || !isAllowedKeepaliveConvID(string(ua.ConversationID)) {
+		if !isAllowedConvKeepaliveID(strField(data, "conversationId")) {
 			return nil, badRequest("Invalid 'conversationId' value")
 		}
-		if rawEnabled, exists := data["enabled"]; exists && rawEnabled != nil {
+		if rawEnabled, exists := data["enabled"]; exists {
+			if rawEnabled == nil {
+				return nil, badRequest("Field 'enabled' must be a boolean")
+			}
 			en, _, err := boolField(data, "enabled")
 			if err != nil {
 				return nil, err
@@ -266,18 +296,23 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			ua.Enabled = &en
 		}
 		if rawMax, exists := data["maxCount"]; exists && rawMax != nil {
-			n, err := parseStrictKeepaliveInt(rawMax, 1, 20, "Invalid 'maxCount' value: expected integer between 1 and 20")
+			n, err := parseStrictKeepaliveInt(rawMax, 0, 20, "Invalid 'maxCount' value: expected integer between 0 and 20")
 			if err != nil {
 				return nil, err
 			}
 			ua.MaxCount = &n
 		}
-		if rawInterval, exists := data["intervalSec"]; exists && rawInterval != nil {
-			n, err := parseStrictKeepaliveInterval(rawInterval)
-			if err != nil {
-				return nil, err
+		if rawInterval, exists := data["intervalSec"]; exists {
+			if rawInterval == nil {
+				zero := 0
+				ua.IntervalSec = &zero
+			} else {
+				n, err := parseStrictKeepaliveInterval(rawInterval)
+				if err != nil {
+					return nil, err
+				}
+				ua.IntervalSec = &n
 			}
-			ua.IntervalSec = &n
 		}
 
 	case watchdog.ActionFocus:
@@ -286,16 +321,28 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		} else if hasSkip {
 			ua.SkipOSFocus = skip
 		}
-		if err := validateStringFields(data, "source"); err != nil {
-			return nil, err
-		}
-		ua.Source = strField(data, "source")
 	}
 
 	if s.deps.Watchdog == nil {
-		return map[string]any{"ok": true, "action": action}, nil
+		return WatchdogFallbackActionResponse{OK: true, Action: action}, nil
 	}
 	return s.deps.Watchdog.Act(ctx, ua)
+}
+
+func isAllowedKeepaliveConvID(rawConv string) bool {
+	lowConv := strings.ToLower(strings.TrimSpace(rawConv))
+	if lowConv == "" || lowConv == "default" || lowConv == "__unbound__" {
+		return true
+	}
+	return !isReservedIslandConvID(rawConv) && isSafeConvIDValue(rawConv)
+}
+
+func isAllowedConvKeepaliveID(rawConv string) bool {
+	trimmed := strings.TrimSpace(rawConv)
+	if trimmed == "" || strings.EqualFold(trimmed, "default") {
+		return false
+	}
+	return isAllowedKeepaliveConvID(rawConv)
 }
 
 func parseStrictKeepaliveInt(raw any, minVal, maxVal int, errMsg string) (int, error) {
@@ -354,51 +401,52 @@ func (s *Service) handleRemoteNotify(ctx context.Context, _ *http.Request, data 
 		if err := rn.TestSend(ctx); err != nil {
 			return nil, badRequest(err.Error())
 		}
-		return map[string]any{"ok": true, "tested": true}, nil
+		tested := true
+		return RemoteNotifyResponse{OK: true, Tested: &tested}, nil
 	}
 	if s.deps.DB != nil {
-		cfg := store.RemoteNotifyConfig{
-			Enabled:   true,
-			Channel:   strField(data, "channel"),
-			Webhook:   strField(data, "webhook"),
-			UpdatedTs: time.Now().UnixMilli(),
+		existing, hasExisting, _ := store.GetMeta(s.deps.DB.Q, store.KeyRemoteNotifyConfig())
+		enabled := true
+		if hasExisting {
+			enabled = existing.Enabled
 		}
-		if prev, ok, err := store.GetMeta(s.deps.DB.Q, store.KeyRemoteNotifyConfig()); err == nil && ok {
-			cfg.Enabled = prev.Enabled
-			cfg.CooldownSec = prev.CooldownSec
-			if cfg.Webhook == "" {
-				cfg.Webhook = prev.Webhook
-			}
-			if cfg.Channel == "" {
-				cfg.Channel = prev.Channel
-			}
-		}
-		if enabled, hasEnabled, err := boolField(data, "enabled"); err != nil {
+		if en, hasEn, err := boolField(data, "enabled"); err != nil {
 			return nil, err
-		} else if hasEnabled {
-			cfg.Enabled = enabled
+		} else if hasEn {
+			enabled = en
 		}
-		if urlVal := strField(data, "url"); urlVal != "" {
-			cfg.Webhook = urlVal
+		channel := strField(data, "channel")
+		if channel == "" && hasExisting {
+			channel = existing.Channel
 		}
-		if clearURL, _, err := boolField(data, "clearUrl"); err != nil {
-			return nil, err
-		} else if clearURL {
-			cfg.Webhook = ""
+		webhook := strField(data, "webhook")
+		if webhook == "" {
+			webhook = strField(data, "url")
 		}
-		if ch := strField(data, "channel"); ch != "" {
-			cfg.Channel = ch
+		if webhook == "" && hasExisting {
+			webhook = existing.Webhook
+		}
+		cooldownSec := 0
+		if hasExisting {
+			cooldownSec = existing.CooldownSec
 		}
 		if rawCD, exists := data["cooldownSec"]; exists && rawCD != nil {
-			cd, err := parseStrictKeepaliveInt(rawCD, 0, 86400, "Invalid 'cooldownSec' value: expected integer between 0 and 86400")
+			n, err := parseStrictKeepaliveInt(rawCD, 0, 86400, "Invalid 'cooldownSec' value: expected integer between 0 and 86400")
 			if err != nil {
 				return nil, err
 			}
-			cfg.CooldownSec = cd
+			cooldownSec = n
+		}
+		cfg := store.RemoteNotifyConfig{
+			Enabled:     enabled,
+			Channel:     channel,
+			Webhook:     webhook,
+			CooldownSec: cooldownSec,
+			UpdatedTs:   time.Now().UnixMilli(),
 		}
 		_ = store.SetMeta(s.deps.DB.Q, store.KeyRemoteNotifyConfig(), cfg)
 	}
-	return map[string]any{"ok": true}, nil
+	return RemoteNotifyResponse{OK: true}, nil
 }
 
 func (s *Service) handleStarPrompt(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -418,7 +466,7 @@ func (s *Service) handleStarPrompt(_ context.Context, _ *http.Request, data map[
 			UpdatedTs: time.Now().UnixMilli(),
 		})
 	}
-	return map[string]any{"ok": true, "state": state}, nil
+	return StarPromptResponse{OK: true, State: state}, nil
 }
 
 func (s *Service) handlePopout(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -441,19 +489,37 @@ func (s *Service) handlePopout(ctx context.Context, _ *http.Request, data map[st
 		}
 		enabledPtr = &en
 	}
-	var pinPtr *bool
+	var pinPtr, hostOnlyPtr, showQuotaPtr, autoLaunchPtr *bool
 	if v, ok, err := boolField(data, "alwaysOnTop"); err != nil {
 		return nil, err
 	} else if ok {
 		pinPtr = &v
 	}
+	if v, ok, err := boolField(data, "hostOnly"); err != nil {
+		return nil, err
+	} else if ok {
+		hostOnlyPtr = &v
+	}
+	if v, ok, err := boolField(data, "showQuota"); err != nil {
+		return nil, err
+	} else if ok {
+		showQuotaPtr = &v
+	}
+	if v, ok, err := boolField(data, "autoLaunch"); err != nil {
+		return nil, err
+	} else if ok {
+		autoLaunchPtr = &v
+	}
 	res := s.deps.Popout.Handle(ctx, PopoutRequest{
-		Action:      strField(data, "action"),
+		Action:      PopoutAction(strField(data, "action")),
 		Enabled:     enabledPtr,
+		FocusOnly:   hostOnlyPtr,
 		AlwaysOnTop: pinPtr,
 		Theme:       strField(data, "theme"),
 		Palette:     strField(data, "palette"),
 		Lang:        strField(data, "lang"),
+		ShowQuota:   showQuotaPtr,
+		AutoLaunch:  autoLaunchPtr,
 		Browser:     strField(data, "browser"),
 	})
 	if !res.OK {
@@ -476,14 +542,7 @@ func (s *Service) handleAutoUpdate(_ context.Context, _ *http.Request, data map[
 			Status:      fmt.Sprintf("enabled=%v", enabled),
 		})
 	}
-	return map[string]any{
-		"ok":      true,
-		"enabled": enabled,
-		"autoUpdateInstall": map[string]any{
-			"enabled": enabled,
-			"source":  "sqlite",
-		},
-	}, nil
+	return ToggleEnabledResponse{OK: true, Enabled: enabled}, nil
 }
 
 func (s *Service) handleUpdate(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -491,7 +550,7 @@ func (s *Service) handleUpdate(ctx context.Context, _ *http.Request, data map[st
 		return nil, err
 	}
 	if s.deps.Update == nil {
-		return map[string]any{"ok": false, "error": "updater unavailable"}, nil
+		return UpdateUnavailableResponse{OK: false, Error: "updater unavailable"}, nil
 	}
 	rel, err := s.deps.Update.Check(ctx, update.Source(strField(data, "source")))
 	if err != nil {
@@ -503,5 +562,5 @@ func (s *Service) handleUpdate(ctx context.Context, _ *http.Request, data map[st
 	if s.deps.OnRestart != nil {
 		s.deps.OnRestart()
 	}
-	return map[string]any{"ok": true, "updated": true, "version": rel.Version}, nil
+	return UpdateAppliedResponse{OK: true, Updated: true, Version: rel.Version}, nil
 }

@@ -53,16 +53,21 @@ func TestBundleMatchesTrackedFiles(t *testing.T) {
 func TestDiagnosticsVersionReplacement(t *testing.T) {
 	matches := diagnosticsAppInfoRe().FindAllIndex(diagnostics, -1)
 	if len(matches) != 1 {
-		t.Fatalf("expected exactly 1 appInfo.version match in diagnostics.html, got %d", len(matches))
+		t.Fatalf("expected exactly 1 agy-app-info placeholder match in diagnostics.html, got %d", len(matches))
 	}
 
 	out := Diagnostics("9.9.9")
-	want := []byte(`appInfo: { name: "agy-dart-diagnostics", version: "9.9.9" }`)
+	want := []byte(`<script type="application/json" id="agy-app-info">{"name":"agy-dart-diagnostics","version":"9.9.9"}</script>`)
 	if !bytes.Contains(out, want) {
 		t.Fatalf("Diagnostics output missing %q", want)
 	}
-	if bytes.Contains(out, []byte(`appInfo: { name: "agy-dart-diagnostics", version: "1.21.12" }`)) {
-		t.Fatal("Diagnostics output still contains old version literal")
+	if bytes.Contains(out, []byte("__AGY_DART_VERSION__")) {
+		t.Fatal("Diagnostics output still contains unreplaced __AGY_DART_VERSION__ placeholder")
+	}
+
+	escaped := Diagnostics(`1.0.0"</script><script>alert(1)`)
+	if bytes.Contains(escaped, []byte("</script><script>")) {
+		t.Fatal("Diagnostics failed to JSON-escape HTML breakout characters in version")
 	}
 }
 
@@ -71,7 +76,6 @@ func TestDashboardAssets(t *testing.T) {
 	required := []string{
 		"index.html",
 		"ui/app.js",
-		"popout-island-win.ps1",
 		"popout-island-mac.js",
 	}
 	for _, name := range required {
@@ -84,10 +88,6 @@ func TestDashboardAssets(t *testing.T) {
 		}
 	}
 
-	winScript := PopoutIslandWinScript()
-	if len(winScript) == 0 {
-		t.Fatal("PopoutIslandWinScript is empty")
-	}
 	macScript := PopoutIslandMacScript()
 	if len(macScript) == 0 {
 		t.Fatal("PopoutIslandMacScript is empty")

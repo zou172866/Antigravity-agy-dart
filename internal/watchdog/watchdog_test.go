@@ -572,6 +572,62 @@ func TestUserActionsAndArchivedDistill(t *testing.T) {
 	}
 }
 
+func TestResetTTLKeepaliveAndOverride(t *testing.T) {
+	db := openTestDB(t)
+	host := &fakeHost{
+		summary: map[identity.ConvID]hostapi.Summary{
+			"conv-ka-1": {Found: true, Title: "KA Conv"},
+		},
+	}
+	m := New(Deps{
+		DB:        db,
+		Config:    newTestConfigProvider(t, nil),
+		Host:      host,
+		NowWallMs: func() int64 { return 1_700_000_000_000 },
+		NowMono:   func() time.Duration { return time.Second },
+	})
+	cid := identity.ConvID("conv-ka-1")
+	en := true
+	maxC := 5
+	if _, err := m.Act(context.Background(), UserAction{
+		Kind:           ActionSetTTLKeepalive,
+		ConversationID: cid,
+		Enabled:        &en,
+		MaxCount:       &maxC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Act(context.Background(), UserAction{
+		Kind:           ActionManualKeepalive,
+		ConversationID: cid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 1 || !info.Enabled || !info.IsCustomOverride {
+		t.Fatalf("unexpected pre-reset info: %+v", info)
+	}
+
+	if _, err := m.Act(context.Background(), UserAction{
+		Kind:           ActionResetTTLKeepalive,
+		ConversationID: cid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 0 || !info.Enabled || !info.IsCustomOverride || info.MaxCount != 5 {
+		t.Fatalf("resetTtlKeepalive must clear UsedCount without toggling Enabled or override: %+v", info)
+	}
+
+	if _, err := m.Act(context.Background(), UserAction{
+		Kind:           ActionResetTTLKeepaliveOverride,
+		ConversationID: cid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if info := m.KeepaliveInfo(cid); info.IsCustomOverride {
+		t.Fatalf("resetTtlKeepaliveOverride must clear custom override: %+v", info)
+	}
+}
+
 func TestSetGlobalKeepaliveEnabledFalseOverridesMaxCount(t *testing.T) {
 	db := openTestDB(t)
 	m := New(Deps{DB: db})

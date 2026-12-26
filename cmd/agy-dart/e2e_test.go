@@ -719,22 +719,19 @@ func TestE2EBinary(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start sidecar: %v", err)
 		}
-		var waitErr error
-		waitDone := make(chan struct{})
+		waitCh := make(chan error, 1)
 		go func() {
-			waitErr = cmd.Wait()
-			close(waitDone)
+			waitCh <- cmd.Wait()
 		}()
+		waited := false
 		t.Cleanup(func() {
-			select {
-			case <-waitDone:
+			if waited {
 				return
-			default:
 			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			<-waitDone
+			<-waitCh
 		})
 
 		sc := bufio.NewScanner(outR)
@@ -770,11 +767,17 @@ func TestE2EBinary(t *testing.T) {
 			t.Fatalf("GET / status = %d", resp.StatusCode)
 		}
 		htmlStr := string(body)
-		if !strings.Contains(htmlStr, buildinfo.Version) {
-			t.Fatalf("GET / missing version %q", buildinfo.Version)
+		wantVerMeta := `<meta name="agy-dart-version" content="v` + strings.TrimPrefix(buildinfo.Version, "v") + `">`
+		if !strings.Contains(htmlStr, wantVerMeta) {
+			t.Fatalf("GET / missing version meta %q", wantVerMeta)
 		}
-		if csp := resp.Header.Get("Content-Security-Policy"); csp == "" {
-			t.Fatalf("GET / missing CSP header")
+		inlineAttrRe := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+		if inlineAttrRe.MatchString(htmlStr) {
+			t.Fatalf("GET / contains prohibited inline on*= attribute")
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if csp == "" || !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "'unsafe-inline'") {
+			t.Fatalf("GET / CSP must enforce strict script-src/style-src without 'unsafe-inline', got %q", csp)
 		}
 		tokRe := regexp.MustCompile(`<meta[^>]+name=["']agy-dart-token["'][^>]+content=["']([^"']+)["']`)
 		m := tokRe.FindStringSubmatch(htmlStr)
@@ -810,13 +813,15 @@ func TestE2EBinary(t *testing.T) {
 		client.CloseIdleConnections()
 		if runtime.GOOS == "windows" {
 			_ = cmd.Process.Kill()
-			<-waitDone
+			<-waitCh
+			waited = true
 		} else {
 			_ = cmd.Process.Signal(os.Interrupt)
 			select {
-			case <-waitDone:
-				if waitErr != nil {
-					t.Fatalf("sidecar clean shutdown error: %v", waitErr)
+			case err := <-waitCh:
+				waited = true
+				if err != nil {
+					t.Fatalf("sidecar clean shutdown error: %v", err)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatalf("sidecar did not shut down cleanly")

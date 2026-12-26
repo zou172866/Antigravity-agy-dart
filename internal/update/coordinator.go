@@ -49,18 +49,19 @@ const (
 )
 
 type Release struct {
-	Version           string `json:"version"`
-	Tag               string `json:"tag"`
-	AssetName         string `json:"assetName"`
-	AssetURL          string `json:"assetUrl"`
-	AssetSHA256       string `json:"assetSha256"`
-	SignatureAlg      string `json:"signatureAlg,omitempty"`
-	SignatureKeyID    string `json:"signatureKeyId,omitempty"`
-	Signature         string `json:"signature,omitempty"`
-	ReleaseURL        string `json:"releaseUrl,omitempty"`
-	SingleBinary      bool   `json:"singleBinary,omitempty"`
-	SignatureVerified bool   `json:"-"`
-	HasUpdate         bool   `json:"-"`
+	Version           string       `json:"version"`
+	Tag               string       `json:"tag"`
+	AssetName         string       `json:"assetName"`
+	AssetURL          string       `json:"assetUrl"`
+	AssetSHA256       string       `json:"assetSha256"`
+	SignatureAlg      string       `json:"signatureAlg,omitempty"`
+	SignatureKeyID    string       `json:"signatureKeyId,omitempty"`
+	Signature         string       `json:"signature,omitempty"`
+	ReleaseURL        string       `json:"releaseUrl,omitempty"`
+	SingleBinary      bool         `json:"singleBinary,omitempty"`
+	IslandWinX64      *IslandAsset `json:"islandWinX64,omitempty"`
+	SignatureVerified bool         `json:"-"`
+	HasUpdate         bool         `json:"-"`
 }
 
 type State struct {

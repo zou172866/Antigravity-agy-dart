@@ -30,7 +30,10 @@ func isLegacySnapshotFile(filePath string) bool {
 	return m == snapshotMagic || m == snapshotMagicV2
 }
 
-const snapshotMagicV4 = "AGYFST04"
+const (
+	snapshotMagicV4      = "AGYFST04"
+	snapshotChangeTimeID = "CT01"
+)
 
 type bicBitWriter struct {
 	buf   []byte
@@ -107,6 +110,10 @@ func (r *bicBitReader) refill() {
 		r.pos++
 		r.nbits += 8
 	}
+}
+
+func (r *bicBitReader) hasTrailingData() bool {
+	return r.pos < len(r.buf) || r.nbits >= 8 || r.acc != 0
 }
 
 func (r *bicBitReader) readBits(n uint) uint32 {
@@ -381,6 +388,13 @@ func (ws *Workspace) saveSnapshotV4WithLimit(filePath string, maxBytes int) erro
 		prevSkipMod = s.sk.modTime
 	}
 
+	metaRaw = append(metaRaw, snapshotChangeTimeID...)
+	var prevCT int64
+	for _, rec := range ws.files {
+		metaRaw = appendVarint(metaRaw, rec.ChangeTime-prevCT)
+		prevCT = rec.ChangeTime
+	}
+
 	var bw bicBitWriter
 	bw.buf = make([]byte, 0, int(totalPostings/2)+16)
 	if fileCount > 0 {
@@ -638,6 +652,21 @@ func loadSnapshotV4(data []byte, expectedRoot pathutil.Abs, budgetBytes int64) (
 		prevSkipMod = mt
 		skippedBinary[rel] = fileStatKey{modTime: mt, size: sz}
 	}
+	hasChangeTime := false
+	if len(metaRaw)-mpos >= len(snapshotChangeTimeID) && string(metaRaw[mpos:mpos+len(snapshotChangeTimeID)]) == snapshotChangeTimeID {
+		mpos += len(snapshotChangeTimeID)
+		var prevCT int64
+		for i := uint32(0); i < fileCount; i++ {
+			dCT, err := readVarint(metaRaw, &mpos)
+			if err != nil {
+				return nil, err
+			}
+			ct := prevCT + dCT
+			prevCT = ct
+			files[i].ChangeTime = ct
+		}
+		hasChangeTime = true
+	}
 	if mpos != len(metaRaw) {
 		return nil, errors.New("trailing bytes in snapshot metadata")
 	}
@@ -658,24 +687,32 @@ func loadSnapshotV4(data []byte, expectedRoot pathutil.Abs, budgetBytes int64) (
 			}
 			postings[triKeys[i]] = fids
 		}
+		if br.hasTrailingData() {
+			return nil, errors.New("trailing bytes in snapshot postings")
+		}
+	} else if len(bicStream) != 0 {
+		return nil, errors.New("trailing bytes in snapshot postings")
 	}
 
 	if budgetBytes <= 0 {
 		budgetBytes = DefaultBudgetFromEnv()
 	}
+	matcher := ignore.Load(string(root), ignore.ProfileWalk)
 	return &Workspace{
-		id:            nextWorkspaceID.Add(1),
-		root:          root,
-		budgetBytes:   budgetBytes,
-		mode:          ModeTrigramOnly,
-		files:         files,
-		byRel:         byRel,
-		skippedBinary: skippedBinary,
-		postings:      postings,
-		nonASCIIFids:  nonASCIIFids,
-		asciiFoldFids: asciiFoldFids,
-		corpusBytes:   corpusBytes,
-		generation:    1,
-		matcher:       ignore.Load(string(root), ignore.ProfileWalk),
+		id:                nextWorkspaceID.Add(1),
+		root:              root,
+		budgetBytes:       budgetBytes,
+		mode:              ModeTrigramOnly,
+		files:             files,
+		byRel:             byRel,
+		skippedBinary:     skippedBinary,
+		ignoreFiles:       collectIgnoreFiles(string(root), matcher),
+		postings:          postings,
+		nonASCIIFids:      nonASCIIFids,
+		asciiFoldFids:     asciiFoldFids,
+		corpusBytes:       corpusBytes,
+		generation:        1,
+		snapHasChangeTime: hasChangeTime,
+		matcher:           matcher,
 	}, nil
 }

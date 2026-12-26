@@ -254,7 +254,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     return dumpRc;
   }
 
-  // Single-instance Mutex (shared with PS1 popout-island-win.ps1 to prevent duplicate overlays)
+  // Single-instance Mutex to prevent duplicate Dynamic Island overlays
   std::wstring mutexName = island::BuildSingleInstanceMutexName(cfg.isDemoMode, cfg.mutexSuffix);
   HANDLE hMutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
   if (!hMutex) {

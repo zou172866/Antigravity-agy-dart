@@ -220,3 +220,37 @@ func TestLikelyBinaryAndMatchesFileType(t *testing.T) {
 		}
 	}
 }
+
+func TestGitInfoExcludeAndPrecedence(t *testing.T) {
+	root := t.TempDir()
+	excludeDir := filepath.Join(root, ".git", "info")
+	if err := os.MkdirAll(excludeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	excludeFile := filepath.Join(excludeDir, "exclude")
+	if err := os.WriteFile(excludeFile, []byte("secret.txt\noverride.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("!override.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := Load(root, ProfileWalk)
+	if !m.Ignored("secret.txt", false) {
+		t.Fatal("expected secret.txt ignored by .git/info/exclude")
+	}
+	if m.Ignored("override.log", false) {
+		t.Fatal("expected .gitignore negation to override .git/info/exclude")
+	}
+	if m.Ignored("public.txt", false) {
+		t.Fatal("expected public.txt not ignored")
+	}
+
+	if err := os.WriteFile(excludeFile, []byte("secret.txt\noverride.log\nadded.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.Reload(root)
+	if !m.Ignored("added.txt", false) {
+		t.Fatal("expected added.txt ignored after Reload reads updated .git/info/exclude")
+	}
+}

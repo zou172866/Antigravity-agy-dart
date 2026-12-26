@@ -83,7 +83,7 @@ Target selection rules:
 Every verification run must produce concrete evidence in `--evidence-dir` (outside git):
 
 - Backend (`drive-verify.go`): JSON proofs (`<prefix>--version.json`, `--mcp-fast.json`, `--mcp-context.json`, `--lifecycle-hooks.json`, `--sidecar.json`, `--cli-audit-installer.json`, `--summary.json`) recording requests, responses, exit code, `stderrByteLength === 0`, and `maxWireBytes <= 8800`.
-- Frontend UI (`drive-ui.go`): `<prefix>--ui-before-action.png`, `<prefix>--ui-before-aria.txt`, `<prefix>--ui-after-action.png`, `<prefix>--ui-after-aria.txt`, and `<prefix>--ui-runtime.json` (console errors, uncaught exceptions, failed network requests, HTTP `>= 400` responses, interactive assertion results, and SidecarApp `?token=` check).
+- Frontend UI (`drive-ui.go`): `<prefix>--ui-before-action.png`, `<prefix>--ui-before-aria.txt`, `<prefix>--ui-after-action.png`, `<prefix>--ui-after-aria.txt`, `<prefix>--ui-popout.png`, and `<prefix>--ui-runtime.json` (console errors, uncaught exceptions, failed network requests, HTTP `>= 400` responses, CSP/font/interaction assertions, and SidecarApp `?token=` check).
 - Confirm all evidence files remain in `--evidence-dir` after cleanup completes.
 
 ## Cleanup

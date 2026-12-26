@@ -1,3 +1,8 @@
+// Pure-Go stdlib real-browser CDP verification driver for agy-dart web frontends.
+//
+// Usage:
+//
+//	go run .agents/skills/verify-agy-dart/scripts/drive-ui.go --evidence-dir <dir> [--workspace <repo>] [--prefix <label>] [--browser <path>] [--bin <path>]
 package main
 
 import (
@@ -209,6 +214,7 @@ func findBrowser(explicit string) (string, error) {
 	return "", errors.New("no Chromium/Chrome/Edge browser found; pass --browser <path> or set AGY_VERIFY_BROWSER")
 }
 
+// seedSearchFixture seeds a document into the isolated FTS5 DB via stdio MCP so Search Inspector has real data.
 func seedSearchFixture(binPath string, env []string, fixtureDir string) error {
 	sampleMd := filepath.Join(fixtureDir, "sample.md")
 	if err := os.WriteFile(sampleMd, []byte(
@@ -515,6 +521,7 @@ func selectCDPTarget(targets []cdpTarget, positiveURLPrefix string) (*cdpTarget,
 	return nil, fmt.Errorf("no matching page target for prefix %q; candidates=%+v", positiveURLPrefix, targets)
 }
 
+// Pure Go RFC6455 WebSocket client for CDP.
 type wsConn struct {
 	conn net.Conn
 	br   *bufio.Reader
@@ -709,6 +716,7 @@ type cdpClient struct {
 
 	telMu          sync.Mutex
 	consoleErrors  []string
+	logErrors      []string
 	exceptions     []string
 	failedRequests []string
 	httpErrors     []map[string]any
@@ -801,6 +809,27 @@ func (c *cdpClient) handleEvent(method string, params json.RawMessage) {
 				}
 			}
 			c.consoleErrors = append(c.consoleErrors, strings.Join(parts, " "))
+		}
+	case "Log.entryAdded":
+		var p struct {
+			Entry struct {
+				Source string `json:"source"`
+				Level  string `json:"level"`
+				Text   string `json:"text"`
+				URL    string `json:"url"`
+			} `json:"entry"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			txt := strings.TrimSpace(p.Entry.Text)
+			lower := strings.ToLower(txt)
+			isCSP := strings.Contains(lower, "content security policy") || strings.Contains(lower, "refused to execute") || strings.Contains(lower, "refused to apply")
+			if p.Entry.Level == "error" || p.Entry.Source == "security" || isCSP {
+				msg := fmt.Sprintf("[%s/%s] %s", p.Entry.Source, p.Entry.Level, txt)
+				if p.Entry.URL != "" {
+					msg += " (" + p.Entry.URL + ")"
+				}
+				c.logErrors = append(c.logErrors, msg)
+			}
 		}
 	case "Runtime.exceptionThrown":
 		var p struct {
@@ -1044,10 +1073,11 @@ func (c *cdpClient) captureARIASnapshot(outPath string) error {
 	return os.WriteFile(outPath, []byte(buf.String()), 0o644)
 }
 
-func (c *cdpClient) telemetrySnapshot() (consoleErrs, exceptions, failedReqs []string, httpErrs []map[string]any, reqCount int) {
+func (c *cdpClient) telemetrySnapshot() (consoleErrs, logErrs, exceptions, failedReqs []string, httpErrs []map[string]any, reqCount int) {
 	c.telMu.Lock()
 	defer c.telMu.Unlock()
 	consoleErrs = append([]string(nil), c.consoleErrors...)
+	logErrs = append([]string(nil), c.logErrors...)
 	exceptions = append([]string(nil), c.exceptions...)
 	failedReqs = append([]string(nil), c.failedRequests...)
 	httpErrs = append([]map[string]any(nil), c.httpErrors...)
@@ -1077,7 +1107,7 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	}
 	defer cdp.close()
 
-	for _, dom := range []string{"Page.enable", "Runtime.enable", "Network.enable"} {
+	for _, dom := range []string{"Page.enable", "Runtime.enable", "Network.enable", "Log.enable"} {
 		if _, err := cdp.call(dom, map[string]any{}); err != nil {
 			return nil, err
 		}
@@ -1123,7 +1153,7 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	if streamRes.StatusCode != 404 {
 		return nil, fmt.Errorf("SidecarApp GET /api/island-stream status=%d, want 404", streamRes.StatusCode)
 	}
-	consoleErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.telemetrySnapshot()
+	consoleErrs, logErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.telemetrySnapshot()
 	return map[string]any{
 		"url":                  baseURL + "/?token=***",
 		"apiStatsStatus":       statsStatus,
@@ -1131,6 +1161,7 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 		"islandStreamStatus":   streamRes.StatusCode,
 		"requestCount":         reqCount,
 		"consoleErrors":        consoleErrs,
+		"logErrors":            logErrs,
 		"exceptions":           exceptions,
 		"failedRequests":       failedReqs,
 		"httpErrors":           httpErrs,
@@ -1158,6 +1189,7 @@ func runUI() (retErr error) {
 		"status":            "FAIL",
 		"browser":           browserBin,
 		"consoleErrors":     []string{},
+		"logErrors":         []string{},
 		"exceptions":        []string{},
 		"failedRequests":    []string{},
 		"httpErrors":        []map[string]any{},
@@ -1171,9 +1203,10 @@ func runUI() (retErr error) {
 	writeRuntime := func(status string) error {
 		runtimeReport["status"] = status
 		if activeCDP != nil {
-			cErrs, ex, fReqs, hErrs, rCount := activeCDP.telemetrySnapshot()
+			cErrs, lErrs, ex, fReqs, hErrs, rCount := activeCDP.telemetrySnapshot()
 			runtimeReport["requestCount"] = rCount
 			runtimeReport["consoleErrors"] = cErrs
+			runtimeReport["logErrors"] = lErrs
 			runtimeReport["exceptions"] = ex
 			runtimeReport["failedRequests"] = fReqs
 			runtimeReport["httpErrors"] = hErrs
@@ -1260,7 +1293,7 @@ func runUI() (retErr error) {
 	activeCDP = cdp
 	defer cdp.close()
 
-	for _, dom := range []string{"Page.enable", "Runtime.enable", "Network.enable", "DOM.enable", "Accessibility.enable"} {
+	for _, dom := range []string{"Page.enable", "Runtime.enable", "Network.enable", "Log.enable", "DOM.enable", "Accessibility.enable"} {
 		if _, err := cdp.call(dom, map[string]any{}); err != nil {
 			return err
 		}
@@ -1273,6 +1306,31 @@ func runUI() (retErr error) {
 	}); err != nil {
 		return err
 	}
+
+	// 0a. Verify GET / HTML has zero inline on*= handlers and strict CSP (script-src 'self' without 'unsafe-inline')
+	rootResp, err := (&http.Client{Timeout: 5 * time.Second}).Get(sidecar.baseURL + "/")
+	if err != nil {
+		return fmt.Errorf("GET / preflight failed: %w", err)
+	}
+	rootHTMLBytes, _ := io.ReadAll(rootResp.Body)
+	_ = rootResp.Body.Close()
+	rootCSP := rootResp.Header.Get("Content-Security-Policy")
+	inlineHandlerRe := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+	hasInlineHandler := inlineHandlerRe.Match(rootHTMLBytes)
+	cspHasScriptSelf := strings.Contains(rootCSP, "script-src 'self'")
+	cspHasUnsafeInline := strings.Contains(rootCSP, "'unsafe-inline'")
+	cspPassed := rootResp.StatusCode == http.StatusOK && !hasInlineHandler && cspHasScriptSelf && !cspHasUnsafeInline
+	if !cspPassed {
+		assertionFailures = append(assertionFailures, fmt.Sprintf("csp_and_no_inline_handlers: status=%d hasInlineHandler=%v csp=%q", rootResp.StatusCode, hasInlineHandler, rootCSP))
+	}
+	interactions = append(interactions, map[string]any{
+		"step":               "csp_and_no_inline_handlers",
+		"csp":                rootCSP,
+		"hasInlineHandlers":  hasInlineHandler,
+		"cspHasScriptSelf":   cspHasScriptSelf,
+		"cspHasUnsafeInline": cspHasUnsafeInline,
+		"passed":             cspPassed,
+	})
 
 	if _, err := cdp.call("Page.navigate", map[string]any{"url": sidecar.baseURL + "/"}); err != nil {
 		return err
@@ -1298,6 +1356,31 @@ func runUI() (retErr error) {
 		return err
 	}
 
+	// Verify .shell computed fontFamily stays 'Source Han Sans CN' even when preload.js sets body.style.fontFamily
+	shellFontVal, err := cdp.eval(`(() => {
+		const prev = document.body.style.fontFamily;
+		document.body.style.fontFamily = 'Arial, sans-serif';
+		const shell = document.querySelector('.shell');
+		const ff = shell ? getComputedStyle(shell).fontFamily : '';
+		document.body.style.fontFamily = prev;
+		return ff;
+	})()`)
+	if err != nil {
+		return err
+	}
+	shellFontStr := strings.TrimSpace(fmt.Sprint(shellFontVal))
+	shellFontNorm := strings.TrimLeft(strings.ReplaceAll(shellFontStr, `"`, ""), "' ")
+	shellFontPassed := strings.HasPrefix(shellFontNorm, "Source Han Sans CN")
+	if !shellFontPassed {
+		assertionFailures = append(assertionFailures, fmt.Sprintf("shell_font_override_guard: computed .shell fontFamily=%q, want prefix 'Source Han Sans CN'", shellFontStr))
+	}
+	interactions = append(interactions, map[string]any{
+		"step":               "shell_font_override_guard",
+		"computedFontFamily": shellFontStr,
+		"passed":             shellFontPassed,
+	})
+
+	// Verify positive/negative markers on /json/list after navigation.
 	navTargets, err := listCDPTargets(bp.cdpPort)
 	if err != nil {
 		return err
@@ -1317,6 +1400,7 @@ func runUI() (retErr error) {
 	}
 	artifacts["beforeAria"] = beforeARIA
 
+	// 1. Language Toggle (handles either initial 'zh' or 'en' OS locale)
 	initZh, _ := cdp.eval(`document.getElementById('lang-zh-btn')?.classList.contains('is-active') === true`)
 	firstBtn, firstLang := "lang-zh-btn", "zh"
 	secondBtn, secondLang := "lang-en-btn", "en"
@@ -1351,10 +1435,106 @@ func runUI() (retErr error) {
 		"passed":        langPassed,
 	})
 
+	// 2. Appearance Menu (Open popover, capture screenshot, sweep all 8 palettes x 2 themes for opaque surfaces, then set sakura + mocha)
 	if _, err := cdp.eval(`document.getElementById('appearance-menu-btn').click()`); err != nil {
 		return err
 	}
+	if err := cdp.waitUntil("appearance menu opened for palette", `Boolean(document.getElementById('appearance-palette-sakura'))`, uiWaitTimeout); err != nil {
+		return err
+	}
+	appearancePNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-appearance-menu.png")
+	if err := cdp.captureScreenshot(appearancePNG); err != nil {
+		return fmt.Errorf("appearance menu screenshot: %w", err)
+	}
+	artifacts["appearanceMenuScreenshot"] = appearancePNG
+
+	surfaceSweepRaw, err := cdp.eval(`(() => {
+		const isOpaque = (color) => {
+			if (!color || color === 'transparent') return false;
+			const m = color.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+			if (!m) return false;
+			return m[4] === undefined ? true : parseFloat(m[4]) >= 0.99;
+		};
+		const palettes = ['macaron', 'sakura', 'unit00', 'kairos', 'pandora', 'echo3', 'candy', 'classic'];
+		const themes = ['light', 'mocha'];
+		const html = document.documentElement;
+		const origPalette = html.getAttribute('data-palette');
+		const origTheme = html.getAttribute('data-theme');
+		const failures = [];
+		const sample = {};
+		for (const p of palettes) {
+			for (const t of themes) {
+				html.setAttribute('data-palette', p);
+				html.setAttribute('data-theme', t);
+				const key = p + '/' + t;
+				const htmlBg = getComputedStyle(html).backgroundColor;
+				const bodyBg = getComputedStyle(document.body).backgroundColor;
+				if (!isOpaque(htmlBg)) failures.push(key + ': html bg=' + htmlBg);
+				if (!isOpaque(bodyBg)) failures.push(key + ': body bg=' + bodyBg);
+				const foldMenu = document.querySelector('#appearance-menu-fold .fold-menu');
+				if (!foldMenu) {
+					failures.push(key + ': missing .fold-menu');
+				} else {
+					const fmBg = getComputedStyle(foldMenu).backgroundColor;
+					if (!isOpaque(fmBg)) failures.push(key + ': .fold-menu bg=' + fmBg);
+					if (key === 'macaron/light' || key === 'sakura/mocha') {
+						sample[key] = { htmlBg, bodyBg, foldMenuBg: fmBg };
+					}
+				}
+				const cards = Array.from(document.querySelectorAll('.card[data-band]'));
+				if (cards.length < 7) failures.push(key + ': expected >=7 .card[data-band], got ' + cards.length);
+				for (const c of cards) {
+					const band = c.getAttribute('data-band') || 'unknown';
+					const cs = getComputedStyle(c);
+					if (band === 'ctx') {
+						const hasGrad = cs.backgroundImage && cs.backgroundImage.includes('gradient(');
+						if (!isOpaque(cs.backgroundColor) && !hasGrad) {
+							failures.push(key + ': card[ctx] unpainted bg=' + cs.backgroundColor + ' img=' + cs.backgroundImage);
+						}
+					} else {
+						if (!isOpaque(cs.backgroundColor)) {
+							failures.push(key + ': card[' + band + '] non-opaque bg=' + cs.backgroundColor);
+						}
+					}
+				}
+			}
+		}
+		if (origPalette) html.setAttribute('data-palette', origPalette);
+		if (origTheme) html.setAttribute('data-theme', origTheme);
+		return { checkedPairs: palettes.length * themes.length, failureCount: failures.length, failures: failures.slice(0, 20), sample };
+	})()`)
+	if err != nil {
+		return err
+	}
+	surfacePassed := false
+	if sm, ok := surfaceSweepRaw.(map[string]any); ok {
+		fc, _ := sm["failureCount"].(float64)
+		surfacePassed = fc == 0
+		if !surfacePassed {
+			assertionFailures = append(assertionFailures, fmt.Sprintf("surface_opacity_and_palettes: %v failures: %v", fc, sm["failures"]))
+		}
+		interactions = append(interactions, map[string]any{
+			"step":         "surface_opacity_and_palettes",
+			"checkedPairs": sm["checkedPairs"],
+			"failureCount": sm["failureCount"],
+			"sample":       sm["sample"],
+			"screenshot":   appearancePNG,
+			"passed":       surfacePassed,
+		})
+	} else {
+		assertionFailures = append(assertionFailures, fmt.Sprintf("surface_opacity_and_palettes: unexpected eval result %T", surfaceSweepRaw))
+	}
+
 	if _, err := cdp.eval(`document.getElementById('appearance-palette-sakura').click()`); err != nil {
+		return err
+	}
+	if err := cdp.waitUntil("palette=sakura", `document.documentElement.getAttribute('data-palette') === 'sakura'`, uiWaitTimeout); err != nil {
+		return err
+	}
+	if _, err := cdp.eval(`if (!document.getElementById('appearance-theme-mocha')) document.getElementById('appearance-menu-btn').click()`); err != nil {
+		return err
+	}
+	if err := cdp.waitUntil("appearance menu opened for theme", `Boolean(document.getElementById('appearance-theme-mocha'))`, uiWaitTimeout); err != nil {
 		return err
 	}
 	if _, err := cdp.eval(`document.getElementById('appearance-theme-mocha').click()`); err != nil {
@@ -1370,6 +1550,7 @@ func runUI() (retErr error) {
 		"passed":  true,
 	})
 
+	// 3. Section Jump Navigation -> #gates-health-accordion
 	if _, err := cdp.eval(`document.querySelector('[data-nav-target="gates-health-accordion"]').click()`); err != nil {
 		return err
 	}
@@ -1382,6 +1563,7 @@ func runUI() (retErr error) {
 		"passed": true,
 	})
 
+	// 4. Lifecycle Gate Toggle (#toggle-cli-filter-btn)
 	beforeCli, _ := cdp.eval(`document.getElementById('toggle-cli-filter-btn')?.getAttribute('data-enabled')`)
 	if _, err := cdp.eval(`document.getElementById('toggle-cli-filter-btn').click()`); err != nil {
 		return err
@@ -1406,6 +1588,7 @@ func runUI() (retErr error) {
 		"passed":      true,
 	})
 
+	// 5. Handoff Brief Drawer (#kv-handoff-btn -> #kv-handoff-drawer -> #kv-handoff-close-btn)
 	if _, err := cdp.eval(`document.getElementById('kv-handoff-btn').click()`); err != nil {
 		return err
 	}
@@ -1425,11 +1608,14 @@ func runUI() (retErr error) {
 		"passed":        true,
 	})
 
+	// 6. Local FTS5 Search (#search-input + #search-submit-btn [data-testid="search-submit"])
 	if _, err := cdp.eval(`(() => {
 		const inp = document.getElementById('search-input');
 		inp.value = 'agyDartVerifyToken';
 		inp.dispatchEvent(new Event('input', { bubbles: true }));
-		document.querySelector('#search-inspector-card button[onclick="executeSearch()"]').click();
+		const btn = document.querySelector('#search-submit-btn[data-testid="search-submit"]');
+		if (!btn) throw new Error('missing #search-submit-btn[data-testid="search-submit"]');
+		btn.click();
 	})()`); err != nil {
 		return err
 	}
@@ -1458,6 +1644,42 @@ func runUI() (retErr error) {
 		"passed":        searchPassed,
 	})
 
+	// 7. Source Chunks Inspect (/api/source-chunks via #sources-list in lifetime scope)
+	if _, err := cdp.eval(`document.getElementById('scope-lifetime-btn').click()`); err != nil {
+		return err
+	}
+	if err := cdp.waitUntil("recent seeded source visible in #sources-list", `Boolean(document.querySelector('#sources-list button.source-row.is-clickable[data-source-id]'))`, uiWaitTimeout); err != nil {
+		return err
+	}
+	clickedSourceLabel, _ := cdp.eval(`(() => {
+		const btn = document.querySelector('#sources-list button.source-row.is-clickable[data-source-id]');
+		const label = btn?.getAttribute('data-source-label') || '';
+		btn.click();
+		return label;
+	})()`)
+	if err := cdp.waitUntil("source chunks rendered", `(() => {
+		const el = document.getElementById('search-results');
+		const txt = el?.textContent?.trim() || '';
+		return txt !== '' && !txt.startsWith('Loading') && !txt.startsWith('正在加载') && txt.includes('agyDartVerifyToken');
+	})()`, uiWaitTimeout); err != nil {
+		return err
+	}
+	chunkCountRaw, _ := cdp.eval(`document.querySelectorAll('#search-results .result-item').length`)
+	chunkCount := 0
+	if n, ok := chunkCountRaw.(float64); ok {
+		chunkCount = int(n)
+	}
+	chunksPassed := chunkCount > 0
+	if !chunksPassed {
+		assertionFailures = append(assertionFailures, fmt.Sprintf("source_chunks: expected .result-item chunks for %v, got 0", clickedSourceLabel))
+	}
+	interactions = append(interactions, map[string]any{
+		"step":        "source_chunks",
+		"sourceLabel": clickedSourceLabel,
+		"chunkDOM":    chunkCount,
+		"passed":      chunksPassed,
+	})
+
 	afterPNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-after-action.png")
 	afterARIA := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-after-aria.txt")
 	if err := cdp.captureScreenshot(afterPNG); err != nil {
@@ -1469,9 +1691,46 @@ func runUI() (retErr error) {
 	}
 	artifacts["afterAria"] = afterARIA
 
-	consoleErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.telemetrySnapshot()
+	// 8. Frameless Dynamic Island Mode (?popout=1&frameless=1)
+	if _, err := cdp.call("Page.navigate", map[string]any{"url": sidecar.baseURL + "/?popout=1&frameless=1"}); err != nil {
+		return err
+	}
+	if err := cdp.waitUntil("frameless island mounted", `(() => {
+		const html = document.documentElement;
+		return document.readyState === 'complete' &&
+			html.getAttribute('data-popout') === '1' &&
+			html.getAttribute('data-frameless') === '1' &&
+			Boolean(document.getElementById('island-capsule-bar')) &&
+			Boolean(document.getElementById('island-frameless-strip'));
+	})()`, uiWaitTimeout); err != nil {
+		return err
+	}
+	if _, err := cdp.eval(`document.getElementById('island-capsule-bar').click()`); err != nil {
+		return err
+	}
+	if err := cdp.waitUntil("frameless island expanded", `(() => {
+		const html = document.documentElement;
+		const strip = document.getElementById('island-frameless-strip');
+		const r = strip ? strip.getBoundingClientRect() : null;
+		return html.getAttribute('data-island-state') === 'expanded' && Boolean(r && r.width > 0 && r.height > 0);
+	})()`, uiWaitTimeout); err != nil {
+		return err
+	}
+	popoutPNG := filepath.Join(opts.evidenceDir, opts.prefix+"--ui-popout.png")
+	if err := cdp.captureScreenshot(popoutPNG); err != nil {
+		return fmt.Errorf("popout screenshot: %w", err)
+	}
+	artifacts["popoutScreenshot"] = popoutPNG
+	interactions = append(interactions, map[string]any{
+		"step":       "frameless_popout",
+		"screenshot": popoutPNG,
+		"passed":     true,
+	})
+
+	consoleErrs, logErrs, exceptions, failedReqs, httpErrs, reqCount := cdp.telemetrySnapshot()
 	runtimeReport["requestCount"] = reqCount
 	runtimeReport["consoleErrors"] = consoleErrs
+	runtimeReport["logErrors"] = logErrs
 	runtimeReport["exceptions"] = exceptions
 	runtimeReport["failedRequests"] = failedReqs
 	runtimeReport["httpErrors"] = httpErrs
@@ -1480,6 +1739,7 @@ func runUI() (retErr error) {
 	bp.stop()
 	stdStderr = sidecar.stop()
 
+	// SidecarApp mode real-browser verification
 	appHome := filepath.Join(tmpDir, "sidecar-app-home")
 	_ = os.MkdirAll(appHome, 0o755)
 	appEnv := isolatedUIEnv(appHome, dbPath, cfgPath,
@@ -1510,10 +1770,10 @@ func runUI() (retErr error) {
 		_ = writeRuntime("FAIL")
 		return fmt.Errorf("sidecar stderr non-zero (%d B)", stdStderr+appStderr)
 	}
-	if len(consoleErrs) > 0 || len(exceptions) > 0 || len(failedReqs) > 0 || len(httpErrs) > 0 || len(assertionFailures) > 0 {
+	if len(consoleErrs) > 0 || len(logErrs) > 0 || len(exceptions) > 0 || len(failedReqs) > 0 || len(httpErrs) > 0 || len(assertionFailures) > 0 {
 		_ = writeRuntime("FAIL")
-		return fmt.Errorf("browser runtime or assertion errors detected (console=%v exceptions=%v failed=%v httpErrors=%v assertions=%v); see %s",
-			consoleErrs, exceptions, failedReqs, httpErrs, assertionFailures, runtimePath)
+		return fmt.Errorf("browser runtime or assertion errors detected (console=%v log=%v exceptions=%v failed=%v httpErrors=%v assertions=%v); see %s",
+			consoleErrs, logErrs, exceptions, failedReqs, httpErrs, assertionFailures, runtimePath)
 	}
 	if code, ok := appRes["apiStatsStatus"].(float64); !ok || int(code) != 200 {
 		_ = writeRuntime("FAIL")
@@ -1526,6 +1786,10 @@ func runUI() (retErr error) {
 	if appConsole, _ := appRes["consoleErrors"].([]string); len(appConsole) > 0 {
 		_ = writeRuntime("FAIL")
 		return fmt.Errorf("sidecarApp browser consoleErrors detected (%v); see %s", appConsole, runtimePath)
+	}
+	if appLogErrs, _ := appRes["logErrors"].([]string); len(appLogErrs) > 0 {
+		_ = writeRuntime("FAIL")
+		return fmt.Errorf("sidecarApp browser logErrors detected (%v); see %s", appLogErrs, runtimePath)
 	}
 	if appEx, _ := appRes["exceptions"].([]string); len(appEx) > 0 {
 		_ = writeRuntime("FAIL")
@@ -1540,17 +1804,20 @@ func runUI() (retErr error) {
 	}
 
 	summary, _ := json.MarshalIndent(map[string]any{
-		"status":           "PASS",
-		"runtimeFile":      runtimePath,
-		"beforeScreenshot": beforePNG,
-		"beforeAria":       beforeARIA,
-		"afterScreenshot":  afterPNG,
-		"afterAria":        afterARIA,
-		"consoleErrors":    len(consoleErrs),
-		"exceptions":       len(exceptions),
-		"failedRequests":   len(failedReqs),
-		"httpErrors":       len(httpErrs),
-		"stderrBytesTotal": stdStderr + appStderr,
+		"status":                   "PASS",
+		"runtimeFile":              runtimePath,
+		"beforeScreenshot":         beforePNG,
+		"beforeAria":               beforeARIA,
+		"appearanceMenuScreenshot": appearancePNG,
+		"afterScreenshot":          afterPNG,
+		"afterAria":                afterARIA,
+		"popoutScreenshot":         popoutPNG,
+		"consoleErrors":            len(consoleErrs),
+		"logErrors":                len(logErrs),
+		"exceptions":               len(exceptions),
+		"failedRequests":           len(failedReqs),
+		"httpErrors":               len(httpErrs),
+		"stderrBytesTotal":         stdStderr + appStderr,
 	}, "", "  ")
 	fmt.Println(string(summary))
 	return nil

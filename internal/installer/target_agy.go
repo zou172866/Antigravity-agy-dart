@@ -245,11 +245,6 @@ func (agyTarget) Desired(l Layout, o Options) []Artifact {
 			Mode:    0o644,
 		},
 		File{
-			Path:    pathutil.Abs(filepath.Join(string(l.PluginRoot), "sidecars", "dashboard", "popout-island-win.ps1")),
-			Content: agydart.PopoutIslandWinScript(),
-			Mode:    0o644,
-		},
-		File{
 			Path:    pathutil.Abs(filepath.Join(string(l.PluginRoot), "sidecars", "dashboard", "popout-island-mac.js")),
 			Content: agydart.PopoutIslandMacScript(),
 			Mode:    0o755,

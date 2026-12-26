@@ -13,7 +13,6 @@ import (
 	"agy-dart/internal/store"
 	"agy-dart/internal/transcript"
 	"agy-dart/internal/update"
-	"agy-dart/internal/utf8cap"
 	"agy-dart/internal/watchdog"
 	"context"
 	"encoding/json"
@@ -25,7 +24,37 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+var defaultExemptCategories = []string{"images", "documents", "models3d", "music", "video", "archives"}
+
+var knownExemptCategories = map[string]bool{
+	"images":    true,
+	"documents": true,
+	"code":      true,
+	"models3d":  true,
+	"music":     true,
+	"video":     true,
+	"archives":  true,
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
 
 const (
 	MaxSearchQueries       = 20
@@ -57,7 +86,7 @@ type Service struct {
 	cliFilter        bool
 	readDedup        bool
 	exemptions       []string
-	exemptCategories map[string]bool
+	exemptCategories []string
 }
 
 func NewService(deps ServiceDeps) *Service {
@@ -71,10 +100,11 @@ func NewService(deps ServiceDeps) *Service {
 		deps.StreamPoll = 1 * time.Second
 	}
 	s := &Service{
-		deps:      deps,
-		startedTs: time.Now().UnixMilli(),
-		cliFilter: true,
-		readDedup: true,
+		deps:             deps,
+		startedTs:        time.Now().UnixMilli(),
+		cliFilter:        true,
+		readDedup:        true,
+		exemptCategories: append([]string(nil), defaultExemptCategories...),
 	}
 	if deps.Config != nil {
 		snap := deps.Config.Current()
@@ -152,17 +182,17 @@ func (s *Service) jsonRoute(
 				if status == http.StatusRequestEntityTooLarge {
 					hdrs = map[string]string{"Connection": "close"}
 				}
-				WriteJSON(w, status, map[string]string{"error": err.Error()}, hdrs)
+				WriteJSON(w, status, ApiPlainError{Error: err.Error()}, hdrs)
 				return
 			}
 			res, err := fn(ctx, r, data)
 			if err != nil {
 				var ae *apiError
 				if errors.As(err, &ae) {
-					WriteJSON(w, ae.status, map[string]any{"ok": false, "error": ae.message})
+					WriteJSON(w, ae.status, ApiBadRequestError{OK: false, Error: ae.message})
 					return
 				}
-				WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				WriteJSON(w, http.StatusInternalServerError, ApiPlainError{Error: err.Error()})
 				return
 			}
 			WriteJSON(w, http.StatusOK, res)
@@ -302,7 +332,7 @@ func (s *Service) handleHostSendMessage(ctx context.Context, _ *http.Request, da
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true}, nil
+	return OkResponse{OK: true}, nil
 }
 
 func (s *Service) handleHostNewConversation(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -321,7 +351,7 @@ func (s *Service) handleHostNewConversation(ctx context.Context, _ *http.Request
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "conversationId": string(cid)}, nil
+	return HostNewConversationResponse{OK: true, ConversationID: string(cid)}, nil
 }
 
 func (s *Service) handleHostGetMetadata(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -336,7 +366,7 @@ func (s *Service) handleHostGetMetadata(ctx context.Context, _ *http.Request, da
 	if err != nil {
 		return nil, err
 	}
-	return meta, nil
+	return hostConversationMetaFromDomain(meta), nil
 }
 
 func (s *Service) handleStats(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -354,6 +384,9 @@ func (s *Service) handleStats(ctx context.Context, _ *http.Request, data map[str
 			roi = r
 		}
 	}
+	if roi.Features == nil {
+		roi.Features = map[string]store.FeatureROIMetric{}
+	}
 	var qSnap quota.Snapshot
 	if s.deps.Quota != nil {
 		qSnap = s.deps.Quota.Snapshot(ctx)
@@ -363,17 +396,17 @@ func (s *Service) handleStats(ctx context.Context, _ *http.Request, data map[str
 	cliFilter := s.cliFilter
 	readDedup := s.readDedup
 	s.mu.Unlock()
-	return map[string]any{
-		"ok":         true,
-		"scope":      scope,
-		"sessionId":  string(sess),
-		"version":    buildinfo.Version,
-		"stats":      stats,
-		"featureRoi": roi,
-		"quota":      qSnap,
-		"paused":     paused,
-		"cliFilter":  cliFilter,
-		"readDedup":  readDedup,
+	return StatsResponse{
+		OK:         true,
+		Scope:      scope,
+		SessionID:  string(sess),
+		Version:    buildinfo.Version,
+		Stats:      stats,
+		FeatureROI: roi,
+		Quota:      qSnap,
+		Paused:     paused,
+		CLIFilter:  cliFilter,
+		ReadDedup:  readDedup,
 	}, nil
 }
 
@@ -388,12 +421,12 @@ func (s *Service) handleDoctor(_ context.Context, _ *http.Request, _ map[string]
 	if s.deps.Config != nil {
 		cfgSnap = s.deps.Config.Current()
 	}
-	return map[string]any{
-		"ok":        true,
-		"version":   buildinfo.Version,
-		"doctor":    doc,
-		"config":    cfgSnap.Overrides(),
-		"configErr": cfgSnap.ConfigError,
+	return DoctorResponse{
+		OK:        true,
+		Version:   buildinfo.Version,
+		Doctor:    doc,
+		Config:    cfgSnap.Overrides(),
+		ConfigErr: cfgSnap.ConfigError,
 	}, nil
 }
 
@@ -403,17 +436,31 @@ func (s *Service) handleResume(_ context.Context, _ *http.Request, data map[stri
 	}
 	_, sess := resolveSessionScope(data)
 	if s.deps.DB == nil {
-		return map[string]any{"ok": true, "sessionId": string(sess)}, nil
+		return ResumeResponse{
+			OK:            true,
+			SessionID:     string(sess),
+			RecentSources: []store.SourceSummary{},
+			RecentEvents:  []store.EventRow{},
+		}, nil
 	}
 	cp, _ := s.deps.DB.Q.Checkpoint(sess)
+	if cp.ModifiedFiles == nil {
+		cp.ModifiedFiles = []string{}
+	}
 	sources, _ := s.deps.DB.Q.RecentSources(sess, 10)
+	if sources == nil {
+		sources = []store.SourceSummary{}
+	}
 	events, _ := s.deps.DB.Q.RecentEvents(sess, 15)
-	return map[string]any{
-		"ok":                true,
-		"sessionId":         string(sess),
-		"sessionCheckpoint": cp,
-		"recentSources":     sources,
-		"recentEvents":      events,
+	if events == nil {
+		events = []store.EventRow{}
+	}
+	return ResumeResponse{
+		OK:                true,
+		SessionID:         string(sess),
+		SessionCheckpoint: &cp,
+		RecentSources:     sources,
+		RecentEvents:      events,
 	}, nil
 }
 
@@ -426,7 +473,7 @@ func (s *Service) handleSourceChunks(_ context.Context, _ *http.Request, data ma
 		return nil, badRequest("sourceId is required")
 	}
 	if s.deps.DB == nil {
-		return map[string]any{"ok": true, "sourceId": sourceID, "chunks": []any{}}, nil
+		return SourceChunksResponse{OK: true, SourceID: sourceID, Chunks: []store.Chunk{}}, nil
 	}
 	scope, sess := resolveSessionScope(data)
 	storeScope := "session"
@@ -446,10 +493,10 @@ func (s *Service) handleSourceChunks(_ context.Context, _ *http.Request, data ma
 	if res != nil && len(res.Chunks) > 0 {
 		chunks = res.Chunks
 	}
-	return map[string]any{
-		"ok":       true,
-		"sourceId": sourceID,
-		"chunks":   chunks,
+	return SourceChunksResponse{
+		OK:       true,
+		SourceID: sourceID,
+		Chunks:   chunks,
 	}, nil
 }
 
@@ -469,14 +516,14 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 			windowTokens = int(*snap.WindowTokens)
 		}
 	}
-	return map[string]any{
-		"ok":              true,
-		"sessionId":       string(sess),
-		"cacheTtlSec":     ttlSec,
-		"estimatedTtlSec": ttlSec,
-		"watermark":       "ok",
-		"modelProfile": map[string]any{
-			"windowTokens": windowTokens,
+	return CacheDiagResponse{
+		OK:              true,
+		SessionID:       string(sess),
+		CacheTTLSec:     ttlSec,
+		EstimatedTTLSec: ttlSec,
+		Watermark:       "ok",
+		ModelProfile: CacheDiagModelProfile{
+			WindowTokens: windowTokens,
 		},
 	}, nil
 }
@@ -498,11 +545,11 @@ func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[s
 		SessionID: sess,
 		Workspace: strField(data, "cwd"),
 	})
-	return map[string]any{
-		"ok":        true,
-		"sessionId": string(sess),
-		"mode":      mode,
-		"brief":     brief,
+	return HandoffResponse{
+		OK:        true,
+		SessionID: string(sess),
+		Mode:      mode,
+		Brief:     handoffBriefFromDomain(brief),
 	}, nil
 }
 
@@ -511,20 +558,23 @@ func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[st
 		return nil, err
 	}
 	if s.deps.Watchdog == nil {
-		return map[string]any{"ok": true, "enabled": false, "sessions": []any{}}, nil
+		return WatchdogResponse{OK: true, Enabled: false, Sessions: []watchdog.SessionStatus{}}, nil
 	}
 	snap := s.deps.Watchdog.Snapshot()
 	sessions := make([]watchdog.SessionStatus, 0, len(snap.Sessions))
 	for _, st := range snap.Sessions {
 		sessions = append(sessions, st)
 	}
-	return map[string]any{
-		"ok":                         true,
-		"enabled":                    snap.WatchdogEnabled,
-		"lastTickTs":                 snap.LastTickTs,
-		"keepaliveBusy":              snap.KeepaliveBusy,
-		"globalTtlKeepaliveMaxCount": snap.GlobalKeepaliveMax,
-		"sessions":                   sessions,
+	lastTick := snap.LastTickTs
+	busy := snap.KeepaliveBusy
+	globalMax := snap.GlobalKeepaliveMax
+	return WatchdogResponse{
+		OK:                         true,
+		Enabled:                    snap.WatchdogEnabled,
+		LastTickTs:                 &lastTick,
+		KeepaliveBusy:              &busy,
+		GlobalTtlKeepaliveMaxCount: &globalMax,
+		Sessions:                   sessions,
 	}, nil
 }
 
@@ -545,10 +595,10 @@ func (s *Service) handleSafetyAudit(_ context.Context, _ *http.Request, data map
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
-		"ok":     true,
-		"status": res.Status,
-		"audit":  res,
+	return SafetyAuditResponse{
+		OK:     true,
+		Status: res.Status,
+		Audit:  safetyAuditFromDomain(res),
 	}, nil
 }
 
@@ -579,7 +629,7 @@ func isSafeConvIDValue(id string) bool {
 	return true
 }
 
-func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFollow bool) map[string]any {
+func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFollow bool) IslandSnapshotResponse {
 	var popSt PopoutStatus
 	if s.deps.Popout != nil {
 		popSt = s.deps.Popout.Status()
@@ -672,20 +722,16 @@ func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFo
 		}
 	}
 
-	activePhase := "IDLE"
+	activePhase := lease.Idle
 	activeTitle := ""
 	if matchedSession != nil {
-		if p := matchedSession.Phase.String(); p != "" {
-			activePhase = p
-		}
+		activePhase = matchedSession.Phase
 		activeTitle = strings.TrimSpace(matchedSession.ConvTitle)
 		if activeTitle == "" {
 			activeTitle = strings.TrimSpace(matchedSession.WorkspaceLabel)
 		}
 	} else if hasLease {
-		if p := l.Phase.String(); p != "" {
-			activePhase = p
-		}
+		activePhase = l.Phase
 		activeTitle = strings.TrimSpace(l.ConvTitle)
 		if activeTitle == "" {
 			activeTitle = strings.TrimSpace(l.WorkspaceLabel)
@@ -696,7 +742,7 @@ func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFo
 			activeTitle = strings.TrimSpace(sum.Title)
 		}
 	}
-	isBusy := activePhase == "LLM_INFLIGHT" || activePhase == "TOOL_RUNNING" || activePhase == "SUBAGENT_BG"
+	isBusy := activePhase == lease.LLMInflight || activePhase == lease.ToolRunning || activePhase == lease.SubagentBG
 
 	windowTokens := 200000
 	ttlMaxSec := 300
@@ -780,10 +826,10 @@ func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFo
 		}
 	}
 
-	keepaliveObj := map[string]any{
-		"enabled":   false,
-		"usedCount": 0,
-		"maxCount":  1,
+	keepaliveObj := IslandKeepaliveDTO{
+		Enabled:   false,
+		UsedCount: 0,
+		MaxCount:  1,
 	}
 	if s.deps.Watchdog != nil {
 		kaTarget := identity.ConvID(resolvedConvID)
@@ -797,31 +843,31 @@ func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFo
 		} else if maxC > 20 {
 			maxC = 20
 		}
-		keepaliveObj = map[string]any{
-			"enabled":   ka.Enabled,
-			"usedCount": ka.UsedCount,
-			"maxCount":  maxC,
+		keepaliveObj = IslandKeepaliveDTO{
+			Enabled:   ka.Enabled,
+			UsedCount: ka.UsedCount,
+			MaxCount:  maxC,
 		}
 	}
 
-	return map[string]any{
-		"ok":                      true,
-		"status":                  popSt,
-		"autoFollow":              autoFollow,
-		"activeConversationId":    resolvedConvID,
-		"activeConversationTitle": activeTitle,
-		"activePhase":             activePhase,
-		"isBusy":                  isBusy,
-		"hasUsage":                hasUsage,
-		"contextTokens":           contextTokens,
-		"windowTokens":            windowTokens,
-		"contextPct":              contextPct,
-		"watermark":               watermark,
-		"ttlRemainingSec":         ttlRemainingSec,
-		"ttlMaxSec":               ttlMaxSec,
-		"keepalive":               keepaliveObj,
-		"quota":                   qSnap,
-		"sessions":                sessions,
+	return IslandSnapshotResponse{
+		OK:                      true,
+		Status:                  popSt,
+		AutoFollow:              autoFollow,
+		ActiveConversationID:    resolvedConvID,
+		ActiveConversationTitle: activeTitle,
+		ActivePhase:             activePhase,
+		IsBusy:                  isBusy,
+		HasUsage:                hasUsage,
+		ContextTokens:           contextTokens,
+		WindowTokens:            windowTokens,
+		ContextPct:              contextPct,
+		Watermark:               watermark,
+		TTLRemainingSec:         ttlRemainingSec,
+		TTLMaxSec:               ttlMaxSec,
+		Keepalive:               keepaliveObj,
+		Quota:                   qSnap,
+		Sessions:                sessions,
 	}
 }
 
@@ -830,7 +876,7 @@ func (s *Service) handleIslandStream(ctx context.Context, w http.ResponseWriter,
 	autoFollow := parseAutoFollowFlag(r.URL.Query().Get("autoFollow"))
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		WriteJSON(w, http.StatusInternalServerError, ApiPlainError{Error: "streaming unsupported"})
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -945,31 +991,26 @@ func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[stri
 			if !ok {
 				return nil, badRequest("Each item in 'queries' must be a string")
 			}
-			if len(str) > MaxSearchQueryChars {
-				str = utf8cap.Truncate(str, MaxSearchQueryChars)
-			}
+			str = truncateRunes(str, MaxSearchQueryChars)
 			queries = append(queries, str)
 		}
 	} else {
 		if err := validateStringFields(data, "query"); err != nil {
 			return nil, err
 		}
-		q := strField(data, "query")
-		if len(q) > MaxSearchQueryChars {
-			q = utf8cap.Truncate(q, MaxSearchQueryChars)
-		}
+		q := truncateRunes(strField(data, "query"), MaxSearchQueryChars)
 		queries = []string{q}
 	}
 	if s.deps.DB == nil {
-		return map[string]any{
-			"ok":                   true,
-			"hits":                 []any{},
-			"totalMatches":         0,
-			"returned":             0,
-			"offset":               0,
-			"limit":                10,
-			"hasTruncatedSnippets": false,
-			"truncatedHits":        []bool{},
+		return SearchResponse{
+			OK:                   true,
+			Hits:                 []store.Hit{},
+			TotalMatches:         0,
+			Returned:             0,
+			Offset:               0,
+			Limit:                10,
+			HasTruncatedSnippets: false,
+			TruncatedHits:        []bool{},
 		}, nil
 	}
 	scope, sess := resolveSessionScope(data)
@@ -982,6 +1023,7 @@ func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[stri
 		ftsScope = "all"
 		sinceTs = s.startedTs
 	default:
+		// Unbound standalone search (no conversationId/sessionId) spans workspace-anonymous and default chunks.
 		if strField(data, "conversationId") == "" && strField(data, "sessionId") == "" {
 			ftsScope = "all"
 		}
@@ -1005,15 +1047,15 @@ func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[stri
 	if truncatedHits == nil {
 		truncatedHits = []bool{}
 	}
-	return map[string]any{
-		"ok":                   true,
-		"hits":                 hits,
-		"totalMatches":         res.TotalMatches,
-		"returned":             res.Returned,
-		"offset":               res.Offset,
-		"limit":                res.Limit,
-		"hasTruncatedSnippets": res.HasTruncatedSnippet,
-		"truncatedHits":        truncatedHits,
+	return SearchResponse{
+		OK:                   true,
+		Hits:                 hits,
+		TotalMatches:         res.TotalMatches,
+		Returned:             res.Returned,
+		Offset:               res.Offset,
+		Limit:                res.Limit,
+		HasTruncatedSnippets: res.HasTruncatedSnippet,
+		TruncatedHits:        truncatedHits,
 	}, nil
 }
 
@@ -1042,11 +1084,11 @@ func (s *Service) handleVersion(ctx context.Context, _ *http.Request, data map[s
 		return nil, err
 	}
 	if s.deps.Update == nil {
-		return map[string]any{
-			"ok":             true,
-			"status":         "idle",
-			"currentVersion": buildinfo.Version,
-			"state": update.State{
+		return VersionStatusResponse{
+			OK:             true,
+			Status:         "idle",
+			CurrentVersion: buildinfo.Version,
+			State: update.State{
 				Status:         "idle",
 				CurrentVersion: buildinfo.Version,
 			},
@@ -1062,12 +1104,13 @@ func (s *Service) handleVersion(ctx context.Context, _ *http.Request, data map[s
 	}
 	if !force && !fresh {
 		st := s.deps.Update.State()
-		return map[string]any{
-			"ok":             true,
-			"status":         versionStatusFromState(st),
-			"currentVersion": st.CurrentVersion,
-			"latestVersion":  st.LatestVersion,
-			"state":          st,
+		latest := st.LatestVersion
+		return VersionStatusResponse{
+			OK:             true,
+			Status:         versionStatusFromState(st),
+			CurrentVersion: st.CurrentVersion,
+			LatestVersion:  &latest,
+			State:          st,
 		}, nil
 	}
 	rel, err := s.deps.Update.Check(ctx, update.Source(strField(data, "source")))
@@ -1076,34 +1119,35 @@ func (s *Service) handleVersion(ctx context.Context, _ *http.Request, data map[s
 		if errors.Is(err, update.ErrInvalidSource) {
 			return nil, badRequest(err.Error())
 		}
-		return map[string]any{
-			"ok":             false,
-			"status":         "error",
-			"currentVersion": st.CurrentVersion,
-			"reason":         "network",
-			"error":          err.Error(),
-			"state":          st,
+		return VersionErrorResponse{
+			OK:             false,
+			Status:         "error",
+			CurrentVersion: st.CurrentVersion,
+			Reason:         "network",
+			Error:          err.Error(),
+			State:          st,
 		}, nil
 	}
 	status := "current"
 	if rel.HasUpdate {
 		status = "update"
 	}
-	return map[string]any{
-		"ok":             true,
-		"status":         status,
-		"currentVersion": st.CurrentVersion,
-		"latestVersion":  rel.Version,
-		"releaseTag":     rel.Tag,
-		"releaseUrl":     rel.ReleaseURL,
-		"release":        rel,
-		"state":          st,
+	latest := rel.Version
+	return VersionStatusResponse{
+		OK:             true,
+		Status:         status,
+		CurrentVersion: st.CurrentVersion,
+		LatestVersion:  &latest,
+		ReleaseTag:     rel.Tag,
+		ReleaseURL:     rel.ReleaseURL,
+		Release:        &rel,
+		State:          st,
 	}, nil
 }
 
 func (s *Service) handleQuota(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
 	if s.deps.Quota == nil {
-		return map[string]any{"ok": true, "enabled": false}, nil
+		return QuotaDisabledResponse{OK: true, Enabled: false}, nil
 	}
 	refresh, _, err := boolField(data, "refresh")
 	if err != nil {
@@ -1113,7 +1157,7 @@ func (s *Service) handleQuota(ctx context.Context, _ *http.Request, data map[str
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "quota": snap}, nil
+	return QuotaSnapshotResponse{OK: true, Quota: snap}, nil
 }
 
 func (s *Service) handleCutoff(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -1126,37 +1170,41 @@ func (s *Service) handleCutoff(_ context.Context, _ *http.Request, data map[stri
 	}
 	num, ok := rawVal.(float64)
 	if !ok || math.IsNaN(num) || math.IsInf(num, 0) || num < 0 || num > math.MaxInt32 || math.Trunc(num) != num {
-		return nil, badRequest("cutoffBytes must be a finite non-negative integer")
+		return nil, badRequest("cutoffBytes must be a finite non-negative integer within int32 range")
 	}
-	cutoff := int(num)
 	if s.deps.DB != nil {
 		scope, sess := resolveSessionScope(data)
 		if scope == "app" || scope == "lifetime" {
-			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffGlobal(), cutoff)
+			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffGlobal(), int(num))
 		} else {
-			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffSession(sess), cutoff)
+			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffSession(sess), int(num))
 		}
 	}
-	return map[string]any{"ok": true, "cutoffBytes": cutoff}, nil
+	return CutoffResponse{OK: true, CutoffBytes: int(num)}, nil
 }
 
 func (s *Service) handleExemptions(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
-	if err := validateStringFields(data, "action", "ext", "category"); err != nil {
-		return nil, err
-	}
-	enabled, hasEnabled, err := boolField(data, "enabled")
-	if err != nil {
+	if err := validateStringFields(data, "action", "ext"); err != nil {
 		return nil, err
 	}
 	action := strField(data, "action")
 	ext := strField(data, "ext")
-	category := strField(data, "category")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch action {
+	case "", "list":
 	case "add":
 		if ext != "" {
-			s.exemptions = append(s.exemptions, ext)
+			exists := false
+			for _, item := range s.exemptions {
+				if item == ext {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				s.exemptions = append(s.exemptions, ext)
+			}
 		}
 	case "remove":
 		if ext != "" {
@@ -1169,35 +1217,33 @@ func (s *Service) handleExemptions(_ context.Context, _ *http.Request, data map[
 			s.exemptions = filtered
 		}
 	case "toggleCategory":
-		if category == "" {
-			return nil, badRequest("category is required")
+		if !knownExemptCategories[ext] {
+			return nil, badRequest(fmt.Sprintf("Unknown exemption category %q", ext))
 		}
-		if s.exemptCategories == nil {
-			s.exemptCategories = make(map[string]bool)
+		found := false
+		filtered := make([]string, 0, len(s.exemptCategories))
+		for _, cat := range s.exemptCategories {
+			if cat == ext {
+				found = true
+				continue
+			}
+			filtered = append(filtered, cat)
 		}
-		if hasEnabled {
-			s.exemptCategories[category] = enabled
-		} else {
-			s.exemptCategories[category] = !s.exemptCategories[category]
+		if !found {
+			filtered = append(filtered, ext)
 		}
+		s.exemptCategories = filtered
 	case "reset":
-		s.exemptions = nil
-		s.exemptCategories = nil
+		s.exemptions = []string{}
+		s.exemptCategories = append([]string(nil), defaultExemptCategories...)
+	default:
+		return nil, badRequest(fmt.Sprintf("Unknown exemptions action %q", action))
 	}
-	exemptOut := make([]string, len(s.exemptions))
-	copy(exemptOut, s.exemptions)
-	catsOut := make([]string, 0, len(s.exemptCategories))
-	for k, on := range s.exemptCategories {
-		if on {
-			catsOut = append(catsOut, k)
-		}
-	}
-	sort.Strings(catsOut)
-	return map[string]any{
-		"ok":               true,
-		"exemptions":       exemptOut,
-		"exemptCategories": catsOut,
-	}, nil
+	out := make([]string, len(s.exemptions))
+	copy(out, s.exemptions)
+	cats := make([]string, len(s.exemptCategories))
+	copy(cats, s.exemptCategories)
+	return ExemptionsResponse{OK: true, Exemptions: out, ActiveCategories: cats}, nil
 }
 
 func (s *Service) handleToggleActive(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -1213,7 +1259,7 @@ func (s *Service) handleToggleActive(_ context.Context, _ *http.Request, data ma
 	}
 	cur := s.paused
 	s.mu.Unlock()
-	return map[string]any{"ok": true, "paused": cur}, nil
+	return ToggleActiveResponse{OK: true, Paused: cur}, nil
 }
 
 func (s *Service) handlePurge(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -1257,7 +1303,7 @@ func (s *Service) handleMaintenance(ctx context.Context, _ *http.Request, data m
 		if err := store.SetMeta(s.deps.DB.Q, store.KeyUIAppearance(), app); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "appearance": app}, nil
+		return MaintenanceUIAppearanceResponse{OK: true, Appearance: app}, nil
 	}
 	if s.deps.DB == nil {
 		return store.MaintenanceResult{OK: true}, nil
@@ -1282,7 +1328,7 @@ func (s *Service) handleCLIFilter(_ context.Context, _ *http.Request, data map[s
 	}
 	cur := s.cliFilter
 	s.mu.Unlock()
-	return map[string]any{"ok": true, "enabled": cur}, nil
+	return ToggleEnabledResponse{OK: true, Enabled: cur}, nil
 }
 
 func (s *Service) handleReadDedup(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -1298,22 +1344,15 @@ func (s *Service) handleReadDedup(_ context.Context, _ *http.Request, data map[s
 	}
 	cur := s.readDedup
 	s.mu.Unlock()
-	return map[string]any{"ok": true, "enabled": cur}, nil
+	return ToggleEnabledResponse{OK: true, Enabled: cur}, nil
 }
 
 var (
-	validUIThemeModes    = map[string]bool{"auto": true, "light": true, "mocha": true}
-	validEffectiveThemes = map[string]bool{"light": true, "mocha": true}
-	validUIPalettes      = map[string]bool{
-		"macaron": true,
-		"sakura":  true,
-		"unit00":  true,
-		"kairos":  true,
-		"pandora": true,
-		"echo3":   true,
-		"candy":   true,
-		"classic": true,
-	}
+	enumReg              = EnumValues()
+	validUIThemeModes    = stringSet(enumReg.UIThemeModes)
+	validEffectiveThemes = stringSet(enumReg.EffectiveThemes)
+	validUIPalettes      = stringSet(enumReg.UIPalettes)
+	validUILocales       = stringSet(enumReg.UILocales)
 )
 
 func (s *Service) currentUIAppearance() store.UIAppearance {
