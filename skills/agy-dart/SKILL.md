@@ -7,7 +7,7 @@ description: Batch code work, filter logs, search indexed docs and diagnose cont
 
 ## Search, read, edit and verify
 
-In Antigravity, pass `cwd` + `toolSummary` on exposed `mcp_agy-dart_fast_*` tools (`fast-eager`), or `ServerName: "agy-dart_fast"` + `cwd` via `call_mcp_tool` (`lazy`; if `toolSummary` is repeatedly omitted, run `node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy` and restart).
+In Antigravity, pass `cwd` + `toolSummary` on exposed `mcp_agy-dart_fast_*` tools (`fast-eager`), or `ServerName: "agy-dart_fast"` + `cwd` via `call_mcp_tool` (`lazy`; if `toolSummary` is repeatedly omitted, run `agy-dart tool-loading lazy` and restart).
 
 | Tool | Common arguments |
 | --- | --- |
@@ -45,6 +45,6 @@ Index docs/dirs/URLs via `ctx_index({path|url, glob?, maxFiles?, label})` (dirs 
 
 Check KV-cache, context, **Safety Monitor** (Issue #1886), and handoff in **agy-dart Context** panel (or `/context` in Antigravity CLI). On `v2.35.1+`, emit `[agy-dart Context](sidecar://agy-dart/dashboard/)` sparingly for diagnostics/requests only, never routine turns. `ctx_stats`/`ctx_doctor` render inline MCP App cards on `v2.34.0+` UI hosts, compact JSON on CLI/IDE. Override guards, `cliFilter` (`false` under strict enterprise hooks), safety audit (`safetyAudit`, `safetyLogPaths`, `safetyWindowHours`), or diff reads in `~/.agy-dart/config.json` (env overrides file). Prune DB: `ctx_purge({scope: "stale", olderThanDays: 14, vacuum: true})`.
 
-Devtools CLI (`--with-devtools`/repo): `npm run prefix:budget`, `npm run cache:audit -- --workspace . --no-live`, `npm run safety:audit`, `node bin/agy-dart.mjs audit safety|skills|harness --workspace .`, `npm run cache:simulate`. Keep `agy-dart_fast` in-workspace (native `read_file` outside for 0 cloud checks); hand off fresh window after `git push`/PRs/browser chains/repeated safety escalations. For blocks, rollbacks, filter errors, cache drops, or quota burn, read `references/error-playbook.md`.
+Devtools CLI: `agy-dart audit prefix-budget --json`, `agy-dart audit cache --workspace . --no-live`, `agy-dart audit cache --workspace . --skills-only`, `agy-dart audit cache --workspace . --safety-audit`, `agy-dart audit harness --workspace .`, `agy-dart benchmark cache --local`. Keep `agy-dart_fast` in-workspace (native `read_file` outside for 0 cloud checks); hand off fresh window after `git push`/PRs/browser chains/repeated safety escalations. For blocks, rollbacks, filter errors, cache drops, or quota burn, read `references/error-playbook.md`.
 
-Memory/retro (repo or `--with-devtools`): from the target workspace, replace `<agy-dart-dir>` with its absolute path and run `node "<agy-dart-dir>/bin/agy-dart.mjs" memory audit --workspace .` (read `references/memory-consolidate-playbook.md` first) or `node "<agy-dart-dir>/bin/agy-dart.mjs" audit retro --days 14`.
+Memory/retro: from the target workspace, run `agy-dart audit memory --workspace .` (add `--consolidate` to run automated cleanup; read `references/memory-consolidate-playbook.md` first) or `agy-dart audit retro --days 14`.

@@ -900,7 +900,7 @@ func (h *IslandHost) cursorInsideShell() bool {
 
 // autoCollapseAllowed reports whether nothing pins the expanded card open.
 func (h *IslandHost) autoCollapseAllowed() bool {
-	return !h.state.LockedOpen && !h.state.ContextOpen && !h.copyCtrl.IsPending()
+	return h.state.ViewMode != ViewModePinned && !h.state.ContextOpen && !h.copyCtrl.IsPending()
 }
 
 func (h *IslandHost) scheduleCollapseIfPointerOutside() {
@@ -922,7 +922,7 @@ func (h *IslandHost) endPeek() {
 
 func (h *IslandHost) setExpanded(expand bool) {
 	st := h.state
-	if expand && st.PillOnly && !st.LockedOpen {
+	if expand && st.ViewMode == ViewModePillOnly {
 		return
 	}
 	if st.Expanded == expand {
@@ -933,7 +933,7 @@ func (h *IslandHost) setExpanded(expand bool) {
 	st.Peeking = false
 	if expand {
 		h.trimDue = true
-		if !st.LockedOpen {
+		if st.ViewMode != ViewModePinned {
 			h.startExpandedGuard()
 		}
 		h.updateGaugeTargets(true)
@@ -941,6 +941,7 @@ func (h *IslandHost) setExpanded(expand bool) {
 	} else {
 		h.hoveredID = HitNone
 		st.FocusHoldUntilMs = 0
+		st.EndFocusCollapse()
 		h.stopCollapseTimer()
 		h.stopExpandedGuard()
 	}
@@ -954,12 +955,13 @@ func (h *IslandHost) setExpanded(expand bool) {
 
 // toggleLockedOpen flips the pinned-card mode without changing Expanded.
 func (h *IslandHost) toggleLockedOpen() {
-	h.state.LockedOpen = !h.state.LockedOpen
-	if h.state.LockedOpen {
-		h.state.PillOnly = false
+	h.state.RestorePillOnlyOnCollapse = false
+	if h.state.ViewMode != ViewModePinned {
+		h.state.ViewMode = ViewModePinned
 		h.stopExpandedGuard()
 		return
 	}
+	h.state.ViewMode = ViewModeDynamic
 	if h.state.Expanded {
 		h.startExpandedGuard()
 	}
@@ -1036,7 +1038,7 @@ func (h *IslandHost) hideForBackground() {
 		st.Peeking = false
 		h.spring.SetPeek(false)
 	}
-	if st.Expanded && !st.LockedOpen {
+	if st.Expanded && st.ViewMode != ViewModePinned {
 		h.setExpanded(false)
 		h.spring.SnapShell(false)
 	}
@@ -1224,6 +1226,9 @@ func (h *IslandHost) requestQuotaRefresh(reason string) {
 	if h.state.IsDemoMode || h.net == nil || h.state.QuotaRefreshing {
 		return
 	}
+	if reason != "manual" && h.state.QuotaManualOnly {
+		return
+	}
 	h.state.QuotaRefreshing = true
 	h.renderAndPresent()
 	h.postAPI("/api/quota", map[string]any{"refresh": true, "reason": reason}, 18000, func(res map[string]any) {
@@ -1344,6 +1349,7 @@ func (h *IslandHost) raiseForFocusRequest(nowMs int64) {
 	if !h.state.HostOnly && !h.state.Topmost {
 		h.applyTopmost(false) // back to the normal band, now at its top
 	}
+	h.state.BeginFocusExpand()
 	h.state.FocusHoldUntilMs = nowMs + 2500
 	h.setExpanded(true)
 }

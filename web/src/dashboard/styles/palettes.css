@@ -96,8 +96,7 @@
 
   [data-palette="macaron"] .card,
   [data-palette="macaron"] .fold-menu,
-  [data-palette="macaron"] .quota-header-card,
-  [data-palette="macaron"] .star-banner {
+  [data-palette="macaron"] .quota-header-card {
     border: 1.5px solid var(--border-strong);
     box-shadow: var(--card-shadow);
   }
@@ -139,8 +138,7 @@
 
   /* ── Sakura Snow Milkshake / Dark Berry Refinements ── */
   [data-palette="sakura"] .card,
-  [data-palette="sakura"] .fold-menu,
-  [data-palette="sakura"] .star-banner {
+  [data-palette="sakura"] .fold-menu {
     border-radius: 12px;
     border: 1px solid var(--border-strong);
     box-shadow: var(--card-shadow);
@@ -185,8 +183,7 @@
   }
 
   [data-palette="unit00"] .card,
-  [data-palette="unit00"] .fold-menu,
-  [data-palette="unit00"] .star-banner {
+  [data-palette="unit00"] .fold-menu {
     border-radius: 6px;
     border: 1px solid var(--border-strong);
     box-shadow: var(--card-shadow);
@@ -465,8 +462,7 @@
   }
 
   [data-palette="candy"] .card,
-  [data-palette="candy"] .fold-menu,
-  [data-palette="candy"] .star-banner {
+  [data-palette="candy"] .fold-menu {
     border-radius: 14px;
     border: 2px solid var(--border-strong);
     box-shadow: var(--card-shadow);

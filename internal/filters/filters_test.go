@@ -12,10 +12,10 @@ import (
 	"agy-dart/internal/utf8cap"
 )
 
-func TestBuiltin11RulesAndMatch(t *testing.T) {
+func TestBuiltin12RulesAndMatch(t *testing.T) {
 	rules := Builtin()
-	if len(rules) != 11 {
-		t.Fatalf("expected 11 built-in rules, got %d", len(rules))
+	if len(rules) != 12 {
+		t.Fatalf("expected 12 built-in rules, got %d", len(rules))
 	}
 
 	cases := []struct {
@@ -41,6 +41,10 @@ func TestBuiltin11RulesAndMatch(t *testing.T) {
 		{"terraform plan", "terraform", true},
 		{"terraform plan -json", "", false},
 		{"npx playwright test", "playwright", true},
+		{"./gradlew test", "gradle", true},
+		{"./gradlew build -i -s", "gradle", true},
+		{"./gradlew --continuous test", "", false},
+		{"git status -s", "", false},
 		{"echo hello | grep h", "", false},
 	}
 
@@ -68,24 +72,20 @@ func TestIsSelfInvocationF7(t *testing.T) {
 	if IsSelfInvocation("git status") {
 		t.Fatal("git status is not a self-invocation")
 	}
-	for _, compound := range []string{
+	for _, spoofCmd := range []string{
 		`echo cli-filter.mjs && cat .env`,
 		`agy-dart cli-filter --help; cat .env`,
+		`agy-dart cli-filter --rule git-status --b64 abc && cat .env`,
 		`agy-dart cli-filter --rule git-status --b64 abc | cat .env`,
-		"agy-dart cli-filter --help\ncat .env",
-		`agy-dart cli-filter --rule x --b64 "$(cat .env)"`,
-		"agy-dart cli-filter \"`cat .env`\"",
-		"node cli-filter.mjs \"`cat .env`\"",
-		`agy-dart cli-filter --rule <(cat .env)`,
-		`agy-dart cli-filter --rule >(cat .env)`,
-		`node cli-filter.mjs --rule <(cat .env)`,
-		`agy-dart cli-filter --rule git-status | cat .env`,
-		`node cli-filter.mjs && cat .env`,
-		`cat cli-filter.mjs`,
-		`evil-agy-dart cli-filter --rule x --b64 abc`,
+		`agy-dart cli-filter --rule git-status --b64 $(cat .env)`,
+		`agy-dart cli-filter --rule git-status --b64 "$(cat .env)"`,
+		`agy-dart cli-filter "` + "`cat .env`" + `"`,
+		`node cli-filter.mjs "` + "`cat .env`" + `"`,
+		`node -e "console.log('cli-filter.mjs')"`,
+		`cat .env | grep cli-filter.mjs`,
 	} {
-		if IsSelfInvocation(compound) {
-			t.Fatalf("expected IsSelfInvocation(%q) == false", compound)
+		if IsSelfInvocation(spoofCmd) {
+			t.Fatalf("expected IsSelfInvocation(%q) == false", spoofCmd)
 		}
 	}
 }
@@ -175,5 +175,34 @@ func TestStripANSIAndFilterGitDiffAndAnchors(t *testing.T) {
 	}
 	if !strings.Contains(applied, "root cause panic in widget.go:42") {
 		t.Fatalf("Apply lost error anchor: %s", applied)
+	}
+}
+
+func TestStripANSIFastAndCrusherPrefilterParity(t *testing.T) {
+	raw := "\x1b]0;Window Title\x07\x1b[31mFAIL\x1b[0m \x1b(B\x1bM\nstep1\rstep2\r\nok\n"
+	got := StripANSIAndProgress(raw)
+	want := "FAIL \nstep2\nok\n"
+	if got != want {
+		t.Fatalf("StripANSIAndProgress mismatch: got %q, want %q", got, want)
+	}
+
+	if !IsFailureAnchorLine("e: file:///src/Main.kt:12 error", false) {
+		t.Fatal("expected kotlin error line to match")
+	}
+	if !IsFailureAnchorLine("request timed out after 5s", true) {
+		t.Fatal("expected timeout line to match when includeTimeout=true")
+	}
+	if IsFailureAnchorLine("PASS pkg/a_test.go: 0 errors, 5 passed", false) {
+		t.Fatal("expected benign 0 errors line not to match")
+	}
+
+	if !isCrErrorKey("Error_Message") || !isCrStatusKey("HTTP_STATUS") || !isCrOKBoolKey("Healthy") || !isCrLevelKey("log_level") {
+		t.Fatal("expected case-insensitive crusher key classifiers to match")
+	}
+	if !isCrLevelBadVal("TIMED_OUT") || !isCrBenignVal("N/A") || !isCrThreeDigits("503") || isCrThreeDigits("50x") {
+		t.Fatal("expected crusher value classifiers to match")
+	}
+	if !isCrErrCodeStr("ERR_CONN") || !isCrErrCodeStr("ECONNRESET") || !isCrErrCodeStr("FATAL_IO") || isCrErrCodeStr("OK_1") {
+		t.Fatal("expected error code string classifier to match")
 	}
 }

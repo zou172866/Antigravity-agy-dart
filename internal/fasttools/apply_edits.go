@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"agy-dart/internal/checkid"
 	"agy-dart/internal/edit"
 	"agy-dart/internal/filters"
 	"agy-dart/internal/identity"
@@ -29,6 +30,7 @@ type applyEditsArgs struct {
 	Edits            mcp.HostArray[editArg] `json:"edits"`
 	DryRun           bool                   `json:"dryRun"`
 	BestEffort       bool                   `json:"bestEffort"`
+	Diff             bool                   `json:"diff"`
 	Verify           json.RawMessage        `json:"verify"`
 	VerifyTimeoutSec *int                   `json:"verifyTimeoutSec"`
 	MaxVerifyChars   *int                   `json:"maxVerifyChars"`
@@ -47,6 +49,68 @@ type hunkArg struct {
 	StartLine   int    `json:"startLine"`
 	EndLine     int    `json:"endLine"`
 	ReplaceAll  bool   `json:"replaceAll"`
+	conflictErr string
+}
+
+func (h *hunkArg) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	pickString := func(keys ...string) (val string, present bool, errMsg string) {
+		var firstKey string
+		for _, k := range keys {
+			rm, ok := raw[k]
+			if !ok || strings.TrimSpace(string(rm)) == "null" {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rm, &s); err != nil {
+				return "", false, fmt.Sprintf("field %q must be a string", k)
+			}
+			if !present {
+				val = s
+				present = true
+				firstKey = k
+			} else if s != val {
+				return "", false, fmt.Sprintf("conflicting hunk fields %q and %q disagree", firstKey, k)
+			}
+		}
+		return val, present, ""
+	}
+
+	targetVal, _, tErr := pickString("target", "oldText", "old_string")
+	if tErr != "" {
+		h.conflictErr = tErr
+		return nil
+	}
+	replVal, _, rErr := pickString("replacement", "newText", "new_string")
+	if rErr != "" {
+		h.conflictErr = rErr
+		return nil
+	}
+	h.Target = targetVal
+	h.Replacement = replVal
+
+	if rm, ok := raw["startLine"]; ok && strings.TrimSpace(string(rm)) != "null" {
+		if err := json.Unmarshal(rm, &h.StartLine); err != nil {
+			h.conflictErr = fmt.Sprintf("invalid startLine: %v", err)
+			return nil
+		}
+	}
+	if rm, ok := raw["endLine"]; ok && strings.TrimSpace(string(rm)) != "null" {
+		if err := json.Unmarshal(rm, &h.EndLine); err != nil {
+			h.conflictErr = fmt.Sprintf("invalid endLine: %v", err)
+			return nil
+		}
+	}
+	if rm, ok := raw["replaceAll"]; ok && strings.TrimSpace(string(rm)) != "null" {
+		if err := json.Unmarshal(rm, &h.ReplaceAll); err != nil {
+			h.conflictErr = fmt.Sprintf("invalid replaceAll: %v", err)
+			return nil
+		}
+	}
+	return nil
 }
 
 type verifySpec struct {
@@ -86,7 +150,7 @@ func parseVerifySpec(raw json.RawMessage) (*verifySpec, error) {
 func newApplyEditsTool(d Deps) mcp.Tool {
 	return mcp.Tool{
 		Name:        "apply_edits",
-		Description: "Atomic edits (cwd; verify maxVerifyChars<=7500): group hunks by path, bestEffort skips bad files",
+		Description: "Atomic edits+verify (cwd; bestEffort, diff; verify<=7500)",
 		Schema:      applyEditsSchema(),
 		Timeout:     d.Budget,
 		Call: func(ctx context.Context, c mcp.Call) mcp.Reply {
@@ -117,25 +181,34 @@ func runApplyEdits(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 		return mcp.Errorf("%s", err.Error())
 	}
 
-	root, confirmed, err := d.Workspace.Root(ctx, args.Cwd, c.Session)
+	root, _, err := d.resolveWorkspace(ctx, c, args.Cwd, true)
 	if err != nil {
 		return mcp.Errorf("Validation failed (0 files modified): %v", err)
-	}
-	if !confirmed {
-		return mcp.Errorf("Validation failed (0 files modified): workspace root could not be confirmed; pass an explicit 'cwd'.")
 	}
 	if pathutil.InsideInstalledPlugin(root.Real()) {
 		return mcp.Errorf("Validation failed (0 files modified): writes to protected plugin directory (%s) are forbidden.", root.Real())
 	}
 
-	denySensitive := d.denySensitive()
+	cfg := d.currentConfigFor(string(root.Logical()))
+	denySensitive := denySensitiveFor(cfg)
 	domainEdits := make([]edit.Edit, 0, len(args.Edits))
 	for _, ed := range args.Edits {
+		for hi, h := range ed.Hunks {
+			if h.conflictErr != "" {
+				label := strings.TrimSpace(ed.Path)
+				if label == "" {
+					label = "<entry>"
+				}
+				return mcp.Errorf("Validation failed (0 files modified): %s hunk #%d: %s", label, hi+1, h.conflictErr)
+			}
+		}
 		if denySensitive && strings.TrimSpace(ed.Path) != "" {
 			if sp, spErr := root.ResolveSafe(ed.Path); spErr == nil {
 				if security.IsSensitivePath(sp.Rel()) || security.IsSensitivePath(string(sp.Real())) {
-					return mcp.Errorf("Validation failed (0 files modified):\n- %s: blocked sensitive file because sensitiveFileGuard is set to 'deny'", sp.Rel())
+					return mcp.Errorf("Validation failed (0 files modified):\n- %s: blocked sensitive file because %s", sp.Rel(), cfg.SensitiveFileGuardReason())
 				}
+			} else if security.IsSensitivePath(ed.Path) {
+				return mcp.Errorf("Validation failed (0 files modified):\n- %s: blocked sensitive file because %s", ed.Path, cfg.SensitiveFileGuardReason())
 			}
 		}
 		hunks := make([]edit.Hunk, len(ed.Hunks))
@@ -154,6 +227,17 @@ func runApplyEdits(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 			Create:    ed.Create,
 			Overwrite: ed.Overwrite,
 		})
+	}
+
+	var preResolvedVerifyDir pathutil.Abs
+	var preResolvedVerifyRel string
+	if vSpec != nil {
+		vDir, vRel, vErr := resolveApplyEditsVerifyDir(root, vSpec.Cwd)
+		if vErr != nil {
+			return mcp.Errorf("Validation failed (0 files modified): %s", vErr.Error())
+		}
+		preResolvedVerifyDir = vDir
+		preResolvedVerifyRel = vRel
 	}
 
 	plan, prepErrs := edit.Prepare(root, domainEdits)
@@ -202,6 +286,9 @@ func runApplyEdits(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 				_, _ = db.DeleteOutline(absPaths)
 			}
 		}
+		for _, ap := range absPaths {
+			invalidateFileL1(string(ap))
+		}
 	}
 
 	sessID := d.sessionID(c, root)
@@ -210,28 +297,41 @@ func runApplyEdits(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 	}
 
 	sections := []string{receiptText}
+	var verifyOut *applyEditsVerifyOutput
 
 	if !args.DryRun && vSpec != nil {
 		if len(receipt.Errors) > 0 || len(receipt.RolledBack) > 0 {
 			sections = append(sections, "Verify skipped because failed file(s) remain; fix only the failed file(s) and re-run verify.")
 		} else {
-			verifySection, vErr := runApplyEditsVerify(ctx, d, root, sessID, vSpec, args.VerifyTimeoutSec, args.MaxVerifyChars, callDeadline)
+			vo, vErr := runApplyEditsVerify(ctx, d, root, preResolvedVerifyDir, preResolvedVerifyRel, sessID, vSpec, args.VerifyTimeoutSec, args.MaxVerifyChars, callDeadline)
 			if vErr != nil {
 				sections = append(sections, vErr.Error())
 				isErr = true
-			} else if verifySection != "" {
-				sections = append(sections, verifySection)
+			} else if vo != nil {
+				verifyOut = vo
+				sections = append(sections, vo.section)
 			}
 		}
 	}
 
-	rawBytes := 0
-	for _, s := range sections {
-		rawBytes += len(s)
+	var diffBlocks []string
+	if args.Diff && len(plan.Files) > 0 {
+		appliedSet := make(map[string]bool, len(receipt.Applied))
+		for _, a := range receipt.Applied {
+			appliedSet[a.Path] = true
+		}
+		for _, pf := range plan.Files {
+			if len(appliedSet) > 0 && !appliedSet[pf.RelPath] {
+				continue
+			}
+			if ud := edit.BuildUnifiedDiff(pf); ud != "" {
+				diffBlocks = append(diffBlocks, ud)
+			}
+		}
 	}
 
 	return mcp.Fitted(func(b utf8cap.Budget) mcp.Payload {
-		text := fitSectionsWaterFill(sections, defaultInlineCap, b, "\n\n")
+		text := fitApplyEditsResponse(ctx, d, root, sessID, receiptText, sections, verifyOut, diffBlocks, b, denySensitive)
 		d.recordEvent(store.Event{
 			SessionID:     sessID,
 			Worktree:      string(root.Real()),
@@ -239,39 +339,217 @@ func runApplyEdits(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 			Tool:          "apply_edits",
 			Path:          utf8cap.Truncate(strings.Join(appliedPaths, ", "), 120),
 			OK:            !isErr,
-			Bytes:         rawBytes,
+			Bytes:         0,
+			SandboxBytes:  0,
 			ReturnedBytes: len(text),
 		})
 		return mcp.Payload{Text: text, IsError: isErr}
 	})
 }
 
+func allowOutsideVerifyCwd() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGY_DART_ALLOW_OUTSIDE_VERIFY_CWD"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveApplyEditsVerifyDir(root pathutil.ConfirmedRoot, verifyCwd string) (pathutil.Abs, string, error) {
+	trimmed := strings.TrimSpace(verifyCwd)
+	if trimmed == "" {
+		return root.Real(), "", nil
+	}
+	if !allowOutsideVerifyCwd() {
+		sp, err := root.ResolveSafe(trimmed)
+		if err != nil {
+			return "", "", fmt.Errorf("verify.cwd %q must stay inside workspace root (%v; set AGY_DART_ALLOW_OUTSIDE_VERIFY_CWD=1 to override)", verifyCwd, err)
+		}
+		st, sErr := os.Stat(string(sp.Real()))
+		if sErr != nil || !st.IsDir() {
+			return "", "", fmt.Errorf("verify.cwd is not an existing directory: %s", sp.Real())
+		}
+		return sp.Real(), sp.Rel(), nil
+	}
+	resolved, err := pathutil.Resolve(string(root.Real()), trimmed)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid verify.cwd %q (%v)", verifyCwd, err)
+	}
+	st, sErr := os.Stat(string(resolved))
+	if sErr != nil || !st.IsDir() {
+		return "", "", fmt.Errorf("verify.cwd is not an existing directory: %s", resolved)
+	}
+	rel := ""
+	if sp, spErr := root.ResolveSafe(trimmed); spErr == nil {
+		rel = sp.Rel()
+	}
+	return resolved, rel, nil
+}
+
+type applyEditsVerifyOutput struct {
+	section        string
+	fitSection     func(int) string
+	fullArchive    string
+	rawCombined    string
+	verifyRel      string
+	truncated      bool
+	partialArchive bool
+	failed         bool
+	timedOut       bool
+	notRunNotice   bool
+}
+
+func fitApplyEditsResponse(
+	ctx context.Context,
+	d Deps,
+	root pathutil.ConfirmedRoot,
+	sessID identity.SessionID,
+	receiptText string,
+	sections []string,
+	verifyOut *applyEditsVerifyOutput,
+	diffBlocks []string,
+	b utf8cap.Budget,
+	denySensitive bool,
+) string {
+	limit := int(b)
+	if limit <= 0 || defaultInlineCap < limit {
+		limit = defaultInlineCap
+	}
+
+	if verifyOut == nil || verifyOut.notRunNotice {
+		text := fitSectionsWaterFill(sections, limit, utf8cap.Budget(limit), "\n\n")
+		if len(diffBlocks) > 0 {
+			text = appendDiffBlocksWithinBudget(text, diffBlocks, limit)
+		}
+		return text
+	}
+
+	text := receiptText
+	verifyAvail := limit - utf8cap.EscapedLen(text) - 2
+	verifyStr := verifyOut.section
+	wasTruncated := verifyOut.truncated || utf8cap.EscapedLen(verifyStr) > verifyAvail
+
+	hyd := ""
+	if verifyOut.failed && !verifyOut.timedOut && !wasTruncated {
+		hydBudget := verifyAvail - utf8cap.EscapedLen(verifyStr) - 2
+		if hydBudget >= 140 {
+			hyd = filters.HydrateErrorContext(verifyOut.rawCombined, root, verifyOut.verifyRel, hydBudget, denySensitive)
+		}
+	}
+
+	archiveFooter := ""
+	if wasTruncated && d.Store != nil {
+		if f, ok := archiveOverflowToStoreWithMode(ctx, d, root, sessID, "apply_edits_verify", verifyOut.fullArchive, verifyOut.partialArchive); ok {
+			archiveFooter = f
+		}
+	}
+
+	if verifyAvail > 0 {
+		reserve := utf8cap.EscapedLen(archiveFooter)
+		if hyd != "" && utf8cap.EscapedLen(verifyStr)+2+utf8cap.EscapedLen(hyd)+reserve <= verifyAvail {
+			verifyStr += "\n\n" + hyd
+		}
+		if reserve > 0 && reserve < verifyAvail {
+			targetBudget := verifyAvail - reserve
+			if utf8cap.EscapedLen(verifyStr) > targetBudget {
+				if verifyOut.fitSection != nil {
+					verifyStr = verifyOut.fitSection(targetBudget)
+				}
+				if utf8cap.EscapedLen(verifyStr) > targetBudget {
+					verifyStr = utf8cap.TruncateEscaped(verifyStr, utf8cap.Budget(targetBudget))
+				}
+			}
+			verifyStr += archiveFooter
+		} else if utf8cap.EscapedLen(verifyStr) > verifyAvail {
+			if verifyOut.fitSection != nil {
+				verifyStr = verifyOut.fitSection(verifyAvail)
+			}
+			if utf8cap.EscapedLen(verifyStr) > verifyAvail {
+				verifyStr = utf8cap.TruncateEscaped(verifyStr, utf8cap.Budget(verifyAvail))
+			}
+		}
+		text += "\n\n" + verifyStr
+	}
+
+	if verifyOut.failed && !verifyOut.timedOut && hyd == "" {
+		hydBudget := limit - utf8cap.EscapedLen(text) - 2
+		if hydBudget >= 140 {
+			if h := filters.HydrateErrorContext(verifyOut.rawCombined, root, verifyOut.verifyRel, hydBudget, denySensitive); h != "" {
+				if archiveFooter != "" && strings.HasSuffix(text, archiveFooter) {
+					base := strings.TrimSuffix(text, archiveFooter)
+					text = appendArchiveFooterWithinBudget(base+"\n\n"+h, archiveFooter, limit)
+				} else {
+					text += "\n\n" + h
+				}
+			}
+		}
+	}
+
+	if len(diffBlocks) > 0 {
+		text = appendDiffBlocksWithinBudget(text, diffBlocks, limit)
+	}
+	if utf8cap.EscapedLen(text) > int(b) {
+		text = utf8cap.TruncateEscaped(text, b)
+	}
+	return text
+}
+
+func appendDiffBlocksWithinBudget(text string, diffBlocks []string, limit int) string {
+	rem := limit - utf8cap.EscapedLen(text)
+	header := "\n\n## Diffs"
+	if rem < utf8cap.EscapedLen(header)+40 {
+		return text
+	}
+	var out strings.Builder
+	out.WriteString(text)
+	out.WriteString(header)
+	rem -= utf8cap.EscapedLen(header)
+	for _, db := range diffBlocks {
+		entry := "\n" + db
+		cost := utf8cap.EscapedLen(entry)
+		if cost <= rem {
+			out.WriteString(entry)
+			rem -= cost
+			continue
+		}
+		if rem >= 60 {
+			marker := "\n... [diff truncated]"
+			avail := rem - utf8cap.EscapedLen(marker)
+			if avail > 20 {
+				out.WriteString(utf8cap.TruncateEscaped(entry, utf8cap.Budget(avail)))
+				out.WriteString(marker)
+			}
+		}
+		break
+	}
+	return out.String()
+}
+
 func runApplyEditsVerify(
 	ctx context.Context,
 	d Deps,
 	root pathutil.ConfirmedRoot,
+	verifyDir pathutil.Abs,
+	verifyRel string,
 	sessID identity.SessionID,
 	spec *verifySpec,
 	topTimeoutSec *int,
 	maxVerifyCharsPtr *int,
 	callDeadline time.Time,
-) (string, error) {
+) (*applyEditsVerifyOutput, error) {
 	remaining := time.Until(callDeadline)
 	if remaining < 500*time.Millisecond {
-		return fmt.Sprintf("Verify [NOT RUN: %ds MCP call budget exhausted] `%s`", int(d.Budget.Seconds()), spec.Command), nil
+		msg := fmt.Sprintf("Verify [NOT RUN: %ds MCP call budget exhausted] `%s`", int(d.Budget.Seconds()), spec.Command)
+		return &applyEditsVerifyOutput{section: msg, notRunNotice: true}, nil
 	}
 
-	verifyDir := root.Real()
-	if strings.TrimSpace(spec.Cwd) != "" {
-		resolved, err := pathutil.Resolve(string(root.Real()), spec.Cwd)
+	if verifyDir == "" {
+		var err error
+		verifyDir, verifyRel, err = resolveApplyEditsVerifyDir(root, spec.Cwd)
 		if err != nil {
-			return "", fmt.Errorf("Verify failed: invalid verify.cwd %q (%v)", spec.Cwd, err)
+			return nil, fmt.Errorf("Verify failed: %v", err)
 		}
-		st, sErr := os.Stat(string(resolved))
-		if sErr != nil || !st.IsDir() {
-			return "", fmt.Errorf("Verify failed: verify.cwd is not an existing directory: %s", resolved)
-		}
-		verifyDir = resolved
 	}
 
 	reqTimeoutSec := clampIntPtr(spec.TimeoutSec, clampIntPtr(topTimeoutSec, 60, 1, defaultCallBudgetS), 1, defaultCallBudgetS)
@@ -285,35 +563,94 @@ func runApplyEditsVerify(
 
 	maxVerifyChars := clampIntPtr(maxVerifyCharsPtr, 4000, 300, 7500)
 
-	out, _ := sandbox.ShellExec(ctx, spec.Command, verifyDir, timeout)
+	checkEnv := sandbox.BuildNonInteractiveCheckEnv(nil)
+	out, execErr := sandbox.ShellExecWithEnv(ctx, spec.Command, verifyDir, timeout, checkEnv)
 	if d.Cache != nil {
 		d.Cache.Clear()
 	}
 
+	isSpawnErr := execErr != nil && !out.TimedOut && out.ExitCode == 0
 	status := "PASS"
 	outcome := "pass"
+	failed := false
 	if out.TimedOut {
 		status = "TIMEOUT"
 		outcome = "timeout"
-	} else if !out.OK || out.ExitCode != 0 {
-		status = fmt.Sprintf("FAIL (exit %d)", out.ExitCode)
+		failed = true
+	} else if isSpawnErr {
+		status = "ERROR (spawn)"
 		outcome = "fail"
+		failed = true
+	} else if !out.OK || out.ExitCode != 0 {
+		status = fmt.Sprintf("FAIL (%s)", filters.FormatExitFailureLabel(out.ExitCode, out.Signal))
+		outcome = "fail"
+		failed = true
 	}
 
-	combined := combineVerifyOutput(out.Stdout, out.Stderr)
-	var body string
-	if out.ExitCode == 0 && !out.TimedOut {
-		if rule, ok := filters.Match(filters.Builtin(), spec.Command, security.ShellAuto); ok {
-			body = filters.Apply(rule, []byte(combined), out.ExitCode, utf8cap.Budget(maxVerifyChars))
+	combined := combineCheckInlineOutput(out)
+	archiveCombined, partialArchive := combineCheckFullOutput(out)
+	if isSpawnErr {
+		spawnMsg := fmt.Sprintf("spawn error: %v", execErr)
+		if strings.TrimSpace(combined) == "" {
+			combined = spawnMsg
 		} else {
-			body = filters.TruncateHeadTailUTF8(filters.StripANSIAndProgress(combined), maxVerifyChars, "\n... [output truncated] ...\n")
+			combined = spawnMsg + "\n" + combined
+		}
+		if strings.TrimSpace(archiveCombined) == "" {
+			archiveCombined = spawnMsg
+		} else {
+			archiveCombined = spawnMsg + "\n" + archiveCombined
+		}
+	}
+	cleanCombined := filters.StripANSIAndProgress(combined)
+	redactedCombined, _ := security.Redact(cleanCombined)
+	cleanArchive := filters.StripANSIAndProgress(archiveCombined)
+	redactedArchive, _ := security.Redact(cleanArchive)
+	var body string
+	truncated := out.Truncated || partialArchive
+	if out.ExitCode == 0 && !out.TimedOut && !isSpawnErr {
+		var passTrunc bool
+		body, passTrunc = formatPassingCheckOutput(spec.Command, redactedCombined, out.ExitCode, maxVerifyChars, maxVerifyChars)
+		if passTrunc {
+			truncated = true
 		}
 	} else {
-		compacted, _ := filters.CompactFailureWithErrorAnchors(filters.StripANSIAndProgress(combined), maxVerifyChars)
-		body = compacted
+		if filters.HasTapDirective(redactedCombined) {
+			body = fitCompactFailure(redactedCombined, maxVerifyChars, maxVerifyChars)
+			if body != redactedCombined {
+				truncated = true
+			}
+		} else if compacted, compTrunc := filters.CompactFailureWithErrorAnchors(redactedCombined, maxVerifyChars); compacted != "" {
+			body = compacted
+			if compTrunc {
+				truncated = true
+			}
+		} else if redactedCombined != "" {
+			body = fitCompactFailure(redactedCombined, maxVerifyChars, maxVerifyChars)
+			if body != redactedCombined {
+				truncated = true
+			}
+		}
+	}
+	if utf8cap.EscapedLen(redactedArchive) > utf8cap.EscapedLen(body) && utf8cap.EscapedLen(redactedCombined) > maxVerifyChars {
+		truncated = true
 	}
 	if strings.TrimSpace(body) == "" {
 		body = "(no output)"
+	}
+	body, _ = security.Redact(body)
+
+	diagSuffix := ""
+	if out.TimedOut {
+		if watchHint := filters.DetectWatchModeHint(spec.Command); watchHint != "" {
+			diagSuffix = "\n" + watchHint
+			body = strings.TrimRight(body, "\n") + diagSuffix
+		}
+	} else if failed {
+		if crashNote := filters.CrashDiagnosticNote(out.ExitCode, out.Signal); crashNote != "" {
+			diagSuffix = "\n" + crashNote
+			body = strings.TrimRight(body, "\n") + diagSuffix
+		}
 	}
 
 	exitCode := out.ExitCode
@@ -327,7 +664,8 @@ func runApplyEditsVerify(
 		TimedOut:       out.TimedOut,
 		Summary:        fmt.Sprintf("Verify [%s in %dms]", status, out.Elapsed.Milliseconds()),
 		FailureExcerpt: body,
-		Worktree:       string(verifyDir),
+		Worktree:       string(root.Real()),
+		Cwd:            string(verifyDir),
 	})
 
 	cmdEcho := strings.ReplaceAll(strings.ReplaceAll(spec.Command, "\r", " "), "\n", " ")
@@ -335,25 +673,43 @@ func runApplyEditsVerify(
 	if out.Truncated {
 		truncNotice = "[middle process output omitted]\n"
 	}
-	return fmt.Sprintf("Verify [%s in %dms] `%s`:\n%s%s", status, out.Elapsed.Milliseconds(), cmdEcho, truncNotice, body), nil
-}
-
-func combineVerifyOutput(stdout, stderr string) string {
-	outNorm := strings.TrimRight(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
-	errNorm := strings.TrimRight(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n")
-	if outNorm == "" {
-		return errNorm
+	prefix := fmt.Sprintf("Verify [%s in %dms] `%s`:\n%s", status, out.Elapsed.Milliseconds(), cmdEcho, truncNotice)
+	section := prefix + body
+	fullArchive := fmt.Sprintf("Verify [%s in %dms] `%s`:\n%s", status, out.Elapsed.Milliseconds(), cmdEcho, redactedArchive)
+	fitSection := func(alloc int) string {
+		rem := alloc - utf8cap.EscapedLen(prefix) - utf8cap.EscapedLen(diagSuffix)
+		if rem <= 0 {
+			return utf8cap.TruncateEscaped(prefix, utf8cap.Budget(alloc))
+		}
+		charLim := maxVerifyChars
+		if rem < charLim {
+			charLim = rem
+		}
+		var fitted string
+		if out.ExitCode == 0 && !out.TimedOut && !isSpawnErr {
+			fitted, _ = formatPassingCheckOutput(spec.Command, redactedCombined, out.ExitCode, rem, charLim)
+		} else {
+			fitted = fitCompactFailure(redactedCombined, charLim, rem)
+		}
+		fitted, _ = security.Redact(fitted)
+		if strings.TrimSpace(fitted) == "" {
+			fitted = "(no output)"
+		}
+		return prefix + strings.TrimRight(fitted, "\n") + diagSuffix
 	}
-	if errNorm == "" {
-		return outNorm
-	}
-	return outNorm + "\n" + errNorm
+	return &applyEditsVerifyOutput{
+		section:        section,
+		fitSection:     fitSection,
+		fullArchive:    fullArchive,
+		rawCombined:    redactedArchive,
+		verifyRel:      verifyRel,
+		truncated:      truncated,
+		partialArchive: partialArchive,
+		failed:         failed,
+		timedOut:       out.TimedOut,
+	}, nil
 }
 
 func inferVerifyKind(cmd string) string {
-	lower := strings.ToLower(cmd)
-	if strings.Contains(lower, "build") || strings.Contains(lower, "tsc") || strings.Contains(lower, "compile") {
-		return "build"
-	}
-	return "test"
+	return checkid.ClassifyVerificationKind(cmd)
 }

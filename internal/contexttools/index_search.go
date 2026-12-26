@@ -1,14 +1,22 @@
 package contexttools
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 
+	"agy-dart/internal/config"
+	"agy-dart/internal/filters"
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/ignore"
@@ -23,36 +31,111 @@ import (
 )
 
 const (
-	maxIndexFileBytes    = 2 * 1024 * 1024
-	maxIndexDirBytes     = 32 * 1024 * 1024
-	defaultIndexMaxFiles = 100
-	maxIndexMaxFiles     = 500
-	maxIndexDepth        = 10
-	maxFetchBodyBytes    = 10 * 1024 * 1024
-	maxFetchRedirects    = 5
+	maxIndexFileBytes       = 2 * 1024 * 1024
+	maxIndexDirBytes        = 32 * 1024 * 1024
+	defaultIndexMaxFiles    = 100
+	maxIndexMaxFiles        = 500
+	defaultScanDepth        = 4
+	maxIndexDepth           = 10
+	maxFetchBodyBytes       = 10 * 1024 * 1024
+	maxFetchRedirects       = 5
+	maxOversizedStatEntries = 2000
+	maxOversizedDirsOut     = 5
 )
 
 type indexArgs struct {
-	Cwd      string `json:"cwd"`
-	Path     string `json:"path"`
-	Glob     string `json:"glob"`
-	MaxFiles *int   `json:"maxFiles"`
-	URL      string `json:"url"`
-	Content  string `json:"content"`
-	Label    string `json:"label"`
+	Cwd       string `json:"cwd"`
+	Path      string `json:"path"`
+	Glob      string `json:"glob"`
+	MaxFiles  *int   `json:"maxFiles"`
+	Depth     *int   `json:"depth"`
+	URL       string `json:"url"`
+	Content   string `json:"content"`
+	Label     string `json:"label"`
+	SessionID string `json:"sessionId"`
+}
+
+// pathList accepts either a single JSON string or a JSON array of strings (or stringified array).
+type pathList []string
+
+func (p *pathList) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*p = nil
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("invalid 'path' string: %w", err)
+		}
+		st := strings.TrimSpace(s)
+		if strings.HasPrefix(st, "[") && strings.HasSuffix(st, "]") {
+			var arr []string
+			if json.Unmarshal([]byte(st), &arr) == nil {
+				*p = cleanNonEmptyStrings(arr)
+				return nil
+			}
+		}
+		if st == "" {
+			*p = nil
+			return nil
+		}
+		*p = []string{st}
+		return nil
+	case '[':
+		var rawElems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawElems); err != nil {
+			return fmt.Errorf("invalid 'path' array: %w", err)
+		}
+		out := make([]string, 0, len(rawElems))
+		for _, el := range rawElems {
+			var s string
+			if err := json.Unmarshal(el, &s); err != nil {
+				return fmt.Errorf("invalid 'path' array element: %w", err)
+			}
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		*p = out
+		return nil
+	default:
+		return fmt.Errorf("parameter 'path' must be a string or array of strings")
+	}
+}
+
+func cleanNonEmptyStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 type searchArgs struct {
 	Cwd           string                `json:"cwd"`
 	Queries       mcp.HostArray[string] `json:"queries"`
+	Path          pathList              `json:"path"`
+	Reverse       bool                  `json:"reverse"`
+	Depth         *int                  `json:"depth"`
 	SourceID      string                `json:"sourceId"`
 	Ord           *int                  `json:"ord"`
-	ContextChunks *int                  `json:"contextChunks"`
 	ByteOffset    *int                  `json:"byteOffset"`
+	ContextChunks *int                  `json:"contextChunks"`
 	SessionID     string                `json:"sessionId"`
 	Scope         string                `json:"scope"`
 	Limit         *int                  `json:"limit"`
 	Offset        *int                  `json:"offset"`
+}
+
+type dirOversizeEntry struct {
+	Dir   string `json:"dir"`
+	Files int    `json:"files"`
+	Bytes int64  `json:"bytes"`
 }
 
 func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
@@ -60,7 +143,6 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_index): %v", err)
 	}
-	snap := d.snapshot()
 
 	rawURL := strings.TrimSpace(args.URL)
 	rawPath := strings.TrimSpace(args.Path)
@@ -71,11 +153,15 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 		expandedPath = pathutil.ExpandHome(rawPath, d.env().Home())
 	}
 	needsConfirmed := expandedPath != "" && !filepath.IsAbs(expandedPath)
-	cr, _, err := d.resolveCwd(ctx, c, args.Cwd, needsConfirmed)
+	cr, confirmed, err := d.resolveCwd(ctx, c, args.Cwd, needsConfirmed)
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_index): %v", err)
 	}
-	sessionID, _ := d.resolveSession(c, cr, true, "", "")
+	snap := d.snapshot()
+	if confirmed {
+		snap = d.snapshotFor(string(cr.Logical()))
+	}
+	sessionID, _ := d.resolveSession(c, cr, true, args.SessionID, "")
 	anon := isAnonymousSession(sessionID)
 
 	db, err := d.openStore()
@@ -105,19 +191,21 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 		if fErr != nil {
 			return mcp.Errorf("Tool error (ctx_index): %v", fErr)
 		}
-		textToIndex = fetched
+		textToIndex = filters.StripANSIAndProgress(fetched)
 	} else if expandedPath != "" {
-		absPath := expandedPath
-		if !filepath.IsAbs(absPath) {
-			absPath = filepath.Join(string(cr.Logical()), absPath)
+		isRel := !filepath.IsAbs(expandedPath)
+		resolvedAbs, rErr := pathutil.Resolve(string(cr.Logical()), expandedPath)
+		if rErr != nil {
+			return mcp.Errorf("Tool error (ctx_index): %v", rErr)
 		}
-		absPath = filepath.Clean(absPath)
+		absPath := string(resolvedAbs)
 		st, sErr := os.Stat(absPath)
 		if sErr != nil {
 			return mcp.Errorf("Tool error (ctx_index): File not found: %s", rawPath)
 		}
 		if st.IsDir() {
-			return d.indexDirectory(ctx, db, cr, sessionID, anon, absPath, rawPath, resolvedLabel, args.Glob, args.MaxFiles)
+			insideWS := isRel || (cr.Logical() != "" && pathutil.Contains(cr.Logical(), pathutil.Abs(absPath)))
+			return d.indexDirectory(ctx, db, cr, snap, sessionID, anon, absPath, rawPath, resolvedLabel, args.Glob, args.MaxFiles, args.Depth, insideWS)
 		}
 		if !st.Mode().IsRegular() {
 			return mcp.Errorf("Tool error (ctx_index): Not a regular file or directory: %s", rawPath)
@@ -127,13 +215,23 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 				formatBytes(st.Size()), formatBytes(maxIndexFileBytes), rawPath)
 		}
 
-		realAbs := absPath
-		if r, rErr := filepath.EvalSymlinks(absPath); rErr == nil {
-			realAbs = r
+		var realAbs string
+		if isRel {
+			resolvedReal, rErr := pathutil.Real(pathutil.Abs(absPath))
+			if rErr != nil || !pathutil.Contains(cr.Real(), resolvedReal) {
+				return mcp.Errorf("Tool error (ctx_index): Blocked indexing symlink escaping workspace: %s", rawPath)
+			}
+			realAbs = string(resolvedReal)
+		} else {
+			var escaped bool
+			realAbs, escaped = checkSymlinkEscape(absPath, cr)
+			if escaped {
+				return mcp.Errorf("Tool error (ctx_index): Blocked indexing symlink escaping workspace: %s", rawPath)
+			}
 		}
 		if security.IsSensitivePath(absPath) || security.IsSensitivePath(realAbs) {
-			if strings.EqualFold(snap.SensitiveFileGuard, "deny") {
-				return mcp.Errorf("Tool error (ctx_index): Blocked indexing sensitive file %q because sensitiveFileGuard is set to 'deny'.", filepath.Base(absPath))
+			if denySensitiveFor(snap) {
+				return mcp.Errorf("Tool error (ctx_index): Blocked indexing sensitive file %q because %s.", filepath.Base(absPath), snap.SensitiveFileGuardReason())
 			}
 			if snap.SecretRedaction {
 				sensitiveWarning = fmt.Sprintf("Indexed file %q matches sensitive pattern; detected credentials were redacted before indexing.", filepath.Base(absPath))
@@ -146,7 +244,8 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 		if rErr != nil {
 			return mcp.Errorf("Tool error (ctx_index): %v", rErr)
 		}
-		if ignore.LikelyBinary(rawBytes) {
+		decoded, decErr := utf8cap.DecodeText(rawBytes)
+		if decErr != nil {
 			return mcp.Errorf("Tool error (ctx_index): Binary file cannot be indexed as text: %s", rawPath)
 		}
 		kind = "file"
@@ -154,13 +253,13 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 			resolvedLabel = rawPath
 		}
 		metaPath = rawPath
-		textToIndex = string(rawBytes)
+		textToIndex = filters.StripANSIAndProgress(decoded.Text)
 	} else if rawContent != "" {
 		kind = "text"
 		if resolvedLabel == "" {
 			resolvedLabel = "manual_index"
 		}
-		textToIndex = rawContent
+		textToIndex = filters.StripANSIAndProgress(rawContent)
 	} else {
 		return mcp.Errorf("Tool error (ctx_index): No content, file path, or url provided to index")
 	}
@@ -180,6 +279,7 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 	}
 
 	var ref store.SourceRef
+	var fields stablejson.Ordered
 	if err := db.Update(ctx, func(tx *store.Tx) error {
 		var iErr error
 		ref, iErr = tx.IndexContent(store.IndexInput{
@@ -191,43 +291,41 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 			Content:   textToIndex,
 			Dedup:     !anon,
 		})
-		return iErr
-	}); err != nil {
-		return mcp.Errorf("Tool error (ctx_index): %v", err)
-	}
+		if iErr != nil {
+			return iErr
+		}
 
-	msg := fmt.Sprintf("Indexed %s into %d chunks. Query with ctx_search.", formatBytes(int64(ref.BytesTotal)), ref.ChunkCount)
-	if ref.Deduplicated {
-		msg = fmt.Sprintf("Reused existing indexed source %s (%s, %d chunks, unchanged content). Query with ctx_search.",
-			ref.SourceID, formatBytes(int64(ref.BytesTotal)), ref.ChunkCount)
-	}
+		msg := fmt.Sprintf("Indexed %s into %d chunks. Query with ctx_search.", formatBytes(int64(ref.BytesTotal)), ref.ChunkCount)
+		if ref.Deduplicated {
+			msg = fmt.Sprintf("Reused existing indexed source %s (%s, %d chunks, unchanged content). Query with ctx_search.",
+				ref.SourceID, formatBytes(int64(ref.BytesTotal)), ref.ChunkCount)
+		}
 
-	var fields stablejson.Ordered
-	if executionReceipt != "" {
-		fields = append(fields, stablejson.Field{Key: "executionReceipt", Value: executionReceipt})
-	}
-	fields = append(fields,
-		stablejson.Field{Key: "sourceId", Value: ref.SourceID},
-		stablejson.Field{Key: "label", Value: ref.Label},
-		stablejson.Field{Key: "bytesTotal", Value: ref.BytesTotal},
-		stablejson.Field{Key: "chunkCount", Value: ref.ChunkCount},
-		stablejson.Field{Key: "deduplicated", Value: ref.Deduplicated},
-	)
-	if redactedCount > 0 {
-		fields = append(fields, stablejson.Field{Key: "redactedSecrets", Value: redactedCount})
-	}
-	if sensitiveWarning != "" {
-		fields = append(fields, stablejson.Field{Key: "sensitiveFileWarning", Value: sensitiveWarning})
-	}
-	fields = append(fields, stablejson.Field{Key: "message", Value: msg})
+		fields = fields[:0]
+		if executionReceipt != "" {
+			fields = append(fields, stablejson.Field{Key: "executionReceipt", Value: executionReceipt})
+		}
+		fields = append(fields,
+			stablejson.Field{Key: "sourceId", Value: ref.SourceID},
+			stablejson.Field{Key: "label", Value: ref.Label},
+			stablejson.Field{Key: "bytesTotal", Value: ref.BytesTotal},
+			stablejson.Field{Key: "chunkCount", Value: ref.ChunkCount},
+			stablejson.Field{Key: "deduplicated", Value: ref.Deduplicated},
+		)
+		if redactedCount > 0 {
+			fields = append(fields, stablejson.Field{Key: "redactedSecrets", Value: redactedCount})
+		}
+		if sensitiveWarning != "" {
+			fields = append(fields, stablejson.Field{Key: "sensitiveFileWarning", Value: sensitiveWarning})
+		}
+		fields = append(fields, stablejson.Field{Key: "message", Value: msg})
 
-	evBytes := ref.BytesTotal
-	if ref.Deduplicated {
-		evBytes = 0
-	}
-	rawJSON, _ := fields.MarshalJSON()
-	_ = db.Update(ctx, func(tx *store.Tx) error {
-		_, rErr := tx.RecordEvent(store.Event{
+		evBytes := ref.BytesTotal
+		if ref.Deduplicated {
+			evBytes = 0
+		}
+		rawJSON, _ := fields.MarshalJSON()
+		_, _ = tx.RecordEvent(store.Event{
 			SessionID:        sessionID,
 			Worktree:         string(cr.Logical()),
 			Agent:            "antigravity",
@@ -242,8 +340,14 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 			SandboxBytes:     evBytes,
 			ReturnedBytes:    len(rawJSON),
 		})
-		return rErr
-	})
+		return nil
+	}); err != nil {
+		return mcp.Errorf("Tool error (ctx_index): %v", err)
+	}
+
+	if !ref.Deduplicated && snap.MaxDatabaseSizeMB > 0 {
+		_, _ = db.EnforceMaxSize(ctx, int64(snap.MaxDatabaseSizeMB)*1024*1024)
+	}
 
 	return newShedReply(fields)
 }
@@ -252,15 +356,19 @@ func (d Deps) indexDirectory(
 	ctx context.Context,
 	db *store.DB,
 	cr pathutil.ConfirmedRoot,
+	cfgSnap config.Snapshot,
 	sessionID identity.SessionID,
 	anon bool,
 	absDir, rawPath, label, globPattern string,
-	maxFilesArg *int,
+	maxFilesArg, depthArg *int,
+	requireInsideWorkspace bool,
 ) mcp.Reply {
-	cfgSnap := d.snapshot()
 	dirRoot, err := pathutil.ConfirmRoot(absDir)
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_index): %v", err)
+	}
+	if requireInsideWorkspace && !pathutil.Contains(cr.Real(), dirRoot.Real()) {
+		return mcp.Errorf("Tool error (ctx_index): Blocked indexing directory escaping workspace: %s", rawPath)
 	}
 	if isUnsafeBroadDir(dirRoot.Real(), d.env().Home()) {
 		return mcp.Errorf("Tool error (ctx_index): Refusing to index broad root/home directory %q", rawPath)
@@ -268,8 +376,9 @@ func (d Deps) indexDirectory(
 
 	maxFiles := defaultIndexMaxFiles
 	if maxFilesArg != nil && *maxFilesArg > 0 {
-		maxFiles = minInt(*maxFilesArg, maxIndexMaxFiles)
+		maxFiles = min(*maxFilesArg, maxIndexMaxFiles)
 	}
+	effDepth := clampScanDepth(depthArg)
 
 	matcher := ignore.Load(string(dirRoot.Real()), ignore.ProfileWalk)
 	pruned := ignore.Pruned(ignore.ProfileWalk)
@@ -288,6 +397,8 @@ func (d Deps) indexDirectory(
 	truncatedByMaxFiles := false
 	truncatedByBytes := false
 	redactedCount := 0
+	statEntries := 0
+	dirStats := make(map[string]*dirOversizeEntry)
 
 	rootStr := string(dirRoot.Real())
 	_ = filepath.WalkDir(rootStr, func(p string, entry fs.DirEntry, walkErr error) error {
@@ -303,7 +414,7 @@ func (d Deps) indexDirectory(
 		}
 		relPosix := filepath.ToSlash(rel)
 		depth := strings.Count(relPosix, "/")
-		if depth > maxIndexDepth {
+		if depth > effDepth {
 			skipped["depth"]++
 			if entry.IsDir() {
 				return filepath.SkipDir
@@ -311,15 +422,17 @@ func (d Deps) indexDirectory(
 			return nil
 		}
 
-		if entry.Type()&os.ModeSymlink != 0 {
-			realTarget, eErr := filepath.EvalSymlinks(p)
-			if eErr != nil || !pathutil.Contains(dirRoot.Real(), pathutil.Abs(realTarget)) {
+		realTarget := p
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			rt, eErr := pathutil.Real(pathutil.Abs(p))
+			if eErr != nil || !pathutil.Contains(dirRoot.Real(), rt) {
 				skipped["symlink"]++
 				if entry.IsDir() {
 					return filepath.SkipDir
 				}
 				return nil
 			}
+			realTarget = string(rt)
 		}
 
 		if entry.IsDir() {
@@ -339,7 +452,7 @@ func (d Deps) indexDirectory(
 		if globPattern != "" && !ignore.GlobMatch(globPattern, relPosix) {
 			return nil
 		}
-		if security.IsSensitivePath(relPosix) {
+		if security.IsSensitivePath(relPosix) || security.IsSensitivePath(realTarget) {
 			skipped["sensitive"]++
 			return nil
 		}
@@ -351,23 +464,36 @@ func (d Deps) indexDirectory(
 			skipped["tooLarge"]++
 			return nil
 		}
+
+		recordDirStat(dirStats, relPosix, info.Size())
+
+		if truncatedByMaxFiles || truncatedByBytes {
+			statEntries++
+			if statEntries >= maxOversizedStatEntries {
+				return filepath.SkipAll
+			}
+			return nil
+		}
 		if filesIndexed >= maxFiles {
 			truncatedByMaxFiles = true
-			return filepath.SkipAll
+			statEntries++
+			return nil
 		}
 		if totalBytes+info.Size() > maxIndexDirBytes {
 			truncatedByBytes = true
-			return filepath.SkipAll
+			statEntries++
+			return nil
 		}
 		data, fErr := os.ReadFile(p)
 		if fErr != nil {
 			return nil
 		}
-		if ignore.LikelyBinary(data) {
+		decoded, decErr := utf8cap.DecodeText(data)
+		if decErr != nil {
 			skipped["binary"]++
 			return nil
 		}
-		content := string(data)
+		content := filters.StripANSIAndProgress(decoded.Text)
 		if cfgSnap.SecretRedaction {
 			var hits int
 			content, hits = security.Redact(content)
@@ -398,8 +524,16 @@ func (d Deps) indexDirectory(
 		executionReceipt = randomReceiptHex()
 	}
 
+	nonZeroSkipped := make(map[string]int)
+	for k, v := range skipped {
+		if v > 0 {
+			nonZeroSkipped[k] = v
+		}
+	}
+
 	combined := strings.Join(docs, "\n")
 	var ref store.SourceRef
+	var fields stablejson.Ordered
 	if err := db.Update(ctx, func(tx *store.Tx) error {
 		var iErr error
 		ref, iErr = tx.IndexContent(store.IndexInput{
@@ -411,62 +545,58 @@ func (d Deps) indexDirectory(
 			Content:   combined,
 			Dedup:     !anon,
 		})
-		return iErr
-	}); err != nil {
-		return mcp.Errorf("Tool error (ctx_index): %v", err)
-	}
-
-	nonZeroSkipped := make(map[string]int)
-	for k, v := range skipped {
-		if v > 0 {
-			nonZeroSkipped[k] = v
+		if iErr != nil {
+			return iErr
 		}
-	}
 
-	msg := fmt.Sprintf("Indexed directory (%d files, %s, %d chunks) into %s. Query with ctx_search.",
-		filesIndexed, formatBytes(int64(ref.BytesTotal)), ref.ChunkCount, ref.SourceID)
-	if ref.Deduplicated {
-		msg = fmt.Sprintf("Reused existing directory collection %s (%d files, %s, %d chunks, unchanged content). Query with ctx_search.",
-			ref.SourceID, filesIndexed, formatBytes(int64(ref.BytesTotal)), ref.ChunkCount)
-	}
+		msg := fmt.Sprintf("Indexed directory (%d files, %s, %d chunks) into %s. Query with ctx_search.",
+			filesIndexed, formatBytes(int64(ref.BytesTotal)), ref.ChunkCount, ref.SourceID)
+		if ref.Deduplicated {
+			msg = fmt.Sprintf("Reused existing directory collection %s (%d files, %s, %d chunks, unchanged content). Query with ctx_search.",
+				ref.SourceID, filesIndexed, formatBytes(int64(ref.BytesTotal)), ref.ChunkCount)
+		}
 
-	var fields stablejson.Ordered
-	if executionReceipt != "" {
-		fields = append(fields, stablejson.Field{Key: "executionReceipt", Value: executionReceipt})
-	}
-	fields = append(fields,
-		stablejson.Field{Key: "sourceId", Value: ref.SourceID},
-		stablejson.Field{Key: "kind", Value: "directory"},
-		stablejson.Field{Key: "label", Value: ref.Label},
-		stablejson.Field{Key: "filesIndexed", Value: filesIndexed},
-		stablejson.Field{Key: "bytesTotal", Value: ref.BytesTotal},
-		stablejson.Field{Key: "chunkCount", Value: ref.ChunkCount},
-		stablejson.Field{Key: "deduplicated", Value: ref.Deduplicated},
-	)
-	if globPattern != "" {
-		fields = append(fields, stablejson.Field{Key: "glob", Value: globPattern})
-	}
-	if len(nonZeroSkipped) > 0 {
-		fields = append(fields, stablejson.Field{Key: "skipped", Value: nonZeroSkipped})
-	}
-	if truncatedByMaxFiles {
-		fields = append(fields, stablejson.Field{Key: "truncatedByMaxFiles", Value: true})
-	}
-	if truncatedByBytes {
-		fields = append(fields, stablejson.Field{Key: "truncatedByBytes", Value: true})
-	}
-	if redactedCount > 0 {
-		fields = append(fields, stablejson.Field{Key: "redactedSecrets", Value: redactedCount})
-	}
-	fields = append(fields, stablejson.Field{Key: "message", Value: msg})
+		fields = fields[:0]
+		if executionReceipt != "" {
+			fields = append(fields, stablejson.Field{Key: "executionReceipt", Value: executionReceipt})
+		}
+		fields = append(fields,
+			stablejson.Field{Key: "sourceId", Value: ref.SourceID},
+			stablejson.Field{Key: "kind", Value: "directory"},
+			stablejson.Field{Key: "label", Value: ref.Label},
+			stablejson.Field{Key: "filesIndexed", Value: filesIndexed},
+			stablejson.Field{Key: "bytesTotal", Value: ref.BytesTotal},
+			stablejson.Field{Key: "chunkCount", Value: ref.ChunkCount},
+			stablejson.Field{Key: "deduplicated", Value: ref.Deduplicated},
+		)
+		if globPattern != "" {
+			fields = append(fields, stablejson.Field{Key: "glob", Value: globPattern})
+		}
+		if len(nonZeroSkipped) > 0 {
+			fields = append(fields, stablejson.Field{Key: "skipped", Value: nonZeroSkipped})
+		}
+		if truncatedByMaxFiles {
+			fields = append(fields, stablejson.Field{Key: "truncatedByMaxFiles", Value: true})
+		}
+		if truncatedByBytes {
+			fields = append(fields, stablejson.Field{Key: "truncatedByBytes", Value: true})
+		}
+		if truncatedByMaxFiles || truncatedByBytes {
+			if oversized := topOversizedDirs(dirStats, maxOversizedDirsOut); len(oversized) > 0 {
+				fields = append(fields, stablejson.Field{Key: "oversizedDirs", Value: oversized})
+			}
+		}
+		if redactedCount > 0 {
+			fields = append(fields, stablejson.Field{Key: "redactedSecrets", Value: redactedCount})
+		}
+		fields = append(fields, stablejson.Field{Key: "message", Value: msg})
 
-	evBytes := ref.BytesTotal
-	if ref.Deduplicated {
-		evBytes = 0
-	}
-	rawJSON, _ := fields.MarshalJSON()
-	_ = db.Update(ctx, func(tx *store.Tx) error {
-		_, rErr := tx.RecordEvent(store.Event{
+		evBytes := ref.BytesTotal
+		if ref.Deduplicated {
+			evBytes = 0
+		}
+		rawJSON, _ := fields.MarshalJSON()
+		_, _ = tx.RecordEvent(store.Event{
 			SessionID:        sessionID,
 			Worktree:         string(cr.Logical()),
 			Agent:            "antigravity",
@@ -481,13 +611,19 @@ func (d Deps) indexDirectory(
 			SandboxBytes:     evBytes,
 			ReturnedBytes:    len(rawJSON),
 		})
-		return rErr
-	})
+		return nil
+	}); err != nil {
+		return mcp.Errorf("Tool error (ctx_index): %v", err)
+	}
+
+	if !ref.Deduplicated && cfgSnap.MaxDatabaseSizeMB > 0 {
+		_, _ = db.EnforceMaxSize(ctx, int64(cfgSnap.MaxDatabaseSizeMB)*1024*1024)
+	}
 
 	return newShedReply(fields)
 }
 
-func matchInstructionSourceCandidates(sourceID, convID, boundWorkspace string, rules []string, incomplete bool, allowBareConv bool) *handoff.UserInstructionSource {
+func matchInstructionSourceCandidates(sourceID, convID, boundWorkspace string, rules []string, incomplete bool) *handoff.UserInstructionSource {
 	wsKey := rhWorkspaceKey(boundWorkspace)
 	rawKey := rhRawWorkspaceKey(boundWorkspace)
 	srcNode := handoff.BuildInstructionSource(convID, wsKey, rules, incomplete)
@@ -501,7 +637,7 @@ func matchInstructionSourceCandidates(sourceID, convID, boundWorkspace string, r
 		}
 	}
 	srcLegacy := handoff.BuildInstructionSource(convID, boundWorkspace, rules, incomplete)
-	if srcLegacy.SourceID == sourceID || (allowBareConv && sourceID == "user-instructions:"+convID) {
+	if srcLegacy.SourceID == sourceID || sourceID == "user-instructions:"+convID {
 		return &srcLegacy
 	}
 	return nil
@@ -531,33 +667,74 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 	if scope != "session" && scope != "worktree" && scope != "all" {
 		return mcp.Errorf("Tool error (ctx_search): invalid scope %q", scope)
 	}
-	cr, confirmed, err := d.resolveCwd(ctx, c, args.Cwd, scope == "worktree")
+
+	sourceID := strings.TrimSpace(args.SourceID)
+	isInstructionSource := strings.HasPrefix(sourceID, "user-instructions:")
+	isReadHistorySource := strings.HasPrefix(sourceID, "read-history:")
+	if args.ByteOffset != nil {
+		if *args.ByteOffset < 0 {
+			return mcp.Errorf("Tool error (ctx_search): Parameter 'byteOffset' must be a non-negative integer")
+		}
+		if *args.ByteOffset > 0 && args.Ord == nil {
+			return mcp.Errorf("Tool error (ctx_search): Parameter 'byteOffset' requires 'ord'")
+		}
+	}
+
+	targetPaths := []string(args.Path)
+	needsConfirmed := !isInstructionSource && (scope == "worktree" || hasRelativeLocalPath(targetPaths, d.env().Home()))
+	cr, confirmed, err := d.resolveCwd(ctx, c, args.Cwd, needsConfirmed)
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_search): %v", err)
 	}
-	sessionID, directConvID := d.resolveSession(c, cr, false, args.SessionID, "")
-	if scope == "all" || scope == "worktree" {
+	snap := d.snapshot()
+	if confirmed {
+		snap = d.snapshotFor(string(cr.Logical()))
+	}
+
+	// Host identity protection for user-instructions:* handles: args.SessionID never overrides host _meta.
+	instructionWindowOnly := isInstructionSource && args.Ord != nil
+	var indexSessionID identity.SessionID
+	var directConvID identity.ConvID
+	identityMismatch := false
+	var hostID identity.ConvID
+	if isInstructionSource {
+		indexSessionID, directConvID = d.resolveSession(c, cr, true, args.SessionID, "")
+		hostID = identity.SanitizeConvID(c.Meta.ConversationID)
+		if hostID == "" {
+			hostID = identity.SanitizeConvID(c.Meta.SessionID)
+		}
+		reqID := identity.SanitizeConvID(args.SessionID)
+		var issuedEnt *issuedInstructionEntry
+		if d.issuedInstructions != nil {
+			if ent, ok := d.issuedInstructions.Get(sourceID, d.now()); ok {
+				issuedEnt = &ent
+			}
+		}
+		if args.SessionID != "" && (reqID == "" || (hostID != "" && hostID != reqID)) {
+			identityMismatch = true
+			directConvID = ""
+		} else if hostID != "" {
+			directConvID = hostID
+		} else if reqID != "" {
+			directConvID = reqID
+		} else if issuedEnt != nil {
+			directConvID = issuedEnt.convID
+		}
+	} else {
+		indexSessionID, directConvID = d.resolveSession(c, cr, false, args.SessionID, "")
+	}
+	sessionID := indexSessionID
+	if scope == "all" || scope == "worktree" || instructionWindowOnly {
 		sessionID = ""
 	}
-	hostConvID := identity.SanitizeConvID(c.Meta.ConversationID)
-	if hostConvID == "" {
-		hostConvID = identity.SanitizeConvID(c.Meta.SessionID)
-	}
-	argConvID := identity.SanitizeConvID(args.SessionID)
-	identityMismatch := hostConvID != "" && argConvID != "" && hostConvID != argConvID
 
 	db, err := d.openStore()
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_search): %v", err)
 	}
 
-	snap := d.snapshot()
 	memEnabled := snap.MemoryBank
-	sourceID := strings.TrimSpace(args.SourceID)
-	isReadHistorySource := strings.HasPrefix(sourceID, "read-history:")
-	isInstructionSource := strings.HasPrefix(sourceID, "user-instructions:")
-	includeDefault := !d.DisableDefaultBrainRoots && os.Getenv("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS") != "1"
-	if memEnabled && cr.Logical() != "" && (sourceID == "" || strings.HasPrefix(sourceID, "mem:")) {
+	if memEnabled && cr.Logical() != "" && len(targetPaths) == 0 && (sourceID == "" || strings.HasPrefix(sourceID, "mem:")) {
 		memDir := snap.MemoryDir
 		if memDir == "" {
 			memDir = filepath.Join(string(cr.Logical()), ".agy-dart", "memory")
@@ -586,7 +763,8 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 		}
 
 		var win *store.ChunkWindowResult
-		if isReadHistorySource && confirmed && directConvID != "" {
+		includeDefault := !d.DisableDefaultBrainRoots && os.Getenv("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS") != "1"
+		if isReadHistorySource && scope == "session" && confirmed && directConvID != "" {
 			if w, ok := expandReadHistoryWindow(db, directConvID, string(cr.Logical()), sourceID, *args.Ord, around, d.BrainRoots, includeDefault); ok {
 				win = w
 			}
@@ -600,8 +778,9 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 					}
 				}
 			}
+			// Only a handle issued by this server can supply a missing Desktop root.
 			boundWorkspace := string(cr.Logical())
-			canUseBoundWorkspace := hostConvID == "" && !confirmed && strings.TrimSpace(args.Cwd) == "" && ent != nil && ent.convID == directConvID
+			canUseBoundWorkspace := instructionWindowOnly && hostID == "" && !confirmed && strings.TrimSpace(args.Cwd) == "" && ent != nil && ent.convID == directConvID
 			if canUseBoundWorkspace {
 				boundWorkspace = ent.src.CwdKey
 			}
@@ -623,7 +802,7 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 						ConstraintDetail:    true,
 					})
 					if len(rec.FullUserConstraints) > 0 || rec.UserConstraintsOmitted {
-						if matchedSrc := matchInstructionSourceCandidates(sourceID, string(directConvID), boundWorkspace, rec.FullUserConstraints, rec.UserConstraintsIncomplete, true); matchedSrc != nil {
+						if matchedSrc := matchInstructionSourceCandidates(sourceID, string(directConvID), boundWorkspace, rec.FullUserConstraints, rec.UserConstraintsIncomplete); matchedSrc != nil {
 							resolvedSrc = matchedSrc
 						}
 					}
@@ -689,21 +868,65 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 		offset = *args.Offset
 	}
 
+	var jitSourceIDs []string
+	var oversizedDirs []dirOversizeEntry
+	var jitIndexedFresh int
+	if len(targetPaths) > 0 {
+		var jitErr error
+		jitSourceIDs, oversizedDirs, jitIndexedFresh, jitErr = d.jitIndexTargets(ctx, db, cr, snap, indexSessionID, targetPaths, args.Depth)
+		if jitErr != nil {
+			return mcp.Errorf("Tool error (ctx_search): %v", jitErr)
+		}
+	}
+
+	echoed := make([]string, 0, min(len(queries), 20))
+	for i := 0; i < len(queries) && i < 20; i++ {
+		q := queries[i]
+		if len(q) > 200 {
+			q = utf8cap.Truncate(q, 196) + "..."
+		}
+		echoed = append(echoed, q)
+	}
+
+	if len(targetPaths) > 0 && len(jitSourceIDs) == 0 {
+		fields := stablejson.Ordered{
+			{Key: "queries", Value: echoed},
+			{Key: "totalMatches", Value: 0},
+			{Key: "returned", Value: 0},
+			{Key: "offset", Value: offset},
+			{Key: "hits", Value: []store.Hit{}},
+		}
+		if args.Reverse {
+			fields = append(fields, stablejson.Field{Key: "reverse", Value: true})
+		}
+		if len(oversizedDirs) > 0 {
+			fields = append(fields, stablejson.Field{Key: "oversizedDirs", Value: oversizedDirs})
+		}
+		return newShedReply(fields)
+	}
+
 	res, sErr := db.Search(store.SearchQuery{
 		Queries:       queries,
 		SourceID:      sourceID,
+		SourceIDs:     jitSourceIDs,
 		SessionID:     sessionID,
 		Worktree:      string(cr.Logical()),
 		Scope:         scope,
 		Limit:         limit,
 		Offset:        offset,
 		IncludeMemory: &memEnabled,
+		Reverse:       args.Reverse,
 	})
 	if sErr != nil {
 		return mcp.Errorf("Tool error (ctx_search): %v", sErr)
 	}
 
-	if scope == "session" && confirmed && directConvID != "" && (sourceID == "" || isReadHistorySource || isInstructionSource) {
+	if jitIndexedFresh > 0 && snap.MaxDatabaseSizeMB > 0 {
+		_, _ = db.EnforceMaxSize(ctx, int64(snap.MaxDatabaseSizeMB)*1024*1024)
+	}
+
+	if len(targetPaths) == 0 && scope == "session" && confirmed && directConvID != "" && (sourceID == "" || isReadHistorySource || isInstructionSource) {
+		includeDefault := !d.DisableDefaultBrainRoots && os.Getenv("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS") != "1"
 		var tPath pathutil.Abs
 		if dir, ok := handoff.ResolveConversationBrainDir(directConvID, d.BrainRoots, includeDefault); ok {
 			tPath, _ = handoff.FindConversationTranscripts(dir)
@@ -738,35 +961,24 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 					if !isInstructionSource {
 						src := handoff.BuildInstructionSource(string(directConvID), rhWorkspaceKey(string(cr.Logical())), rec.FullUserConstraints, incomplete)
 						matched = handoff.MatchInstructionSource(src, queries, len(src.Chunks))
-					} else if matchedSrc := matchInstructionSourceCandidates(sourceID, string(directConvID), string(cr.Logical()), rec.FullUserConstraints, incomplete, false); matchedSrc != nil {
+					} else if matchedSrc := matchInstructionSourceCandidates(sourceID, string(directConvID), string(cr.Logical()), rec.FullUserConstraints, incomplete); matchedSrc != nil {
 						matched = handoff.MatchInstructionSource(*matchedSrc, queries, len(matchedSrc.Chunks))
 					}
 				}
 			}
-			baseTotal := res.TotalMatches
-			for idx, mh := range matched {
-				if baseTotal+idx >= offset && len(res.Hits) < limit {
+			priorMatches := res.TotalMatches
+			res.TotalMatches += len(matched)
+			for i, mh := range matched {
+				if priorMatches+i >= offset && len(res.Hits) < limit {
 					res.Hits = append(res.Hits, mh)
 				}
-				res.TotalMatches++
 			}
 		}
 	}
 
-	echoed := make([]string, 0, minInt(len(queries), 20))
-	for i := 0; i < len(queries) && i < 20; i++ {
-		q := queries[i]
-		if len(q) > 200 {
-			q = utf8cap.Truncate(q, 196) + "..."
-		}
-		echoed = append(echoed, q)
-	}
-
 	hits := make([]store.Hit, len(res.Hits))
 	for i, h := range res.Hits {
-		if len(h.Title) > 240 {
-			h.Title = utf8cap.Truncate(h.Title, 236) + "..."
-		}
+		h.Title = searchLabel(h.Title)
 		hits[i] = h
 	}
 
@@ -777,10 +989,490 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 		{Key: "offset", Value: res.Offset},
 		{Key: "hits", Value: hits},
 	}
+	if args.Reverse {
+		fields = append(fields, stablejson.Field{Key: "reverse", Value: true})
+	}
+	if len(oversizedDirs) > 0 {
+		fields = append(fields, stablejson.Field{Key: "oversizedDirs", Value: oversizedDirs})
+	}
 	if res.HasTruncatedSnippet {
 		fields = append(fields, stablejson.Field{Key: "expandHint", Value: "Use ctx_search(sourceId, ord, contextChunks) to expand truncated snippets."})
 	}
-	return newShedReply(fields)
+	sr := newShedReply(fields)
+	// Charge the caller session only a byte count for delivered search replies.
+	if replyJSON, mErr := fields.MarshalJSON(); mErr == nil && sessionID != "" && db != nil {
+		_, _ = db.RecordEvent(store.Event{
+			SessionID:     sessionID,
+			Worktree:      string(cr.Logical()),
+			Agent:         "antigravity",
+			Kind:          "retrieval",
+			Tool:          "ctx_search",
+			OK:            true,
+			ReturnedBytes: len(replyJSON),
+		})
+	}
+	return sr
+}
+
+func (d Deps) jitIndexTargets(
+	ctx context.Context,
+	db *store.DB,
+	cr pathutil.ConfirmedRoot,
+	snap config.Snapshot,
+	sessionID identity.SessionID,
+	targets []string,
+	depthArg *int,
+) (sourceIDs []string, oversized []dirOversizeEntry, indexedFresh int, err error) {
+	seenIDs := make(map[string]bool)
+	addID := func(id string) {
+		if id != "" && !seenIDs[id] {
+			seenIDs[id] = true
+			sourceIDs = append(sourceIDs, id)
+		}
+	}
+
+	anon := isAnonymousSession(sessionID)
+	effDepth := clampScanDepth(depthArg)
+	dirStats := make(map[string]*dirOversizeEntry)
+	anyDirTruncated := false
+
+	for _, rawTarget := range targets {
+		if isHTTPURL(rawTarget) {
+			safeURL := sanitizeURLForDisplay(rawTarget)
+			fetched, fErr := d.fetchText(ctx, rawTarget, security.FetchLimits{
+				AllowPrivate: snap.AllowPrivateURLs,
+				MaxRedirects: maxFetchRedirects,
+				MaxBodyBytes: maxFetchBodyBytes,
+			})
+			if fErr != nil {
+				return nil, nil, indexedFresh, fErr
+			}
+			processed := filters.StripANSIAndProgress(fetched)
+			if snap.SecretRedaction {
+				processed, _ = security.Redact(processed)
+			}
+			sum := sha256.Sum256([]byte(processed))
+			contentHash := hex.EncodeToString(sum[:])
+
+			mk := jitMetaKey(sessionID, string(cr.Logical()), "url:"+safeURL)
+			prev, ok, _ := store.GetMeta(db.Q, mk)
+			redactionStale := snap.SecretRedaction && !prev.Redacted
+			hasDedicatedID := ok && prev.SourceID != "" && strings.HasPrefix(prev.SourceID, "jit_") && db.SourceExists(prev.SourceID)
+			if hasDedicatedID && !redactionStale && prev.ContentHash == contentHash {
+				db.TouchSource(prev.SourceID, d.now().UnixMilli())
+				addID(prev.SourceID)
+				continue
+			}
+
+			prevID := ""
+			if hasDedicatedID {
+				prevID = prev.SourceID
+			}
+
+			var ref store.SourceRef
+			if uErr := db.Update(ctx, func(tx *store.Tx) error {
+				var iErr error
+				ref, iErr = tx.IndexContent(store.IndexInput{
+					SessionID: sessionID,
+					Worktree:  string(cr.Logical()),
+					Agent:     "antigravity",
+					Kind:      "web",
+					Label:     safeURL,
+					Content:   processed,
+					SourceID:  prevID,
+					Dedup:     false,
+					JIT:       true,
+				})
+				if iErr != nil {
+					return iErr
+				}
+				return store.SetMeta(tx.Q, mk, store.JITSourceMeta{
+					SourceID:    ref.SourceID,
+					ContentHash: contentHash,
+					Redacted:    snap.SecretRedaction,
+				})
+			}); uErr != nil {
+				return nil, nil, indexedFresh, uErr
+			}
+			if !ref.Deduplicated {
+				indexedFresh++
+			}
+			addID(ref.SourceID)
+			continue
+		}
+
+		expanded := pathutil.ExpandHome(rawTarget, d.env().Home())
+		isRel := !filepath.IsAbs(expanded)
+		resolvedAbs, rErr := pathutil.Resolve(string(cr.Logical()), expanded)
+		if rErr != nil {
+			return nil, nil, indexedFresh, rErr
+		}
+		absPath := string(resolvedAbs)
+
+		st, sErr := os.Stat(absPath)
+		if sErr != nil {
+			return nil, nil, indexedFresh, fmt.Errorf("File not found: %s", rawTarget)
+		}
+
+		if st.IsDir() {
+			dirRoot, rErr := pathutil.ConfirmRoot(absPath)
+			if rErr != nil {
+				return nil, nil, indexedFresh, rErr
+			}
+			insideWS := isRel || (cr.Logical() != "" && pathutil.Contains(cr.Logical(), pathutil.Abs(absPath)))
+			if insideWS && !pathutil.Contains(cr.Real(), dirRoot.Real()) {
+				return nil, nil, indexedFresh, fmt.Errorf("Blocked indexing directory escaping workspace: %s", rawTarget)
+			}
+			if isUnsafeBroadDir(dirRoot.Real(), d.env().Home()) {
+				return nil, nil, indexedFresh, fmt.Errorf("Refusing to index broad root/home directory %q", rawTarget)
+			}
+
+			matcher := ignore.Load(string(dirRoot.Real()), ignore.ProfileWalk)
+			pruned := ignore.Pruned(ignore.ProfileWalk)
+			rootStr := string(dirRoot.Real())
+			filesIndexed := 0
+			var totalBytes int64
+			truncFiles := false
+			truncBytes := false
+			statEntries := 0
+
+			type fileCand struct {
+				absPath  string
+				realPath string
+				mtimeNs  int64
+				size     int64
+			}
+			var cands []fileCand
+
+			_ = filepath.WalkDir(rootStr, func(p string, entry fs.DirEntry, walkErr error) error {
+				if walkErr != nil || p == rootStr {
+					return nil
+				}
+				rel, relErr := filepath.Rel(rootStr, p)
+				if relErr != nil {
+					return nil
+				}
+				relPosix := filepath.ToSlash(rel)
+				depth := strings.Count(relPosix, "/")
+				if depth > effDepth {
+					if entry.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+
+				realTarget := p
+				if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+					rt, eErr := pathutil.Real(pathutil.Abs(p))
+					if eErr != nil || !pathutil.Contains(dirRoot.Real(), rt) {
+						if entry.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+					realTarget = string(rt)
+				}
+
+				if entry.IsDir() {
+					_, isPruned := pruned[entry.Name()]
+					if isPruned || matcher.Ignored(relPosix, true) {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if matcher.Ignored(relPosix, false) {
+					return nil
+				}
+				if security.IsSensitivePath(relPosix) || security.IsSensitivePath(realTarget) {
+					return nil
+				}
+				info, iErr := entry.Info()
+				if iErr != nil || !info.Mode().IsRegular() || info.Size() > maxIndexFileBytes {
+					return nil
+				}
+
+				recordDirStat(dirStats, relPosix, info.Size())
+
+				if truncFiles || truncBytes {
+					statEntries++
+					if statEntries >= maxOversizedStatEntries {
+						return filepath.SkipAll
+					}
+					return nil
+				}
+				if filesIndexed >= defaultIndexMaxFiles {
+					truncFiles = true
+					statEntries++
+					return nil
+				}
+				if totalBytes+info.Size() > maxIndexDirBytes {
+					truncBytes = true
+					statEntries++
+					return nil
+				}
+				cands = append(cands, fileCand{
+					absPath:  p,
+					realPath: realTarget,
+					mtimeNs:  info.ModTime().UnixNano(),
+					size:     info.Size(),
+				})
+				totalBytes += info.Size()
+				filesIndexed++
+				return nil
+			})
+
+			if truncFiles || truncBytes {
+				anyDirTruncated = true
+			}
+
+			for _, cand := range cands {
+				srcID, fresh, fErr := d.jitIndexFile(ctx, db, cr, snap, sessionID, anon, cand.absPath, cand.realPath, cand.mtimeNs, cand.size, false)
+				if fErr != nil {
+					continue // skip unreadable/binary files inside directory
+				}
+				if fresh {
+					indexedFresh++
+				}
+				addID(srcID)
+			}
+			continue
+		}
+
+		if !st.Mode().IsRegular() {
+			return nil, nil, indexedFresh, fmt.Errorf("Not a regular file or directory: %s", rawTarget)
+		}
+		if st.Size() > maxIndexFileBytes {
+			return nil, nil, indexedFresh, fmt.Errorf("File too large to index (%s exceeds %s limit): %s",
+				formatBytes(st.Size()), formatBytes(maxIndexFileBytes), rawTarget)
+		}
+
+		var realAbs string
+		if isRel {
+			resolvedReal, rErr := pathutil.Real(pathutil.Abs(absPath))
+			if rErr != nil || !pathutil.Contains(cr.Real(), resolvedReal) {
+				return nil, nil, indexedFresh, fmt.Errorf("Blocked indexing symlink escaping workspace: %s", rawTarget)
+			}
+			realAbs = string(resolvedReal)
+		} else {
+			var escaped bool
+			realAbs, escaped = checkSymlinkEscape(absPath, cr)
+			if escaped {
+				return nil, nil, indexedFresh, fmt.Errorf("Blocked indexing symlink escaping workspace: %s", rawTarget)
+			}
+		}
+		if security.IsSensitivePath(absPath) || security.IsSensitivePath(realAbs) {
+			if denySensitiveFor(snap) {
+				return nil, nil, indexedFresh, fmt.Errorf("Blocked indexing sensitive file %q because %s.", filepath.Base(absPath), snap.SensitiveFileGuardReason())
+			}
+		}
+
+		srcID, fresh, fErr := d.jitIndexFile(ctx, db, cr, snap, sessionID, anon, absPath, realAbs, st.ModTime().UnixNano(), st.Size(), true)
+		if fErr != nil {
+			return nil, nil, indexedFresh, fmt.Errorf("%s: %w", rawTarget, fErr)
+		}
+		if fresh {
+			indexedFresh++
+		}
+		addID(srcID)
+	}
+
+	if anyDirTruncated {
+		oversized = topOversizedDirs(dirStats, maxOversizedDirsOut)
+	}
+	return sourceIDs, oversized, indexedFresh, nil
+}
+
+func (d Deps) jitIndexFile(
+	ctx context.Context,
+	db *store.DB,
+	cr pathutil.ConfirmedRoot,
+	snap config.Snapshot,
+	sessionID identity.SessionID,
+	anon bool,
+	absPath, realAbs string,
+	mtimeNs, size int64,
+	strictSingle bool,
+) (sourceID string, indexedFresh bool, err error) {
+	mk := jitMetaKey(sessionID, string(cr.Logical()), "file:"+normalizeJITPath(realAbs))
+	prev, ok, _ := store.GetMeta(db.Q, mk)
+	redactionStale := snap.SecretRedaction && !prev.Redacted
+	hasDedicatedID := ok && prev.SourceID != "" && strings.HasPrefix(prev.SourceID, "jit_") && db.SourceExists(prev.SourceID)
+	if hasDedicatedID && !redactionStale && prev.MtimeNs == mtimeNs && prev.Size == size {
+		db.TouchSource(prev.SourceID, d.now().UnixMilli())
+		return prev.SourceID, false, nil
+	}
+
+	rawBytes, rErr := os.ReadFile(absPath)
+	if rErr != nil {
+		return "", false, rErr
+	}
+	decoded, decErr := utf8cap.DecodeText(rawBytes)
+	if decErr != nil {
+		if strictSingle {
+			return "", false, fmt.Errorf("Binary file cannot be indexed as text")
+		}
+		return "", false, decErr
+	}
+
+	textToIndex := filters.StripANSIAndProgress(decoded.Text)
+	label := absPath
+	if snap.SecretRedaction {
+		label, _ = security.Redact(label)
+		textToIndex, _ = security.Redact(textToIndex)
+	}
+
+	prevID := ""
+	if hasDedicatedID {
+		prevID = prev.SourceID
+	}
+
+	var ref store.SourceRef
+	if uErr := db.Update(ctx, func(tx *store.Tx) error {
+		var iErr error
+		ref, iErr = tx.IndexContent(store.IndexInput{
+			SessionID: sessionID,
+			Worktree:  string(cr.Logical()),
+			Agent:     "antigravity",
+			Kind:      "file",
+			Label:     label,
+			Content:   textToIndex,
+			SourceID:  prevID,
+			Dedup:     false,
+			JIT:       true,
+		})
+		if iErr != nil {
+			return iErr
+		}
+		return store.SetMeta(tx.Q, mk, store.JITSourceMeta{
+			SourceID:    ref.SourceID,
+			MtimeNs:     mtimeNs,
+			Size:        size,
+			ContentHash: ref.ContentHash,
+			Redacted:    snap.SecretRedaction,
+		})
+	}); uErr != nil {
+		return "", false, uErr
+	}
+	return ref.SourceID, true, nil
+}
+
+func jitMetaKey(sessionID identity.SessionID, worktree, target string) store.MetaKey[store.JITSourceMeta] {
+	wt := filepath.ToSlash(filepath.Clean(worktree))
+	if runtime.GOOS == "windows" {
+		wt = strings.ToLower(wt)
+	}
+	sum := sha256.Sum256([]byte(string(sessionID) + "\x00" + wt + "\x00" + target))
+	return store.KeyJITSource(hex.EncodeToString(sum[:16]))
+}
+
+func normalizeJITPath(p string) string {
+	s := filepath.ToSlash(filepath.Clean(p))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(s)
+	}
+	return s
+}
+
+func isHTTPURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func hasRelativeLocalPath(paths []string, home string) bool {
+	for _, p := range paths {
+		if isHTTPURL(p) {
+			continue
+		}
+		expanded := pathutil.ExpandHome(p, home)
+		if !filepath.IsAbs(expanded) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkSymlinkEscape(absPath string, cr pathutil.ConfirmedRoot) (realAbs string, escaped bool) {
+	normAbs := pathutil.Abs(absPath)
+	if r, err := pathutil.Resolve("", absPath); err == nil {
+		normAbs = r
+	}
+	inWS := pathutil.Contains(cr.Logical(), normAbs) || pathutil.Contains(cr.Real(), normAbs)
+	resolved, rErr := pathutil.Real(normAbs)
+	if rErr != nil {
+		if inWS {
+			return absPath, true
+		}
+		return absPath, false
+	}
+	realAbs = string(resolved)
+	if !inWS {
+		return realAbs, false
+	}
+	if !pathutil.Contains(cr.Real(), resolved) {
+		return realAbs, true
+	}
+	return realAbs, false
+}
+
+func clampScanDepth(depthArg *int) int {
+	if depthArg == nil {
+		return defaultScanDepth
+	}
+	d := *depthArg
+	if d < 0 {
+		return 0
+	}
+	if d > maxIndexDepth {
+		return maxIndexDepth
+	}
+	return d
+}
+
+func recordDirStat(stats map[string]*dirOversizeEntry, relPosix string, size int64) {
+	sub := "."
+	if idx := strings.IndexByte(relPosix, '/'); idx > 0 {
+		sub = relPosix[:idx]
+	}
+	ent, ok := stats[sub]
+	if !ok {
+		ent = &dirOversizeEntry{Dir: sub}
+		stats[sub] = ent
+	}
+	ent.Files++
+	ent.Bytes += size
+}
+
+func topOversizedDirs(stats map[string]*dirOversizeEntry, limit int) []dirOversizeEntry {
+	if len(stats) == 0 || limit <= 0 {
+		return nil
+	}
+	out := make([]dirOversizeEntry, 0, len(stats))
+	for _, ent := range stats {
+		out = append(out, *ent)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Bytes != out[j].Bytes {
+			return out[i].Bytes > out[j].Bytes
+		}
+		if out[i].Files != out[j].Files {
+			return out[i].Files > out[j].Files
+		}
+		return out[i].Dir < out[j].Dir
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func matchesAnyQuery(text string, queries []string) bool {
+	lower := strings.ToLower(text)
+	for _, q := range queries {
+		if strings.Contains(lower, strings.ToLower(q)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isUnsafeBroadDir(realDir pathutil.Abs, home string) bool {

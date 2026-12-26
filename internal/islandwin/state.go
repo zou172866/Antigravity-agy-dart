@@ -22,6 +22,33 @@ const (
 	FlashButtonCopyCompact
 )
 
+// ViewMode names the island's three mutually exclusive card modes.
+type ViewMode int
+
+const (
+	ViewModeDynamic ViewMode = iota
+	ViewModePinned
+	ViewModePillOnly
+)
+
+// BeginFocusExpand temporarily switches out of ViewModePillOnly so a focus
+// request can show the card, remembering to restore pill-only on collapse.
+func (s *IslandState) BeginFocusExpand() {
+	if s.ViewMode == ViewModePillOnly {
+		s.ViewMode = ViewModeDynamic
+		s.RestorePillOnlyOnCollapse = true
+	}
+}
+
+// EndFocusCollapse restores ViewModePillOnly when an expansion was triggered
+// transiently by a focus request and the user did not pick another mode.
+func (s *IslandState) EndFocusCollapse() {
+	if s.RestorePillOnlyOnCollapse {
+		s.ViewMode = ViewModePillOnly
+		s.RestorePillOnlyOnCollapse = false
+	}
+}
+
 // SingleFlightBoolPersist serializes writes of one boolean preference: at
 // most one request is in flight and only the latest queued value survives.
 type SingleFlightBoolPersist struct {
@@ -97,7 +124,7 @@ func IsValidTargetConvID(raw string) bool {
 		}
 	}
 	switch toLowerASCII(s) {
-	case "default", "app", "all", "global", "lifetime", "session", "__unbound__", "null", "undefined":
+	case "default", "app", "all", "lifetime", "session", "global", "__unbound__", "null", "undefined":
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -130,14 +157,14 @@ func NowMonotonicSec() float64 {
 
 // IslandState is the island view-model shared by the host and renderer.
 type IslandState struct {
-	IsDemoMode bool
-	ThemeKey   string
-	Lang       string
-	Expanded   bool
-	Peeking    bool
-	LockedOpen bool
-	PillOnly   bool
-	Topmost    bool
+	IsDemoMode                bool
+	ThemeKey                  string
+	Lang                      string
+	Expanded                  bool
+	Peeking                   bool
+	ViewMode                  ViewMode
+	RestorePillOnlyOnCollapse bool
+	Topmost                   bool
 
 	AutoFollow      bool
 	ActiveConvID    string
@@ -164,6 +191,7 @@ type IslandState struct {
 	TTLSyncedAtMs int64
 
 	QuotaAvailable   bool
+	QuotaManualOnly  bool
 	QuotaRefreshing  bool
 	QuotaStale       bool
 	QuotaFetchedAt   int64
@@ -372,6 +400,7 @@ func (s *IslandState) ApplyQuotaJSON(q map[string]any) {
 	gem, gemOK := jsonObject(q["gemini"])
 	if q != nil && jAsBool(q["available"], false) && gemOK {
 		s.QuotaAvailable = true
+		s.QuotaManualOnly = jAsBool(q["manualOnly"], false)
 		s.QuotaRefreshing = jAsBool(q["refreshing"], false)
 		s.QuotaStale = jAsBool(q["stale"], false)
 		s.QuotaFetchedAt = jAsInt64(q["fetchedAt"], 0)
@@ -380,6 +409,7 @@ func (s *IslandState) ApplyQuotaJSON(q map[string]any) {
 		return
 	}
 	s.QuotaAvailable = false
+	s.QuotaManualOnly = q != nil && jAsBool(q["manualOnly"], false)
 	s.QuotaRefreshing = jAsBool(q["refreshing"], false)
 	s.QuotaStale = false
 	s.QuotaFetchedAt = 0
@@ -395,6 +425,13 @@ func clampFloatToInt(val float64, lo, hi int) int {
 		return hi
 	}
 	return int(val)
+}
+
+func clampedJSONInt(v any, def, lo, hi int) int {
+	if f, ok := jsonNumber(v); ok {
+		return clampFloatToInt(f, lo, hi)
+	}
+	return clampFloatToInt(float64(def), lo, hi)
 }
 
 func quotaBucket(v any) (pct int, resetAtMs int64, level string) {
@@ -419,7 +456,7 @@ func quotaBucket(v any) (pct int, resetAtMs int64, level string) {
 // CheckQuotaResetCrossed reports (at most once per 3 minutes) that a quota
 // reset time passed since the quota was fetched, so the host refreshes it.
 func (s *IslandState) CheckQuotaResetCrossed(nowMs int64) bool {
-	if s.IsDemoMode || !s.ShouldShowQuotaRow() || s.QuotaRefreshing {
+	if s.IsDemoMode || !s.ShouldShowQuotaRow() || s.QuotaRefreshing || s.QuotaManualOnly {
 		return false
 	}
 	crossed := (s.Quota5hResetAtMs > 0 && nowMs >= s.Quota5hResetAtMs && s.QuotaFetchedAt > 0 && s.QuotaFetchedAt < s.Quota5hResetAtMs) ||
@@ -438,197 +475,60 @@ func (s *IslandState) CheckQuotaResetCrossed(nowMs int64) bool {
 // that are empty, malformed, over the native parser limits (1 MiB, depth
 // 32) or not {"ok":true,...} are ignored with Applied=false.
 func (s *IslandState) ApplySnapshotJSON(rawJSON string, nowMs int64) SnapshotApplyOutcome {
-	var out SnapshotApplyOutcome
-	snap, ok := parseSnapshotDirect(rawJSON)
-	if !ok || !snap.ok {
-		return out
+	if rawJSON == "" {
+		return SnapshotApplyOutcome{}
 	}
-
-	out.Applied = true
-	s.ConsecutiveErrors = 0
-
-	if snap.status.valid {
-		s.applyParsedStatusPrefs(snap.status, &out)
+	ps, ok := parseSnapshotDirect(rawJSON)
+	if !ok || !ps.ok {
+		return SnapshotApplyOutcome{}
 	}
-
-	prevWatermark := s.Watermark
-	prevKeepUsed := s.KeepaliveUsed
-	prevTargetConv := s.ResolveTargetConvID()
-	prevTitle := s.ActiveConvTitle
-
-	snapConvID := ""
-	hasSnapConvField := snap.hasActiveConvID
-	if hasSnapConvField {
-		snapConvID = trimASCII(snap.activeConvID)
-	}
-	invalidSnapConv := hasSnapConvField && !IsValidTargetConvID(snapConvID)
-	if hasSnapConvField && s.AutoFollow {
-		if IsValidTargetConvID(snapConvID) {
-			s.ActiveConvID = snapConvID
-		} else {
-			s.ActiveConvID = ""
-			s.ActiveConvTitle = ""
-		}
-	}
-	if snap.hasActiveConvTitle && !invalidSnapConv {
-		if s.AutoFollow || s.LockedConvID == "" || snapConvID == s.LockedConvID {
-			s.ActiveConvTitle = trimASCII(snap.activeConvTitle)
-		}
-	} else if invalidSnapConv && (s.AutoFollow || s.LockedConvID == "") {
-		s.ActiveConvTitle = ""
-	} else if hasSnapConvField && s.AutoFollow && s.ActiveConvID == "" {
-		s.ActiveConvTitle = ""
-	}
-	out.TargetConvChanged = s.ResolveTargetConvID() != prevTargetConv
-	out.TitleChanged = s.ActiveConvTitle != prevTitle
-	if snap.activePhaseOK && snap.activePhase != "" {
-		s.ActivePhase = snap.activePhase
-	}
-	if snap.hasIsBusy {
-		s.IsBusy = snap.isBusy
-	} else {
-		s.IsBusy = isBusyPhase(s.ActivePhase)
-	}
-
-	if snap.keepalive.valid {
-		s.KeepaliveOn = snap.keepalive.enabled
-		s.KeepaliveUsed = int(int32(int64(snap.keepalive.usedCount)))
-		kaMax := 1
-		if snap.keepalive.hasMaxCount {
-			kaMax = int(int32(int64(snap.keepalive.maxCount)))
-		}
-		s.KeepaliveMax = min(max(kaMax, 1), 20)
-	}
-
-	winTok := 200000
-	if wt := int(int32(int64(snap.windowTokens))); wt > 0 {
-		winTok = wt
-	}
-	s.WindowTokens = winTok
-
-	if snap.hasUsage {
-		s.HasUsage = true
-		s.ContextTokens = max(0, int(int32(int64(snap.contextTokens))))
-		s.ContextPct = min(max(int(int32(int64(snap.contextPct))), 0), 100)
-		if snap.watermarkOK {
-			s.Watermark = normalizeWatermark(snap.watermark)
-		} else {
-			s.Watermark = "ok"
-		}
-		s.TTLMax = 300
-		if tm := int(int32(int64(snap.ttlMaxSec))); tm >= 30 {
-			s.TTLMax = tm
-		}
-		if snap.hasTTLRemainingSec {
-			if tr := int(int32(int64(snap.ttlRemainingSec))); tr >= 0 {
-				s.TTLRem = tr
-				s.TTLSyncedAtMs = nowMs
-			} else {
-				s.TTLRem = -1
-			}
-		} else {
-			s.TTLRem = -1
-		}
-	} else {
-		s.HasUsage = false
-		s.ContextTokens = 0
-		s.ContextPct = 0
-		s.Watermark = "ok"
-		s.TTLRem = -1
-	}
-
-	if snap.hasQuota {
-		s.applyParsedQuota(snap.quota)
-	}
-
-	if s.HasGaugeRendered && !s.HostHidden {
-		if watermarkRank(s.Watermark) > watermarkRank(prevWatermark) {
-			out.NudgeImpulse = 260.0
-			if s.Expanded {
-				out.NudgeImpulse = 170.0
-			}
-		} else if s.KeepaliveUsed > prevKeepUsed {
-			out.NudgeImpulse = 220.0
-			if s.Expanded {
-				out.NudgeImpulse = 140.0
-			}
-		}
-	}
-	return out
+	return applyParsedSnapshot(s, &ps, nowMs)
 }
 
-func (s *IslandState) applyParsedQuota(q parsedQuota) {
-	if q.valid && q.available && q.gemValid {
-		s.QuotaAvailable = true
-		s.QuotaRefreshing = q.refreshing
-		s.QuotaStale = q.stale
-		s.QuotaFetchedAt = int64(q.fetchedAt)
-		s.Quota5hPct, s.Quota5hResetAtMs, s.Quota5hLevel = parsedQuotaBucketValues(q.fiveHour)
-		s.QuotaWkPct, s.QuotaWkResetAtMs, s.QuotaWkLevel = parsedQuotaBucketValues(q.weekly)
-		return
-	}
-	s.QuotaAvailable = false
-	s.QuotaRefreshing = q.valid && q.refreshing
-	s.QuotaStale = false
-	s.QuotaFetchedAt = 0
-	s.Quota5hPct, s.Quota5hResetAtMs, s.Quota5hLevel = -1, 0, "ok"
-	s.QuotaWkPct, s.QuotaWkResetAtMs, s.QuotaWkLevel = -1, 0, "ok"
-}
-
-func parsedQuotaBucketValues(b parsedQuotaBucket) (pct int, resetAtMs int64, level string) {
-	if !b.valid || b.disabled || !b.hasRemainingPct {
-		return -1, 0, "ok"
-	}
-	pct = clampFloatToInt(math.Round(b.remainingPct), 0, 100)
-	resetAtMs = int64(b.resetAtMs)
-	level = "ok"
-	if b.hasLevel {
-		level = normalizeWatermark(b.level)
-	}
-	return pct, resetAtMs, level
-}
-
-func (s *IslandState) applyParsedStatusPrefs(st parsedStatus, out *SnapshotApplyOutcome) {
-	if st.hasAlwaysOnTop && s.Topmost != st.alwaysOnTop {
-		s.Topmost = st.alwaysOnTop
+// applyStatusPrefs applies the status block: pin, prefsSeq-gated
+// preferences (bools sync on the first sequence unless touched locally;
+// palette/theme/lang only on a newer sequence) and focusSeq requests.
+func (s *IslandState) applyStatusPrefs(status map[string]any, out *SnapshotApplyOutcome) {
+	if aot, ok := jsonBool(status["alwaysOnTop"]); ok && s.Topmost != aot {
+		s.Topmost = aot
 		out.TopmostChanged = true
 	}
 
-	if st.hasPrefsSeq {
-		pSeq := int64(st.prefsSeq)
+	if ps := status["prefsSeq"]; jsonIsNumber(ps) {
+		pSeq := jAsInt64(ps, -1)
 		newer := s.LastPrefsSeq >= 0 && pSeq > s.LastPrefsSeq
 		canSync := func(p *SingleFlightBoolPersist) bool {
 			return !p.HasPendingOrInFlight() && ((s.LastPrefsSeq < 0 && !p.LocalTouched) || newer)
 		}
-		if st.hasShowQuota && canSync(&s.ShowQuotaPersist) && s.ShowQuota != st.showQuota {
-			s.ShowQuota = st.showQuota
-			out.ShowQuotaChanged = true
+		syncBool := func(p *SingleFlightBoolPersist, key string, field *bool, changed *bool) {
+			if !canSync(p) {
+				return
+			}
+			if v, ok := jsonBool(status[key]); ok && *field != v {
+				*field = v
+				*changed = true
+			}
 		}
-		if st.hasHostOnly && canSync(&s.HostOnlyPersist) && s.HostOnly != st.hostOnly {
-			s.HostOnly = st.hostOnly
-			out.HostOnlyChanged = true
-		}
-		if st.hasAutoLaunch && canSync(&s.AutoLaunchPersist) && s.AutoLaunch != st.autoLaunch {
-			s.AutoLaunch = st.autoLaunch
-			out.AutoLaunchChanged = true
-		}
+		syncBool(&s.ShowQuotaPersist, "showQuota", &s.ShowQuota, &out.ShowQuotaChanged)
+		syncBool(&s.HostOnlyPersist, "hostOnly", &s.HostOnly, &out.HostOnlyChanged)
+		syncBool(&s.AutoLaunchPersist, "autoLaunch", &s.AutoLaunch, &out.AutoLaunchChanged)
 
 		if newer {
 			cur := s.CurrentTheme()
 			sPal := cur.Palette
-			if st.paletteOK && st.palette != "" {
-				sPal = toLowerASCII(trimASCII(st.palette))
+			if pal, ok := jsonString(status["palette"]); ok && pal != "" {
+				sPal = toLowerASCII(trimASCII(pal))
 			}
 			sThm := cur.Theme
-			if st.themeOK && st.theme != "" {
-				sThm = toLowerASCII(trimASCII(st.theme))
+			if thm, ok := jsonString(status["theme"]); ok && thm != "" {
+				sThm = toLowerASCII(trimASCII(thm))
 			}
 			if k := sPal + ":" + sThm; HasThemeKey(k) && s.ThemeKey != k {
 				s.ThemeKey = k
 				out.ThemeChanged = true
 			}
-			if st.langOK && st.lang != "" {
-				sLang := toLowerASCII(trimASCII(st.lang))
+			if l, ok := jsonString(status["lang"]); ok && l != "" {
+				sLang := toLowerASCII(trimASCII(l))
 				if (sLang == "zh" || sLang == "en") && s.Lang != sLang {
 					s.Lang = sLang
 					out.LangChanged = true
@@ -640,8 +540,8 @@ func (s *IslandState) applyParsedStatusPrefs(st parsedStatus, out *SnapshotApply
 		}
 	}
 
-	if st.hasFocusSeq {
-		fSeq := int64(st.focusSeq)
+	if fs := status["focusSeq"]; jsonIsNumber(fs) {
+		fSeq := jAsInt64(fs, -1)
 		if s.LastFocusSeq >= 0 && fSeq > s.LastFocusSeq {
 			out.FocusRequested = true
 		}
@@ -751,8 +651,8 @@ func sessionTitle(sess map[string]any) string {
 func (s *IslandState) BuildLegacyMergedSnapshot(status map[string]any, pick WatchdogPickResult, kv map[string]any) map[string]any {
 	winTok := 200000
 	if mp, ok := jsonObject(kv["modelProfile"]); ok {
-		if wt := mp["windowTokens"]; jAsInt(wt, 0) > 0 {
-			winTok = jAsInt(wt, 200000)
+		if wt := mp["windowTokens"]; clampedJSONInt(wt, 0, 0, math.MaxInt32) > 0 {
+			winTok = clampedJSONInt(wt, 200000, 1, math.MaxInt32)
 		}
 	}
 	hasU := false
@@ -762,7 +662,7 @@ func (s *IslandState) BuildLegacyMergedSnapshot(status map[string]any, pick Watc
 	}
 	curTok := 0
 	if ct := kv["currentContextTokens"]; hasU && jsonIsNumber(ct) {
-		curTok = max(0, jAsInt(ct, 0))
+		curTok = clampedJSONInt(ct, 0, 0, math.MaxInt32)
 	}
 	pctVal := 0
 	if hasU {
@@ -773,10 +673,10 @@ func (s *IslandState) BuildLegacyMergedSnapshot(status map[string]any, pick Watc
 		wmVal = normalizeWatermark(wm)
 	}
 	ttlMaxVal := 300
-	if ct := kv["cacheTtlSec"]; jAsInt(ct, 0) > 0 {
-		ttlMaxVal = jAsInt(ct, 300)
-	} else if et := kv["estimatedTtlSec"]; jAsInt(et, 0) > 0 {
-		ttlMaxVal = jAsInt(et, 300)
+	if ct := kv["cacheTtlSec"]; clampedJSONInt(ct, 0, 0, math.MaxInt32) > 0 {
+		ttlMaxVal = clampedJSONInt(ct, 300, 1, math.MaxInt32)
+	} else if et := kv["estimatedTtlSec"]; clampedJSONInt(et, 0, 0, math.MaxInt32) > 0 {
+		ttlMaxVal = clampedJSONInt(et, 300, 1, math.MaxInt32)
 	}
 	ttlRemVal := -1
 	if tr := kv["ttlRemainingSec"]; hasU && jsonIsNumber(tr) {

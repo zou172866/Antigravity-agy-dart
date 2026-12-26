@@ -4,11 +4,37 @@ import (
 	"agy-dart/internal/security"
 	"agy-dart/internal/transcript"
 	"agy-dart/internal/utf8cap"
+	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 )
+
+type parseCheckpoint struct {
+	rulesLen       int
+	itemsLen       int
+	conditional    bool
+	prerequisite   bool
+	qualifiedGrant bool
+	hasPermission  bool
+}
+
+type reportState struct {
+	indent     int
+	heading    bool
+	blank      bool
+	hasListInd bool
+	listIndent int
+}
+
+type parsedInstructionMessage struct {
+	rules               []*parsedRule
+	listItems           []string
+	prerequisite        bool
+	qualifiedGrant      bool
+	previousTurnExample string
+	lastSentence        parseCheckpoint
+}
 
 func parseInstructions(rawText string) parsedInstructionMessage {
 	var msg parsedInstructionMessage
@@ -31,8 +57,7 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 	initial := checkpoint()
 	var previous *parseCheckpoint
 
-	normText := strings.ReplaceAll(strings.ReplaceAll(rawText, "\r\n", "\n"), "\r", "\n")
-	lines := strings.Split(normText, "\n")
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(rawText, "\r\n", "\n"), "\r", "\n"), "\n")
 	for _, rawLine := range lines {
 		nextFence, isBoundary := stepFenceState(fence, rawLine)
 		if isBoundary {
@@ -58,6 +83,8 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 		itemBody, isBullet := stripBulletPrefix(trimmed)
 		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
 		if report != nil {
+			// Loose Markdown lists keep their scope across paragraph breaks.
+			// A heading can also be followed by a blank before its first example.
 			sibling := isBullet && report.hasListInd && indent >= report.listIndent
 			if !report.blank || report.heading || sibling || indent > report.indent {
 				if isBullet && !report.hasListInd {
@@ -201,7 +228,6 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 							})
 						}
 					} else if hasDec || commandLimit(spanMatchTrig) || hasExplicitProhibition(spanMatchTrig, text) ||
-						reStandingDirectiveEN.MatchString(spanMatchTrig) ||
 						(hasPermission && needsConfirmation(spanTrig)) ||
 						(reWaitApproval.MatchString(clause) && !strings.HasSuffix(clause, ":") && !strings.HasSuffix(clause, "：")) {
 						msg.rules = append(msg.rules, &parsedRule{
@@ -228,14 +254,6 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 	return msg
 }
 
-func normDecisionFileKey(f string) string {
-	s := filepath.ToSlash(strings.TrimSpace(f))
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(s)
-	}
-	return s
-}
-
 func isUserDecisionKind(k transcript.InstructionKind) bool {
 	switch k {
 	case transcript.InstructionGrant, transcript.InstructionScope, transcript.InstructionRevocation,
@@ -245,6 +263,8 @@ func isUserDecisionKind(k transcript.InstructionKind) bool {
 	return false
 }
 
+// ExtractUserConstraintsWithMeta runs superseding user-constraint extraction
+// with conditional-scope tracking, literal whitespace preservation, and long-instruction byte budgets.
 func ExtractUserConstraintsWithMeta(texts []string, detail bool) ConstraintsResult {
 	return extractUserConstraints(texts, detail, false)
 }
@@ -260,23 +280,26 @@ func extractUserConstraints(texts []string, detail bool, forceAuthorityUnverifie
 	}
 
 	var res ConstraintsResult
-	authorityUnverified := forceAuthorityUnverified
-	for _, rawText := range texts {
-		if len(rawText) > MaxRecoveryLineBytes {
+	if forceAuthorityUnverified {
+		res.Incomplete = true
+		res.AuthorityUnverified = true
+	}
+	if !res.AuthorityUnverified {
+		for _, rawText := range texts {
+			if len(rawText) <= MaxRecoveryLineBytes {
+				continue
+			}
 			for _, ln := range strings.Split(rawText, "\n") {
 				if len(ln) > MaxRecoveryLineBytes {
-					authorityUnverified = true
+					res.Incomplete = true
+					res.AuthorityUnverified = true
 					break
 				}
 			}
+			if res.AuthorityUnverified {
+				break
+			}
 		}
-		if authorityUnverified {
-			break
-		}
-	}
-	if authorityUnverified {
-		res.Incomplete = true
-		res.AuthorityUnverified = true
 	}
 	latestFiles := make(map[string]*parsedRule)
 	windowsFiles := make(map[string]*parsedRule)
@@ -288,7 +311,7 @@ func extractUserConstraints(texts []string, detail bool, forceAuthorityUnverifie
 	newerTestStatus := false
 	prevSrcRevoked := false
 	prevSrcRevokedPriorTurns := false
-	reported := ""
+	reported := "" // "", "sentence", "block"
 
 	claim := func(idx map[string]*parsedRule, key string, rule *parsedRule) {
 		newer, exists := idx[key]
@@ -349,19 +372,11 @@ func extractUserConstraints(texts []string, detail bool, forceAuthorityUnverifie
 		return true
 	}
 
+	// Process newest turn to oldest turn.
 	for tIdx := len(texts) - 1; tIdx >= 0; tIdx-- {
 		rawText := texts[tIdx]
 		if strings.TrimSpace(rawText) == "" {
 			continue
-		}
-		if len(rawText) > MaxRecoveryLineBytes {
-			for _, ln := range strings.Split(rawText, "\n") {
-				if len(ln) > MaxRecoveryLineBytes {
-					res.Incomplete = true
-					res.AuthorityUnverified = true
-					break
-				}
-			}
 		}
 
 		msg := parseInstructions(rawText)
@@ -420,7 +435,7 @@ func extractUserConstraints(texts []string, detail bool, forceAuthorityUnverifie
 					continue
 				}
 			}
-			if rule.permission && (authorityUnverified || res.AuthorityUnverified || d.Uncertain || conditionalRule) {
+			if rule.permission && (forceAuthorityUnverified || res.AuthorityUnverified || d.Uncertain || conditionalRule) {
 				if d.Exclusive {
 					newerExclusiveScope = true
 				}
@@ -456,6 +471,8 @@ func extractUserConstraints(texts []string, detail bool, forceAuthorityUnverifie
 			case d.Kind == "test-status":
 				rule.skip = newerTestStatus
 				newerTestStatus = true
+			case d.Action == "all":
+				unresolvedWithdrawals["all"] = true
 			case d.Action == "previous-source-edit":
 				prevSrcRevoked = true
 				revokedSourceInThisTurn = true
@@ -506,8 +523,7 @@ func extractUserConstraints(texts []string, detail bool, forceAuthorityUnverifie
 					if d.Grant {
 						if _, ok := latestFiles["file\x00"+p]; ok {
 							continue
-						}
-						if runtime.GOOS == "windows" {
+						} else if runtime.GOOS == "windows" {
 							if _, ok := windowsFiles["file\x00"+strings.ToLower(p)]; ok {
 								continue
 							}
@@ -627,6 +643,7 @@ func totalCapRemain(total, used int) int {
 	return total - used
 }
 
+// TaskMdResult holds parsed open checklist tasks from task.md with partial-evidence tracking.
 type TaskMdResult struct {
 	Tasks            []string
 	TotalOpenInFile  int
@@ -634,18 +651,30 @@ type TaskMdResult struct {
 	OpenTasksOmitted bool
 }
 
+// ReadTaskMdPartial parses unchecked Markdown checklist items from task.md,
+// skipping fenced code blocks and joining indented continuation lines before
+// applying the 140-byte item cap.
 func ReadTaskMdPartial(filePath string, limit int) TaskMdResult {
 	if limit <= 0 {
 		limit = 6
 	}
-	raw, err := os.ReadFile(filePath)
+	const (
+		maxSample       = 64 * 1024
+		redactionMargin = 16 * 1024
+	)
+	f, err := os.Open(filePath)
+	if err != nil {
+		return TaskMdResult{}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSample+redactionMargin))
+	_ = f.Close()
 	if err != nil || len(raw) == 0 {
 		return TaskMdResult{}
 	}
-	const maxSample = 64 * 1024
 	partial := len(raw) > maxSample
-	text := string(raw)
-	if partial {
+	// Redact the bounded read (with margin) before truncating so secrets spanning maxSample never leak.
+	text, _ := security.Redact(string(raw))
+	if partial && len(text) > maxSample {
 		text = utf8cap.Truncate(text, maxSample)
 	}
 

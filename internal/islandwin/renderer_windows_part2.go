@@ -398,7 +398,7 @@ func (r *IslandRenderer) drawExpandedView(state *IslandState, t *ThemeDef, morph
 		r.drawIconBtn(t, HitQuotaToggleBtn, lay.quotaToggleRect, state.ShowQuota, 10.5, hovered, pressed, r.drawIconQuota)
 	}
 	r.drawIconBtn(t, HitHostOnlyBtn, lay.hostOnlyRect, state.HostOnly, 10.5, hovered, pressed, r.drawIconHostOnly)
-	r.drawIconBtn(t, HitLockExpandBtn, lay.lockExpandRect, state.LockedOpen, 10.5, hovered, pressed, r.drawIconPin)
+	r.drawIconBtn(t, HitLockExpandBtn, lay.lockExpandRect, state.ViewMode == ViewModePinned, 10.5, hovered, pressed, r.drawIconPin)
 	r.drawIconBtn(t, HitThemeBtn, lay.themeBtnRect, false, 10.5, hovered, pressed, r.drawIconTheme)
 	r.drawIconBtn(t, HitRefreshBtn, lay.refreshBtnRect, false, 10.5, hovered, pressed, r.drawIconRefresh)
 	r.drawIconBtn(t, HitCloseBtn, lay.closeBtnRect, false, 9.5, hovered, pressed, r.drawIconClose)

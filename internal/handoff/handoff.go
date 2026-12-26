@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"agy-dart/internal/lazyre"
 	"bufio"
 	"context"
 	"encoding/json"
@@ -17,7 +18,6 @@ import (
 	"unicode/utf8"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/proc"
 	"agy-dart/internal/security"
@@ -82,6 +82,29 @@ type Brief struct {
 
 const nextStepLine = "Continue from the checkpoint and indexed handles above; use `ctx_search` / `ctx_chunk_window` to inspect specific indexed details instead of re-reading full files."
 
+func deriveBrainRootFromTranscriptPath(txPath pathutil.Abs, convID identity.ConvID) pathutil.Abs {
+	if txPath == "" || convID == "" {
+		return ""
+	}
+	logsDir := filepath.Dir(string(txPath))
+	if !strings.EqualFold(filepath.Base(logsDir), "logs") {
+		return ""
+	}
+	sysGenDir := filepath.Dir(logsDir)
+	if !strings.EqualFold(filepath.Base(sysGenDir), ".system_generated") {
+		return ""
+	}
+	convDir := filepath.Dir(sysGenDir)
+	if filepath.Base(convDir) != string(identity.SanitizeConvID(string(convID))) {
+		return ""
+	}
+	root := filepath.Dir(convDir)
+	if root == "" || root == convDir {
+		return ""
+	}
+	return pathutil.Abs(root)
+}
+
 func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 	if ctx == nil {
 		ctx = context.Background()
@@ -109,7 +132,7 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 	if workspace == "" && confirmedConv && opts.TranscriptPath != "" {
 		workspace = ExtractWorkspaceFromTranscript(opts.TranscriptPath, string(opts.SessionID))
 	}
-	branch, diffStat := inspectGit(ctx, workspace, gitTimeout)
+	branch, diffStat, diffHits := inspectGit(ctx, workspace, gitTimeout)
 
 	var cp store.SessionCheckpoint
 	var sources []store.SourceSummary
@@ -126,31 +149,64 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 	}
 
 	var constraints []string
+	var disputed bool
+	var incompleteConstraints bool
+	var openTasks []string
+	openTasksResolved := false
 	if confirmedConv && opts.TranscriptPath != "" {
+		rawCP := cp
+		if q != (store.Q{}) {
+			if gotRaw, err := q.CheckpointRaw(identity.SessionID(sid)); err == nil {
+				rawCP = gotRaw
+			}
+		}
+		var brainRoots []pathutil.Abs
+		if root := deriveBrainRootFromTranscriptPath(opts.TranscriptPath, identity.ConvID(sid)); root != "" {
+			brainRoots = []pathutil.Abs{root}
+		}
 		rec := RecoverSession(RecoverSessionOptions{
 			ConvID:              identity.ConvID(sid),
+			Store:               q,
+			Checkpoint:          rawCP,
+			CheckpointSessionID: sid,
 			TranscriptPath:      opts.TranscriptPath,
+			BrainRoots:          brainRoots,
 			IncludeDefaultRoots: true,
 			ConstraintDetail:    false,
 		})
 		constraints = rec.UserConstraints
+		cp = rec.Checkpoint
+		disputed = rec.Disputed
+		incompleteConstraints = rec.UserConstraintsIncomplete || rec.AuthorityUnverified
+		if rec.OpenTasksResolved {
+			openTasks = cleanStringList(rec.OpenTasks, 8)
+			openTasksResolved = true
+		}
+	}
+	if !openTasksResolved {
+		openTasks = cleanStringList(opts.OpenTasks, 8)
 	}
 
-	openTasks := cleanStringList(opts.OpenTasks, 8)
+	var inlineHits int
+	cleanInline := func(s string, maxBytes int) string {
+		out, h := sanitizeInline(s, maxBytes)
+		inlineHits += h
+		return out
+	}
 
 	var sections []string
 	var summaryParts []string
 
 	headerLines := []string{
 		"# agy-dart Handoff Brief",
-		fmt.Sprintf("- **Session**: `%s`", sanitizeInline(sid, 96)),
+		fmt.Sprintf("- **Session**: `%s`", cleanInline(sid, 96)),
 	}
 	if workspace != "" {
-		headerLines = append(headerLines, fmt.Sprintf("- **Workspace**: `%s`", sanitizeInline(strings.ReplaceAll(workspace, "\\", "/"), 220)))
+		headerLines = append(headerLines, fmt.Sprintf("- **Workspace**: `%s`", cleanInline(strings.ReplaceAll(workspace, "\\", "/"), 220)))
 	}
 	if branch != "" {
-		headerLines = append(headerLines, fmt.Sprintf("- **Git Branch**: `%s`", sanitizeInline(branch, 120)))
-		summaryParts = append(summaryParts, "branch="+sanitizeInline(branch, 48))
+		headerLines = append(headerLines, fmt.Sprintf("- **Git Branch**: `%s`", cleanInline(branch, 120)))
+		summaryParts = append(summaryParts, "branch="+cleanInline(branch, 48))
 	}
 	sections = append(sections, strings.Join(headerLines, "\n"))
 
@@ -170,20 +226,20 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 				silentPart = fmt.Sprintf(" (silent %s)", formatDurationCompact(sc.SilentSec))
 			}
 		}
-		stallLines = append(stallLines, fmt.Sprintf("- **Status**: %s%s", sanitizeInline(sevUpper, 24), silentPart))
+		stallLines = append(stallLines, fmt.Sprintf("- **Status**: %s%s", cleanInline(sevUpper, 24), silentPart))
 
 		if sc.Phase != "" {
 			var subPart, ctxPart, modelPart string
 			if sc.Subphase != "" {
-				subPart = fmt.Sprintf(" (%s)", sanitizeInline(sc.Subphase, 48))
+				subPart = fmt.Sprintf(" (%s)", cleanInline(sc.Subphase, 48))
 			}
 			if sc.ContextTokens > 0 {
 				ctxPart = fmt.Sprintf(" · %s tok", formatTokensK(sc.ContextTokens))
 			}
 			if sc.Model != "" {
-				modelPart = fmt.Sprintf(" · `%s`", sanitizeInline(sc.Model, 64))
+				modelPart = fmt.Sprintf(" · `%s`", cleanInline(sc.Model, 64))
 			}
-			stallLines = append(stallLines, fmt.Sprintf("- **Phase**: `%s`%s%s%s", sanitizeInline(sc.Phase, 32), subPart, ctxPart, modelPart))
+			stallLines = append(stallLines, fmt.Sprintf("- **Phase**: `%s`%s%s%s", cleanInline(sc.Phase, 32), subPart, ctxPart, modelPart))
 		}
 		if sc.CauseLabel != "" || sc.CauseID != "" {
 			cLabel := sc.CauseLabel
@@ -192,9 +248,9 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 			}
 			var cIDPart string
 			if sc.CauseID != "" && sc.CauseLabel != "" {
-				cIDPart = fmt.Sprintf(" (`%s`)", sanitizeInline(sc.CauseID, 48))
+				cIDPart = fmt.Sprintf(" (`%s`)", cleanInline(sc.CauseID, 48))
 			}
-			stallLines = append(stallLines, fmt.Sprintf("- **Suspected Cause**: %s%s", sanitizeInline(cLabel, 120), cIDPart))
+			stallLines = append(stallLines, fmt.Sprintf("- **Suspected Cause**: %s%s", cleanInline(cLabel, 120), cIDPart))
 		}
 		toolName := sc.ActiveTool
 		if toolName == "" {
@@ -203,16 +259,16 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		if toolName != "" || sc.ActiveToolSummary != "" {
 			toolLabel := "`tool`"
 			if toolName != "" {
-				toolLabel = fmt.Sprintf("`%s`", sanitizeInline(toolName, 64))
+				toolLabel = fmt.Sprintf("`%s`", cleanInline(toolName, 64))
 			}
 			var sumPart string
 			if sc.ActiveToolSummary != "" {
-				sumPart = fmt.Sprintf(" — `%s`", sanitizeInline(sc.ActiveToolSummary, 160))
+				sumPart = fmt.Sprintf(" — `%s`", cleanInline(sc.ActiveToolSummary, 160))
 			}
 			stallLines = append(stallLines, fmt.Sprintf("- **Last Tool / Command**: %s%s", toolLabel, sumPart))
 		}
 		if sc.LastUserInput != "" {
-			stallLines = append(stallLines, fmt.Sprintf("- **Last User Input**: %s", sanitizeInline(sc.LastUserInput, 220)))
+			stallLines = append(stallLines, fmt.Sprintf("- **Last User Input**: %s", cleanInline(sc.LastUserInput, 220)))
 		}
 		var cleanTips []string
 		for _, tip := range sc.Tips {
@@ -220,7 +276,7 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 				break
 			}
 			if t := strings.TrimSpace(tip); t != "" {
-				cleanTips = append(cleanTips, fmt.Sprintf("  %d. %s", len(cleanTips)+1, sanitizeInline(t, 220)))
+				cleanTips = append(cleanTips, fmt.Sprintf("  %d. %s", len(cleanTips)+1, cleanInline(t, 220)))
 			}
 		}
 		if len(cleanTips) > 0 {
@@ -228,7 +284,7 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		}
 		if len(stallLines) > 0 {
 			sections = append(sections, "## Stall Rescue Snapshot\n"+strings.Join(stallLines, "\n"))
-			summaryParts = append([]string{"stall=" + sanitizeInline(strings.ToLower(sev), 16)}, summaryParts...)
+			summaryParts = append([]string{"stall=" + cleanInline(strings.ToLower(sev), 16)}, summaryParts...)
 		}
 	}
 
@@ -245,7 +301,7 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		limit := min(12, len(cp.ModifiedFiles))
 		shown := make([]string, 0, limit)
 		for _, f := range cp.ModifiedFiles[:limit] {
-			shown = append(shown, fmt.Sprintf("`%s`", sanitizeInline(f, 160)))
+			shown = append(shown, fmt.Sprintf("`%s`", cleanInline(f, 160)))
 		}
 		extra := ""
 		if modCount > len(shown) {
@@ -254,21 +310,19 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		cpLines = append(cpLines, fmt.Sprintf("- **Modified Files (%d)**: %s%s", modCount, strings.Join(shown, ", "), extra))
 		summaryParts = append(summaryParts, fmt.Sprintf("%d modified", modCount))
 	}
-	if line := formatVerificationLine("Last Test", cp.LastTest); line != "" {
+	if line, h := formatVerificationLineHits("Last Test", cp.LastTest); line != "" {
+		inlineHits += h
 		cpLines = append(cpLines, line)
-		if cp.LastTest.OK {
-			summaryParts = append(summaryParts, "test=PASS")
-		} else {
-			summaryParts = append(summaryParts, "test=FAIL")
-		}
+		part, ph := verifySummaryPart("test", cp.LastTest)
+		inlineHits += ph
+		summaryParts = append(summaryParts, part)
 	}
-	if line := formatVerificationLine("Last Build", cp.LastBuild); line != "" {
+	if line, h := formatVerificationLineHits("Last Build", cp.LastBuild); line != "" {
+		inlineHits += h
 		cpLines = append(cpLines, line)
-		if cp.LastBuild.OK {
-			summaryParts = append(summaryParts, "build=PASS")
-		} else {
-			summaryParts = append(summaryParts, "build=FAIL")
-		}
+		part, ph := verifySummaryPart("build", cp.LastBuild)
+		inlineHits += ph
+		summaryParts = append(summaryParts, part)
 	}
 	if len(cpLines) > 0 {
 		sections = append(sections, "## Session Checkpoint\n"+strings.Join(cpLines, "\n"))
@@ -277,8 +331,8 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 	if len(sources) > 0 {
 		srcLines := make([]string, 0, len(sources))
 		for _, src := range sources {
-			id := sanitizeInline(src.ID, 80)
-			label := sanitizeInline(src.Label, 160)
+			id := cleanInline(src.ID, 80)
+			label := cleanInline(src.Label, 160)
 			if label == "" {
 				label = "untitled"
 			}
@@ -301,19 +355,26 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		summaryParts = append(summaryParts, fmt.Sprintf("%d FTS5 %s", len(sources), unit))
 	}
 
-	if len(constraints) > 0 {
-		cLines := make([]string, 0, len(constraints))
+	if disputed || incompleteConstraints || len(constraints) > 0 {
+		cLines := make([]string, 0, len(constraints)+1)
+		if disputed {
+			cLines = append(cLines, "- Transcript records disagree. Verify permissions with the user before acting.")
+		} else if incompleteConstraints {
+			cLines = append(cLines, "- Transcript evidence is incomplete. Verify missing instructions and permissions with the user before acting.")
+		}
 		for _, c := range constraints {
-			cLines = append(cLines, "- "+sanitizeInline(c, 220))
+			cLines = append(cLines, "- "+cleanInline(c, 220))
 		}
 		sections = append(sections, "## User Constraints\n"+strings.Join(cLines, "\n"))
-		summaryParts = append(summaryParts, fmt.Sprintf("%d constraints", len(constraints)))
+		if len(constraints) > 0 {
+			summaryParts = append(summaryParts, fmt.Sprintf("%d constraints", len(constraints)))
+		}
 	}
 
 	if len(openTasks) > 0 {
 		tLines := make([]string, 0, len(openTasks))
 		for _, t := range openTasks {
-			tLines = append(tLines, "- "+sanitizeInline(t, 200))
+			tLines = append(tLines, "- "+cleanInline(t, 200))
 		}
 		sections = append(sections, "## Open Tasks\n"+strings.Join(tLines, "\n"))
 	}
@@ -344,7 +405,7 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		}
 	}
 
-	rawSummary := "session=" + sanitizeInline(sid, 48)
+	rawSummary := "session=" + cleanInline(sid, 48)
 	if len(summaryParts) > 0 {
 		rawSummary = strings.Join(summaryParts, " | ")
 	}
@@ -371,14 +432,14 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 		OpenTasks:       openTasks,
 		Summary:         summary,
 		Markdown:        markdown,
-		RedactedSecrets: hits1 + hits2,
+		RedactedSecrets: inlineHits + diffHits + hits1 + hits2,
 		Truncated:       truncated,
 	}
 }
 
-func inspectGit(ctx context.Context, workspace string, timeout time.Duration) (branch string, diffStat string) {
+func inspectGit(ctx context.Context, workspace string, timeout time.Duration) (branch string, diffStat string, diffHits int) {
 	if workspace == "" {
-		return "", ""
+		return "", "", 0
 	}
 	if branchArgs, err := security.ValidateReadOnlyGitArgs([]string{"rev-parse", "--abbrev-ref", "HEAD"}); err == nil {
 		res, err := proc.Run(ctx, proc.Spec{
@@ -403,10 +464,10 @@ func inspectGit(ctx context.Context, workspace string, timeout time.Duration) (b
 				Timeout: timeout,
 			})
 			if err != nil || res.ExitCode != 0 || strings.TrimSpace(string(res.Stdout.Bytes())) != "true" {
-				return "", ""
+				return "", "", 0
 			}
 		} else {
-			return "", ""
+			return "", "", 0
 		}
 	}
 
@@ -418,34 +479,104 @@ func inspectGit(ctx context.Context, workspace string, timeout time.Duration) (b
 			Timeout: timeout,
 		})
 		if err == nil && res.ExitCode == 0 && !res.TimedOut {
-			diffStat = boundDiffStat(string(res.Stdout.Bytes()))
+			diffStat, diffHits = boundDiffStat(string(res.Stdout.Bytes()))
 		}
 	}
-	return branch, diffStat
+	return branch, diffStat, diffHits
 }
 
-func boundDiffStat(raw string) string {
+func boundDiffStat(raw string) (string, int) {
 	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
 	if trimmed == "" {
-		return ""
+		return "", 0
 	}
-	lines := strings.Split(trimmed, "\n")
+	redacted, hits := security.Redact(trimmed)
+	lines := strings.Split(redacted, "\n")
 	if len(lines) > maxDiffStatLines {
 		omitted := len(lines) - maxDiffStatLines
 		kept := append([]string(nil), lines[:maxDiffStatLines-1]...)
 		kept = append(kept, fmt.Sprintf("... (%d more lines)", omitted))
 		kept = append(kept, lines[len(lines)-1])
-		trimmed = strings.Join(kept, "\n")
+		redacted = strings.Join(kept, "\n")
 	}
-	if len(trimmed) > maxDiffStatBytes {
-		return strings.TrimRight(utf8cap.Truncate(trimmed, maxDiffStatBytes), " \t\r\n") + "\n... [diff stat truncated]"
+	if len(redacted) > maxDiffStatBytes {
+		return strings.TrimRight(utf8cap.Truncate(redacted, maxDiffStatBytes), " \t\r\n") + "\n... [diff stat truncated]", hits
 	}
-	return trimmed
+	return redacted, hits
+}
+
+func unresolvedSlotCount(slot *store.VerificationSlot) int {
+	if slot == nil {
+		return 0
+	}
+	n := slot.UnresolvedCount
+	if len(slot.UnresolvedFailures) > n {
+		n = len(slot.UnresolvedFailures)
+	}
+	return n
+}
+
+func unresolvedSlotLabels(slot *store.VerificationSlot, limit int) (string, int) {
+	if slot == nil || len(slot.UnresolvedFailures) == 0 {
+		return "", 0
+	}
+	var labels []string
+	var hits int
+	for _, f := range slot.UnresolvedFailures {
+		lbl := strings.TrimSpace(f.Name)
+		if lbl == "" {
+			lbl = strings.TrimSpace(f.Command)
+		} else if cmd := strings.TrimSpace(f.Command); cmd != "" && cmd != lbl {
+			cRed, ch := sanitizeInline(cmd, 60)
+			hits += ch
+			lbl = fmt.Sprintf("%s (%s)", lbl, cRed)
+		}
+		if lbl != "" {
+			lRed, lh := sanitizeInline(lbl, 80)
+			hits += lh
+			labels = append(labels, lRed)
+		}
+		if limit > 0 && len(labels) >= limit {
+			break
+		}
+	}
+	return strings.Join(labels, ", "), hits
+}
+
+func verifySummaryPart(prefix string, slot *store.VerificationSlot) (string, int) {
+	if n := unresolvedSlotCount(slot); n > 0 {
+		if lbls, h := unresolvedSlotLabels(slot, 3); lbls != "" {
+			return fmt.Sprintf("%s=FAIL (%d unresolved: %s)", prefix, n, lbls), h
+		}
+		return fmt.Sprintf("%s=FAIL (%d unresolved)", prefix, n), 0
+	}
+	if slot.OK {
+		return prefix + "=PASS", 0
+	}
+	return prefix + "=FAIL", 0
 }
 
 func formatVerificationLine(label string, slot *store.VerificationSlot) string {
+	line, _ := formatVerificationLineHits(label, slot)
+	return line
+}
+
+func formatVerificationLineHits(label string, slot *store.VerificationSlot) (string, int) {
 	if slot == nil {
-		return ""
+		return "", 0
+	}
+	var hits int
+	firstNonEmpty := func(raw string) (string, int) {
+		redErr, eh := security.Redact(raw)
+		firstLine := redErr
+		for _, ln := range strings.Split(strings.ReplaceAll(redErr, "\r\n", "\n"), "\n") {
+			if tr := strings.TrimSpace(ln); tr != "" {
+				firstLine = tr
+				break
+			}
+		}
+		s, sh := sanitizeInline(firstLine, 180)
+		return s, eh + sh
 	}
 	status := "FAIL"
 	if slot.OK {
@@ -457,17 +588,120 @@ func formatVerificationLine(label string, slot *store.VerificationSlot) string {
 	}
 	cmdPart := ""
 	if slot.Command != "" {
-		cmdPart = fmt.Sprintf(" `%s`", sanitizeInline(slot.Command, 120))
+		c, h := sanitizeInline(slot.Command, 120)
+		hits += h
+		cmdPart = fmt.Sprintf(" `%s`", c)
 	}
 	summaryPart := ""
-	if slot.Summary != "" {
-		summaryPart = " — " + sanitizeInline(slot.Summary, 180)
+	errText := slot.Summary
+	if !slot.OK && slot.CheckKey != "" {
+		for _, detail := range slot.UnresolvedFailures {
+			if detail.CheckKey == slot.CheckKey && detail.FailureExcerpt != "" && detail.Summary == "" {
+				errText = detail.FailureExcerpt
+				break
+			}
+		}
+	}
+	if !slot.OK && strings.TrimSpace(errText) == "" && slot.FailureExcerpt != "" {
+		errText = slot.FailureExcerpt
+	}
+	if strings.TrimSpace(errText) != "" {
+		s, sh := firstNonEmpty(errText)
+		hits += sh
+		summaryPart = " — " + s
 	}
 	srcPart := ""
 	if slot.SourceID != "" {
-		srcPart = fmt.Sprintf(" [sourceId: `%s`]", sanitizeInline(slot.SourceID, 64))
+		src, sh := sanitizeInline(slot.SourceID, 64)
+		hits += sh
+		srcPart = fmt.Sprintf(" [sourceId: `%s`]", src)
 	}
-	return fmt.Sprintf("- **%s**: %s%s%s%s%s", label, status, exitPart, cmdPart, summaryPart, srcPart)
+
+	nUnresolved := unresolvedSlotCount(slot)
+	if !slot.OK {
+		unresolvedPart := ""
+		if nUnresolved > 0 {
+			if lbls, lh := unresolvedSlotLabels(slot, 3); lbls != "" {
+				hits += lh
+				unresolvedPart = fmt.Sprintf(" [%d unresolved: %s]", nUnresolved, lbls)
+			} else {
+				unresolvedPart = fmt.Sprintf(" [%d unresolved]", nUnresolved)
+			}
+		}
+		return fmt.Sprintf("- **%s**: %s%s%s%s%s%s", label, status, exitPart, cmdPart, summaryPart, unresolvedPart, srcPart), hits
+	}
+
+	head := fmt.Sprintf("- **%s**: %s%s%s%s%s", label, status, exitPart, cmdPart, summaryPart, srcPart)
+	if nUnresolved == 0 {
+		return head, hits
+	}
+
+	formatFailureDetail := func(f store.UnresolvedFailure) string {
+		fName := strings.TrimSpace(f.Name)
+		fCmd := strings.TrimSpace(f.Command)
+		var nameCmd string
+		switch {
+		case fName != "" && fCmd != "" && fName != fCmd:
+			nf, nh := sanitizeInline(fName, 80)
+			cf, ch := sanitizeInline(fCmd, 120)
+			hits += nh + ch
+			nameCmd = fmt.Sprintf("%s (`%s`)", nf, cf)
+		case fCmd != "":
+			cf, ch := sanitizeInline(fCmd, 120)
+			hits += ch
+			nameCmd = fmt.Sprintf("`%s`", cf)
+		case fName != "":
+			nf, nh := sanitizeInline(fName, 80)
+			hits += nh
+			nameCmd = nf
+		default:
+			nameCmd = "unknown check"
+		}
+		fExit := ""
+		if f.ExitCode != nil {
+			fExit = fmt.Sprintf(" (exit %d)", *f.ExitCode)
+		}
+		fReasonRaw := f.FailureExcerpt
+		if strings.TrimSpace(fReasonRaw) == "" {
+			fReasonRaw = f.Summary
+		}
+		fReason := ""
+		if strings.TrimSpace(fReasonRaw) != "" {
+			r, rh := firstNonEmpty(fReasonRaw)
+			hits += rh
+			fReason = " — " + r
+		}
+		fSrc := ""
+		if f.SourceID != "" {
+			src, sh := sanitizeInline(f.SourceID, 64)
+			hits += sh
+			fSrc = fmt.Sprintf(" [sourceId: `%s`]", src)
+		}
+		return nameCmd + fExit + fReason + fSrc
+	}
+
+	lines := []string{head}
+	if len(slot.UnresolvedFailures) == 0 {
+		noun := "failure"
+		if nUnresolved != 1 {
+			noun = "failures"
+		}
+		lines = append(lines, fmt.Sprintf("  - **Prior unresolved %s (%d)**: recover via `ctx_resume`", noun, nUnresolved))
+		return strings.Join(lines, "\n"), hits
+	}
+	if nUnresolved == 1 && len(slot.UnresolvedFailures) == 1 {
+		lines = append(lines, fmt.Sprintf("  - **Prior unresolved failure (1)**: %s", formatFailureDetail(slot.UnresolvedFailures[0])))
+		return strings.Join(lines, "\n"), hits
+	}
+	lines = append(lines, fmt.Sprintf("  - **Prior unresolved failures (%d)**:", nUnresolved))
+	limit := min(3, len(slot.UnresolvedFailures))
+	for _, f := range slot.UnresolvedFailures[:limit] {
+		lines = append(lines, "    - "+formatFailureDetail(f))
+	}
+	if omitted := nUnresolved - limit; omitted > 0 {
+		lines = append(lines, fmt.Sprintf("    - (+%d more unresolved)", omitted))
+	}
+	return strings.Join(lines, "\n"), hits
 }
 
 func formatBytesCompact(b int) string {
@@ -517,15 +751,16 @@ func formatDurationCompact(sec float64) string {
 	return fmt.Sprintf("%dm", m)
 }
 
-func sanitizeInline(s string, maxBytes int) string {
+func sanitizeInline(s string, maxBytes int) (string, int) {
 	if s == "" {
-		return ""
+		return "", 0
 	}
 	valid := strings.ToValidUTF8(s, "\uFFFD")
+	redacted, hits := security.Redact(valid)
 	var b strings.Builder
-	b.Grow(len(valid))
+	b.Grow(len(redacted))
 	inSpace := false
-	for _, r := range valid {
+	for _, r := range redacted {
 		if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
 			if !inSpace && b.Len() > 0 {
 				b.WriteByte(' ')
@@ -539,9 +774,9 @@ func sanitizeInline(s string, maxBytes int) string {
 	flat := strings.TrimSpace(b.String())
 	if maxBytes > 0 && len(flat) > maxBytes {
 		capLen := max(8, maxBytes-3)
-		return utf8cap.Truncate(flat, capLen) + "..."
+		return utf8cap.Truncate(flat, capLen) + "...", hits
 	}
-	return flat
+	return flat, hits
 }
 
 func wrapSafeFence(content, lang string) string {
@@ -959,6 +1194,10 @@ func (m maskedLine) toOriginalText(seg string) string {
 	return m.replaceTokens(seg, true)
 }
 
+// toMatchText replaces masked-span tokens with a single non-word separator ';'
+// and collapses consecutive token/whitespace runs into one ';', preserving exact
+// word-boundary and phrase-separation semantics for prohibition/classification regexes
+// while shrinking backtick/quote-heavy inputs to O(non-quoted text).
 func (m maskedLine) toMatchText(seg string) string {
 	if len(m.saved) == 0 || m.tokenPrefix == "" {
 		return seg
@@ -1033,6 +1272,9 @@ func isObjectClueASCII(b byte) bool {
 		b == '_' || b == '.' || b == '/' || b == '\\' || b == '-'
 }
 
+// hasObjectClue checks for at least two consecutive ASCII object-clue characters
+// ([A-Za-z0-9_./\\-]{2,}) or two consecutive CJK ideographs ([\u4e00-\u9fff]{2,}),
+// without Unicode case-folding extras (e.g. U+017F ſ, U+212A K).
 func hasObjectClue(s string) bool {
 	asciiRun := 0
 	cjkRun := 0
@@ -1412,6 +1654,9 @@ var (
 	reSubagentMsgWrapper  = lazyre.New(`(?i)\[Message\]\s+timestamp=\S+\s+sender=[0-9a-f-]{8,}|<original_task>|<subagent_reminder>|\brunning as a subagent,\s*invoked by a caller agent\b`)
 )
 
+// ExtractWorkspaceFromTranscript reads the head steps of txPath looking for a genuine
+// SessionStart startup snapshot Workspace line belonging to conversationID, rejecting
+// user/planner spoofing, subagent/error steps, host delivery wrappers, and unsafe roots.
 func ExtractWorkspaceFromTranscript(txPath pathutil.Abs, conversationID string) string {
 	if txPath == "" {
 		return ""
@@ -1519,6 +1764,9 @@ func isSubagentStepMap(step map[string]any) bool {
 func extractStepAnyText(v any) string {
 	switch x := v.(type) {
 	case string:
+		if strings.TrimSpace(x) == "" {
+			return ""
+		}
 		return x
 	case []any:
 		var parts []string
@@ -1542,13 +1790,13 @@ func extractStepAnyText(v any) string {
 		if merged := mergeUserInputText(topText, itemsText); merged != "" {
 			return merged
 		}
-		if parts, ok := x["parts"]; ok {
-			if s := extractStepAnyText(parts); strings.TrimSpace(s) != "" {
+		if c, ok := x["content"]; ok {
+			if s := extractStepAnyText(c); strings.TrimSpace(s) != "" {
 				return s
 			}
 		}
-		if c, ok := x["content"]; ok {
-			if s := extractStepAnyText(c); strings.TrimSpace(s) != "" {
+		if parts, ok := x["parts"]; ok {
+			if s := extractStepAnyText(parts); strings.TrimSpace(s) != "" {
 				return s
 			}
 		}

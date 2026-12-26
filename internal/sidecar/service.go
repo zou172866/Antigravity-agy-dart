@@ -14,6 +14,7 @@ import (
 	"agy-dart/internal/transcript"
 	"agy-dart/internal/update"
 	"agy-dart/internal/watchdog"
+	"agy-dart/internal/workspace"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,40 +22,11 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
-
-var defaultExemptCategories = []string{"images", "documents", "models3d", "music", "video", "archives"}
-
-var knownExemptCategories = map[string]bool{
-	"images":    true,
-	"documents": true,
-	"code":      true,
-	"models3d":  true,
-	"music":     true,
-	"video":     true,
-	"archives":  true,
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	count := 0
-	for i := range s {
-		if count == maxRunes {
-			return s[:i]
-		}
-		count++
-	}
-	return s
-}
 
 const (
 	MaxSearchQueries       = 20
@@ -74,6 +46,7 @@ type ServiceDeps struct {
 	OnRestart  func()
 	StreamPing time.Duration
 	StreamPoll time.Duration
+	StartedTs  int64
 }
 
 type Service struct {
@@ -99,12 +72,18 @@ func NewService(deps ServiceDeps) *Service {
 	if deps.StreamPoll <= 0 {
 		deps.StreamPoll = 1 * time.Second
 	}
+	startedTs := deps.StartedTs
+	if startedTs <= 0 {
+		startedTs = time.Now().UnixMilli()
+	}
 	s := &Service{
-		deps:             deps,
-		startedTs:        time.Now().UnixMilli(),
-		cliFilter:        true,
-		readDedup:        true,
-		exemptCategories: append([]string(nil), defaultExemptCategories...),
+		deps:      deps,
+		startedTs: startedTs,
+		cliFilter: true,
+		readDedup: true,
+	}
+	if deps.DB != nil {
+		_ = store.SetMeta(deps.DB.Q, store.KeyAppStartTs(), s.startedTs)
 	}
 	if deps.Config != nil {
 		snap := deps.Config.Current()
@@ -240,6 +219,33 @@ func strField(data map[string]any, key string) string {
 	return strings.TrimSpace(v)
 }
 
+func parseOptionalInt64(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, false
+		}
+		return int64(v), true
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, false
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 func boolField(data map[string]any, key string) (bool, bool, error) {
 	v, ok := data[key]
 	if !ok || v == nil {
@@ -288,34 +294,6 @@ func parseAutoFollowFlag(raw any) bool {
 	default:
 		return true
 	}
-}
-
-func resolveSessionScope(data map[string]any) (scope string, sess identity.SessionID) {
-	rawScope := strings.ToLower(strField(data, "scope"))
-	convID := strField(data, "conversationId")
-	sessID := strField(data, "sessionId")
-	switch rawScope {
-	case "all", "lifetime":
-		return "lifetime", identity.SessionID("all")
-	case "app", "session":
-		return "app", identity.SessionID("app")
-	case "global":
-		return "global", identity.SessionID("all")
-	case "":
-		if sessID == "all" {
-			return "lifetime", identity.SessionID("all")
-		}
-		if sessID == "app" {
-			return "app", identity.SessionID("app")
-		}
-	}
-	if convID != "" {
-		return "conversation", identity.SessionID(convID)
-	}
-	if sessID != "" {
-		return "conversation", identity.SessionID(sessID)
-	}
-	return "conversation", identity.SessionID("default")
 }
 
 func (s *Service) handleHostSendMessage(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -371,47 +349,6 @@ func (s *Service) handleHostGetMetadata(ctx context.Context, _ *http.Request, da
 	return hostConversationMetaFromDomain(meta), nil
 }
 
-func (s *Service) handleStats(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
-	if err := validateStringFields(data, "scope", "conversationId", "sessionId", "cwd"); err != nil {
-		return nil, err
-	}
-	scope, sess := resolveSessionScope(data)
-	var stats store.DBStats
-	var roi store.ROIReport
-	if s.deps.DB != nil {
-		if st, err := s.deps.DB.Q.Stats(sess, 0); err == nil {
-			stats = st
-		}
-		if r, err := s.deps.DB.Q.FeatureROI(sess, 0); err == nil {
-			roi = r
-		}
-	}
-	if roi.Features == nil {
-		roi.Features = map[string]store.FeatureROIMetric{}
-	}
-	var qSnap quota.Snapshot
-	if s.deps.Quota != nil {
-		qSnap = s.deps.Quota.Snapshot(ctx)
-	}
-	s.mu.Lock()
-	paused := s.paused
-	cliFilter := s.cliFilter
-	readDedup := s.readDedup
-	s.mu.Unlock()
-	return StatsResponse{
-		OK:         true,
-		Scope:      scope,
-		SessionID:  string(sess),
-		Version:    buildinfo.Version,
-		Stats:      stats,
-		FeatureROI: roi,
-		Quota:      qSnap,
-		Paused:     paused,
-		CLIFilter:  cliFilter,
-		ReadDedup:  readDedup,
-	}, nil
-}
-
 func (s *Service) handleDoctor(_ context.Context, _ *http.Request, _ map[string]any) (any, error) {
 	var doc store.DoctorInfo
 	if s.deps.DB != nil {
@@ -436,7 +373,10 @@ func (s *Service) handleResume(_ context.Context, _ *http.Request, data map[stri
 	if err := validateStringFields(data, "scope", "conversationId", "sessionId", "cwd"); err != nil {
 		return nil, err
 	}
-	_, sess := resolveSessionScope(data)
+	scope, sess, err := resolveSessionScope(data)
+	if err != nil {
+		return nil, err
+	}
 	if s.deps.DB == nil {
 		return ResumeResponse{
 			OK:            true,
@@ -445,22 +385,36 @@ func (s *Service) handleResume(_ context.Context, _ *http.Request, data map[stri
 			RecentEvents:  []store.EventRow{},
 		}, nil
 	}
-	cp, _ := s.deps.DB.Q.Checkpoint(sess)
-	if cp.ModifiedFiles == nil {
-		cp.ModifiedFiles = []string{}
+	var cpPtr *store.SessionCheckpoint
+	if scope == "conversation" {
+		cp, err := s.deps.DB.Q.Checkpoint(sess)
+		if err != nil {
+			return nil, err
+		}
+		cp = store.RedactSessionCheckpoint(cp)
+		if cp.ModifiedFiles == nil {
+			cp.ModifiedFiles = []string{}
+		}
+		cpPtr = &cp
 	}
-	sources, _ := s.deps.DB.Q.RecentSources(sess, 10)
+	sources, err := s.deps.DB.Q.RecentSources(sess, 10)
+	if err != nil {
+		return nil, err
+	}
 	if sources == nil {
 		sources = []store.SourceSummary{}
 	}
-	events, _ := s.deps.DB.Q.RecentEvents(sess, 15)
+	events, err := s.deps.DB.Q.RecentEvents(sess, 15)
+	if err != nil {
+		return nil, err
+	}
 	if events == nil {
 		events = []store.EventRow{}
 	}
 	return ResumeResponse{
 		OK:                true,
 		SessionID:         string(sess),
-		SessionCheckpoint: &cp,
+		SessionCheckpoint: cpPtr,
 		RecentSources:     sources,
 		RecentEvents:      events,
 	}, nil
@@ -477,7 +431,10 @@ func (s *Service) handleSourceChunks(_ context.Context, _ *http.Request, data ma
 	if s.deps.DB == nil {
 		return SourceChunksResponse{OK: true, SourceID: sourceID, Chunks: []store.Chunk{}}, nil
 	}
-	scope, sess := resolveSessionScope(data)
+	scope, sess, err := resolveSessionScope(data)
+	if err != nil {
+		return nil, err
+	}
 	storeScope := "session"
 	if scope == "lifetime" || scope == "app" || (strField(data, "conversationId") == "" && strField(data, "sessionId") == "") {
 		storeScope = "all"
@@ -506,9 +463,13 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 	if err := validateStringFields(data, "scope", "conversationId", "sessionId"); err != nil {
 		return nil, err
 	}
-	_, sess := resolveSessionScope(data)
+	scope, sess, err := resolveSessionScope(data)
+	if err != nil {
+		return nil, err
+	}
 	ttlSec := 300
 	windowTokens := 200000
+	hasWindowOverride := false
 	if s.deps.Config != nil {
 		snap := s.deps.Config.Current()
 		if snap.CacheTTLSec != nil && *snap.CacheTTLSec > 0 {
@@ -516,9 +477,10 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 		}
 		if snap.WindowTokens != nil && *snap.WindowTokens > 0 {
 			windowTokens = int(*snap.WindowTokens)
+			hasWindowOverride = true
 		}
 	}
-	return CacheDiagResponse{
+	resp := CacheDiagResponse{
 		OK:              true,
 		SessionID:       string(sess),
 		CacheTTLSec:     ttlSec,
@@ -527,203 +489,206 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 		ModelProfile: CacheDiagModelProfile{
 			WindowTokens: windowTokens,
 		},
-	}, nil
-}
-
-func buildHandoffPromptAnchors(b handoff.Brief, convID string, confirmed bool) *handoff.PromptAnchors {
-	if !confirmed {
-		return &handoff.PromptAnchors{
-			Confirmed: false,
-		}
 	}
-	cp := b.Checkpoint
-	var failing, passing []handoff.PromptCheck
-	appendSlot := func(kind string, slot *store.VerificationSlot) {
-		if slot == nil {
-			return
-		}
-		chk := handoff.PromptCheck{
-			Kind:     kind,
-			Command:  slot.Command,
-			Summary:  slot.Summary,
-			SourceID: slot.SourceID,
-		}
-		if slot.OK {
-			passing = append(passing, chk)
-		} else {
-			failing = append(failing, chk)
-		}
+	if scope != "conversation" || isReservedIslandConvID(string(sess)) || !isSafeConvIDValue(string(sess)) {
+		return resp, nil
 	}
-	appendSlot("test", cp.LastTest)
-	appendSlot("build", cp.LastBuild)
-
-	var sources []handoff.PromptSource
-	for i, src := range b.RecentSources {
-		if i >= 6 {
-			break
-		}
-		sources = append(sources, handoff.PromptSource{ID: src.ID, Label: src.Label})
+	var home, geminiDir string
+	if s.deps.Env != nil {
+		home = s.deps.Env.Home()
+		geminiDir, _ = s.deps.Env.Lookup("ANTIGRAVITY_GEMINI_DIR")
 	}
-	modFiles := cp.ModifiedFiles
-	if len(modFiles) > 12 {
-		modFiles = modFiles[:12]
+	txPath, sibCompact, err := transcript.LocateTranscriptForCacheDiagWithEnv(identity.ConvID(sess), home, geminiDir)
+	if err != nil {
+		return resp, nil
 	}
-	var modCount *int
-	if cp.ModifiedFileCount > 0 || len(modFiles) > 0 {
-		n := cp.ModifiedFileCount
-		if n < len(modFiles) {
-			n = len(modFiles)
-		}
-		modCount = &n
+	loaded, err := transcript.LoadTranscriptStepsForCacheDiag(txPath, sibCompact)
+	if err != nil {
+		return resp, nil
 	}
-	tasks := b.OpenTasks
-	if len(tasks) > 5 {
-		tasks = tasks[:5]
+	wsCwd := ""
+	if s.deps.DB != nil {
+		wsCwd = workspace.InferWorkspaceFromStore(s.deps.DB.Q, string(sess), nil, home)
 	}
-	resumeSame := ""
-	if b.SessionID != "" {
-		resumeSame = fmt.Sprintf("ctx_resume(sessionId='%s')", b.SessionID)
+	diag := transcript.AnalyzeSteps(loaded.RawSteps, transcript.AnalyzeOptions{})
+	cs := transcript.AnalyzeCheckStatusRecords(loaded.Records, transcript.CheckStatusOptions{
+		WorkspaceCwd: wsCwd,
+	})
+	resp.TranscriptFound = true
+	resp.TurnsWithUsage = diag.TurnsWithUsage
+	if diag.TurnsWithUsage > 0 && diag.Watermark != "" {
+		resp.Watermark = diag.Watermark
 	}
-	return &handoff.PromptAnchors{
-		Confirmed:         confirmed,
-		ConversationID:    convID,
-		SessionID:         b.SessionID,
-		Workspace:         b.Workspace,
-		Branch:            b.Branch,
-		ModifiedFiles:     modFiles,
-		ModifiedFileCount: modCount,
-		FailingChecks:     failing,
-		PassingChecks:     passing,
-		RecentSources:     sources,
-		NextTasks:         tasks,
-		ResumeSameWindow:  resumeSame,
+	if !hasWindowOverride && diag.TurnsWithUsage > 0 && diag.ModelProfile.WindowTokens > 0 {
+		resp.ModelProfile.WindowTokens = diag.ModelProfile.WindowTokens
 	}
-}
-
-func buildHandoffCompactCommand(b handoff.Brief) HandoffLocalizedTextDTO {
-	var parts []string
-	if b.Branch != "" {
-		parts = append(parts, "branch="+b.Branch)
+	resp.CheckStatus = &cs
+	resp.TranscriptSampling = &TranscriptSamplingDTO{
+		Mode:          loaded.Sampling.Mode,
+		IsTailSampled: loaded.Sampling.IsTailSampled,
+		SourceBytes:   loaded.Sampling.SourceBytes,
+		RetainedSteps: loaded.Sampling.RetainedSteps,
+		DroppedSteps:  loaded.Sampling.DroppedSteps,
 	}
-	if len(b.Checkpoint.ModifiedFiles) > 0 {
-		files := b.Checkpoint.ModifiedFiles
-		if len(files) > 6 {
-			files = files[:6]
-		}
-		parts = append(parts, "files="+strings.Join(files, ","))
-	}
-	if b.Checkpoint.LastTest != nil && !b.Checkpoint.LastTest.OK && b.Checkpoint.LastTest.Command != "" {
-		parts = append(parts, "failingTest="+b.Checkpoint.LastTest.Command)
-	}
-	if b.Checkpoint.LastBuild != nil && !b.Checkpoint.LastBuild.OK && b.Checkpoint.LastBuild.Command != "" {
-		parts = append(parts, "failingBuild="+b.Checkpoint.LastBuild.Command)
-	}
-	if b.SessionID != "" {
-		parts = append(parts, fmt.Sprintf("ctx_resume(%s)", b.SessionID))
-	}
-	suffix := ""
-	if len(parts) > 0 {
-		suffix = " [" + strings.Join(parts, " | ") + "]"
-	}
-	return HandoffLocalizedTextDTO{
-		Zh: "/compact 保留红线约束、已改文件、失败报错与待办，压缩后使用 ctx_resume 恢复" + suffix,
-		En: "/compact preserve constraints, modified files, failing checks & open tasks, then recover via ctx_resume" + suffix,
-	}
+	return resp, nil
 }
 
 func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[string]any) (any, error) {
 	if err := validateStringFields(data, "scope", "conversationId", "sessionId", "cwd", "mode"); err != nil {
 		return nil, err
 	}
+	convConfirmed, hasConvConfirmed, err := boolField(data, "conversationConfirmed")
+	if err != nil {
+		return nil, err
+	}
+	rawConfirmed, hasConfirmed, err := boolField(data, "confirmed")
+	if err != nil {
+		return nil, err
+	}
+	includeHandoffPrompt, _, err := boolField(data, "includeHandoffPrompt")
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := boolField(data, "fromSidecarHost"); err != nil {
+		return nil, err
+	}
+	if _, _, err := boolField(data, "includeSafety"); err != nil {
+		return nil, err
+	}
+	if rawForCopy, ok := data["forCopy"]; ok {
+		if _, isBool := rawForCopy.(bool); !isBool {
+			return nil, badRequest("forCopy must be a boolean")
+		}
+	}
+
 	mode := strField(data, "mode")
 	if mode == "agent" && r.Method != http.MethodPost {
 		return nil, badRequest("mode=agent requires POST")
 	}
-	includePrompt, hasIncludePrompt, err := boolField(data, "includeHandoffPrompt")
+	scope, sess, err := resolveSessionScope(data)
 	if err != nil {
 		return nil, err
 	}
-	reqConfirmed, hasReqConfirmed, err := boolField(data, "conversationConfirmed")
-	if err != nil {
-		return nil, err
+	responseConvID := ""
+	if scope == "conversation" && !isReservedIslandConvID(string(sess)) && isSafeConvIDValue(string(sess)) {
+		responseConvID = string(sess)
+	}
+	confirmed := scope != "conversation" || responseConvID != ""
+	if hasConvConfirmed {
+		confirmed = convConfirmed
+	} else if hasConfirmed {
+		confirmed = rawConfirmed
+	}
+	confirmedConv := confirmed && scope == "conversation" && responseConvID != ""
+	briefConfirmed := confirmed
+	if scope == "conversation" {
+		briefConfirmed = confirmedConv
 	}
 
-	resolvedScope, sess := resolveSessionScope(data)
-	convID := strField(data, "conversationId")
-	if convID == "" && resolvedScope == "conversation" {
-		convID = strField(data, "sessionId")
-	}
-	respScope := "global"
-	if resolvedScope == "conversation" && convID != "" && !isReservedIslandConvID(convID) && isSafeConvIDValue(convID) {
-		respScope = "conversation"
-	}
-	confirmedConv := respScope == "conversation"
-	if hasReqConfirmed && !reqConfirmed {
-		confirmedConv = false
-	}
-
-	var q store.Q
-	if confirmedConv && s.deps.DB != nil {
-		q = s.deps.DB.Q
-	}
-	briefSess := sess
-	if !confirmedConv {
-		briefSess = ""
-	}
-	brief := handoff.BuildBrief(ctx, q, handoff.BriefOptions{
-		SessionID:             briefSess,
-		Workspace:             strField(data, "cwd"),
-		ConversationConfirmed: &confirmedConv,
-	})
-	anchors := buildHandoffPromptAnchors(brief, convID, confirmedConv)
-	var compactCmd *HandoffLocalizedTextDTO
-	if confirmedConv {
-		cmd := buildHandoffCompactCommand(brief)
-		compactCmd = &cmd
-	}
-
-	var promptDTO *HandoffLocalizedTextDTO
-	if confirmedConv && (!hasIncludePrompt || includePrompt) {
-		redaction := true
-		promptDTO = &HandoffLocalizedTextDTO{
-			Zh: handoff.FormatSemanticPrompt(handoff.PromptInput{
-				ConfirmedConversation:  true,
-				SecretRedactionEnabled: &redaction,
-				Lang:                   "zh",
-				Greeting:               handoff.GreetingPref{Mode: "none"},
-				Anchors:                anchors,
-			}),
-			En: handoff.FormatSemanticPrompt(handoff.PromptInput{
-				ConfirmedConversation:  true,
-				SecretRedactionEnabled: &redaction,
-				Lang:                   "en",
-				Greeting:               handoff.GreetingPref{Mode: "none"},
-				Anchors:                anchors,
-			}),
+	rawCwd := strField(data, "cwd")
+	aggregate := scope != "conversation"
+	skipWorkspaceInference := aggregate || (!confirmedConv && mode == "agent")
+	var sinceTs *int64
+	if scope == "app" {
+		if v, ok := parseOptionalInt64(data["sinceTs"]); ok {
+			sinceTs = &v
 		}
 	}
 
-	respConvID := ""
-	if respScope == "conversation" {
-		respConvID = convID
+	var q store.Q
+	var effectiveCwd string
+	var home string
+	if s.deps.Env != nil {
+		home = s.deps.Env.Home()
 	}
-	markdown := ""
+	if s.deps.DB != nil {
+		q = s.deps.DB.Q
+		if !skipWorkspaceInference {
+			if rawCwd != "" {
+				known := workspace.CollectKnownWorktrees(q, string(sess), sinceTs, home)
+				effectiveCwd = workspace.ResolveAllowedHandoffCwd(rawCwd, known, home)
+			} else {
+				effectiveCwd = workspace.InferWorkspaceFromStore(q, string(sess), sinceTs, home)
+			}
+		}
+	}
+
+	var txPath pathutil.Abs
 	if confirmedConv {
-		markdown = brief.Markdown
+		var geminiDir string
+		if s.deps.Env != nil {
+			geminiDir, _ = s.deps.Env.Lookup("ANTIGRAVITY_GEMINI_DIR")
+		}
+		if p, _, err := transcript.LocateTranscriptForCacheDiagWithEnv(identity.ConvID(responseConvID), home, geminiDir); err == nil {
+			txPath = p
+		}
 	}
-	return HandoffResponse{
-		OK:                    true,
-		Scope:                 respScope,
-		ConversationID:        respConvID,
-		SessionID:             string(briefSess),
-		Mode:                  mode,
-		ConfirmedConversation: confirmedConv,
-		Markdown:              markdown,
-		Anchors:               anchors,
-		HandoffPrompt:         promptDTO,
-		CompactCommand:        compactCmd,
-		Brief:                 handoffBriefFromDomain(brief),
-	}, nil
+
+	briefQ := q
+	briefSess := sess
+	if scope == "conversation" && !confirmedConv {
+		briefQ = store.Q{}
+		briefSess = ""
+	} else if scope == "lifetime" {
+		// Lifetime overview must not attribute the newest session's checkpoint to the entire app.
+		// Scope "app" stays isolated by WHERE session_id = 'app' and preserves explicit app rows.
+		briefQ = store.Q{}
+	}
+	brief := handoff.BuildBrief(ctx, briefQ, handoff.BriefOptions{
+		SessionID:             briefSess,
+		Workspace:             effectiveCwd,
+		TranscriptPath:        txPath,
+		ConversationConfirmed: &briefConfirmed,
+	})
+	resp := HandoffResponse{
+		OK:             true,
+		Scope:          scope,
+		ConversationID: responseConvID,
+		SessionID:      string(sess),
+		Mode:           mode,
+		Markdown:       brief.Markdown,
+		Summary:        brief.Summary,
+		Bytes:          len(brief.Markdown),
+		Truncated:      brief.Truncated,
+		CompactCommand: buildCompactCommandLocalized(brief, briefConfirmed),
+		Brief:          handoffBriefFromDomain(brief),
+	}
+	if mode == "agent" {
+		sampledAt := time.Now().UTC().Format(time.RFC3339)
+		secretRedaction := true
+		if s.deps.Config != nil {
+			secretRedaction = s.deps.Config.CurrentForWorkspace(effectiveCwd).SecretRedaction
+		}
+		anchors := buildHandoffAnchors(brief, confirmedConv, responseConvID, sess, sampledAt)
+		resp.ConfirmedConversation = &confirmedConv
+		resp.SecretRedactionEnabled = &secretRedaction
+		resp.Anchors = anchors
+		resp.SampledAt = sampledAt
+		if includeHandoffPrompt && r.Method == http.MethodPost {
+			if confirmedConv && anchors.Confirmed {
+				greeting := handoff.NormalizeGreetingPref(handoff.GreetingPref{Raw: s.currentUIAppearance().HandoffGreeting})
+				resp.HandoffPrompt = &LocalizedTextDTO{
+					Zh: handoff.FormatSemanticPrompt(handoff.PromptInput{
+						ConfirmedConversation:  true,
+						SecretRedactionEnabled: &secretRedaction,
+						Lang:                   "zh",
+						Greeting:               greeting,
+						Anchors:                anchors,
+					}),
+					En: handoff.FormatSemanticPrompt(handoff.PromptInput{
+						ConfirmedConversation:  true,
+						SecretRedactionEnabled: &secretRedaction,
+						Lang:                   "en",
+						Greeting:               greeting,
+						Anchors:                anchors,
+					}),
+				}
+			} else {
+				resp.HandoffPrompt = &LocalizedTextDTO{Zh: "", En: ""}
+			}
+		}
+	}
+	return resp, nil
 }
 
 func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -1146,6 +1111,17 @@ func (h *IslandStreamHub) remove(target *sseClient) {
 	}
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
 func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
 	if err := validateStringFields(data, "sourceId", "conversationId", "sessionId", "scope"); err != nil {
 		return nil, err
@@ -1164,15 +1140,13 @@ func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[stri
 			if !ok {
 				return nil, badRequest("Each item in 'queries' must be a string")
 			}
-			str = truncateRunes(str, MaxSearchQueryChars)
-			queries = append(queries, str)
+			queries = append(queries, truncateRunes(str, MaxSearchQueryChars))
 		}
 	} else {
 		if err := validateStringFields(data, "query"); err != nil {
 			return nil, err
 		}
-		q := truncateRunes(strField(data, "query"), MaxSearchQueryChars)
-		queries = []string{q}
+		queries = []string{truncateRunes(strField(data, "query"), MaxSearchQueryChars)}
 	}
 	if s.deps.DB == nil {
 		return SearchResponse{
@@ -1186,7 +1160,10 @@ func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[stri
 			TruncatedHits:        []bool{},
 		}, nil
 	}
-	scope, sess := resolveSessionScope(data)
+	scope, sess, err := resolveSessionScope(data)
+	if err != nil {
+		return nil, err
+	}
 	ftsScope := scope
 	var sinceTs int64
 	switch scope {
@@ -1326,6 +1303,9 @@ func (s *Service) handleQuota(ctx context.Context, _ *http.Request, data map[str
 	if err != nil {
 		return nil, err
 	}
+	if strField(data, "reason") == "reset_crossed" {
+		refresh = false
+	}
 	snap, err := s.deps.Quota.Fetch(ctx, refresh)
 	if err != nil {
 		return nil, err
@@ -1342,18 +1322,22 @@ func (s *Service) handleCutoff(_ context.Context, _ *http.Request, data map[stri
 		return nil, badRequest("cutoffBytes is required")
 	}
 	num, ok := rawVal.(float64)
-	if !ok || math.IsNaN(num) || math.IsInf(num, 0) || num < 0 || num > math.MaxInt32 || math.Trunc(num) != num {
-		return nil, badRequest("cutoffBytes must be a finite non-negative integer within int32 range")
+	if !ok || math.IsNaN(num) || math.IsInf(num, 0) || math.Trunc(num) != num || num < 0 || num > float64(math.MaxInt32) {
+		return nil, badRequest("cutoffBytes must be a finite non-negative integer within range")
 	}
+	cutoff := int(num)
 	if s.deps.DB != nil {
-		scope, sess := resolveSessionScope(data)
+		scope, sess, err := resolveSessionScope(data)
+		if err != nil {
+			return nil, err
+		}
 		if scope == "app" || scope == "lifetime" {
-			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffGlobal(), int(num))
+			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffGlobal(), cutoff)
 		} else {
-			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffSession(sess), int(num))
+			_ = store.SetMeta(s.deps.DB.Q, store.KeyCutoffSession(sess), cutoff)
 		}
 	}
-	return CutoffResponse{OK: true, CutoffBytes: int(num)}, nil
+	return CutoffResponse{OK: true, CutoffBytes: cutoff}, nil
 }
 
 func (s *Service) handleExemptions(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
@@ -1365,17 +1349,16 @@ func (s *Service) handleExemptions(_ context.Context, _ *http.Request, data map[
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch action {
-	case "", "list":
 	case "add":
 		if ext != "" {
-			exists := false
+			found := false
 			for _, item := range s.exemptions {
 				if item == ext {
-					exists = true
+					found = true
 					break
 				}
 			}
-			if !exists {
+			if !found {
 				s.exemptions = append(s.exemptions, ext)
 			}
 		}
@@ -1390,27 +1373,23 @@ func (s *Service) handleExemptions(_ context.Context, _ *http.Request, data map[
 			s.exemptions = filtered
 		}
 	case "toggleCategory":
-		if !knownExemptCategories[ext] {
-			return nil, badRequest(fmt.Sprintf("Unknown exemption category %q", ext))
-		}
-		found := false
-		filtered := make([]string, 0, len(s.exemptCategories))
-		for _, cat := range s.exemptCategories {
-			if cat == ext {
-				found = true
-				continue
+		if ext != "" {
+			idx := -1
+			for i, item := range s.exemptCategories {
+				if item == ext {
+					idx = i
+					break
+				}
 			}
-			filtered = append(filtered, cat)
+			if idx >= 0 {
+				s.exemptCategories = append(s.exemptCategories[:idx], s.exemptCategories[idx+1:]...)
+			} else {
+				s.exemptCategories = append(s.exemptCategories, ext)
+			}
 		}
-		if !found {
-			filtered = append(filtered, ext)
-		}
-		s.exemptCategories = filtered
 	case "reset":
-		s.exemptions = []string{}
-		s.exemptCategories = append([]string(nil), defaultExemptCategories...)
-	default:
-		return nil, badRequest(fmt.Sprintf("Unknown exemptions action %q", action))
+		s.exemptions = nil
+		s.exemptCategories = nil
 	}
 	out := make([]string, len(s.exemptions))
 	copy(out, s.exemptions)
@@ -1435,24 +1414,81 @@ func (s *Service) handleToggleActive(_ context.Context, _ *http.Request, data ma
 	return ToggleActiveResponse{OK: true, Paused: cur}, nil
 }
 
+func isReservedPurgeScopeToken(s string) bool {
+	switch s {
+	case "app", "session", "all", "lifetime":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvePurgeTarget(data map[string]any) (store.PurgeScope, identity.SessionID, string, error) {
+	rawScope := strings.ToLower(strings.TrimSpace(strField(data, "scope")))
+	convID := strField(data, "conversationId")
+	sessID := strField(data, "sessionId")
+	convLower := strings.ToLower(strings.TrimSpace(convID))
+	sessLower := strings.ToLower(strings.TrimSpace(sessID))
+	invalidScopeErr := func(val string) error {
+		return badRequest(fmt.Sprintf("Invalid 'scope' value %q: expected conversation, stale, worktree, lifetime, or all", val))
+	}
+	resolveTargetSession := func() (identity.SessionID, error) {
+		if isReservedPurgeScopeToken(convLower) {
+			return "", invalidScopeErr(convLower)
+		}
+		if isReservedPurgeScopeToken(sessLower) {
+			return "", invalidScopeErr(sessLower)
+		}
+		if convID != "" {
+			return identity.SessionID(convID), nil
+		}
+		if sessID != "" {
+			return identity.SessionID(sessID), nil
+		}
+		return identity.SessionID("default"), nil
+	}
+
+	switch rawScope {
+	case "stale":
+		return store.PurgeStale, "", "", nil
+	case "worktree":
+		worktree := strings.TrimSpace(strField(data, "worktree"))
+		if worktree == "" {
+			return "", "", "", badRequest("Field 'worktree' is required for purge scope 'worktree'")
+		}
+		sess, err := resolveTargetSession()
+		if err != nil {
+			return "", "", "", err
+		}
+		return store.PurgeWorktree, sess, worktree, nil
+	case "all", "lifetime":
+		return store.PurgeAll, identity.SessionID("all"), "", nil
+	case "", "conversation":
+		sess, err := resolveTargetSession()
+		if err != nil {
+			return "", "", "", err
+		}
+		return store.PurgeSession, sess, "", nil
+	default:
+		return "", "", "", invalidScopeErr(rawScope)
+	}
+}
+
 func (s *Service) handlePurge(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
-	if err := validateStringFields(data, "scope", "conversationId", "sessionId"); err != nil {
+	if err := validateStringFields(data, "scope", "conversationId", "sessionId", "worktree"); err != nil {
+		return nil, err
+	}
+	pScope, sess, worktree, err := resolvePurgeTarget(data)
+	if err != nil {
 		return nil, err
 	}
 	if s.deps.DB == nil {
-		return store.PurgeResult{OK: true}, nil
-	}
-	scope, sess := resolveSessionScope(data)
-	pScope := store.PurgeSession
-	switch scope {
-	case "lifetime":
-		pScope = store.PurgeAll
-	case "stale":
-		pScope = store.PurgeStale
+		return nil, &apiError{status: http.StatusServiceUnavailable, message: "Database unavailable; purge was not executed"}
 	}
 	return s.deps.DB.Q.Purge(store.PurgeSpec{
 		Scope:         pScope,
 		SessionID:     sess,
+		Worktree:      worktree,
 		OlderThanDays: 14,
 	})
 }
@@ -1462,16 +1498,31 @@ func (s *Service) handleMaintenance(ctx context.Context, _ *http.Request, data m
 		return nil, err
 	}
 	action := strField(data, "action")
-	if action == "uiAppearance" && s.deps.DB != nil {
+	if action == "uiAppearance" {
 		app := s.currentUIAppearance()
-		if theme := strField(data, "theme"); theme != "" {
+		if data["theme"] != nil {
+			theme := strings.ToLower(strField(data, "theme"))
+			if !validUIThemeModes[theme] {
+				return nil, badRequest("Invalid 'theme' value: expected one of auto, light, mocha")
+			}
 			app.Theme = theme
 		}
-		if palette := strField(data, "palette"); palette != "" {
+		if data["palette"] != nil {
+			palette := strings.ToLower(strField(data, "palette"))
+			if !validUIPalettes[palette] {
+				return nil, badRequest("Invalid 'palette' value: expected a supported palette")
+			}
 			app.Palette = palette
 		}
-		if lang := strField(data, "lang"); lang != "" {
+		if data["lang"] != nil {
+			lang := strings.ToLower(strField(data, "lang"))
+			if !validUILocales[lang] {
+				return nil, badRequest("Invalid 'lang' value: expected 'zh' or 'en'")
+			}
 			app.Lang = lang
+		}
+		if s.deps.DB == nil {
+			return nil, &apiError{status: http.StatusServiceUnavailable, message: "Database unavailable; UI appearance changes were not persisted"}
 		}
 		if err := store.SetMeta(s.deps.DB.Q, store.KeyUIAppearance(), app); err != nil {
 			return nil, err
@@ -1479,7 +1530,7 @@ func (s *Service) handleMaintenance(ctx context.Context, _ *http.Request, data m
 		return MaintenanceUIAppearanceResponse{OK: true, Appearance: app}, nil
 	}
 	if s.deps.DB == nil {
-		return store.MaintenanceResult{OK: true}, nil
+		return nil, &apiError{status: http.StatusServiceUnavailable, message: "Database unavailable; maintenance changes were not persisted"}
 	}
 	return s.deps.DB.Maintain(ctx, store.Maintenance{
 		OptimizeFTS:   action == "optimize" || action == "",

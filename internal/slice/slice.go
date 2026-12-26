@@ -1,17 +1,16 @@
 package slice
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
-	"agy-dart/internal/ignore"
 	"agy-dart/internal/index"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/security"
+	"agy-dart/internal/utf8cap"
 )
 
 const maxFileBytes = 2 << 20
@@ -39,6 +38,7 @@ type Response struct {
 	TotalLines int       `json:"totalLines"`
 	Segments   []Segment `json:"segments"`
 	FromIndex  bool      `json:"fromIndex"`
+	Encoding   string    `json:"encoding,omitempty"`
 }
 
 func ParseLineRangeSpec(spec string) (string, []Range, error) {
@@ -107,11 +107,15 @@ func ReadSafe(ws *index.Workspace, sp pathutil.SafePath, ranges []Range, denySen
 	}
 
 	var data []byte
+	encoding := "utf-8"
 	fromIndex := false
 	if ws != nil {
 		if fid, ok := ws.LookupByRel(relPosix); ok {
 			if rec, fresh, freshOk := ws.ReadFreshContent(fid); freshOk {
 				data = fresh
+				if rec.Encoding != "" {
+					encoding = rec.Encoding
+				}
 				fromIndex = rec.Content != nil
 			}
 		}
@@ -132,81 +136,45 @@ func ReadSafe(ws *index.Workspace, sp pathutil.SafePath, ranges []Range, denySen
 		if rErr != nil {
 			return Response{}, rErr
 		}
-		if ignore.LikelyBinary(b) {
-			return Response{}, errors.New("binary file refused")
+		dec, decErr := utf8cap.DecodeText(b)
+		if decErr != nil {
+			return Response{}, decErr
 		}
-		data = b
+		data = dec.Data
+		encoding = dec.Encoding
 	}
 
-	totalLines := 0
-	if len(data) > 0 {
-		totalLines = bytes.Count(data, []byte{'\n'})
-		if data[len(data)-1] != '\n' {
-			totalLines++
-		}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
 	}
 
-	segs := make([]Segment, len(ranges))
-	maxNeeded := 0
-	activeCount := 0
-	for i, r := range ranges {
+	segs := make([]Segment, 0, len(ranges))
+	for _, r := range ranges {
 		s := r.Start
 		e := r.End
 		if s < 1 {
 			s = 1
 		}
-		if e <= 0 || e > totalLines {
-			e = totalLines
+		if e <= 0 || e > len(lines) {
+			e = len(lines)
 		}
-		if s > e || s > totalLines {
-			segs[i] = Segment{Start: s, End: e, Lines: []string{}}
+		if s > e || s > len(lines) {
+			segs = append(segs, Segment{Start: s, End: s, Lines: []string{}})
 			continue
 		}
-		segs[i] = Segment{Start: s, End: e, Lines: make([]string, 0, e-s+1)}
-		if e > maxNeeded {
-			maxNeeded = e
-		}
-		activeCount++
+		segLines := make([]string, e-s+1)
+		copy(segLines, lines[s-1:e])
+		segs = append(segs, Segment{Start: s, End: e, Lines: segLines})
 	}
-
-	if activeCount > 0 {
-		lineNo := 0
-		for pos := 0; pos < len(data) && lineNo < maxNeeded; {
-			lineNo++
-			nl := bytes.IndexByte(data[pos:], '\n')
-			var end, next int
-			if nl < 0 {
-				end = len(data)
-				next = len(data)
-			} else {
-				end = pos + nl
-				next = end + 1
-			}
-			lineBytes := data[pos:end]
-			pos = next
-
-			var lineStr string
-			converted := false
-			for i := range segs {
-				if lineNo < segs[i].Start || lineNo > segs[i].End || cap(segs[i].Lines) == 0 {
-					continue
-				}
-				if !converted {
-					if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\r' {
-						lineBytes = lineBytes[:len(lineBytes)-1]
-					}
-					lineStr = string(lineBytes)
-					converted = true
-				}
-				segs[i].Lines = append(segs[i].Lines, lineStr)
-			}
-		}
-	}
-
 	return Response{
 		File:       relPosix,
-		TotalLines: totalLines,
+		TotalLines: len(lines),
 		Segments:   segs,
 		FromIndex:  fromIndex,
+		Encoding:   encoding,
 	}, nil
 }

@@ -15,6 +15,21 @@ interface TopbarProps {
   store: DashboardStore;
 }
 
+function safeReleaseUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 const SECTION_ITEMS: ReadonlyArray<{ id: SectionId; fullKey: I18nKey; shortKey: I18nKey }> = [
   { id: 'kv-cache-card', fullKey: 'navCtxOverview', shortKey: 'navCtxShort' },
   { id: 'safety-audit-card', fullKey: 'navSafetyMonitor', shortKey: 'navSafetyShort' },
@@ -52,19 +67,6 @@ function quotaFillClass(pct: number): string {
   if (pct <= 15) return 'quota-mini-fill is-danger';
   if (pct <= 35) return 'quota-mini-fill is-warn';
   return 'quota-mini-fill';
-}
-
-function safeReleaseUrl(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('https://')) return '';
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
-    return parsed.toString();
-  } catch {
-    return '';
-  }
 }
 
 export function Topbar({ state, store }: TopbarProps): JSX.Element {
@@ -110,11 +112,10 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
   const updateAvailable =
     verIsStatus &&
     verInfo &&
-    verInfo.status === 'update' &&
+    'status' in verInfo &&
+    (verInfo.status === 'update' || verInfo.status === 'update_available') &&
     'latestVersion' in verInfo &&
     Boolean(verInfo.latestVersion);
-  const safeVerReleaseUrl =
-    verInfo && verInfo.ok && 'releaseUrl' in verInfo ? safeReleaseUrl(verInfo.releaseUrl) : '';
   const verError = verInfo && 'error' in verInfo ? verInfo.error : '';
 
   const showBanner =
@@ -238,60 +239,72 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
         </div>
 
         <div class="topbar-right">
-          <button
-            id="quota-header-card"
-            type="button"
-            class="quota-header-card"
-            title={
-              state.quotaRefreshing
-                ? t(locale, 'quotaTipRefreshing')
-                : state.quotaStale
-                  ? t(locale, 'quotaTipStale')
-                  : t(locale, 'quotaTipSynced', {
-                      ago: formatQuotaAgo(state.quotaFetchedAtMs, locale),
-                    })
-            }
-            onClick={() => void store.refreshQuota()}
-          >
-            <span
-              class={`quota-dot ${
-                state.quotaRefreshing ? 'is-busy' : state.quotaStale ? 'is-stale' : ''
-              }`}
-              aria-hidden="true"
-            />
-            {hasQuota ? (
-              <>
-                <span class="quota-window-item tabular">
-                  <span>{t(locale, 'quota5hShort')}</span>
-                  <span class="quota-mini-bar">
-                    <span
-                      class={quotaFillClass(quota5hPct ?? 100)}
-                      style={{ width: `${Math.max(0, Math.min(100, quota5hPct ?? 100))}%` }}
-                    />
+          {quotaSnap?.manualOnly && !quotaSnap?.available ? (
+            <button
+              id="quota-manual-refresh"
+              type="button"
+              class="toggle-chip"
+              title={t(locale, 'quotaClickRefreshTip')}
+              onClick={() => void store.refreshQuota()}
+            >
+              {t(locale, 'quotaClickRefreshTip')}
+            </button>
+          ) : (
+            <button
+              id="quota-header-card"
+              type="button"
+              class="quota-header-card"
+              title={
+                state.quotaRefreshing
+                  ? t(locale, 'quotaTipRefreshing')
+                  : state.quotaStale
+                    ? t(locale, 'quotaTipStale')
+                    : t(locale, 'quotaTipSynced', {
+                        ago: formatQuotaAgo(state.quotaFetchedAtMs, locale),
+                      })
+              }
+              onClick={() => void store.refreshQuota()}
+            >
+              <span
+                class={`quota-dot ${
+                  state.quotaRefreshing ? 'is-busy' : state.quotaStale ? 'is-stale' : ''
+                }`}
+                aria-hidden="true"
+              />
+              {hasQuota ? (
+                <>
+                  <span class="quota-window-item tabular">
+                    <span>{t(locale, 'quota5hShort')}</span>
+                    <span class="quota-mini-bar">
+                      <span
+                        class={quotaFillClass(quota5hPct ?? 100)}
+                        style={{ width: `${Math.max(0, Math.min(100, quota5hPct ?? 100))}%` }}
+                      />
+                    </span>
+                    <span>{quota5hPct ?? '--'}%</span>
+                    <span>
+                      {formatQuotaCountdownShort(quota5hReset, quota5hPct ?? 100, locale)}
+                    </span>
                   </span>
-                  <span>{quota5hPct ?? '--'}%</span>
-                  <span>
-                    {formatQuotaCountdownShort(quota5hReset, quota5hPct ?? 100, locale)}
+                  <span class="quota-window-item tabular" data-popout-hide="true">
+                    <span>{t(locale, 'quotaWkShort')}</span>
+                    <span class="quota-mini-bar">
+                      <span
+                        class={quotaFillClass(quotaWkPct ?? 100)}
+                        style={{ width: `${Math.max(0, Math.min(100, quotaWkPct ?? 100))}%` }}
+                      />
+                    </span>
+                    <span>{quotaWkPct ?? '--'}%</span>
+                    <span>
+                      {formatQuotaCountdownShort(quotaWkReset, quotaWkPct ?? 100, locale)}
+                    </span>
                   </span>
-                </span>
-                <span class="quota-window-item tabular" data-popout-hide="true">
-                  <span>{t(locale, 'quotaWkShort')}</span>
-                  <span class="quota-mini-bar">
-                    <span
-                      class={quotaFillClass(quotaWkPct ?? 100)}
-                      style={{ width: `${Math.max(0, Math.min(100, quotaWkPct ?? 100))}%` }}
-                    />
-                  </span>
-                  <span>{quotaWkPct ?? '--'}%</span>
-                  <span>
-                    {formatQuotaCountdownShort(quotaWkReset, quotaWkPct ?? 100, locale)}
-                  </span>
-                </span>
-              </>
-            ) : (
-              <span>{t(locale, 'quotaClickRefreshTip')}</span>
-            )}
-          </button>
+                </>
+              ) : (
+                <span>{t(locale, 'quotaClickRefreshTip')}</span>
+              )}
+            </button>
+          )}
 
           <button
             id="auto-follow-chip"
@@ -411,7 +424,6 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
             rel="noopener noreferrer"
             title={t(locale, 'starHeaderTip')}
             data-popout-hide="true"
-            onClick={() => void store.handleStarBannerAction('clicked')}
           >
             <StarIcon />
             <span>{t(locale, 'starHeaderLabel')}</span>
@@ -534,10 +546,10 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
                 {t(locale, state.versionInstalling ? 'versionUpdatingBtn' : 'versionUpdateBtn')}
               </button>
             )}
-            {safeVerReleaseUrl && (
+            {verInfo && verInfo.ok && 'releaseUrl' in verInfo && safeReleaseUrl(verInfo.releaseUrl) && (
               <a
                 class="btn btn-sm"
-                href={safeVerReleaseUrl}
+                href={safeReleaseUrl(verInfo.releaseUrl)!}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -621,6 +633,11 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
             <span id="last-updated-text" class="tabular">
               {freshnessText}
             </span>
+            {!state.disconnected && state.lastError && (
+              <span id="refresh-error-text" class="refresh-error-text" role="status" title={state.lastError}>
+                {state.lastError}
+              </span>
+            )}
             <button
               id="refresh-now-btn"
               type="button"

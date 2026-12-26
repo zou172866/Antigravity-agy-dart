@@ -1,14 +1,8 @@
 .git
 .github
-node_modules
-tests
 docs
 native
-sidecars
 assets
-dsh
-scripts
-bin
 *.db
 *.db-shm
 *.db-wal

@@ -52,16 +52,19 @@ func (e FileError) Error() string {
 }
 
 type PlannedFile struct {
-	SafePath        pathutil.SafePath
-	RelPath         string
-	Created         bool
-	Existed         bool
-	Overwrite       bool
-	HunkCount       int
-	LineDelta       int
-	OriginalContent []byte
-	OriginalMode    os.FileMode
-	NewContent      []byte
+	SafePath              pathutil.SafePath
+	RelPath               string
+	Created               bool
+	Existed               bool
+	Overwrite             bool
+	HunkCount             int
+	LineDelta             int
+	ShiftedHunks          []string
+	OriginalContent       []byte
+	OriginalMode          os.FileMode
+	OriginalIsSymlink     bool
+	OriginalSymlinkTarget string
+	NewContent            []byte
 }
 
 type Plan struct {
@@ -71,10 +74,11 @@ type Plan struct {
 }
 
 type AppliedFile struct {
-	Path      string
-	Created   bool
-	HunkCount int
-	LineDelta int
+	Path         string
+	Created      bool
+	HunkCount    int
+	LineDelta    int
+	ShiftedHunks []string
 }
 
 type Receipt struct {
@@ -189,6 +193,8 @@ func prepareCreate(item *mergedItem) (PlannedFile, *FileError) {
 	var existed bool
 	var origContent []byte
 	var origMode os.FileMode = 0o644
+	var origIsSymlink bool
+	var origSymlinkTarget string
 	if lerr == nil {
 		existed = true
 		if lst.IsDir() {
@@ -204,26 +210,35 @@ func prepareCreate(item *mergedItem) (PlannedFile, *FileError) {
 				return PlannedFile{}, &FileError{Path: item.relPath, Message: err.Error()}
 			}
 			origContent = data
+		} else {
+			linkTarget, err := os.Readlink(target)
+			if err != nil {
+				return PlannedFile{}, &FileError{Path: item.relPath, Message: err.Error()}
+			}
+			origIsSymlink = true
+			origSymlinkTarget = linkTarget
 		}
 	}
 
 	oldLines := 0
-	if existed {
+	if existed && !origIsSymlink {
 		oldLines = countLines(string(origContent))
 	}
 	newLines := countLines(*item.create)
 
 	return PlannedFile{
-		SafePath:        item.safePath,
-		RelPath:         item.relPath,
-		Created:         !existed,
-		Existed:         existed,
-		Overwrite:       item.overwrite,
-		HunkCount:       1,
-		LineDelta:       newLines - oldLines,
-		OriginalContent: origContent,
-		OriginalMode:    origMode,
-		NewContent:      []byte(*item.create),
+		SafePath:              item.safePath,
+		RelPath:               item.relPath,
+		Created:               !existed,
+		Existed:               existed,
+		Overwrite:             item.overwrite,
+		HunkCount:             1,
+		LineDelta:             newLines - oldLines,
+		OriginalContent:       origContent,
+		OriginalMode:          origMode,
+		OriginalIsSymlink:     origIsSymlink,
+		OriginalSymlinkTarget: origSymlinkTarget,
+		NewContent:            []byte(*item.create),
 	}, nil
 }
 
@@ -251,7 +266,7 @@ func prepareHunks(item *mergedItem) (PlannedFile, []FileError) {
 	eol := detectDominantEOL(rawStr)
 	norm := strings.ReplaceAll(rawStr, "\r\n", "\n")
 
-	newNorm, appliedMatches, errs := applyHunksInMemory(norm, item.hunks, item.relPath)
+	newNorm, appliedMatches, shiftedHunks, errs := applyHunksInMemory(norm, item.hunks, item.relPath)
 	if len(errs) > 0 {
 		return PlannedFile{}, errs
 	}
@@ -268,6 +283,7 @@ func prepareHunks(item *mergedItem) (PlannedFile, []FileError) {
 		Existed:         true,
 		HunkCount:       appliedMatches,
 		LineDelta:       countLines(newNorm) - countLines(norm),
+		ShiftedHunks:    shiftedHunks,
 		OriginalContent: raw,
 		OriginalMode:    st.Mode().Perm(),
 		NewContent:      []byte(finalStr),
@@ -281,10 +297,11 @@ type textSpan struct {
 	hunkIndex   int
 }
 
-func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, int, []FileError) {
+func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, int, []string, []FileError) {
 	lineStarts := computeLineStarts(norm)
 	var spans []textSpan
 	var errs []FileError
+	var shiftedHunks []string
 
 	for idx, h := range hunks {
 		if h.Target == "" {
@@ -319,6 +336,15 @@ func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, 
 		}
 
 		if len(foundOffsets) == 0 {
+			if !h.ReplaceAll && (h.StartLine > 0 || h.EndLine > 0) {
+				if shiftOff, shiftLabel, _, shiftOK := findUniqueGlobalAutoShift(norm, normTarget, lineStarts, h.StartLine, h.EndLine); shiftOK {
+					foundOffsets = []int{shiftOff}
+					shiftedHunks = append(shiftedHunks, shiftLabel)
+				}
+			}
+		}
+
+		if len(foundOffsets) == 0 {
 			rangeNote := ""
 			if h.StartLine > 0 || h.EndLine > 0 {
 				s := h.StartLine
@@ -331,12 +357,7 @@ func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, 
 				}
 				rangeNote = fmt.Sprintf(" within lines %d-%d", s, e)
 			}
-			hint := ""
-			if h.StartLine > 0 || h.EndLine > 0 {
-				if gIdx := strings.Index(norm, normTarget); gIdx >= 0 {
-					hint = fmt.Sprintf(" Exact match found outside range at L%d — adjust startLine/endLine or omit them.", offsetToLine(lineStarts, gIdx))
-				}
-			}
+			hint := buildTargetNotFoundDiagnostic(norm, normTarget, lineStarts, h.StartLine, h.EndLine, h.ReplaceAll)
 			errs = append(errs, FileError{
 				Path:    displayPath,
 				Message: fmt.Sprintf("hunk #%d: target text not found%s.%s", idx+1, rangeNote, hint),
@@ -373,7 +394,7 @@ func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, 
 	}
 
 	if len(errs) > 0 {
-		return norm, 0, errs
+		return norm, 0, nil, errs
 	}
 
 	sort.Slice(spans, func(i, j int) bool {
@@ -394,7 +415,7 @@ func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, 
 		}
 	}
 	if len(errs) > 0 {
-		return norm, 0, errs
+		return norm, 0, nil, errs
 	}
 
 	var b strings.Builder
@@ -405,7 +426,7 @@ func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, 
 		cursor = sp.end
 	}
 	b.WriteString(norm[cursor:])
-	return b.String(), len(spans), nil
+	return b.String(), len(spans), shiftedHunks, nil
 }
 
 func computeLineStarts(s string) []int {
@@ -414,6 +435,9 @@ func computeLineStarts(s string) []int {
 		if s[i] == '\n' {
 			starts = append(starts, i+1)
 		}
+	}
+	if len(s) > 0 && starts[len(starts)-1] == len(s) {
+		starts = starts[:len(starts)-1]
 	}
 	return starts
 }
@@ -474,8 +498,6 @@ func countLines(s string) int {
 	return n
 }
 
-type writeHookKey struct{}
-
 func Commit(p Plan, mode CommitMode) Receipt {
 	return commitWithWriter(p, mode, writePlannedFile)
 }
@@ -488,10 +510,11 @@ func commitWithWriter(p Plan, mode CommitMode, writer func(PlannedFile) error) R
 		}
 		for _, f := range p.Files {
 			r.Applied = append(r.Applied, AppliedFile{
-				Path:      f.RelPath,
-				Created:   f.Created,
-				HunkCount: f.HunkCount,
-				LineDelta: f.LineDelta,
+				Path:         f.RelPath,
+				Created:      f.Created,
+				HunkCount:    f.HunkCount,
+				LineDelta:    f.LineDelta,
+				ShiftedHunks: append([]string(nil), f.ShiftedHunks...),
 			})
 		}
 		if len(r.Errors) > 0 && len(r.Applied) == 0 {
@@ -517,10 +540,11 @@ func commitWithWriter(p Plan, mode CommitMode, writer func(PlannedFile) error) R
 				continue
 			}
 			r.Applied = append(r.Applied, AppliedFile{
-				Path:      f.RelPath,
-				Created:   f.Created,
-				HunkCount: f.HunkCount,
-				LineDelta: f.LineDelta,
+				Path:         f.RelPath,
+				Created:      f.Created,
+				HunkCount:    f.HunkCount,
+				LineDelta:    f.LineDelta,
+				ShiftedHunks: append([]string(nil), f.ShiftedHunks...),
 			})
 		}
 		if len(r.Applied) == 0 && len(r.Errors) > 0 {
@@ -548,10 +572,11 @@ func commitWithWriter(p Plan, mode CommitMode, writer func(PlannedFile) error) R
 	}
 	for _, f := range written {
 		r.Applied = append(r.Applied, AppliedFile{
-			Path:      f.RelPath,
-			Created:   f.Created,
-			HunkCount: f.HunkCount,
-			LineDelta: f.LineDelta,
+			Path:         f.RelPath,
+			Created:      f.Created,
+			HunkCount:    f.HunkCount,
+			LineDelta:    f.LineDelta,
+			ShiftedHunks: append([]string(nil), f.ShiftedHunks...),
 		})
 	}
 	return r
@@ -670,11 +695,27 @@ func rollbackFiles(written []PlannedFile) ([]string, []FileError) {
 			rolledBack = append(rolledBack, f.RelPath)
 			continue
 		}
+		if f.OriginalIsSymlink {
+			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, FileError{Path: f.RelPath, Message: "rollback remove failed: " + err.Error()})
+				continue
+			}
+			if err := os.Symlink(f.OriginalSymlinkTarget, target); err != nil {
+				errs = append(errs, FileError{Path: f.RelPath, Message: "rollback symlink restore failed: " + err.Error()})
+				continue
+			}
+			if got, rerr := os.Readlink(target); rerr != nil || got != f.OriginalSymlinkTarget {
+				errs = append(errs, FileError{Path: f.RelPath, Message: "rollback symlink verification mismatch"})
+				continue
+			}
+			rolledBack = append(rolledBack, f.RelPath)
+			continue
+		}
 		mode := f.OriginalMode
 		if mode == 0 {
 			mode = 0o644
 		}
-		if err := os.WriteFile(target, f.OriginalContent, mode); err != nil {
+		if err := writeAtomicBytes(target, f.OriginalContent, mode); err != nil {
 			errs = append(errs, FileError{Path: f.RelPath, Message: "rollback restore failed: " + err.Error()})
 			continue
 		}
@@ -685,4 +726,36 @@ func rollbackFiles(written []PlannedFile) ([]string, []FileError) {
 		rolledBack = append(rolledBack, f.RelPath)
 	}
 	return rolledBack, errs
+}
+
+func writeAtomicBytes(target string, content []byte, mode os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".agy-rollback-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tmpName, mode); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

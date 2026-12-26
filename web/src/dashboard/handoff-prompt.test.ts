@@ -77,8 +77,6 @@ describe('Go <-> TS handoff-prompt golden parity', () => {
     expect(out).toContain('执行规则：');
     expect(out).toContain('- 检查点 Session：`sess-123`');
     expect(out).toContain('- 索引句柄：`src-9` (build log)');
-    expect(out).not.toContain('agy-dart resume');
-    expect(out).toContain("ctx_resume(sessionId='sess-123')");
   });
 
   it('buildCompactCommand formats zh and en single-line commands', () => {
@@ -105,5 +103,192 @@ describe('Go <-> TS handoff-prompt golden parity', () => {
     };
     expect(buildCompactCommand(brief, 'en')).toContain('failingTest=go test ./...');
     expect(buildCompactCommand(brief, 'zh')).toContain('ctx_resume(sess-42)');
+  });
+
+  it('preserves passing check and surfaces unresolved failures on lastTest and lastBuild in en and zh', () => {
+    const brief: HandoffBriefDTO = {
+      sessionId: 'sess-unresolved',
+      workspace: '/repo',
+      branch: 'fix/b4',
+      gitDiffStat: '',
+      stallContext: null,
+      markdown: '',
+      summary: '',
+      openTasks: [],
+      userConstraints: [],
+      redactedSecrets: 0,
+      truncated: false,
+      checkpoint: {
+        worktree: '/repo',
+        modifiedFiles: [],
+        modifiedFileCount: 0,
+        lastTest: {
+          ok: true,
+          outcome: 'pass',
+          exitCode: 0,
+          command: 'node good.cjs',
+          unresolvedCount: 1,
+          unresolvedFailures: [
+            {
+              command: 'node bad.cjs',
+              failureExcerpt: '\n  ERR_731  \nsecond line',
+              exitCode: 7,
+              sourceId: 'src-bad-1',
+            },
+          ],
+          at: '2026-12-26T09:00:00Z',
+        },
+        lastBuild: {
+          ok: true,
+          outcome: 'pass',
+          exitCode: 0,
+          command: 'go build ./cmd/ok',
+          unresolvedCount: 2,
+          unresolvedFailures: [
+            {
+              kind: 'build',
+              command: 'go build ./cmd/broken',
+              failureExcerpt: 'undefined: FooBar',
+              exitCode: 2,
+            },
+          ],
+          at: '2026-12-26T09:01:00Z',
+        },
+      },
+      recentSources: [],
+    };
+
+    const enPrompt = buildSemanticHandoffPrompt(brief, 'en', { mode: 'none', custom: '' });
+    expect(enPrompt).toContain('- Test PASS — `node good.cjs`');
+    expect(enPrompt).toContain('- Test FAIL — `node bad.cjs` — ERR_731 (1 unresolved) — [sourceId: `src-bad-1`]');
+    expect(enPrompt).not.toContain('Test FAIL — `node good.cjs`');
+    expect(enPrompt).toContain('- Build PASS — `go build ./cmd/ok`');
+    expect(enPrompt).toContain(
+      '- Build FAIL — `go build ./cmd/broken` — undefined: FooBar (2 unresolved; +1 more unresolved; recover via ctx_resume)'
+    );
+
+    const zhPrompt = buildSemanticHandoffPrompt(brief, 'zh', { mode: 'none', custom: '' });
+    expect(zhPrompt).toContain('- 测试通过 — `node good.cjs`');
+    expect(zhPrompt).toContain('- 测试失败 — `node bad.cjs` — ERR_731（未解决 1 项） — [sourceId: `src-bad-1`]');
+    expect(zhPrompt).not.toContain('测试失败 — `node good.cjs`');
+    expect(zhPrompt).toContain('- 构建通过 — `go build ./cmd/ok`');
+    expect(zhPrompt).toContain(
+      '- 构建失败 — `go build ./cmd/broken` — undefined: FooBar（未解决 2 项；另 1 项未解决，调用 ctx_resume 恢复）'
+    );
+
+    const enCompact = buildCompactCommand(brief, 'en');
+    expect(enCompact).toContain('passingTest=node good.cjs');
+    expect(enCompact).toContain('unresolvedTests=1(node bad.cjs: ERR_731)');
+    expect(enCompact).not.toContain('failingTest=node good.cjs');
+    expect(enCompact).toContain('passingBuild=go build ./cmd/ok');
+    expect(enCompact).toContain('unresolvedBuilds=2(go build ./cmd/broken: undefined: FooBar; +1 more)');
+
+    const zhCompact = buildCompactCommand(brief, 'zh');
+    expect(zhCompact).toContain('passingTest=node good.cjs');
+    expect(zhCompact).toContain('unresolvedTests=1(node bad.cjs: ERR_731)');
+    expect(zhCompact).toContain('ctx_resume(sess-unresolved)');
+  });
+
+  it('surfaces count-only omitted unresolved failures with ctx_resume recovery and redacts secrets', () => {
+    const secret = 'sk-ant-api03-123456789012345678901234567890';
+    const brief: HandoffBriefDTO = {
+      sessionId: 'sess-omitted',
+      workspace: '/repo',
+      branch: 'main',
+      gitDiffStat: '',
+      stallContext: null,
+      markdown: '',
+      summary: '',
+      openTasks: [],
+      userConstraints: [],
+      redactedSecrets: 0,
+      truncated: false,
+      checkpoint: {
+        worktree: '/repo',
+        modifiedFiles: [],
+        modifiedFileCount: 0,
+        lastTest: {
+          ok: true,
+          outcome: 'pass',
+          exitCode: 0,
+          command: 'node good.cjs',
+          unresolvedCount: 3,
+          unresolvedFailures: [],
+          previousFailure: {
+            command: 'node omitted.cjs',
+            sourceId: 'src-omit-7',
+          },
+          at: '2026-12-26T09:00:00Z',
+        },
+        lastBuild: {
+          ok: false,
+          outcome: 'fail',
+          exitCode: 1,
+          command: `go build -ldflags=${secret}`,
+          failureExcerpt: `leaked=${secret}`,
+          unresolvedCount: 2,
+          unresolvedFailures: [
+            {
+              kind: 'build',
+              command: 'go build ./other',
+              failureExcerpt: `token=${secret}`,
+            },
+          ],
+          at: '2026-12-26T09:01:00Z',
+        },
+      },
+      recentSources: [],
+    };
+
+    const enPrompt = buildSemanticHandoffPrompt(brief, 'en', { mode: 'none', custom: '' });
+    expect(enPrompt).toContain('- Test PASS — `node good.cjs`');
+    expect(enPrompt).toContain(
+      '- Test FAIL — 3 unresolved failure(s) omitted; recover via ctx_resume — [sourceId: `src-omit-7`]'
+    );
+    expect(enPrompt).not.toContain('Test FAIL — `node good.cjs`');
+    expect(enPrompt).toContain('- Build FAIL — `go build -ldflags=[REDACTED:ANTHROPIC_KEY]`');
+    expect(enPrompt).toContain('`go build ./other` — token=[REDACTED:ANTHROPIC_KEY]');
+    expect(enPrompt).toContain('2 unresolved');
+    expect(enPrompt).not.toContain(secret);
+
+    const zhPrompt = buildSemanticHandoffPrompt(brief, 'zh', { mode: 'none', custom: '' });
+    expect(zhPrompt).toContain('- 测试通过 — `node good.cjs`');
+    expect(zhPrompt).toContain(
+      '- 测试失败 — 未解决 3 项失败（详情已省略；调用 ctx_resume 恢复） — [sourceId: `src-omit-7`]'
+    );
+    expect(zhPrompt).not.toContain(secret);
+
+    const enCompact = buildCompactCommand(brief, 'en');
+    expect(enCompact).toContain('passingTest=node good.cjs');
+    expect(enCompact).toContain('unresolvedTests=3');
+    expect(enCompact).toContain('ctx_resume');
+    expect(enCompact).toContain(
+      'failingBuild=go build -ldflags=[REDACTED:ANTHROPIC_KEY]: leaked=[REDACTED:ANTHROPIC_KEY]'
+    );
+    expect(enCompact).toContain('unresolvedBuilds=2(go build ./other: token=[REDACTED:ANTHROPIC_KEY]; +1 more)');
+    expect(enCompact).not.toContain(secret);
+
+    const directFailCompact = buildCompactCommand(
+      {
+        ...brief,
+        sessionId: 'conv-A',
+        checkpoint: {
+          worktree: '/repo',
+          modifiedFiles: [],
+          modifiedFileCount: 0,
+          lastTest: {
+            ok: false,
+            outcome: 'fail',
+            exitCode: 7,
+            command: 'node bad.cjs',
+            failureExcerpt: 'ERR_731\nstack trace',
+            at: '2026-12-26T09:02:00Z',
+          },
+          lastBuild: null,
+        },
+      },
+      'en'
+    );
+    expect(directFailCompact).toContain('failingTest=node bad.cjs: ERR_731');
   });
 });

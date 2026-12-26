@@ -17,23 +17,29 @@ const (
 	previewTotalByteLimit = 40 * 1024
 )
 
+// RecoveryTarget represents one resolved file target and its split rule text
+// for multi-file withdrawals or prohibitions.
 type RecoveryTarget struct {
 	Text string
 	File string
 }
 
+// RecoveryScopeMember represents one member of an exclusive scope with its original separator.
 type RecoveryScopeMember struct {
 	File      string
 	Name      string
 	Separator string
 }
 
+// RecoveryScope preserves the original lead, members, and suffix of an exclusive multi-file scope
+// so revoking one member shrinks the scope rather than discarding the entire list.
 type RecoveryScope struct {
 	Members []RecoveryScopeMember
 	Lead    string
 	Suffix  string
 }
 
+// RecoveryDecision classifies an actionable user constraint or spoken correction.
 type RecoveryDecision struct {
 	Kind        transcript.InstructionKind
 	Action      string
@@ -51,6 +57,7 @@ type RecoveryDecision struct {
 	ReleaseType string
 }
 
+// ConstraintsResult extends ExtractUserConstraints with omission/authority metadata.
 type ConstraintsResult struct {
 	Rules               []string
 	Incomplete          bool
@@ -65,8 +72,8 @@ var (
 	reRoundPrefix      = lazyre.New(`^(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)[，,：:\s]*`)
 	reCodePause        = lazyre.New(`^(?:(?:源码|源代码|代码)也?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)|(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)(?:源码|源代码|代码))了?(?:$|[，,])`)
 	reReadOnlyInspect  = lazyre.New(`^[，,]\s*(?:帮我)?(?:只|就)?(?:看看|看一下|检查一下|只读检查)(?:就行|即可|就好)?$`)
-	reReadOnlySwitch   = lazyre.New(`(?i)^(?:(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:(?:任何|所有)?文件|任何内容|任何东西)|(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?|(?:please\s+)?(?:(?:switch\s+to\s+|stay\s+|remain\s+)?read[- ]only(?:\s+mode|\s+review)?|(?:do\s+not|don't|never|you\s+must\s+not)\s+(?:edit|modify|change|touch)\s+(?:any\s+files?|anything|files?)))$`)
-	reRevokeAllPerms   = lazyre.New(`(?i)^(?:(?:please\s+|i\s+(?:now\s+|hereby\s+)?)?(?:revoke|withdraw|rescind|cancel)\s+all\s+(?:previous|prior|earlier)?\s*(?:permissions?|authorizations?)|(?:请)?(?:撤销|撤回|收回|取消)(?:所有|全部)(?:之前|此前|先前|刚才)?(?:的)?(?:权限|授权|许可))$`)
+	reReadOnlySwitch   = lazyre.New(`(?i)^(?:(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?(?:文件|东西|内容)|(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?|(?:please\s+)?(?:(?:switch\s+to\s+|stay\s+|remain\s+)?read[- ]only(?:\s+mode|\s+review)?|(?:do\s+not|don't|never|you\s+must\s+not)\s+(?:edit|modify|change|touch)\s+(?:(?:any\s+)?files?|anything)))$`)
+	reRevokeAllPerms   = lazyre.New(`(?i)^(?:(?:please\s+|now\s+)?(?:i\s+(?:hereby\s+|now\s+)?)?(?:revoke|withdraw|rescind|cancel)\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:permissions?|authorizations?|grants?)|(?:请)?(?:撤销|撤回|收回|取消)(?:所有|全部)?(?:之前|此前|先前|刚才|上面)的?(?:所有|全部)?(?:权限|许可|授权))$`)
 	rePrevSrcRevoked   = lazyre.New(`(?i)^(?:(?:上一轮|之前|此前|先前|上次)的?(?:源码|源文件|源代码)(?:修改)?授权(?:到此结束|已撤销|已失效)|(?:the\s+)?(?:previous|prior)\s+(?:source(?:[- ]code)?|source[- ]file)\s+(?:edit\s+)?(?:authorization|permission)\s+(?:has\s+ended|is\s+revoked|is\s+withdrawn))$`)
 	reTrailingQuestion = lazyre.New(`(?:\?|？|(?:吗|么|呢))$`)
 	rePriorApprovalQ   = lazyre.New(`(?:^|[、，,\s])之前[^，,]*(?:是否(?:允许|可以|批准)?|能否|可否)(?:发布|上线|部署)$`)
@@ -89,8 +96,8 @@ var (
 	reDecisionRoundLead = lazyre.New(`(?i)^(?:(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)(?:先)?[，,：:\s]*|(?:for|in) (?:this|the current) (?:round|turn|task)[,:]?\s+)`)
 	reTrailingTestAsk   = lazyre.New(`(?i)(?:，|,)\s*(?:(?:改完|完成后|然后|再)\s*(?:请)?(?:跑|运行)(?:一下)?测试|then run (?:the )?tests)$`)
 
-	reGrantPrefix = lazyre.New(`(?i)^(?:(?:现在|现已)?(?:允许|可以)(?:编辑|修改|改动|改|读取|查看)\s*|(?:you\s+(?:may|can)\s+(?:now\s+)?|you\s+are\s+(?:now\s+)?(?:allowed|authorized)\s+to\s+)(?:edit|modify|read|view)\s+)`)
-	reOnlyPrefix  = lazyre.New(`(?i)^(?:(?:现在|目前)?(?:只|仅)(?:允许|可以|能|可)?(?:编辑|修改|改动|改)\s*|(?:you\s+(?:may|can)\s+)?(?:only\s+(?:edit|modify|append\s+to)|(?:edit|modify|append\s+to)\s+only)\s+)`)
+	reGrantPrefix = lazyre.New(`(?i)^(?:(?:其实|实际上|算了|改一下|改为|改成|不好意思|抱歉|等等|好吧|行吧|还是)[,，:：\s]*|(?:actually|instead|well|sorry|okay|ok|alright|never\s*mind|scratch\s+that)[,，:：\s]+)?(?:(?:现在|现已)?(?:你(?:现在|现已)?(?:可以|允许)|请(?:你)?|允许|可以|批准)(?:编辑|修改|改动|改|读取|查看)\s*|(?:you\s+(?:may|can)\s+(?:now\s+)?|(?:you\s+are|you['’]re)\s+(?:now\s+)?(?:allowed|authorized|permitted)\s+to\s+)(?:edit|modify|read|view)\s+)`)
+	reOnlyPrefix  = lazyre.New(`(?i)^(?:(?:现在|目前)?(?:只|仅)(?:允许|可以|能|可)?(?:编辑|修改|改动|改|追加)\s*|(?:you\s+(?:may|can|are\s+allowed\s+to|are\s+authorized\s+to)\s+|you['’]re\s+(?:allowed|authorized)\s+to\s+)?(?:only\s+(?:edit|modify|append\s+to)|(?:edit|modify|append\s+to)\s+only)\s+)`)
 	reBanPrefix   = lazyre.New(`(?i)^(?:(?:现在|请)?(?:禁止|严禁|不要|不得|切勿|请勿|不能|不再允许|不允许|不可以|不可)(?:再)?(?:编辑|修改|改动|改|动|追加|新增|添加|读取|查看)\s*|(?:(?:please|now)\s+)?(?:you\s+)?(?:do\s+not|don't|never|must\s+not|may\s+no\s+longer|are\s+no\s+longer\s+(?:allowed|authorized)\s+to|are\s+not\s+allowed\s+to)\s+(?:edit|modify|touch|append\s+to|read|view)\s+)`)
 
 	reZhWithdraw1 = lazyre.New(`^(?:请)?(?:我(?:现在|已)?|现在)?(?:撤销|撤回|收回|取消)(?:刚才|刚刚|之前|此前|先前)?(?:你)?(?:对)?\s*(\S(?:.*\S)?)\s*的(编辑|修改|追加|新增|添加|读取|查看|读|写)?(?:权限|许可|授权)$`)
@@ -117,19 +124,20 @@ var (
 	reReleaseMention    = lazyre.New(`(?i)(?:发布|上线|部署|\b(?:release|publish|deploy|ship)\b)`)
 	reReleaseCondWords  = lazyre.New(`(?i)(?:前不得|不得|禁止|不能|必须|才能|方可|才可|仅当|只有|除非|未经|等待|\b(?:must not|do not|don't|unless|until|only (?:if|after)|requires?|wait for)\b)`)
 
-	reTestStatus  = lazyre.New(`(?i)^(?:(?:我(?:已|已经)?)?确认(?:验收)?测试(?:已|已经)?(?:通过|失败)|(?:i confirm(?: that)? |confirmed[: ,]+)?(?:the )?(?:acceptance )?tests? (?:have |has )?(?:passed|failed))$`)
-	reZhPhase     = lazyre.New(`^(批次|阶段)\s+([\w.+-]{1,100})\s*(?:仍在进行(?:中)?|进行中|尚未开始|已经?开始|已经?结束|已经?完成|已经?暂停|已经?关闭)$`)
-	reEnPhase     = lazyre.New(`(?i)^(?:the )?(batch|phase)\s+([\w.+-]{1,100})\s+(?:is (?:still |not )?(?:in progress|active|open|closed|complete)|has (?:begun|started|ended|finished|closed))$`)
-	reZhPhaseCond = lazyre.New(`^(?:只有在|仅在|只在|仅当|在)(批次|阶段)\s+([\w.+-]{1,100})\s*(?:进行|有效|开放|开始|结束|完成)`)
-	reEnPhaseCond = lazyre.New(`(?i)^(?:only (?:while|after|before)|while|until|after|before) (?:the )?(batch|phase)\s+([\w.+-]{1,100})(?:\s|,|$)`)
-	rePhasePermit = lazyre.New(`(?i)(?:允许|可以|禁止|不得|授权|\b(?:may|authorized|allowed|must not|do not)\b)`)
+	reTestStatus     = lazyre.New(`(?i)^(?:(?:我(?:已|已经)?)?确认(?:验收)?测试(?:已|已经)?(?:通过|失败)|(?:i confirm(?: that)? |confirmed[: ,]+)?(?:the )?(?:acceptance )?tests? (?:have |has )?(?:passed|failed))$`)
+	reKeepTestsGreen = lazyre.New(`(?i)(?:^|:\s*)keep\s+(?:all\s+)?tests?\s+green$`)
+	reZhPhase        = lazyre.New(`^(批次|阶段)\s+([\w.+-]{1,100})\s*(?:仍在进行(?:中)?|进行中|尚未开始|已经?开始|已经?结束|已经?完成|已经?暂停|已经?关闭)$`)
+	reEnPhase        = lazyre.New(`(?i)^(?:the )?(batch|phase)\s+([\w.+-]{1,100})\s+(?:is (?:still |not )?(?:in progress|active|open|closed|complete)|has (?:begun|started|ended|finished|closed))$`)
+	reZhPhaseCond    = lazyre.New(`^(?:只有在|仅在|只在|仅当|在)(批次|阶段)\s+([\w.+-]{1,100})\s*(?:进行|有效|开放|开始|结束|完成)`)
+	reEnPhaseCond    = lazyre.New(`(?i)^(?:only (?:while|after|before)|while|until|after|before) (?:the )?(batch|phase)\s+([\w.+-]{1,100})(?:\s|,|$)`)
+	rePhasePermit    = lazyre.New(`(?i)(?:允许|可以|禁止|不得|授权|\b(?:may|authorized|allowed|must not|do not)\b)`)
 
 	reQuoteExample   = lazyre.New(`(?i)^(?:[「『“"'‘` + "`" + `]|(?:示例|例子|举例|引用|原文)[：:]|(?:example|e\.g\.|quote):)`)
 	reExtensionless  = lazyre.New(`(?i)^(?:Dockerfile|Makefile|LICENSE|README|Gemfile|Rakefile|Procfile)$`)
 	reMultiFileSplit = lazyre.New(`(?i)\s*[,，、]\s*(?:(?:and|or)\s+)?|\s+(?:和|与|及|and|or)\s+`)
 	reTaskChecklist  = lazyre.New(`^(\s*)[-*+]\s+\[([ xX~/-])\]\s*(.*)$`)
 	reSiblingList    = lazyre.New(`^\s*(?:[-*+]|\d+[.)])\s+`)
-	reDocPath        = lazyre.New(`(?i)\.(?:md|mdx|txt|rst|adoc)$`)
+	reDocPath        = lazyre.New(`(?i)(?:\.(?:md|mdx|txt|rst|adoc)|(?:^|[/\\])(?:docs?|documentation)[/\\](?:README|CHANGELOG|LICENSE|NOTES))$`)
 
 	reCmdLimitStopLead   = lazyre.New(`^(?:请)?(?:先|暂时)?(?:禁止|严禁|不得|不要|别|请勿|切勿|不可)\s*`)
 	reCmdLimitWaitSuffix = lazyre.New(`[，,]\s*(?:请)?等我(?:确认|批准|同意|点头|通知|消息)$`)
@@ -144,7 +152,6 @@ var (
 	reNeedsConfirmation            = lazyre.New(`(?i)(?:等待?|等到|须经|需经|待)(?:我|本人|用户|人工|审批人|负责人|再次|明确|最终|的|\s){0,8}(?:确认|批准|审批|同意|授权)|(?:确认|批准|审批|同意|授权)(?:后|之后)(?:才|方)|\b(?:wait for|pending|subject to|until|requires?) (?:my |your |explicit |final )?(?:confirmation|approval|authorization|consent)\b`)
 	reExampleScopeZh               = lazyre.New(`^(?:((?:上|前)(?:一)?句(?:话)?|(?:上面|前面)那句(?:话)?)|以上|上面|上述|前面)(?:的?(?:内容|文字|指令|命令))?\s*(?:仅仅?|只|都只)?(?:(?:是|为|作(?:为)?)(?:一[个条])?(?:错误)?(?:示例|例子|举例|引用|原文)|供参考)`)
 	reExampleScopeEn               = lazyre.New(`(?i)^(?:the )?(?:(previous|preceding|last) (?:sentence|line|instruction)|above(?: text)?) (?:is|was) (?:(?:just|only|merely) )?(?:an? )?(?:example|illustration|quotation)\b`)
-	reStandingDirectiveEN          = lazyre.New(`(?i)^(?:please\s+)?always\s+(?:enforce|keep|require|follow|maintain|preserve|apply|check|verify)\b`)
 	reClauseSep                    = lazyre.New(`(?i)[,，]\s*(?:同时|然后|另外|并且|并|但是|但|(?:and(?: then)?|but|then|also)\s+)?`)
 	reHoldWait                     = lazyre.New(`^(.*?)(?:必须|需要|还要|须|要|需|请)?(?:先)?(?:等待?|等到|待)(?:我|本人|用户)?(?:明确|再次)?(?:确认|批准|同意)(?:后|之后)?(?:才能开始|才能执行|方可执行)?$`)
 	reHoldAfter                    = lazyre.New(`^(?:请)?(?:等待?|等到|待)(?:我|用户)?(?:明确|再次)?(?:确认|批准|同意)后(?:才|再|才能)(.+)$`)
@@ -153,6 +160,7 @@ var (
 	reReleaseApprovalWithdrawnLead = lazyre.New(`^(?:发布)?(?:批准|授权)(?:已)?(?:撤回|撤销|取消)$`)
 )
 
+// InstructionLine redacts secrets and strips control characters without folding internal spaces or tabs.
 func InstructionLine(raw string, budget int) string {
 	redacted, _ := security.Redact(strings.ToValidUTF8(raw, "\uFFFD"))
 	var b strings.Builder
@@ -315,6 +323,7 @@ func decisionPath(target string) (string, bool) {
 	if file == "" || len(file) > 4096 || (!quoted && strings.ContainsAny(file, " \t\r\n,，、")) {
 		return "", false
 	}
+	// Allow optional drive/tilde prefix and Unicode letters/marks/digits plus path punctuation.
 	rest := file
 	if len(rest) >= 3 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z')) && rest[1] == ':' && (rest[2] == '/' || rest[2] == '\\') {
 		rest = rest[3:]
@@ -491,7 +500,7 @@ func explicitFileDecision(clause string, allowOrdinaryGrant bool) (RecoveryDecis
 		Action:    action,
 		Grant:     permitted,
 		Exclusive: exclusive,
-		Append:    strings.Contains(lowOp, "append"),
+		Append:    strings.Contains(lowOp, "append") || strings.Contains(opWord, "追加"),
 	}
 	if f, ok := decisionPath(target); ok {
 		base.File = f
@@ -501,6 +510,8 @@ func explicitFileDecision(clause string, allowOrdinaryGrant bool) (RecoveryDecis
 		return base, true
 	}
 
+	// Multi-file split on unquoted separators while preserving quoted paths with spaces/"and".
+	// Keep original separators for an exclusive scope so revoking one member shrinks rather than discards it.
 	q := maskQuotedSpansForLine(target)
 	sepLocs := reMultiFileSplit.FindAllStringIndex(q.masked, -1)
 	if len(sepLocs) == 0 {
@@ -643,8 +654,11 @@ func decisionClauses(masked string, q maskedLine) []string {
 		tail := strings.TrimSpace(masked[after:end])
 		stop, stopOK := ClassifyRecoveryInstruction(q.toOriginalText(tail))
 		condition := needsConfirmation(q.toTriggerText(tail))
-		tailIsGrant := stopOK && (stop.Kind == transcript.InstructionGrant || stop.Kind == transcript.InstructionScope)
-		if !condition && !tailIsGrant && (!stopOK || (stop.Kind != transcript.InstructionRevocation && stop.Kind != transcript.InstructionRestriction)) {
+		isStopOrGrant := stopOK && (stop.Kind == transcript.InstructionRevocation ||
+			stop.Kind == transcript.InstructionRestriction ||
+			stop.Kind == transcript.InstructionGrant ||
+			stop.Kind == transcript.InstructionScope)
+		if !condition && !isStopOrGrant {
 			continue
 		}
 		lead := strings.TrimSpace(masked[start:sep[0]])
@@ -653,12 +667,9 @@ func decisionClauses(masked string, q maskedLine) []string {
 		}
 		earlier, earlierOK := ClassifyRecoveryInstruction(q.toOriginalText(lead))
 		if !earlierOK ||
-			(earlier.Action != "edit" && earlier.Action != "read" && earlier.Action != "file" && earlier.Action != "release" && earlier.Action != "append" && earlier.Action != "all") ||
+			(earlier.Action != "edit" && earlier.Action != "read" && earlier.Action != "file" && earlier.Action != "release" && earlier.Action != "append") ||
 			earlier.Kind == transcript.InstructionReleaseCondition || earlier.Uncertain ||
 			(earlier.Exclusive && !earlier.Grant && stopOK && stop.Exclusive) {
-			continue
-		}
-		if tailIsGrant && !condition && earlier.Kind != transcript.InstructionRestriction && earlier.Kind != transcript.InstructionRevocation {
 			continue
 		}
 		if earlier.Kind == transcript.InstructionGrant || earlier.Kind == transcript.InstructionScope {
@@ -710,6 +721,8 @@ func approvalHold(body string) (RecoveryDecision, bool) {
 	return RecoveryDecision{}, false
 }
 
+// ClassifyRecoveryInstruction classifies a user instruction/correction into a
+// structured decision for newest-wins superseding resolution.
 func ClassifyRecoveryInstruction(text string) (RecoveryDecision, bool) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || reQuoteExample.MatchString(trimmed) {
@@ -805,13 +818,16 @@ func ClassifyRecoveryInstruction(text string) (RecoveryDecision, bool) {
 		return RecoveryDecision{Kind: transcript.InstructionRestriction, Action: "edit", Exclusive: true, Grant: false}, true
 	}
 	if reRevokeAllPerms.MatchString(s) {
-		return RecoveryDecision{Kind: transcript.InstructionRevocation, Action: "all", Unresolved: true}, true
+		return RecoveryDecision{Kind: transcript.InstructionRevocation, Action: "all"}, true
 	}
 	if rePrevSrcRevoked.MatchString(s) {
 		return RecoveryDecision{Kind: transcript.InstructionRevocation, Action: "previous-source-edit"}, true
 	}
 	if reTestStatus.MatchString(s) {
 		return RecoveryDecision{Kind: "test-status", Action: "tests"}, true
+	}
+	if reKeepTestsGreen.MatchString(s) {
+		return RecoveryDecision{Kind: transcript.InstructionRestriction, Action: "tests"}, true
 	}
 	if m := reZhPhase.FindStringSubmatch(s); len(m) == 3 {
 		return RecoveryDecision{Kind: "phase-status", Action: "phase", Target: "phase:" + m[2]}, true
@@ -914,6 +930,7 @@ func ClassifyRecoveryInstruction(text string) (RecoveryDecision, bool) {
 	return RecoveryDecision{}, false
 }
 
+// ClassifyRecoveryKind returns the InstructionKind for prioritization and preview.
 func ClassifyRecoveryKind(text string) transcript.InstructionKind {
 	if rePriorApprovalQ.MatchString(strings.TrimSpace(text)) {
 		return transcript.InstructionGeneral
@@ -943,30 +960,4 @@ type parsedRule struct {
 	skip        bool
 	replacedBy  *parsedRule
 	visible     bool
-}
-
-type parseCheckpoint struct {
-	rulesLen       int
-	itemsLen       int
-	conditional    bool
-	prerequisite   bool
-	qualifiedGrant bool
-	hasPermission  bool
-}
-
-type reportState struct {
-	indent     int
-	heading    bool
-	blank      bool
-	hasListInd bool
-	listIndent int
-}
-
-type parsedInstructionMessage struct {
-	rules               []*parsedRule
-	listItems           []string
-	prerequisite        bool
-	qualifiedGrant      bool
-	previousTurnExample string
-	lastSentence        parseCheckpoint
 }

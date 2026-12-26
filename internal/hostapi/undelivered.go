@@ -1,6 +1,7 @@
 package hostapi
 
 import (
+	"agy-dart/internal/lazyre"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,7 +9,6 @@ import (
 	"strings"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 )
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -134,9 +135,9 @@ func SystemBinary(name string) (string, error) {
 	return "", fmt.Errorf("proc: system binary %q not found in System32", name)
 }
 
-func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, error) {
+func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return -1, errors.Is(err, context.DeadlineExceeded), err
+		return -1, errors.Is(err, context.DeadlineExceeded), false, false, err
 	}
 
 	cmd := exec.Command(s.Path, s.Args...)
@@ -145,8 +146,22 @@ func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, e
 		cmd.Env = s.Env
 	}
 	cmd.Stdin = s.Stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+
+	var (
+		pipes   *drainablePipes
+		pipeErr error
+	)
+	if s.DrainAfterExit > 0 {
+		pipes, pipeErr = newDrainablePipes(stdout, stderr)
+		if pipeErr != nil {
+			return -1, false, false, false, pipeErr
+		}
+		cmd.Stdout = pipes.outW
+		cmd.Stderr = pipes.errW
+	} else {
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+	}
 
 	attr := &syscall.SysProcAttr{
 		HideWindow:    true,
@@ -157,9 +172,11 @@ func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, e
 	}
 	cmd.SysProcAttr = attr
 
-	job, err := createKillOnCloseJob()
+	// When DrainAfterExit is set, allow surviving detached grandchildren (e.g. build
+	// daemons) to outlive normal child exit while still terminating the tree on ctx.Done.
+	job, err := createJobObject(s.DrainAfterExit <= 0)
 	if err != nil {
-		return runWithoutJob(ctx, cmd)
+		return runWithoutJob(ctx, cmd, pipes, s.DrainAfterExit)
 	}
 
 	var (
@@ -178,7 +195,13 @@ func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, e
 	defer closeJob()
 
 	if err := cmd.Start(); err != nil {
-		return -1, false, err
+		if pipes != nil {
+			pipes.closeAll()
+		}
+		return -1, false, false, false, err
+	}
+	if pipes != nil {
+		pipes.startReaders()
 	}
 
 	pid := uint32(cmd.Process.Pid)
@@ -186,12 +209,18 @@ func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, e
 		_ = resumeProcessThreads(pid)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return -1, false, err
+		if pipes != nil {
+			pipes.forceCloseReaders()
+		}
+		return -1, false, false, false, err
 	}
 	if err := resumeProcessThreads(pid); err != nil {
 		_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
 		_ = cmd.Wait()
-		return -1, false, err
+		if pipes != nil {
+			pipes.forceCloseReaders()
+		}
+		return -1, false, false, false, err
 	}
 
 	done := make(chan error, 1)
@@ -201,8 +230,12 @@ func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, e
 
 	select {
 	case err := <-done:
+		var stdoutCut, stderrCut bool
+		if pipes != nil {
+			stdoutCut, stderrCut = pipes.drain(ctx, s.DrainAfterExit)
+		}
 		closeJob()
-		return exitCodeFromErr(err), false, err
+		return exitCodeFromErr(err), false, stdoutCut, stderrCut, err
 	case <-ctx.Done():
 		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 		mu.Lock()
@@ -213,18 +246,167 @@ func runCmd(ctx context.Context, s Spec, stdout, stderr io.Writer) (int, bool, e
 		}
 		closeJob()
 		waitErr := <-done
+		var stdoutCut, stderrCut bool
+		if pipes != nil {
+			stdoutCut, stderrCut = pipes.drainAfterKill(100 * time.Millisecond)
+		}
 		code := exitCodeFromErr(waitErr)
 		if code == 0 {
 			code = 1
 		}
-		return code, timedOut, ctx.Err()
+		return code, timedOut, stdoutCut, stderrCut, ctx.Err()
 	}
 }
 
-func runWithoutJob(ctx context.Context, cmd *exec.Cmd) (int, bool, error) {
+type drainablePipes struct {
+	outR, outW *os.File
+	errR, errW *os.File
+	stdout     io.Writer
+	stderr     io.Writer
+	outDone    chan struct{}
+	errDone    chan struct{}
+}
+
+func newDrainablePipes(stdout, stderr io.Writer) (*drainablePipes, error) {
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, err
+	}
+	return &drainablePipes{
+		outR:   outR,
+		outW:   outW,
+		errR:   errR,
+		errW:   errW,
+		stdout: stdout,
+		stderr: stderr,
+	}, nil
+}
+
+func (p *drainablePipes) closeAll() {
+	_ = p.outW.Close()
+	_ = p.errW.Close()
+	_ = p.outR.Close()
+	_ = p.errR.Close()
+}
+
+func (p *drainablePipes) startReaders() {
+	_ = p.outW.Close()
+	_ = p.errW.Close()
+	p.outDone = make(chan struct{})
+	p.errDone = make(chan struct{})
+	go func() {
+		defer close(p.outDone)
+		dst := p.stdout
+		if dst == nil {
+			dst = io.Discard
+		}
+		_, _ = io.Copy(dst, p.outR)
+	}()
+	go func() {
+		defer close(p.errDone)
+		dst := p.stderr
+		if dst == nil {
+			dst = io.Discard
+		}
+		_, _ = io.Copy(dst, p.errR)
+	}()
+}
+
+func (p *drainablePipes) forceCloseReaders() {
+	if p.outR != nil {
+		_ = p.outR.Close()
+	}
+	if p.errR != nil {
+		_ = p.errR.Close()
+	}
+	if p.outDone != nil {
+		<-p.outDone
+	}
+	if p.errDone != nil {
+		<-p.errDone
+	}
+}
+
+func (p *drainablePipes) drain(ctx context.Context, limit time.Duration) (stdoutCut, stderrCut bool) {
+	outCh := p.outDone
+	errCh := p.errDone
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
+	for outCh != nil || errCh != nil {
+		select {
+		case <-outCh:
+			outCh = nil
+		case <-errCh:
+			errCh = nil
+		case <-timer.C:
+			stdoutCut, stderrCut = p.cutOpen(outCh, errCh)
+			return stdoutCut, stderrCut
+		case <-ctx.Done():
+			stdoutCut, stderrCut = p.cutOpen(outCh, errCh)
+			return stdoutCut, stderrCut
+		}
+	}
+	_ = p.outR.Close()
+	_ = p.errR.Close()
+	return false, false
+}
+
+func (p *drainablePipes) drainAfterKill(limit time.Duration) (stdoutCut, stderrCut bool) {
+	outCh := p.outDone
+	errCh := p.errDone
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
+	for outCh != nil || errCh != nil {
+		select {
+		case <-outCh:
+			outCh = nil
+		case <-errCh:
+			errCh = nil
+		case <-timer.C:
+			return p.cutOpen(outCh, errCh)
+		}
+	}
+	_ = p.outR.Close()
+	_ = p.errR.Close()
+	return false, false
+}
+
+func (p *drainablePipes) cutOpen(outCh, errCh chan struct{}) (stdoutCut, stderrCut bool) {
+	if outCh != nil {
+		stdoutCut = true
+		_ = p.outR.Close()
+		<-outCh
+	} else {
+		_ = p.outR.Close()
+	}
+	if errCh != nil {
+		stderrCut = true
+		_ = p.errR.Close()
+		<-errCh
+	} else {
+		_ = p.errR.Close()
+	}
+	return stdoutCut, stderrCut
+}
+
+func runWithoutJob(ctx context.Context, cmd *exec.Cmd, pipes *drainablePipes, drainLimit time.Duration) (int, bool, bool, bool, error) {
 	cmd.SysProcAttr.CreationFlags &^= createSuspended
 	if err := cmd.Start(); err != nil {
-		return -1, false, err
+		if pipes != nil {
+			pipes.closeAll()
+		}
+		return -1, false, false, false, err
+	}
+	if pipes != nil {
+		pipes.startReaders()
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -232,34 +414,48 @@ func runWithoutJob(ctx context.Context, cmd *exec.Cmd) (int, bool, error) {
 	}()
 	select {
 	case err := <-done:
-		return exitCodeFromErr(err), false, err
+		var stdoutCut, stderrCut bool
+		if pipes != nil {
+			stdoutCut, stderrCut = pipes.drain(ctx, drainLimit)
+		}
+		return exitCodeFromErr(err), false, stdoutCut, stderrCut, err
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
 		waitErr := <-done
+		var stdoutCut, stderrCut bool
+		if pipes != nil {
+			stdoutCut, stderrCut = pipes.drainAfterKill(100 * time.Millisecond)
+		}
 		code := exitCodeFromErr(waitErr)
 		if code == 0 {
 			code = 1
 		}
-		return code, errors.Is(ctx.Err(), context.DeadlineExceeded), ctx.Err()
+		return code, errors.Is(ctx.Err(), context.DeadlineExceeded), stdoutCut, stderrCut, ctx.Err()
 	}
 }
 
 func createKillOnCloseJob() (syscall.Handle, error) {
+	return createJobObject(true)
+}
+
+func createJobObject(killOnClose bool) (syscall.Handle, error) {
 	h, _, err := procCreateJobObjectW.Call(0, 0)
 	if h == 0 {
 		return 0, fmt.Errorf("CreateJobObjectW: %w", err)
 	}
-	var info jobObjectExtendedLimitInfo
-	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnClose
-	r, _, err := procSetInformationJobObject.Call(
-		h,
-		jobObjectExtendedLimitCls,
-		uintptr(unsafe.Pointer(&info)),
-		unsafe.Sizeof(info),
-	)
-	if r == 0 {
-		_ = syscall.CloseHandle(syscall.Handle(h))
-		return 0, fmt.Errorf("SetInformationJobObject: %w", err)
+	if killOnClose {
+		var info jobObjectExtendedLimitInfo
+		info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnClose
+		r, _, err := procSetInformationJobObject.Call(
+			h,
+			jobObjectExtendedLimitCls,
+			uintptr(unsafe.Pointer(&info)),
+			unsafe.Sizeof(info),
+		)
+		if r == 0 {
+			_ = syscall.CloseHandle(syscall.Handle(h))
+			return 0, fmt.Errorf("SetInformationJobObject: %w", err)
+		}
 	}
 	return syscall.Handle(h), nil
 }
@@ -276,6 +472,53 @@ func assignProcessToJob(job syscall.Handle, pid uint32) error {
 		return fmt.Errorf("AssignProcessToJobObject(%d): %w", pid, err)
 	}
 	return nil
+}
+
+func startPersistentProcess(cmd *exec.Cmd) (func(), error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createSuspended | createNewProcessGroup,
+	}
+	job, err := createKillOnCloseJob()
+	if err != nil {
+		cmd.SysProcAttr.CreationFlags &^= createSuspended
+		if startErr := cmd.Start(); startErr != nil {
+			return nil, startErr
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			})
+		}, nil
+	}
+	if err := cmd.Start(); err != nil {
+		_ = syscall.CloseHandle(job)
+		return nil, err
+	}
+	pid := uint32(cmd.Process.Pid)
+	if err := assignProcessToJob(job, pid); err != nil {
+		_ = resumeProcessThreads(pid)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = syscall.CloseHandle(job)
+		return nil, err
+	}
+	if err := resumeProcessThreads(pid); err != nil {
+		_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
+		_ = cmd.Wait()
+		_ = syscall.CloseHandle(job)
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
+			_ = syscall.CloseHandle(job)
+		})
+	}, nil
 }
 
 func resumeProcessThreads(pid uint32) error {
@@ -334,4 +577,8 @@ func exitCodeFromErr(err error) int {
 		return exitErr.ExitCode()
 	}
 	return -1
+}
+
+func exitSignalFromErr(error) string {
+	return ""
 }

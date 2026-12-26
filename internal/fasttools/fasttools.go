@@ -2,6 +2,7 @@ package fasttools
 
 import (
 	"container/list"
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -28,12 +29,13 @@ const (
 )
 
 type Deps struct {
-	Config    *config.Provider
-	Pool      *index.Pool
-	Workspace *workspace.Resolver
-	Store     func() (*store.DB, error)
-	Cache     *SearchCache
-	Budget    time.Duration
+	Config        *config.Provider
+	Pool          *index.Pool
+	Workspace     *workspace.Resolver
+	Store         func() (*store.DB, error)
+	RecordEventFn func(store.Event)
+	Cache         *SearchCache
+	Budget        time.Duration
 }
 
 func Tools(d Deps) []mcp.Tool {
@@ -47,8 +49,8 @@ func Tools(d Deps) []mcp.Tool {
 		d.Workspace = workspace.NewResolver(d.Config, nil)
 	}
 	return []mcp.Tool{
-		newBatchSearchTool(d),
 		newApplyEditsTool(d),
+		newBatchSearchTool(d),
 		newReadSlicesTool(d),
 		newRunChecksTool(d),
 	}
@@ -206,13 +208,27 @@ func (d Deps) currentConfig() config.Snapshot {
 	return config.Load(nil)
 }
 
-func (d Deps) denySensitive() bool {
-	guard := strings.ToLower(strings.TrimSpace(d.currentConfig().SensitiveFileGuard))
+func (d Deps) currentConfigFor(workspaceDir string) config.Snapshot {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return d.currentConfig()
+	}
+	if d.Config != nil {
+		return d.Config.CurrentForWorkspace(workspaceDir)
+	}
+	return config.LoadWithWorkspace(nil, workspaceDir)
+}
+
+func denySensitiveFor(snap config.Snapshot) bool {
+	guard := strings.ToLower(strings.TrimSpace(snap.SensitiveFileGuard))
 	return guard != "off" && guard != "allow" && guard != "ignore"
 }
 
-func (d Deps) searchCacheTTL() time.Duration {
-	ms := d.currentConfig().SearchCacheTTLMs
+func (d Deps) denySensitive() bool {
+	return denySensitiveFor(d.currentConfig())
+}
+
+func searchCacheTTLFor(snap config.Snapshot) time.Duration {
+	ms := snap.SearchCacheTTLMs
 	if ms < 0 {
 		return 0
 	}
@@ -220,6 +236,30 @@ func (d Deps) searchCacheTTL() time.Duration {
 		return defaultSearchTTLMs * time.Millisecond
 	}
 	return time.Duration(ms) * time.Millisecond
+}
+
+func (d Deps) resolveWorkspace(ctx context.Context, c mcp.Call, cwdArg string, requireConfirmed bool) (pathutil.ConfirmedRoot, bool, error) {
+	wsRes := d.Workspace
+	if wsRes == nil {
+		wsRes = workspace.NewResolver(d.Config, nil)
+	}
+	var rl workspace.RootsLister
+	if c.Session != nil {
+		rl = c.Session
+	}
+	res, err := wsRes.Resolve(ctx, workspace.ResolveOptions{
+		CwdArg:               cwdArg,
+		Roots:                rl,
+		ConversationID:       c.Meta.ConversationID,
+		RootConversationID:   c.Meta.RootConversationID,
+		ParentConversationID: c.Meta.ParentConversationID,
+		SessionID:            c.Meta.SessionID,
+		RequireConfirmed:     requireConfirmed,
+	})
+	if err != nil {
+		return pathutil.ConfirmedRoot{}, false, err
+	}
+	return res.Root, res.Confirmed, nil
 }
 
 func (d Deps) sessionID(c mcp.Call, root pathutil.ConfirmedRoot) identity.SessionID {
@@ -253,6 +293,10 @@ func (d Deps) sessionID(c mcp.Call, root pathutil.ConfirmedRoot) identity.Sessio
 }
 
 func (d Deps) recordEvent(ev store.Event) {
+	if d.RecordEventFn != nil {
+		d.RecordEventFn(ev)
+		return
+	}
 	if d.Store == nil {
 		return
 	}
@@ -300,51 +344,7 @@ func clampIntPtr(p *int, def, minV, maxV int) int {
 }
 
 func fitSectionsWaterFill(sections []string, maxChars int, budget utf8cap.Budget, sep string) string {
-	if len(sections) == 0 {
-		return ""
-	}
-	totalLimit := int(budget)
-	if maxChars > 0 && (totalLimit <= 0 || maxChars < totalLimit) {
-		totalLimit = maxChars
-	}
-	if totalLimit <= 0 {
-		return ""
-	}
-
-	sepCost := utf8cap.EscapedLen(sep) * (len(sections) - 1)
-	avail := totalLimit - sepCost
-	if avail <= 0 {
-		return utf8cap.TruncateEscaped(strings.Join(sections, sep), utf8cap.Budget(totalLimit))
-	}
-
-	wants := make([]int, len(sections))
-	totalWant := 0
-	for i, s := range sections {
-		w := utf8cap.EscapedLen(s)
-		wants[i] = w
-		totalWant += w
-	}
-	if totalWant <= avail {
-		return strings.Join(sections, sep)
-	}
-
-	allocs := utf8cap.WaterFill(wants, avail)
-	out := make([]string, len(sections))
-	const truncMarker = "\n... (truncated)"
-	markerCost := utf8cap.EscapedLen(truncMarker)
-	for i, s := range sections {
-		if wants[i] <= allocs[i] {
-			out[i] = s
-			continue
-		}
-		b := allocs[i]
-		if b > markerCost+20 {
-			out[i] = utf8cap.TruncateEscaped(s, utf8cap.Budget(b-markerCost)) + truncMarker
-		} else {
-			out[i] = utf8cap.TruncateEscaped(s, utf8cap.Budget(b))
-		}
-	}
-	return strings.Join(out, sep)
+	return fitSectionsWaterFillCustom(sections, nil, maxChars, budget, sep)
 }
 
 func normalizeCacheKey(p string) string {

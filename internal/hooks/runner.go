@@ -15,10 +15,23 @@ import (
 )
 
 const (
-	defaultStdinDeadline  = 1500 * time.Millisecond
-	fastStdinDeadline     = 1000 * time.Millisecond
-	defaultHookCtxTimeout = 8 * time.Second
+	defaultStdinDeadline      = 1500 * time.Millisecond
+	fastStdinDeadline         = 1000 * time.Millisecond
+	defaultHookCtxTimeout     = 8 * time.Second
+	fastHookCtxTimeout        = 3500 * time.Millisecond
+	sessionStartHookCtxTimout = 6 * time.Second
 )
+
+func hookCtxTimeout(ev Event) time.Duration {
+	switch ev {
+	case PostToolUse, PreInvocation, Stop:
+		return fastHookCtxTimeout
+	case SessionStart:
+		return sessionStartHookCtxTimout
+	default:
+		return defaultHookCtxTimeout
+	}
+}
 
 type Step[V verdict] struct {
 	done      bool
@@ -63,10 +76,11 @@ type Runtime struct {
 }
 
 func (rt *Runtime) DBExists() bool {
-	if rt.Config.DBPath == "" {
+	rawDB := rt.Config.EffectiveDBPath(rt.Env)
+	if rawDB == "" {
 		return false
 	}
-	abs, err := pathutil.Resolve("", rt.Config.DBPath)
+	abs, err := pathutil.Resolve("", rawDB)
 	if err != nil {
 		return false
 	}
@@ -128,10 +142,14 @@ func runHandler[V verdict](ev Event, h Handler[V], ioStreams proc.Stdio, env con
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultHookCtxTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), hookCtxTimeout(ev))
 	defer cancel()
 
-	cfg := config.Load(env)
+	baseCfg := config.Load(env)
+	cfg := baseCfg
+	if envCwd := env.Cwd(); envCwd != "" {
+		cfg = config.ApplyWorkspaceLocal(baseCfg, envCwd)
+	}
 	rt := &Runtime{
 		Ctx:    ctx,
 		Config: cfg,
@@ -161,13 +179,19 @@ func runHandler[V verdict](ev Event, h Handler[V], ioStreams proc.Stdio, env con
 		return 0
 	}
 
+	if wsDir := resolveHookWorkspaceDir(c, env); wsDir != "" {
+		rt.Config = config.ApplyWorkspaceLocal(baseCfg, wsDir)
+	} else {
+		rt.Config = baseCfg
+	}
+
 	s := h.Fast(rt, c)
 	if s.done {
 		_ = emitOnce(s.verdict.render(c.Dialect, &c))
 		return 0
 	}
 
-	dbPath, err := pathutil.Resolve("", cfg.DBPath)
+	dbPath, err := pathutil.Resolve("", rt.Config.EffectiveDBPath(rt.Env))
 	if err != nil {
 		dlog.Err("resolve_db", err)
 		_ = emitOnce(failOpenBytes(ev))
@@ -185,20 +209,20 @@ func runHandler[V verdict](ev Event, h Handler[V], ioStreams proc.Stdio, env con
 	}
 	defer func() { _ = db.Close() }()
 
+	if rt.Ctx.Err() != nil {
+		dlog.Err("ctx_expired", rt.Ctx.Err())
+		_ = emitOnce(failOpenBytes(ev))
+		return 0
+	}
 	out := h.Slow(rt, c, db)
 	if out.Sealed != nil {
-		txErr := db.UpdateOnce(rt.Ctx, func(tx *store.Tx) error {
-			if err := out.Sealed(tx); err != nil {
-				return err
-			}
-			return emitOnce(out.Verdict.render(c.Dialect, &c))
-		})
+		txErr := db.UpdateOnce(rt.Ctx, out.Sealed)
 		if txErr != nil {
 			dlog.Err("sealed_tx", txErr)
-		}
-		if !emitted {
 			_ = emitOnce(failOpenBytes(ev))
+			return 0
 		}
+		_ = emitOnce(out.Verdict.render(c.Dialect, &c))
 		return 0
 	}
 
@@ -209,6 +233,23 @@ func runHandler[V verdict](ev Event, h Handler[V], ioStreams proc.Stdio, env con
 type errPanic struct{ val any }
 
 func (e errPanic) Error() string { return "panic in hook" }
+
+func resolveHookWorkspaceDir(c Call, env config.Env) string {
+	if c.Cwd != "" && config.WorkspaceConfigPath(string(c.Cwd)) != "" {
+		return string(c.Cwd)
+	}
+	for _, w := range c.Workspaces {
+		if w != "" && config.WorkspaceConfigPath(string(w)) != "" {
+			return string(w)
+		}
+	}
+	if env != nil {
+		if cwd := env.Cwd(); cwd != "" && config.WorkspaceConfigPath(cwd) != "" {
+			return cwd
+		}
+	}
+	return ""
+}
 
 func readStdinWithDeadline(r io.Reader, d time.Duration) ([]byte, bool) {
 	if r == nil {

@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"agy-dart/internal/lazyre"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -21,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/security"
 	"agy-dart/internal/utf8cap"
 )
@@ -364,8 +364,26 @@ func BuildSanitizedPayload(m Message, now time.Time, isTest bool) SanitizedPaylo
 			maxCnt = 1
 		}
 		remSec := metricInt(m.Metrics, "remSec", 0)
-		title = fmt.Sprintf("agy-dart [%s] Auto-Keepalive Exhausted", project)
-		statusText = fmt.Sprintf("Status: Auto-keepalive exhausted (%d/%d), warm cache expires in ~%ds", used, maxCnt, remSec)
+		ctxTokens := metricInt(m.Metrics, "contextTokens", 0)
+		ctxK := 0
+		if ctxTokens >= 1000 {
+			ctxK = int(math.Round(float64(ctxTokens) / 1000.0))
+		}
+		compactTail := ""
+		if ctxTokens >= 100_000 {
+			if isZh {
+				compactTail = fmt.Sprintf("（%dk），建议过期前 /compact", ctxK)
+			} else {
+				compactTail = fmt.Sprintf(" (%dk); /compact before expiry", ctxK)
+			}
+		}
+		if isZh {
+			title = fmt.Sprintf("agy-dart [%s] 自动续温已耗尽", project)
+			statusText = fmt.Sprintf("状态: 自动续温已达上限（%d/%d），热缓存约 %ds 后过期%s", used, maxCnt, remSec, compactTail)
+		} else {
+			title = fmt.Sprintf("agy-dart [%s] Auto-Keepalive Exhausted", project)
+			statusText = fmt.Sprintf("Status: Auto-keepalive exhausted (%d/%d), warm cache expires in ~%ds%s", used, maxCnt, remSec, compactTail)
+		}
 	}
 
 	finalTitle := cleanSingleLine(title, 80)

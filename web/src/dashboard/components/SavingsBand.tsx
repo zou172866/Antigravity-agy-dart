@@ -19,6 +19,17 @@ export function SavingsBand({ state }: SavingsBandProps): JSX.Element {
   const tokensSaved = stats?.tokensKeptOut ?? 0;
   const chunks = stats?.chunksCount ?? 0;
   const sources = stats?.sourcesCount ?? 0;
+  const netRoi = state.stats?.netRoi;
+  const showNetRoi = Boolean(netRoi && netRoi.trackedSessions > 0);
+  const netCurrentMode = netRoi?.currentToolLoading || 'fast-eager';
+  const netRecMode = netRoi?.recommendedToolLoading || netCurrentMode;
+  const netSingleTurn = netRoi?.netTokensSingleTurn ?? 0;
+  const showLazyRec = Boolean(
+    netRoi &&
+      netRoi.recommendedToolLoading === 'lazy' &&
+      netCurrentMode !== 'lazy' &&
+      netRoi.recommendation
+  );
 
   return (
     <section
@@ -104,6 +115,77 @@ export function SavingsBand({ state }: SavingsBandProps): JSX.Element {
           </span>
         </div>
       </div>
+
+      {showNetRoi && netRoi ? (
+        <div id="net-roi-section" class="savings-progress-wrap">
+          <div class="card-head">
+            <div class="card-title-group">
+              <span class="metric-tile-title">{t(locale, 'netRoiTitle')}</span>
+              <span
+                id="net-roi-mode-badge"
+                class={`badge tabular ${netCurrentMode === 'lazy' ? 'is-ok' : 'is-accent'}`}
+              >
+                {netCurrentMode}
+              </span>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-tile">
+              <span class="metric-tile-title">{t(locale, 'netRoiZeroTriggerTitle')}</span>
+              <span id="net-roi-zero-trigger" class="metric-tile-val tabular">
+                {netRoi.zeroTriggerPct}%
+              </span>
+              <span class="metric-tile-desc">
+                {t(locale, 'netRoiZeroTriggerDesc', {
+                  zero: netRoi.zeroTriggerSessions,
+                  tracked: netRoi.trackedSessions,
+                })}
+              </span>
+            </div>
+
+            <div class="metric-tile">
+              <span class="metric-tile-title">{t(locale, 'netRoiStandingTaxTitle')}</span>
+              <span id="net-roi-standing-tax" class="metric-tile-val tabular">
+                {formatTokensCompact(netRoi.totalStandingTaxTokens)}
+              </span>
+              <span class="metric-tile-desc">
+                {t(locale, 'netRoiStandingTaxDesc', {
+                  rate: netRoi.standingTaxTokensPerSession,
+                })}
+              </span>
+            </div>
+
+            <div class="metric-tile">
+              <span class="metric-tile-title">{t(locale, 'netRoiHonestSavedTitle')}</span>
+              <span id="net-roi-honest-saved" class="metric-tile-val tabular">
+                {formatTokensCompact(netRoi.honestTokensSaved)}
+              </span>
+              <span class="metric-tile-desc">
+                {t(locale, 'netRoiHonestSavedDesc', {
+                  active: netRoi.activeSessions,
+                })}
+              </span>
+            </div>
+
+            <div class="metric-tile">
+              <span class="metric-tile-title">{t(locale, 'netRoiSingleTurnTitle')}</span>
+              <span id="net-roi-single-turn" class="metric-tile-val tabular">
+                {`${netSingleTurn >= 0 ? '+' : '-'}${formatTokensCompact(Math.abs(netSingleTurn))}`}
+              </span>
+              <span class="metric-tile-desc">
+                {t(locale, 'netRoiSingleTurnDesc', { rec: netRecMode })}
+              </span>
+            </div>
+          </div>
+
+          {showLazyRec ? (
+            <div id="net-roi-recommendation" class="version-update-banner" role="status">
+              {netRoi.recommendation}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }

@@ -2,6 +2,7 @@ package pathutil
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -150,5 +151,123 @@ func TestUnshimScoop(t *testing.T) {
 	}
 	if got := UnshimScoop(shimExe); got != shimExe {
 		t.Fatalf("UnshimScoop with args = %q, want %q", got, shimExe)
+	}
+}
+
+func TestWindowsDirectoryJunctionResolution(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only directory junction test")
+	}
+
+	ws := t.TempDir()
+	outside := t.TempDir()
+	outsideSub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideSub, "file.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	jn := filepath.Join(ws, "jn")
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", jn, outside).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mklink /J failed: %v\n%s", err, string(out))
+	}
+	t.Cleanup(func() { _ = os.Remove(jn) })
+
+	outsideReal, err := Real(Abs(outside))
+	if err != nil {
+		t.Fatalf("Real(outside) failed: %v", err)
+	}
+	jnReal, err := Real(Abs(jn))
+	if err != nil {
+		t.Fatalf("Real(jn) failed: %v", err)
+	}
+	if !strings.EqualFold(string(jnReal), string(outsideReal)) {
+		t.Fatalf("Real(jn) = %q, want %q", jnReal, outsideReal)
+	}
+
+	jnFileReal, err := Real(Abs(filepath.Join(jn, "sub", "file.txt")))
+	if err != nil {
+		t.Fatalf("Real(jn/sub/file.txt) failed: %v", err)
+	}
+	wantFileReal := filepath.Join(string(outsideReal), "sub", "file.txt")
+	if !strings.EqualFold(string(jnFileReal), wantFileReal) {
+		t.Fatalf("Real(jn/sub/file.txt) = %q, want %q", jnFileReal, wantFileReal)
+	}
+
+	root, err := ConfirmRoot(ws)
+	if err != nil {
+		t.Fatalf("ConfirmRoot(ws) failed: %v", err)
+	}
+	for _, escapeRel := range []string{"jn", "jn/sub/file.txt", "jn/sub/nonexistent.txt"} {
+		if sp, err := root.ResolveSafe(escapeRel); err == nil {
+			t.Fatalf("ResolveSafe(%q) unexpectedly succeeded through junction: %+v", escapeRel, sp)
+		} else if !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("ResolveSafe(%q) err = %v, want escape error", escapeRel, err)
+		}
+	}
+
+	// Internal junction within workspace should still resolve cleanly inside root.
+	insideDir := filepath.Join(ws, "real_sub")
+	if err := os.MkdirAll(insideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	insideFile := filepath.Join(insideDir, "ok.txt")
+	if err := os.WriteFile(insideFile, []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insideJn := filepath.Join(ws, "in_jn")
+	outIn, err := exec.Command("cmd", "/c", "mklink", "/J", insideJn, insideDir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mklink /J internal failed: %v\n%s", err, string(outIn))
+	}
+	t.Cleanup(func() { _ = os.Remove(insideJn) })
+	if sp, err := root.ResolveSafe("in_jn/ok.txt"); err != nil {
+		t.Fatalf("ResolveSafe(in_jn/ok.txt) failed: %v", err)
+	} else if !strings.EqualFold(string(sp.Real()), string(func() Abs { r, _ := Real(Abs(insideFile)); return r }())) {
+		t.Fatalf("internal junction Real = %q", sp.Real())
+	}
+
+	// Volume GUID junction (mklink /J ws\vjunc \\?\Volume{...}\...\outside) MUST also resolve
+	// to the real DOS target path and be rejected as an escape (including nonexistent children).
+	volDrive := filepath.VolumeName(string(outsideReal))
+	if len(volDrive) == 2 && volDrive[1] == ':' {
+		volOut, vErr := exec.Command("mountvol", volDrive+`\`, "/L").CombinedOutput()
+		volGUID := strings.TrimSpace(string(volOut))
+		if vErr == nil && strings.HasPrefix(strings.ToLower(volGUID), `\\?\volume{`) {
+			relWithoutDrive := strings.TrimLeft(string(outsideReal)[len(volDrive):], `\`)
+			volTarget := strings.TrimRight(volGUID, `\`) + `\` + relWithoutDrive
+			vjn := filepath.Join(ws, "vjunc")
+			outV, mkErr := exec.Command("cmd", "/c", "mklink", "/J", vjn, volTarget).CombinedOutput()
+			if mkErr != nil {
+				t.Fatalf("mklink /J volume GUID failed: %v\n%s", mkErr, string(outV))
+			}
+			t.Cleanup(func() { _ = os.Remove(vjn) })
+
+			vjnReal, rErr := Real(Abs(vjn))
+			if rErr != nil {
+				t.Fatalf("Real(vjunc) failed: %v", rErr)
+			}
+			if !strings.EqualFold(string(vjnReal), string(outsideReal)) {
+				t.Fatalf("Real(vjunc) = %q, want %q", vjnReal, outsideReal)
+			}
+			vjnFileReal, rErr := Real(Abs(filepath.Join(vjn, "sub", "file.txt")))
+			if rErr != nil {
+				t.Fatalf("Real(vjunc/sub/file.txt) failed: %v", rErr)
+			}
+			if !strings.EqualFold(string(vjnFileReal), wantFileReal) {
+				t.Fatalf("Real(vjunc/sub/file.txt) = %q, want %q", vjnFileReal, wantFileReal)
+			}
+			for _, escapeRel := range []string{"vjunc", "vjunc/sub/file.txt", "vjunc/pwn.txt", "vjunc/newdir/deep.txt"} {
+				if sp, err := root.ResolveSafe(escapeRel); err == nil {
+					t.Fatalf("ResolveSafe(%q) unexpectedly succeeded through Volume GUID junction: %+v", escapeRel, sp)
+				} else if !strings.Contains(err.Error(), "escapes root") {
+					t.Fatalf("ResolveSafe(%q) err = %v, want escape error", escapeRel, err)
+				}
+			}
+		}
 	}
 }

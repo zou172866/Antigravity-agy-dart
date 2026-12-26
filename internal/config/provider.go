@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"sync"
 )
 
@@ -72,4 +73,14 @@ func (p *Provider) Current() Snapshot {
 	p.snap = resolveSnapshot(p.env, cfgPath, obj, exists, parseErr)
 	p.init = true
 	return p.snap
+}
+
+// CurrentForWorkspace returns the hot-reloaded effective config with the tighten-only
+// repo-local config layer applied for workspaceDir.
+func (p *Provider) CurrentForWorkspace(workspaceDir string) Snapshot {
+	snap := p.Current()
+	if strings.TrimSpace(workspaceDir) == "" {
+		return snap
+	}
+	return ApplyWorkspaceLocal(snap, workspaceDir)
 }

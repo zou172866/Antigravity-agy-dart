@@ -96,27 +96,16 @@ func TestThemesAndFormatters(t *testing.T) {
 	expect(FormatQuotaCountdown(now+(3*3600+6*60)*1000, 50, now, false) == "3h06m", "quota 3h06m")
 	expect(FormatQuotaCountdown(now+(2*86400+19*3600)*1000, 50, now, false) == "2d19h", "quota 2d19h")
 
-	expect(WrapInlineCode("a.cpp") == "`a.cpp`", "inline code plain")
-	expect(WrapInlineCode("src/a`b.cpp") == "``src/a`b.cpp``", "inline code inner backtick")
-	expect(WrapInlineCode("`x`") == "`` `x` ``", "inline code edge backtick padded")
-	expect(WrapInlineCode(" a\r\n\nb ") == "`a b`", "inline code line breaks collapsed")
-	expect(SanitizePromptPlainText("  T1\r\n ") == "T1", "plain text trimmed")
-	expect(SanitizePromptPlainText("\r\n") == "", "plain text empty")
-	expect(SanitizePromptPlainText("check ```js\nline2") == "````check ```js line2````", "plain text fence wrapped")
-
-	// BuildPromptFromHandoff + ResolvePromptFromHandoff
+	// ResolvePromptFromHandoff
 	hSnap := mustSnap(t, `{"ok":true,"scope":"conversation","conversationId":"conv-123","confirmedConversation":true,`+
 		`"anchors":{"confirmed":true,"conversationId":"conv-123","workspace":"e:/work","branch":"main","gitHead":"abc1234","gitDirtyEntries":2,"nextTasks":["T1","T2"],"modifiedFiles":["a.cpp"]}}`)
-	promptEn := BuildPromptFromHandoff(hSnap, false)
-	expect(strings.Contains(promptEn, "conv-123"), "legacy build has conv id")
-	expect(strings.Contains(promptEn, "`a.cpp`"), "legacy build has modified file")
-	expect(strings.Contains(promptEn, "T1; T2"), "legacy build has tasks")
-
 	legacyRes := ResolvePromptFromHandoff(hSnap, "conv-123", false)
 	expect(legacyRes.Status == PromptStatusLegacyCompat, "legacy status")
+	expect(strings.Contains(legacyRes.Text, "conv-123"), "legacy prompt has conv id")
+	expect(strings.Contains(legacyRes.Text, "`a.cpp`"), "legacy prompt has modified file")
+	expect(strings.Contains(legacyRes.Text, "T1; T2"), "legacy prompt has tasks")
 	expect(strings.Contains(legacyRes.Text, "`abc1234`"), "legacy gitHead wrapped as commit")
 	expect(strings.Contains(legacyRes.Text, "`2`"), "legacy dirty count")
-	expect(legacyRes.Text == promptEn, "resolve and build agree on legacy prompt")
 
 	// Unknown git status & backtick escaping in legacy compat prompt. The
 	// wording comes from handoff.FormatSemanticPrompt, not the native
@@ -140,7 +129,6 @@ func TestThemesAndFormatters(t *testing.T) {
 	expect(srvZh.Status == PromptStatusServer && srvZh.Text == "宝宝，四节交接单", "server prompt zh")
 	srvEn := ResolvePromptFromHandoff(hServer, "conv-123", false)
 	expect(srvEn.Status == PromptStatusServer && srvEn.Text == "Sweetie, 4-section prompt", "server prompt en")
-	expect(BuildPromptFromHandoff(hServer, false) == "Sweetie, 4-section prompt", "build prefers server prompt")
 	wrongOwner := ResolvePromptFromHandoff(hServer, "conv-other", true)
 	expect(wrongOwner.Status == PromptStatusInvalidOrMissing && wrongOwner.Text == "", "wrong owner rejected")
 
@@ -150,13 +138,11 @@ func TestThemesAndFormatters(t *testing.T) {
 		`"handoffPrompt":{"zh":"","en":""}}`)
 	emptyRes := ResolvePromptFromHandoff(hEmptyPrompt, "conv-123", true)
 	expect(emptyRes.Status == PromptStatusInvalidOrMissing && emptyRes.Text == "", "empty server prompt rejected")
-	expect(BuildPromptFromHandoff(hEmptyPrompt, true) == "", "build rejects empty server prompt")
 
 	hUnconf := mustSnap(t, `{"ok":true,"scope":"conversation","conversationId":"conv-123","confirmedConversation":false,`+
 		`"markdown":"# Overview","anchors":{"confirmed":false},"handoffPrompt":{"zh":"","en":""}}`)
 	unconfRes := ResolvePromptFromHandoff(hUnconf, "conv-123", true)
 	expect(unconfRes.Status == PromptStatusUnconfirmed && unconfRes.Text == "", "unconfirmed rejected")
-	expect(BuildPromptFromHandoff(hUnconf, true) == "", "build rejects unconfirmed")
 }
 
 var uiTextKeys = []string{

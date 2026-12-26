@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,6 +238,65 @@ func TestHistoryAndSafetyAudit(t *testing.T) {
 func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestReadTailSeeksPastWindowAndCompactionSignals(t *testing.T) {
+	tmp := t.TempDir()
+	txPath := filepath.Join(tmp, "large.jsonl")
+	var sb strings.Builder
+	pad := strings.Repeat("p", 1800)
+	for i := 0; i < 180; i++ {
+		fmt.Fprintf(&sb, `{"type":"PLANNER_RESPONSE","step_index":%d,"usage":{"input_tokens":50000,"output_tokens":100},"content":"%s"}`+"\n", i, pad)
+	}
+	sb.WriteString(`{"type":"CHECKPOINT","step_index":180,"created_at":"2026-01-01T00:05:00Z","content":"# Browser Session Checkpoint\nSubagent browser state"}` + "\n")
+	sb.WriteString(`{"type":"CORTEX_STEP_TYPE_CHECKPOINT","step_index":181,"metadata":{"createdAt":"2026-01-01T00:10:00Z"},"checkpoint":{"compaction":true}}` + "\n")
+	if err := os.WriteFile(txPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	abs, err := pathutil.Resolve("", txPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := ReadTail(abs, 64*1024)
+	if err != nil {
+		t.Fatalf("ReadTail: %v", err)
+	}
+	if !tail.Truncated {
+		t.Fatalf("expected large transcript to report Truncated=true")
+	}
+	sig, ok := ExtractCompactionSignal(tail.Steps)
+	if !ok {
+		t.Fatalf("expected tail compaction signal to be detected past window")
+	}
+	if sig.StepIndex != 181 || sig.At != "2026-01-01T00:10:00Z" {
+		t.Fatalf("unexpected signal (must read metadata.createdAt and ignore browser checkpoint): %+v", sig)
+	}
+
+	// Browser Session Checkpoint alone must NOT trigger compaction.
+	browserOnly := []json.RawMessage{
+		json.RawMessage(`{"type":"CHECKPOINT","step_index":1,"created_at":"2026-01-01T00:01:00Z","content":"# Browser Session Checkpoint\npage state"}`),
+	}
+	if bsig, ok := ExtractCompactionSignal(browserOnly); ok {
+		t.Fatalf("browser session checkpoint must not trigger compaction, got %+v", bsig)
+	}
+
+	// Without step_index, shifting the slice index must NOT mutate sig.Stamp.
+	stepA := json.RawMessage(`{"type":"CHECKPOINT","created_at":"2026-01-01T00:20:00Z","content":"# Resuming from a compaction\nSummary"}`)
+	sig1, ok1 := ExtractCompactionSignal([]json.RawMessage{
+		json.RawMessage(`{"type":"PLANNER_RESPONSE","usage":{"input_tokens":50000,"output_tokens":50}}`),
+		stepA,
+	})
+	sig2, ok2 := ExtractCompactionSignal([]json.RawMessage{
+		stepA,
+		json.RawMessage(`{"type":"PLANNER_RESPONSE","usage":{"input_tokens":12000,"output_tokens":50}}`),
+	})
+	if !ok1 || !ok2 || sig1.HasExplicitStepIndex || sig2.HasExplicitStepIndex {
+		t.Fatalf("expected implicit-index signals: ok1=%v sig1=%+v ok2=%v sig2=%+v", ok1, sig1, ok2, sig2)
+	}
+	if sig1.Stamp != sig2.Stamp {
+		t.Fatalf("stamp drifted across tail shift: %q vs %q", sig1.Stamp, sig2.Stamp)
+	}
 }
 
 func TestRecoverUserInstructionsFiltersToolSource(t *testing.T) {

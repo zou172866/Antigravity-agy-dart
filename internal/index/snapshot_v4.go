@@ -14,6 +14,7 @@ import (
 
 	"agy-dart/internal/ignore"
 	"agy-dart/internal/pathutil"
+	"agy-dart/internal/security"
 )
 
 func isLegacySnapshotFile(filePath string) bool {
@@ -34,6 +35,8 @@ const (
 	snapshotMagicV4      = "AGYFST04"
 	snapshotChangeTimeID = "CT01"
 )
+
+// --- 1996 Moffat & Stuiver Centered-Minimal Binary Interpolative Coding (BIC) ---
 
 type bicBitWriter struct {
 	buf   []byte
@@ -293,6 +296,9 @@ func decodeFrontCodedPath(b []byte, pos *int, prev string) (string, error) {
 	return prev[:int(sharedU)] + suf, nil
 }
 
+// saveSnapshotV4WithLimit writes the compact AGYFST04 binary snapshot using
+// front-coded metadata (flate-compressed) and 1996 Moffat & Stuiver Binary
+// Interpolative Coding for all sorted trigram posting lists.
 func (ws *Workspace) saveSnapshotV4WithLimit(filePath string, maxBytes int) error {
 	ws.mu.RLock()
 	rootStr := string(ws.root)
@@ -300,11 +306,13 @@ func (ws *Workspace) saveSnapshotV4WithLimit(filePath string, maxBytes int) erro
 	triCount := len(ws.postings)
 	skippedCount := len(ws.skippedBinary)
 
+	// Build ASCII-fold lookup bitset so V4 preserves exact asciiFoldFids.
 	foldSet := make(map[uint32]struct{}, len(ws.asciiFoldFids))
 	for _, fid := range ws.asciiFoldFids {
 		foldSet[fid] = struct{}{}
 	}
 
+	// Copy & sort trigrams ascending for delta encoding.
 	type triEntry struct {
 		tri  uint32
 		fids []uint32
@@ -329,6 +337,7 @@ func (ws *Workspace) saveSnapshotV4WithLimit(filePath string, maxBytes int) erro
 	})
 	triCount = len(tris)
 
+	// Encode metadata section: files + sorted trigram key deltas + posting counts + skippedBinary.
 	metaRaw := make([]byte, 0, fileCount*28+triCount*6+skippedCount*24)
 	prevPath := ""
 	var prevMod int64
@@ -395,6 +404,7 @@ func (ws *Workspace) saveSnapshotV4WithLimit(filePath string, maxBytes int) erro
 		prevCT = rec.ChangeTime
 	}
 
+	// Encode all posting lists with 1996 Binary Interpolative Coding while holding RLock.
 	var bw bicBitWriter
 	bw.buf = make([]byte, 0, int(totalPostings/2)+16)
 	if fileCount > 0 {
@@ -420,6 +430,7 @@ func (ws *Workspace) saveSnapshotV4WithLimit(filePath string, maxBytes int) erro
 	}
 	metaComp := metaCompBuf.Bytes()
 
+	// Assemble body after [magic][rootLen][root][crc32].
 	body := make([]byte, 0, 40+len(metaComp)+len(bicStream))
 	body = appendUvarint(body, uint64(fileCount))
 	body = appendUvarint(body, uint64(triCount))
@@ -513,6 +524,7 @@ func loadSnapshotV4(data []byte, expectedRoot pathutil.Abs, budgetBytes int64) (
 	metaComp := body[bpos : bpos+int(metaCompLenU)]
 	bicStream := body[bpos+int(metaCompLenU):]
 
+	// Inflate bounded metadata section.
 	fr := flate.NewReader(bytes.NewReader(metaComp))
 	metaRaw, err := io.ReadAll(io.LimitReader(fr, 128*1024*1024+1))
 	closeErr := fr.Close()
@@ -577,7 +589,7 @@ func loadSnapshotV4(data []byte, expectedRoot pathutil.Abs, budgetBytes int64) (
 			AbsPath:     pathutil.Abs(joinCleanRel(rootPrefix, cleanRoot, rel)),
 			Size:        sz,
 			ModTime:     mt,
-			Sensitive:   isSensitivePath(rel),
+			Sensitive:   security.IsSensitivePath(rel),
 			HasNonASCII: hasNonASCII,
 		}
 		if hasNonASCII {
@@ -671,6 +683,7 @@ func loadSnapshotV4(data []byte, expectedRoot pathutil.Abs, budgetBytes int64) (
 		return nil, errors.New("trailing bytes in snapshot metadata")
 	}
 
+	// Decode all BIC posting lists into a single exact-cap arena.
 	postings := make(map[uint32][]uint32, triCount)
 	if triCount > 0 {
 		arena := make([]uint32, totalPostings)

@@ -8,7 +8,6 @@ import { KvCacheBand } from './KvCacheBand';
 import { SafetyAuditBand } from './SafetyAuditBand';
 import { SavingsBand } from './SavingsBand';
 import { SearchInspectorBand } from './SearchInspectorBand';
-import { StarBanner } from './StarBanner';
 import { Topbar } from './Topbar';
 import { WatchdogBand } from './WatchdogBand';
 
@@ -92,7 +91,6 @@ export function App({ store }: AppProps): JSX.Element {
       <Topbar state={state} store={store} />
       <main class="main-bands">
         <KvCacheBand state={state} store={store} />
-        <StarBanner state={state} store={store} />
         <SafetyAuditBand state={state} store={store} />
         <WatchdogBand state={state} store={store} />
         <SavingsBand state={state} />

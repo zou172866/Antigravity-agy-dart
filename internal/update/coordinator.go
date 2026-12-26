@@ -214,9 +214,11 @@ func (c *Coordinator) doCheck(ctx context.Context, source Source) (Release, erro
 			lastErr = err
 			continue
 		}
-		if err := ValidateReleaseURL(rel.ReleaseURL); err != nil {
-			lastErr = err
-			continue
+		if strings.TrimSpace(rel.ReleaseURL) != "" {
+			if _, err := ValidateReleaseURL(rel.ReleaseURL); err != nil {
+				lastErr = err
+				continue
+			}
 		}
 		if rel.Signature != "" || c.requireSignature {
 			if err := VerifyManifestSignature(rel, c.publicKeyPEM, ManifestKeyID); err != nil {
@@ -297,8 +299,10 @@ func (c *Coordinator) doApply(ctx context.Context, release Release) error {
 	if _, err := ValidateAssetURL(release.AssetURL); err != nil {
 		return err
 	}
-	if err := ValidateReleaseURL(release.ReleaseURL); err != nil {
-		return err
+	if strings.TrimSpace(release.ReleaseURL) != "" {
+		if _, err := ValidateReleaseURL(release.ReleaseURL); err != nil {
+			return err
+		}
 	}
 	if release.Signature != "" || c.requireSignature {
 		if err := VerifyManifestSignature(release, c.publicKeyPEM, ManifestKeyID); err != nil {
@@ -487,8 +491,12 @@ func BuildDownloadCandidates(assetURL string, source Source, lang string) []stri
 		return nil
 	}
 	canonical := clean
-	if inner, mirrored := stripMirrorPrefix(clean); mirrored {
-		canonical = inner
+	lowerClean := strings.ToLower(clean)
+	for _, pfx := range CNMirrorPrefixes {
+		if strings.HasPrefix(lowerClean, strings.ToLower(pfx)) {
+			canonical = clean[len(pfx):]
+			break
+		}
 	}
 	effective := source
 	if effective == SourceAuto || effective == "" {

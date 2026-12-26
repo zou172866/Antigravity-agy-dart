@@ -97,7 +97,7 @@ func TestRunTimeoutKillsProcessTree(t *testing.T) {
 		Path:    os.Args[0],
 		Args:    []string{"-test.run=^TestRunTimeoutKillsProcessTree$"},
 		Env:     append(os.Environ(), "AGY_DART_TEST_TREE_PARENT=1", "AGY_DART_TEST_PID_FILE="+pidFile),
-		Timeout: 600 * time.Millisecond,
+		Timeout: 2 * time.Second,
 	})
 	if err == nil || !res.TimedOut {
 		t.Fatalf("expected TimedOut=true and error, got err=%v timedOut=%v", err, res.TimedOut)
@@ -200,4 +200,115 @@ Write-Output ("args=" + $First + "|" + $Second + "|leaked=" + $env:__AGY_PS_ARG_
 	if len(entries) != 0 {
 		t.Fatalf("expected scratch dir clean after cleanup, got %d files", len(entries))
 	}
+}
+
+func TestRunDrainAfterExitUnblocksInheritedPipes(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows inherited pipe drain test")
+	}
+	if os.Getenv("AGY_DART_TEST_PIPE_DAEMON") == "1" {
+		mode := os.Getenv("AGY_DART_TEST_PIPE_MODE")
+		readyFile := os.Getenv("AGY_DART_TEST_PIPE_READY")
+		releaseFile := os.Getenv("AGY_DART_TEST_PIPE_RELEASE")
+		if mode == "stderr" {
+			_, _ = os.Stderr.WriteString("daemon-err\n")
+		} else {
+			_, _ = os.Stdout.WriteString("daemon-out\n")
+		}
+		_ = os.WriteFile(readyFile, []byte("1"), 0o600)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(releaseFile); err == nil {
+				os.Exit(0)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		os.Exit(0)
+	}
+	if os.Getenv("AGY_DART_TEST_PIPE_PARENT") == "1" {
+		mode := os.Getenv("AGY_DART_TEST_PIPE_MODE")
+		readyFile := os.Getenv("AGY_DART_TEST_PIPE_READY")
+		releaseFile := os.Getenv("AGY_DART_TEST_PIPE_RELEASE")
+		devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+		if err != nil {
+			os.Exit(2)
+		}
+		var files []*os.File
+		if mode == "stderr" {
+			_, _ = os.Stdout.WriteString("fg-stdout\n")
+			files = []*os.File{devNull, devNull, os.Stderr}
+		} else {
+			_, _ = os.Stderr.WriteString("fg-stderr\n")
+			files = []*os.File{devNull, os.Stdout, devNull}
+		}
+		procAttr := &os.ProcAttr{
+			Env:   append(os.Environ(), "AGY_DART_TEST_PIPE_DAEMON=1", "AGY_DART_TEST_PIPE_READY="+readyFile, "AGY_DART_TEST_PIPE_RELEASE="+releaseFile),
+			Files: files,
+		}
+		p, err := os.StartProcess(os.Args[0], []string{os.Args[0], "-test.run=^TestRunDrainAfterExitUnblocksInheritedPipes$"}, procAttr)
+		if err != nil {
+			os.Exit(3)
+		}
+		_ = p.Release()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(readyFile); statErr == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if mode == "stderr" {
+			os.Exit(7)
+		}
+		os.Exit(0)
+	}
+
+	tmp := t.TempDir()
+	readyOut := filepath.Join(tmp, "ready-out")
+	relOut := filepath.Join(tmp, "rel-out")
+	t.Cleanup(func() { _ = os.WriteFile(relOut, []byte("1"), 0o600) })
+
+	t0 := time.Now()
+	resOut, err := Run(context.Background(), Spec{
+		Path:           os.Args[0],
+		Args:           []string{"-test.run=^TestRunDrainAfterExitUnblocksInheritedPipes$"},
+		Env:            append(os.Environ(), "AGY_DART_TEST_PIPE_PARENT=1", "AGY_DART_TEST_PIPE_MODE=stdout", "AGY_DART_TEST_PIPE_READY="+readyOut, "AGY_DART_TEST_PIPE_RELEASE="+relOut),
+		Timeout:        5 * time.Second,
+		DrainAfterExit: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("stdout drain Run err=%v", err)
+	}
+	if resOut.ExitCode != 0 || !resOut.StdoutCut || resOut.StderrCut {
+		t.Fatalf("unexpected stdout cut result: exit=%d stdoutCut=%v stderrCut=%v", resOut.ExitCode, resOut.StdoutCut, resOut.StderrCut)
+	}
+	if !strings.Contains(resOut.Stdout.String(), "daemon-out") || !strings.Contains(resOut.Stderr.String(), "fg-stderr") {
+		t.Fatalf("missing expected output: stdout=%q stderr=%q", resOut.Stdout.String(), resOut.Stderr.String())
+	}
+	if time.Since(t0) > 2*time.Second {
+		t.Fatalf("stdout drain took too long: %v", time.Since(t0))
+	}
+	_ = os.WriteFile(relOut, []byte("1"), 0o600)
+
+	readyErr := filepath.Join(tmp, "ready-err")
+	relErr := filepath.Join(tmp, "rel-err")
+	t.Cleanup(func() { _ = os.WriteFile(relErr, []byte("1"), 0o600) })
+
+	resErr, err := Run(context.Background(), Spec{
+		Path:           os.Args[0],
+		Args:           []string{"-test.run=^TestRunDrainAfterExitUnblocksInheritedPipes$"},
+		Env:            append(os.Environ(), "AGY_DART_TEST_PIPE_PARENT=1", "AGY_DART_TEST_PIPE_MODE=stderr", "AGY_DART_TEST_PIPE_READY="+readyErr, "AGY_DART_TEST_PIPE_RELEASE="+relErr),
+		Timeout:        5 * time.Second,
+		DrainAfterExit: 150 * time.Millisecond,
+	})
+	if err == nil || resErr.ExitCode != 7 {
+		t.Fatalf("expected exit 7 on stderr mode, got exit=%d err=%v", resErr.ExitCode, err)
+	}
+	if resErr.StdoutCut || !resErr.StderrCut {
+		t.Fatalf("unexpected stderr cut result: stdoutCut=%v stderrCut=%v", resErr.StdoutCut, resErr.StderrCut)
+	}
+	if !strings.Contains(resErr.Stdout.String(), "fg-stdout") || !strings.Contains(resErr.Stderr.String(), "daemon-err") {
+		t.Fatalf("missing expected stderr mode output: stdout=%q stderr=%q", resErr.Stdout.String(), resErr.Stderr.String())
+	}
+	_ = os.WriteFile(relErr, []byte("1"), 0o600)
 }

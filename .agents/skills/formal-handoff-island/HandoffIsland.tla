@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences
 
 CONSTANTS CheckConfirmation, CheckScope, CheckOwner, CheckAnchors,
-          CheckSequence, CheckEpoch, FoldGlobal, ClearDeadline, ArmDeadline
+          CheckSequence, CheckEpoch, RejectGlobal, BindApp, IsolateAppCheckpoint, IsolateBrief, ClearDeadline, ArmDeadline
 
 VARIABLES target, epoch, sent, active, expired, unsafeCopy, staleEffect, api
 vars == <<target, epoch, sent, active, expired, unsafeCopy, staleEffect, api>>
@@ -12,16 +12,20 @@ Idle == active = 0
 
 Init ==
     /\ target = "A" /\ epoch = 1 /\ sent = <<>> /\ active = 0
-    /\ expired = FALSE /\ unsafeCopy = FALSE /\ staleEffect = FALSE /\ api = [scope |-> "", resolved |-> "", exposed |-> FALSE]
+    /\ expired = FALSE /\ unsafeCopy = FALSE /\ staleEffect = FALSE /\ api = [scope |-> "", resolved |-> "", confirmed |-> FALSE, exposed |-> FALSE, status |-> 0]
 
 \* Independent API callers. A safe identifier is present in either field.
-\* FoldGlobal=FALSE replays resolveSessionScope's case-sensitive switch.
 Handoff(scope, confirmed) ==
-    LET resolved == IF scope = "global" \/ (FoldGlobal /\ scope = "GLOBAL")
-                    THEN "global" ELSE "conversation"
-        exposed == resolved = "conversation" /\ confirmed
+    LET rejected == RejectGlobal /\ scope \in {"global","GLOBAL"}
+        resolved == IF rejected THEN "" ELSE
+                    IF BindApp /\ scope \in {"app","session"} THEN "app" ELSE "conversation"
+        \* The newest checkpoint may belong to a conversation even when the
+        \* requested session and the indexed source both resolve to "app".
+        exposed == (resolved = "conversation" /\ (confirmed \/ ~IsolateBrief))
+                   \/ (resolved = "app" /\ ~IsolateAppCheckpoint)
     IN  /\ api.scope = ""
-        /\ api' = [scope |-> scope, resolved |-> resolved, exposed |-> exposed]
+        /\ api' = [scope |-> scope, resolved |-> resolved, confirmed |-> confirmed,
+                    exposed |-> exposed, status |-> IF rejected THEN 400 ELSE 200]
         /\ UNCHANGED <<target,epoch,sent,active,expired,unsafeCopy,staleEffect>>
 
 \* Trigger coalesces the same button in an unchanged context (stutter).
@@ -77,10 +81,10 @@ Rearm ==
 
 Deadline == ArmDeadline /\ \E n \in 1..Len(sent): OnDeadlineTimeout(n)
 Next ==
-    \/ \E s \in {"global","GLOBAL","conversation"}, c \in BOOLEAN: Handoff(s,c)
+    \/ \E s \in {"global","GLOBAL","app","session","conversation"}, c \in BOOLEAN: Handoff(s,c)
     \/ ~expired /\ (\E btn \in Buttons: Trigger(btn))
     \/ OnContextChanged
-    \/ \E n \in 1..Len(sent), s \in {"conversation","global"}, id \in IDs,
+    \/ \E n \in 1..Len(sent), s \in {"conversation","global","app"}, id \in IDs,
           c \in BOOLEAN, a \in BOOLEAN: OnHTTPResponse(n,s,id,c,a)
     \/ Deadline
     \/ Rearm
@@ -91,7 +95,11 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Deadline)
 NoUnconfirmedClipboardLeak == ~unsafeCopy
 NoStaleEpochOrOpSeqWrite == ~staleEffect
 NoGlobalScopeEscalation ==
-    api.scope \in {"global","GLOBAL"} => (api.resolved # "conversation" /\ ~api.exposed)
+    api.scope \in {"global","GLOBAL"} => (api.status = 400 /\ api.resolved = "" /\ ~api.exposed)
+AppScopeIsAggregate ==
+    api.scope \in {"app","session"} => (api.status = 200 /\ api.resolved = "app" /\ ~api.exposed)
+UnconfirmedBriefIsIsolated ==
+    api.scope = "conversation" => (api.status = 200 /\ api.resolved = "conversation" /\ api.exposed = api.confirmed)
 NoDeadlock == expired => Idle
 Completion == \A n \in 1..2: (active = n) ~> (active # n)
 =============================================================================

@@ -7,14 +7,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
 
 type goModule struct {
-	Path string `json:"Path"`
-	Dir  string `json:"Dir"`
-	Main bool   `json:"Main"`
+	Path    string `json:"Path"`
+	Version string `json:"Version"`
+	Dir     string `json:"Dir"`
+	Main    bool   `json:"Main"`
 }
 
 func TestThirdPartyLicensesStrictMITBSD(t *testing.T) {
@@ -24,6 +26,7 @@ func TestThirdPartyLicensesStrictMITBSD(t *testing.T) {
 		t.Fatalf("go list -m -json all failed: %v\n%s", err, string(out))
 	}
 
+	dlDir := t.TempDir()
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var mod goModule
@@ -38,7 +41,12 @@ func TestThirdPartyLicensesStrictMITBSD(t *testing.T) {
 			continue
 		}
 		if mod.Dir == "" {
-			dl := exec.Command("go", "mod", "download", "-json", mod.Path)
+			spec := mod.Path
+			if mod.Version != "" {
+				spec = mod.Path + "@" + mod.Version
+			}
+			dl := exec.Command("go", "mod", "download", "-json", spec)
+			dl.Dir = dlDir
 			dlOut, dlErr := dl.CombinedOutput()
 			if dlErr != nil {
 				t.Fatalf("module %s has empty Dir and go mod download failed: %v\n%s", mod.Path, dlErr, string(dlOut))
@@ -120,4 +128,75 @@ func classifyLicense(text string) (string, bool) {
 	default:
 		return "unrecognized", false
 	}
+}
+
+func TestThirdPartyNoticesCoversLinkedGoModules(t *testing.T) {
+	root := repoRootDir(t)
+	noticesRaw, err := os.ReadFile(filepath.Join(root, "THIRD_PARTY_NOTICES.md"))
+	if err != nil {
+		t.Fatalf("read THIRD_PARTY_NOTICES.md: %v", err)
+	}
+	notices := string(noticesRaw)
+
+	cmd := exec.Command("go", "list", "-f", "{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}", "-deps", "./cmd/agy-dart")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./cmd/agy-dart failed: %v\n%s", err, string(out))
+	}
+
+	seen := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		modPath := fields[0]
+		modVer := ""
+		if len(fields) > 1 {
+			modVer = fields[1]
+		}
+		seen[modPath] = modVer
+	}
+	if len(seen) == 0 {
+		t.Fatal("expected at least one linked external Go module")
+	}
+
+	var mods []string
+	for m := range seen {
+		mods = append(mods, m)
+	}
+	sort.Strings(mods)
+
+	for _, modPath := range mods {
+		if !containsModuleToken(notices, modPath) {
+			t.Errorf("THIRD_PARTY_NOTICES.md missing linked Go module %q", modPath)
+		}
+		if ver := seen[modPath]; ver != "" && !strings.Contains(notices, ver) {
+			t.Errorf("THIRD_PARTY_NOTICES.md missing version %q for linked Go module %q", ver, modPath)
+		}
+	}
+}
+
+func containsModuleToken(doc, modPath string) bool {
+	idx := 0
+	for {
+		found := strings.Index(doc[idx:], modPath)
+		if found < 0 {
+			return false
+		}
+		start := idx + found
+		end := start + len(modPath)
+		leftOK := start == 0 || !isModTokenChar(doc[start-1])
+		rightOK := end == len(doc) || !isModTokenChar(doc[end])
+		if leftOK && rightOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func isModTokenChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
 }

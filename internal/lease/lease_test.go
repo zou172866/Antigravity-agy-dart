@@ -68,6 +68,38 @@ func TestLeaseJSONParity(t *testing.T) {
 	}
 }
 
+func TestEnumUnmarshalRejectsUnknown(t *testing.T) {
+	var p Phase
+	if err := json.Unmarshal([]byte(`"BOGUS"`), &p); err == nil {
+		t.Fatalf("expected error for unknown Phase, got nil (phase=%v)", p)
+	}
+	if err := json.Unmarshal([]byte(`""`), &p); err == nil {
+		t.Fatalf("expected error for empty Phase, got nil (phase=%v)", p)
+	}
+	if err := json.Unmarshal([]byte(`"TOOL_RUNNING"`), &p); err != nil || p != ToolRunning {
+		t.Fatalf("expected valid Phase TOOL_RUNNING, got phase=%v err=%v", p, err)
+	}
+
+	var s Severity
+	if err := json.Unmarshal([]byte(`"bogus"`), &s); err == nil {
+		t.Fatalf("expected error for unknown Severity, got nil (severity=%v)", s)
+	}
+	if err := json.Unmarshal([]byte(`""`), &s); err == nil {
+		t.Fatalf("expected error for empty Severity, got nil (severity=%v)", s)
+	}
+	if err := json.Unmarshal([]byte(`"stalled"`), &s); err != nil || s != SeverityStalled {
+		t.Fatalf("expected valid Severity stalled, got severity=%v err=%v", s, err)
+	}
+
+	var omitted struct {
+		Phase    Phase    `json:"phase"`
+		Severity Severity `json:"severity"`
+	}
+	if err := json.Unmarshal([]byte(`{}`), &omitted); err != nil || omitted.Phase != Idle || omitted.Severity != SeverityIdle {
+		t.Fatalf("expected omitted fields to remain zero values, got %+v err=%v", omitted, err)
+	}
+}
+
 func TestClassifyTool(t *testing.T) {
 	tests := []struct {
 		name string

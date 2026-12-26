@@ -407,7 +407,7 @@ func (h *IslandHost) onMouseMove(lParam uintptr) {
 		h.pointerInsideShell = true
 		h.stopCollapseTimer()
 		st.FocusHoldUntilMs = 0
-		if !st.Expanded && !st.PillOnly {
+		if !st.Expanded && st.ViewMode != ViewModePillOnly {
 			st.Peeking = true
 			h.spring.SetPeek(true)
 			h.ensureAnimTimer()
@@ -479,7 +479,7 @@ func (h *IslandHost) onDoubleClick(hit HitID) {
 		h.killTimer(timerExpand)
 		h.stopCollapseTimer()
 		h.toggleLockedOpen()
-		if h.state.LockedOpen {
+		if h.state.ViewMode == ViewModePinned {
 			h.setExpanded(true)
 		}
 		h.renderAndPresent()
@@ -519,7 +519,9 @@ func (h *IslandHost) onLeftUp(lParam uintptr) {
 		h.tryMagneticEdgeSnap()
 	}
 	if !moved && !h.state.Expanded {
-		h.state.PillOnly = false
+		if h.state.ViewMode == ViewModePillOnly {
+			h.state.ViewMode = ViewModeDynamic
+		}
 		h.setExpanded(true)
 	} else {
 		h.scheduleCollapseIfPointerOutside()
@@ -538,7 +540,7 @@ func (h *IslandHost) onTimer(id uintptr) {
 		}
 	case timerExpand:
 		h.killTimer(timerExpand)
-		if h.cursorInsideShell() && !h.state.PillOnly {
+		if h.cursorInsideShell() && h.state.ViewMode != ViewModePillOnly {
 			h.setExpanded(true)
 		} else {
 			h.endPeek()
@@ -549,7 +551,7 @@ func (h *IslandHost) onTimer(id uintptr) {
 			h.setExpanded(false)
 		}
 	case timerExpandedGuard:
-		if !h.state.Expanded || h.state.LockedOpen {
+		if !h.state.Expanded || h.state.ViewMode == ViewModePinned {
 			h.stopExpandedGuard()
 		} else {
 			h.scheduleCollapseIfPointerOutside()

@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"agy-dart/internal/lazyre"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,7 +13,6 @@ import (
 	"strings"
 
 	agydart "agy-dart"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 )
 
@@ -308,10 +308,18 @@ func (dshTarget) Precondition(l Layout, o Options, readFile func(pathutil.Abs) (
 	return assertDSHYAMLArrayOrEmpty(string(raw))
 }
 
-func (dshTarget) Desired(l Layout, o Options) []Artifact {
+func (d dshTarget) Desired(l Layout, o Options) []Artifact {
+	arts, err := d.desiredChecked(l, o)
+	if err != nil {
+		return nil
+	}
+	return arts
+}
+
+func (dshTarget) desiredChecked(l Layout, o Options) ([]Artifact, error) {
 	profile, err := resolveDSHProfileName(l, o.Profile)
 	if err != nil {
-		profile = "desktop"
+		return nil, err
 	}
 	binPath := pathutil.Abs(claudeRuntimeBin(l))
 	binStr := string(binPath)
@@ -325,13 +333,15 @@ func (dshTarget) Desired(l Layout, o Options) []Artifact {
 		Binary{Dst: binPath, SrcPath: o.SourceBinary},
 	}
 	if !o.MCPOnly {
-		if pluginJS, rerr := fs.ReadFile(agydart.Bundle(), "dsh/plugin.mjs"); rerr == nil {
-			artifacts = append(artifacts, File{
-				Path:    pathutil.Abs(filepath.Join(runtimeDir, "dsh", "plugin.mjs")),
-				Content: pluginJS,
-				Mode:    0o644,
-			})
+		pluginJS, rerr := fs.ReadFile(agydart.Bundle(), "dsh/plugin.mjs")
+		if rerr != nil {
+			return nil, fmt.Errorf("read embedded dsh/plugin.mjs: %w", rerr)
 		}
+		artifacts = append(artifacts, File{
+			Path:    pathutil.Abs(filepath.Join(runtimeDir, "dsh", "plugin.mjs")),
+			Content: pluginJS,
+			Mode:    0o644,
+		})
 	}
 
 	artifacts = append(artifacts,
@@ -363,7 +373,7 @@ func (dshTarget) Desired(l Layout, o Options) []Artifact {
 			SrcPrefix: "skills/agy-dart",
 		},
 	)
-	return artifacts
+	return artifacts, nil
 }
 
 type yamlParseErr struct{ msg string }

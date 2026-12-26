@@ -1,11 +1,10 @@
 package transcript
 
 import (
+	"agy-dart/internal/lazyre"
 	"math"
 	"strings"
 	"time"
-
-	"agy-dart/internal/lazyre"
 )
 
 const (
@@ -30,12 +29,12 @@ var gemini4CarbonPhase2Ms = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMil
 var (
 	lowTierWordRE        = lazyre.New(`(?i)(?:^|[-_/\s(])low(?:$|[-_/\s)])`)
 	lowOrMediumEffortRE  = lazyre.New(`(?i)(?:^|[-_/\s(])(?:low|medium|med|minimal)(?:$|[-_/\s)])`)
-	highReasoningModelRE = lazyre.New(`(?i)(?:^|[-_/\s(])(?:high|xhigh)(?:$|[-_/\s)])|thinking|(?:^|[-_/\s(])o[134](?:$|[-_/\s.)])|deepseek[-_/\s]?r1|(?:^|[-_/\s(])(?:opus|fable)(?:$|[-_/\s).\d])|gemini[-_/\s]?4(?:[-_/\s.])?(?:carbon|argon|neon)(?:$|[-_/\s.\d])|orchestrator[-_/\s._]*neon`)
+	highReasoningModelRE = lazyre.New(`(?i)(?:^|[-_/\s(])(?:high|xhigh)(?:$|[-_/\s)])|thinking|(?:^|[-_/\s(])o[134](?:$|[-_/\s.)])|deepseek[-_/\s]?r1|(?:^|[-_/\s(])(?:opus|fable)(?:$|[-_/\s).\d])|gemini[-_/\s]?4(?:[-_/\s.])?(?:carbon|argon|neon)(?:$|[-_/\s.\d[(])|orchestrator[-_/\s._]*neon`)
 
-	reNeon             = lazyre.New(`(?i)(?:^|[-_/\s.])neon(?:$|[-_/\s.\d])`)
-	reCarbonArgon      = lazyre.New(`(?i)(?:^|[-_/\s.])(?:carbon|argon)(?:$|[-_/\s.\d])|(?:^|[-_/\s.])gemini[-_/\s]?pro[-_/\s]?orchestrator(?:$|[-_/\s.\d])`)
-	reHydrogen         = lazyre.New(`(?i)(?:^|[-_/\s.])hydrogen(?:$|[-_/\s.\d])|(?:^|[-_/\s.])gemini[-_/\s]?flash[-_/\s]?worker[-_/\s]?agy(?:$|[-_/\s.\d])`)
-	reHelix            = lazyre.New(`(?i)(?:^|[-_/\s.])helix(?:$|[-_/\s.\d])`)
+	reNeon             = lazyre.New(`(?i)(?:^|[-_/\s.])neon(?:$|[-_/\s.\d[(])`)
+	reCarbonArgon      = lazyre.New(`(?i)(?:^|[-_/\s.])(?:carbon|argon)(?:$|[-_/\s.\d[(])|(?:^|[-_/\s.])gemini[-_/\s]?pro[-_/\s]?orchestrator(?:$|[-_/\s.\d[(])`)
+	reHydrogen         = lazyre.New(`(?i)(?:^|[-_/\s.])hydrogen(?:$|[-_/\s.\d[(])|(?:^|[-_/\s.])gemini[-_/\s]?flash[-_/\s]?worker[-_/\s]?agy(?:$|[-_/\s.\d[(])`)
+	reHelix            = lazyre.New(`(?i)(?:^|[-_/\s.])helix(?:$|[-_/\s.\d[(])`)
 	reGemini3678Flash  = lazyre.New(`(?i)gemini[-_/\s]?3\.[678][-_/\s]?flash`)
 	reGemini35FlashLt  = lazyre.New(`(?i)gemini[-_/\s]?3\.5[-_/\s]?flash[-_/\s]?lite`)
 	reGemini35Flash    = lazyre.New(`(?i)gemini[-_/\s]?3\.5[-_/\s]?flash`)
@@ -56,15 +55,15 @@ var (
 	reGPT41            = lazyre.New(`(?i)gpt[-_/\s]?4\.1\b`)
 	reGPT4o            = lazyre.New(`(?i)gpt[-_/\s]?4o\b`)
 
-	reGemini4FlashWorker = lazyre.New(`(?i)flash[-_/\s]?worker[-_/\s]?agy(?:$|[-_/\s.\d])`)
+	reGemini4FlashWorker = lazyre.New(`(?i)flash[-_/\s]?worker[-_/\s]?agy(?:$|[-_/\s.\d[(])`)
 	re1MTag              = lazyre.New(`(?i)(?:^|[-_/\s[(])(?:1m|1000k)\b`)
-	reGemini4Codename    = lazyre.New(`(?i)(?:gemini[-_/\s]?4(?:\.\d+)?\b|(?:^|[-_/\s.])(?:neon|carbon|argon|hydrogen|helix|gemini[-_/\s]?pro[-_/\s]?orchestrator|gemini[-_/\s]?flash[-_/\s]?worker[-_/\s]?agy)(?:$|[-_/\s.\d]))`)
+	reGemini4Codename    = lazyre.New(`(?i)(?:gemini[-_/\s]?4(?:\.\d+)?\b|(?:^|[-_/\s.])(?:neon|carbon|argon|hydrogen|helium|helix|gemini[-_/\s]?pro[-_/\s]?orchestrator|gemini[-_/\s]?flash[-_/\s]?worker[-_/\s]?agy)(?:$|[-_/\s.\d[(]))`)
 	reOrchestratorOpus   = lazyre.New(`(?i)orchestrator[-_/\s]?opus`)
-	reGemini3            = lazyre.New(`(?i)gemini[-_/\s]?3(?:\.\d+)?\b`)
-	reGemini2            = lazyre.New(`(?i)gemini[-_/\s]?2(?:\.\d+)?\b`)
-	reGemini15           = lazyre.New(`(?i)gemini[-_/\s]?1\.5\b`)
-	reOpenAIO            = lazyre.New(`(?i)(?:^|[-_/\s])o[134](?:[-_/\s.]|$)`)
-	reQwenHigh           = lazyre.New(`(?i)qwen.*(?:coder|256k|3\b)`)
+	reGemini3Profile     = lazyre.New(`(?i)gemini[-_/\s]?3(?:\.\d+)?\b`)
+	reGemini2Profile     = lazyre.New(`(?i)gemini[-_/\s]?2(?:\.\d+)?\b`)
+	reGemini15Profile    = lazyre.New(`(?i)gemini[-_/\s]?1\.5\b`)
+	reOpenAIOProfile     = lazyre.New(`(?i)(?:^|[-_/\s])o[134](?:[-_/\s.]|$)`)
+	reQwenLargeProfile   = lazyre.New(`(?i)qwen.*(?:coder|256k|3\b)`)
 )
 
 type profileSpec struct {
@@ -144,7 +143,7 @@ var modelCacheProfiles = []profileSpec{
 	},
 	{
 		id:                     "gemini-3-1m",
-		match:                  func(s string) bool { return reGemini3.MatchString(s) },
+		match:                  func(s string) bool { return reGemini3Profile.MatchString(s) },
 		windowTokens:           1000000,
 		ttlSec:                 300,
 		cacheDiscountRate:      0.90,
@@ -155,7 +154,7 @@ var modelCacheProfiles = []profileSpec{
 	},
 	{
 		id:                     "gemini-2.5-1m",
-		match:                  func(s string) bool { return reGemini2.MatchString(s) },
+		match:                  func(s string) bool { return reGemini2Profile.MatchString(s) },
 		windowTokens:           1000000,
 		ttlSec:                 300,
 		cacheDiscountRate:      0.75,
@@ -166,7 +165,7 @@ var modelCacheProfiles = []profileSpec{
 	},
 	{
 		id:                     "gemini-1.5-1m",
-		match:                  func(s string) bool { return reGemini15.MatchString(s) },
+		match:                  func(s string) bool { return reGemini15Profile.MatchString(s) },
 		windowTokens:           1000000,
 		ttlSec:                 300,
 		cacheDiscountRate:      0.75,
@@ -216,7 +215,7 @@ var modelCacheProfiles = []profileSpec{
 	},
 	{
 		id:                     "openai-o-200k",
-		match:                  func(s string) bool { return reOpenAIO.MatchString(s) },
+		match:                  func(s string) bool { return reOpenAIOProfile.MatchString(s) },
 		windowTokens:           200000,
 		ttlSec:                 300,
 		cacheDiscountRate:      0.75,
@@ -247,7 +246,7 @@ var modelCacheProfiles = []profileSpec{
 	},
 	{
 		id:                     "qwen-256k",
-		match:                  func(s string) bool { return reQwenHigh.MatchString(s) },
+		match:                  func(s string) bool { return reQwenLargeProfile.MatchString(s) },
 		windowTokens:           256000,
 		ttlSec:                 300,
 		cacheDiscountRate:      0.80,
@@ -299,6 +298,7 @@ type ModelProfile struct {
 }
 
 type ModelProfileOptions struct {
+	WindowTokens    int
 	MaxOutputTokens int
 	AtMs            int64
 }
@@ -449,18 +449,22 @@ func ResolveModelProfile(modelName string, opts ...ModelProfileOptions) ModelPro
 		minCacheable = MinCacheableContextTokens
 	}
 
+	windowTokens := matched.windowTokens
+	if opt.WindowTokens > 0 {
+		windowTokens = opt.WindowTokens
+	}
 	reserved := 0
-	if matched.reservedOutputTokens > 0 && float64(matched.reservedOutputTokens) < float64(matched.windowTokens)*0.5 {
+	if matched.reservedOutputTokens > 0 && float64(matched.reservedOutputTokens) < float64(windowTokens)*0.5 {
 		reserved = matched.reservedOutputTokens
 	}
-	if opt.MaxOutputTokens > 0 && float64(opt.MaxOutputTokens) < float64(matched.windowTokens)*0.5 {
+	if opt.MaxOutputTokens > 0 && float64(opt.MaxOutputTokens) < float64(windowTokens)*0.5 {
 		reserved = opt.MaxOutputTokens
 	}
-	effective := max(4096, matched.windowTokens-reserved)
+	effective := max(4096, windowTokens-reserved)
 
 	return ModelProfile{
 		ID:                       matched.id,
-		WindowTokens:             matched.windowTokens,
+		WindowTokens:             windowTokens,
 		ReservedOutputTokens:     reserved,
 		EffectiveInputWindow:     effective,
 		TTLSec:                   matched.ttlSec,

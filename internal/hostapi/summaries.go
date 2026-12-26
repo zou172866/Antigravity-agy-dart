@@ -1,17 +1,21 @@
 package hostapi
 
 import (
+	"agy-dart/internal/lazyre"
+	"container/list"
 	"database/sql"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/sqlite"
 )
@@ -20,7 +24,129 @@ const (
 	defaultBurstWindowMs   = 250
 	minValidEpochMs        = 946684800000
 	maxAnnotationFileBytes = 64 * 1024
+	summaryCacheMaxEntries = 256
+	summaryCacheTTL        = 10 * time.Second
 )
+
+type summaryCacheEntry struct {
+	key          identity.ConvID
+	checkedPaths []string
+	diskStamp    string
+	expiresAt    time.Time
+	summary      Summary
+	ok           bool
+}
+
+type summaryLRU struct {
+	mu    sync.Mutex
+	cap   int
+	items map[identity.ConvID]*list.Element
+	order *list.List
+	opens atomic.Int64
+}
+
+func newSummaryLRU(capacity int) *summaryLRU {
+	if capacity <= 0 {
+		capacity = summaryCacheMaxEntries
+	}
+	return &summaryLRU{
+		cap:   capacity,
+		items: make(map[identity.ConvID]*list.Element, capacity),
+		order: list.New(),
+	}
+}
+
+func (l *summaryLRU) get(k identity.ConvID, now time.Time) (Summary, bool, bool) {
+	if l == nil {
+		return Summary{}, false, false
+	}
+	l.mu.Lock()
+	el, ok := l.items[k]
+	if !ok {
+		l.mu.Unlock()
+		return Summary{}, false, false
+	}
+	ent := el.Value.(summaryCacheEntry)
+	if !now.Before(ent.expiresAt) || len(ent.checkedPaths) == 0 || ent.diskStamp == "" {
+		l.mu.Unlock()
+		return Summary{}, false, false
+	}
+	checked := ent.checkedPaths
+	expectedStamp := ent.diskStamp
+	l.mu.Unlock()
+
+	if buildSummaryDiskStamp(checked, k) != expectedStamp {
+		return Summary{}, false, false
+	}
+
+	l.mu.Lock()
+	if curEl, exists := l.items[k]; exists && curEl == el {
+		l.order.MoveToFront(curEl)
+	}
+	l.mu.Unlock()
+	return ent.summary, ent.ok, true
+}
+
+func (l *summaryLRU) put(k identity.ConvID, checkedPaths []string, diskStamp string, now time.Time, sum Summary, found bool) {
+	if l == nil || len(checkedPaths) == 0 || diskStamp == "" {
+		return
+	}
+	copiedPaths := append([]string(nil), checkedPaths...)
+	ent := summaryCacheEntry{
+		key:          k,
+		checkedPaths: copiedPaths,
+		diskStamp:    diskStamp,
+		expiresAt:    now.Add(summaryCacheTTL),
+		summary:      sum,
+		ok:           found,
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if el, ok := l.items[k]; ok {
+		el.Value = ent
+		l.order.MoveToFront(el)
+		return
+	}
+	for l.order.Len() >= l.cap {
+		back := l.order.Back()
+		if back == nil {
+			break
+		}
+		evicted := l.order.Remove(back).(summaryCacheEntry)
+		delete(l.items, evicted.key)
+	}
+	l.items[k] = l.order.PushFront(ent)
+}
+
+func (l *summaryLRU) len() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.order.Len()
+}
+
+func statSignature(p string) string {
+	info, err := os.Stat(p)
+	if err != nil {
+		return "-"
+	}
+	return strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
+}
+
+func buildSummaryDiskStamp(dbPaths []string, safeID identity.ConvID) string {
+	if len(dbPaths) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(dbPaths))
+	for _, dbPath := range dbPaths {
+		agRoot := filepath.Dir(dbPath)
+		annPath := filepath.Join(agRoot, "annotations", string(safeID)+".pbtxt")
+		parts = append(parts, statSignature(dbPath)+"/"+statSignature(dbPath+"-wal")+"/"+statSignature(annPath))
+	}
+	return strings.Join(parts, "|")
+}
 
 var (
 	rePbtxtArchived = lazyre.New(`(?i)(?:^|[\s;,])archived\s*:\s*(true|false|1|0)(?:$|[\s;,])`)
@@ -35,8 +161,15 @@ func (c *client) Summary(convID identity.ConvID) (Summary, bool) {
 	}
 
 	dbPaths := c.candidateSummaryDBPaths()
+	now := time.Now()
+	if c.summaryLRU != nil {
+		if sum, ok, hit := c.summaryLRU.get(safeID, now); hit {
+			return sum, ok
+		}
+	}
+
 	var fallbackArchived bool
-	for _, dbPath := range dbPaths {
+	for idx, dbPath := range dbPaths {
 		agRoot := filepath.Dir(dbPath)
 		annArchived := readAnnotationArchived(agRoot, safeID)
 		if annArchived != nil && *annArchived {
@@ -46,6 +179,9 @@ func (c *client) Summary(convID identity.ConvID) (Summary, bool) {
 		if _, err := os.Stat(dbPath); err != nil {
 			continue
 		}
+		if c.summaryLRU != nil {
+			c.summaryLRU.opens.Add(1)
+		}
 		db, err := sqlite.Open(dbPath, sqlite.Options{
 			ReadOnly:    true,
 			BusyTimeout: 50 * time.Millisecond,
@@ -53,14 +189,25 @@ func (c *client) Summary(convID identity.ConvID) (Summary, bool) {
 		if err != nil {
 			continue
 		}
-		sum, ok := querySummaryRow(db, safeID, annArchived)
+		sum, ok, qerr := querySummaryRow(db, safeID, annArchived)
 		_ = db.Close()
+		if qerr != nil {
+			return Summary{Archived: fallbackArchived}, false
+		}
 		if ok {
+			if c.summaryLRU != nil {
+				checked := dbPaths[:idx+1]
+				c.summaryLRU.put(safeID, checked, buildSummaryDiskStamp(checked, safeID), now, sum, true)
+			}
 			return sum, true
 		}
 	}
 
-	return Summary{Archived: fallbackArchived}, false
+	miss := Summary{Archived: fallbackArchived}
+	if c.summaryLRU != nil {
+		c.summaryLRU.put(safeID, dbPaths, buildSummaryDiskStamp(dbPaths, safeID), now, miss, false)
+	}
+	return miss, false
 }
 
 func (c *client) candidateSummaryDBPaths() []string {
@@ -95,7 +242,15 @@ func (c *client) candidateSummaryDBPaths() []string {
 	return out
 }
 
-func querySummaryRow(db *sql.DB, safeID identity.ConvID, annArchived *bool) (Summary, bool) {
+func isSchemaProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such column") || strings.Contains(msg, "no such table")
+}
+
+func querySummaryRow(db *sql.DB, safeID identity.ConvID, annArchived *bool) (Summary, bool, error) {
 	queries := []string{
 		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name, killed, archived, last_user_input_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
 		"SELECT title, workspace_uris, parent_conversation_id, nesting_depth, agent_name, killed, last_user_input_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
@@ -126,10 +281,13 @@ func querySummaryRow(db *sql.DB, safeID identity.ConvID, annArchived *bool) (Sum
 			err = db.QueryRow(q, string(safeID)).Scan(&title, &wsURIs)
 		}
 		if err != nil {
-			if err == sql.ErrNoRows {
-				return Summary{}, false
+			if errors.Is(err, sql.ErrNoRows) {
+				return Summary{}, false, nil
 			}
-			continue
+			if isSchemaProbeError(err) {
+				continue
+			}
+			return Summary{}, false, err
 		}
 
 		isArch := archived.Bool
@@ -151,9 +309,9 @@ func querySummaryRow(db *sql.DB, safeID identity.ConvID, annArchived *bool) (Sum
 			NestingDepth:         d,
 			AgentName:            strings.TrimSpace(agentName.String),
 			LastUserInputMs:      parseSummaryTimestampMs(lastInput.String),
-		}, true
+		}, true, nil
 	}
-	return Summary{}, false
+	return Summary{}, false, nil
 }
 
 func parseSummaryTimestampMs(raw string) int64 {
@@ -179,19 +337,22 @@ func parseSummaryTimestampMs(raw string) int64 {
 	return 0
 }
 
-func readAnnotationArchived(agRoot string, safeID identity.ConvID) *bool {
-	annPath := filepath.Join(agRoot, "annotations", string(safeID)+".pbtxt")
-	f, err := os.Open(annPath)
+func readBoundedAnnotationFile(p string) ([]byte, error) {
+	f, err := os.Open(p)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, maxAnnotationFileBytes)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
+	return io.ReadAll(io.LimitReader(f, maxAnnotationFileBytes))
+}
+
+func readAnnotationArchived(agRoot string, safeID identity.ConvID) *bool {
+	annPath := filepath.Join(agRoot, "annotations", string(safeID)+".pbtxt")
+	data, err := readBoundedAnnotationFile(annPath)
+	if err != nil || len(data) == 0 {
 		return nil
 	}
-	arch, _, _ := ParseAnnotationViewMetadata(string(buf[:n]))
+	arch, _, _ := ParseAnnotationViewMetadata(string(data))
 	return arch
 }
 
@@ -527,7 +688,7 @@ func ActiveConversation(annotationsDir pathutil.Abs, tracker *BurstTracker, prev
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(string(annotationsDir), de.Name()))
+		data, err := readBoundedAnnotationFile(filepath.Join(string(annotationsDir), de.Name()))
 		if err != nil {
 			continue
 		}

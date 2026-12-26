@@ -1,22 +1,12 @@
 import type {
   CacheDiagResponse,
-  Chunk,
-  DoctorResponse,
   HandoffBriefDTO,
-  Hit,
   IslandSnapshotResponse,
-  QuotaResponse,
-  RemoteNotifyChannel,
-  ResumeResponse,
-  SafetyAuditResponse,
   SearchScope,
-  StatsResponse,
   UILocale,
   UIPalette,
   UIThemeMode,
-  VersionResponse,
   WatchdogAction,
-  WatchdogResponse,
 } from '../generated/api-contract';
 import { ApiClient } from '../shared/api-client';
 import {
@@ -42,419 +32,45 @@ import {
   persistHandoffGreetingPref,
   readStoredHandoffGreetingPref,
   sanitizeHandoffGreetingCustom,
-  type HandoffGreetingMode,
-  type HandoffGreetingPref,
 } from './handoff-prompt';
+import { postFramelessIslandMessage } from './macos-bridge';
+import { createFramelessController } from './store-frameless';
+import { createExemptionsAndGatesActions } from './store-gates';
+import { createRemoteNotifyActions } from './store-remote-notify';
 import {
-  buildResizeMessage,
-  getFramelessNativeBridge,
-  postFramelessIslandMessage,
-} from './macos-bridge';
+  AUTO_UPDATE_KEY,
+  DEFAULT_ACTIVE_CATEGORIES,
+  EXEMPT_CATEGORIES_KEY,
+  EXEMPT_CUSTOM_KEY,
+  SAFETY_BURN_ALERT_KEY,
+  TTL_NOTIFY_KEY,
+  UPDATE_SOURCE_KEY,
+  WARM_MIN_CTX_KEY,
+  WD_DESKTOP_NOTIFY_KEY,
+  readBoolPref,
+  readIntPref,
+  readRemoteNotifyUiPref,
+  readStringListPref,
+  readUpdateSource,
+  writeBoolPref,
+  type DashboardState,
+  type DashboardStore,
+  type DashboardStoreDeps,
+  type EffectiveTheme,
+} from './store-types';
 
-export type EffectiveTheme = 'light' | 'mocha';
-export type UpdateSourceMode = 'auto' | 'official' | 'cn';
-
-export type SectionId =
-  | 'kv-cache-card'
-  | 'safety-audit-card'
-  | 'watchdog-card'
-  | 'savings-breakdown-card'
-  | 'search-inspector-card'
-  | 'exempt-accordion'
-  | 'gates-health-accordion';
-
-export type RemoteNotifyEventKey =
-  | 'stall'
-  | 'safety_monitor'
-  | 'watermark_critical'
-  | 'keepalive_exhausted';
-
-export const DEFAULT_ACTIVE_CATEGORIES: readonly string[] = [
-  'images',
-  'documents',
-  'models3d',
-  'music',
-  'video',
-  'archives',
-];
-
-export const ALL_REMOTE_NOTIFY_EVENTS: readonly RemoteNotifyEventKey[] = [
-  'stall',
-  'safety_monitor',
-  'watermark_critical',
-  'keepalive_exhausted',
-];
-
-export interface RemoteNotifyDraft {
-  enabled: boolean;
-  channel: RemoteNotifyChannel;
-  cooldownSec: number;
-  urlInput: string;
-  tokenInput: string;
-  targetInput: string;
-  events: RemoteNotifyEventKey[];
-  urlHint: string;
-  hasToken: boolean;
-  targetHint: string;
-  pendingClearUrl: boolean;
-  pendingClearToken: boolean;
-  dirty: boolean;
-  saving: boolean;
-  testing: boolean;
-  statusMsg: string;
-  statusKind: '' | 'ok' | 'err';
-  envLocked: boolean;
-  configured: boolean;
-  circuitRetryInSec: number;
-}
-
-export interface DashboardState {
-  version: string;
-  locale: Locale;
-  themeMode: UIThemeMode;
-  palette: UIPalette;
-  effectiveTheme: EffectiveTheme;
-  scope: SearchScope;
-  autoFollow: boolean;
-  lockedConversationId: string;
-  activeSection: SectionId;
-
-  loading: boolean;
-  refreshing: boolean;
-  disconnected: boolean;
-  lastError: string;
-  lastUpdatedMs: number;
-
-  stats: StatsResponse | null;
-  doctor: DoctorResponse | null;
-  cacheDiag: CacheDiagResponse | null;
-  watchdog: WatchdogResponse | null;
-  resume: ResumeResponse | null;
-  safety: SafetyAuditResponse | null;
-  quota: QuotaResponse | null;
-  island: IslandSnapshotResponse | null;
-  versionStatus: VersionResponse | null;
-
-  // Topbar interactive states
-  appearanceMenuOpen: boolean;
-  updateSourceMenuOpen: boolean;
-  keepaliveMenuOpen: boolean;
-  updateSource: UpdateSourceMode;
-  autoUpdateEnabled: boolean;
-  versionChecking: boolean;
-  versionInstalling: boolean;
-  versionInstalledMessage: string;
-  versionUpdateError: string;
-  versionBannerDismissed: boolean;
-  quotaRefreshing: boolean;
-  quotaStale: boolean;
-  quotaFetchedAtMs: number;
-  popoutState: 'idle' | 'opening' | 'opened' | 'focused' | 'failed';
-  popoutPinned: boolean;
-  isPopoutWindow: boolean;
-  isFramelessIsland: boolean;
-
-  // Frameless Dynamic Island & popout companion states
-  islandExpanded: boolean;
-  islandLocked: boolean;
-  islandHostOnly: boolean;
-  popoutShowQuota: boolean;
-  islandAutoLaunch: boolean;
-  popoutQuickBusyKind: '' | 'prompt' | 'brief' | 'compact';
-  popoutQuickCopyStatus: 'prompt' | 'brief' | 'compact' | 'error' | null;
-
-  // Keepalive & Band 1 interactive states
-  globalKeepaliveHydrated: boolean;
-  globalKeepaliveMax: number;
-  ttlNotifyEnabled: boolean;
-  warmPending: boolean;
-  errorViewerOpen: boolean;
-
-  // Handoff drawer state
-  handoffOpen: boolean;
-  handoffLoading: boolean;
-  handoffError: string;
-  handoffBrief: HandoffBriefDTO | null;
-  handoffGreeting: HandoffGreetingPref;
-  handoffCopyStatus: 'brief' | 'prompt' | 'compact' | 'error' | null;
-
-  // Star milestone banner state
-  starBannerDismissed: boolean;
-  starCopyStatus: 'copied' | 'error' | null;
-
-  // Safety audit UI state
-  safetyDetailsOpen: boolean;
-  safetyRefreshing: boolean;
-  safetyBurnAlertEnabled: boolean;
-  safetyCopyStatus: 'copied' | 'error' | null;
-
-  // Band 2: Stall Watchdog & Remote Push Alerts
-  watchdogDesktopNotify: boolean;
-  watchdogGuardOverride: boolean | null;
-  watchdogCopyStatus: 'copied' | 'error' | null;
-  remoteNotify: RemoteNotifyDraft;
-
-  // Band 3: Search Inspector & Source Chunks
-  searchQuery: string;
-  searchLoading: boolean;
-  searchError: string;
-  searchMode: 'idle' | 'search' | 'chunks';
-  searchHits: Hit[];
-  searchChunks: Chunk[];
-  searchChunksLabel: string;
-  purgeLoading: boolean;
-  purgeError: string;
-
-  // Band 4: Exempt File Types & Cutoff/Warm
-  warmMinCtxPct: number;
-  cutoffBytes: number;
-  activeCategories: string[];
-  customExtensions: string[];
-  exemptError: string;
-
-  // Band 5: Lifecycle Gates & Storage Health
-  cliFilterEnabled: boolean;
-  readDedupEnabled: boolean;
-  maintenanceStatus: 'idle' | 'running' | 'ok' | 'deferred' | 'error';
-  maintenanceReclaimedBytes: number;
-}
-
-export interface DashboardStoreDeps {
-  api?: ApiClient;
-  doc?: Document | null;
-  storage?: Storage | null;
-  win?: Window | null;
-  locationSearch?: string;
-  pollIntervalMs?: number;
-}
-
-const UPDATE_SOURCE_KEY = 'agy-dart-update-source';
-const AUTO_UPDATE_KEY = 'agy-dart-auto-update';
-const TTL_NOTIFY_KEY = 'agy-dart-ttl-notify';
-const SAFETY_BURN_ALERT_KEY = 'agy-dart-safety-burn-alert';
-const WD_DESKTOP_NOTIFY_KEY = 'agy-dart-wd-desktop-notify';
-const WARM_MIN_CTX_KEY = 'agy-dart-warm-min-ctx-pct';
-const EXEMPT_CATEGORIES_KEY = 'agy-dart-exempt-categories';
-const EXEMPT_CUSTOM_KEY = 'agy-dart-exempt-custom';
-const REMOTE_NOTIFY_UI_KEY = 'agy-dart-remote-notify-ui';
-const STAR_BANNER_DISMISSED_KEY = 'agy-dart-star-dismissed';
-export const GH_STAR_CLI_CMD = 'gh api -X PUT /user/starred/zou172866/Antigravity-agy-dart';
-
-function readBoolPref(storage: Storage | null, key: string, fallback = false): boolean {
-  try {
-    const raw = storage?.getItem(key);
-    if (raw === '1' || raw === 'true') return true;
-    if (raw === '0' || raw === 'false') return false;
-  } catch {
-    // ignore storage failures
-  }
-  return fallback;
-}
-
-function writeBoolPref(storage: Storage | null, key: string, val: boolean): void {
-  try {
-    storage?.setItem(key, val ? '1' : '0');
-  } catch {
-    // ignore storage failures
-  }
-}
-
-function readIntPref(storage: Storage | null, key: string, fallback: number, min: number, max: number): number {
-  try {
-    const raw = storage?.getItem(key);
-    if (raw !== null && raw !== undefined && raw !== '') {
-      const n = Number(raw);
-      if (Number.isFinite(n)) {
-        return Math.max(min, Math.min(max, Math.round(n)));
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return fallback;
-}
-
-function readStringListPref(storage: Storage | null, key: string, fallback: readonly string[]): string[] {
-  try {
-    const raw = storage?.getItem(key);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed.filter((x): x is string => typeof x === 'string');
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return [...fallback];
-}
-
-function readUpdateSource(storage: Storage | null): UpdateSourceMode {
-  try {
-    const raw = storage?.getItem(UPDATE_SOURCE_KEY);
-    if (raw === 'official' || raw === 'cn' || raw === 'auto') return raw;
-  } catch {
-    // ignore storage failures
-  }
-  return 'auto';
-}
-
-function readRemoteNotifyUiPref(storage: Storage | null): RemoteNotifyDraft {
-  const base: RemoteNotifyDraft = {
-    enabled: false,
-    channel: 'webhook',
-    cooldownSec: 300,
-    urlInput: '',
-    tokenInput: '',
-    targetInput: '',
-    events: [...ALL_REMOTE_NOTIFY_EVENTS],
-    urlHint: '',
-    hasToken: false,
-    targetHint: '',
-    pendingClearUrl: false,
-    pendingClearToken: false,
-    dirty: false,
-    saving: false,
-    testing: false,
-    statusMsg: '',
-    statusKind: '',
-    envLocked: false,
-    configured: false,
-    circuitRetryInSec: 0,
-  };
-  try {
-    const raw = storage?.getItem(REMOTE_NOTIFY_UI_KEY);
-    if (!raw) return base;
-    const parsed = JSON.parse(raw) as Partial<RemoteNotifyDraft>;
-    if (typeof parsed.enabled === 'boolean') base.enabled = parsed.enabled;
-    if (
-      parsed.channel === 'webhook' ||
-      parsed.channel === 'telegram' ||
-      parsed.channel === 'feishu' ||
-      parsed.channel === 'dingtalk' ||
-      parsed.channel === 'bark' ||
-      parsed.channel === 'ntfy'
-    ) {
-      base.channel = parsed.channel;
-    }
-    if (typeof parsed.cooldownSec === 'number' && Number.isFinite(parsed.cooldownSec)) {
-      base.cooldownSec = Math.max(30, Math.min(3600, Math.floor(parsed.cooldownSec)));
-    }
-    if (Array.isArray(parsed.events)) {
-      base.events = parsed.events.filter((e): e is RemoteNotifyEventKey =>
-        (ALL_REMOTE_NOTIFY_EVENTS as readonly string[]).includes(e)
-      );
-    }
-    if (typeof parsed.urlHint === 'string') base.urlHint = parsed.urlHint;
-    if (typeof parsed.hasToken === 'boolean') base.hasToken = parsed.hasToken;
-    if (typeof parsed.targetHint === 'string') base.targetHint = parsed.targetHint;
-    if (typeof parsed.configured === 'boolean') base.configured = parsed.configured;
-  } catch {
-    // ignore
-  }
-  return base;
-}
-
-export interface DashboardStore {
-  getState: () => DashboardState;
-  subscribe: (listener: () => void) => () => void;
-  start: () => void;
-  stop: () => void;
-  refreshAll: (manual?: boolean) => Promise<void>;
-  setLocale: (locale: Locale) => Promise<void>;
-  selectPalette: (palette: UIPalette) => Promise<void>;
-  selectThemeMode: (mode: UIThemeMode) => Promise<void>;
-  setAppearanceMenuOpen: (open: boolean) => void;
-  setUpdateSourceMenuOpen: (open: boolean) => void;
-  setKeepaliveMenuOpen: (open: boolean) => void;
-  setUpdateSource: (source: UpdateSourceMode) => void;
-  toggleAutoUpdate: () => Promise<void>;
-  checkForUpdates: () => Promise<void>;
-  installUpdate: () => Promise<void>;
-  dismissVersionBanner: () => void;
-  setScope: (scope: SearchScope) => Promise<void>;
-  toggleAutoFollow: () => Promise<void>;
-  refreshQuota: () => Promise<void>;
-  openPopoutWindow: () => Promise<void>;
-  togglePopoutPin: () => Promise<void>;
-  jumpToSection: (id: SectionId) => void;
-  setActiveSection: (id: SectionId) => void;
-  setGlobalKeepalive: (maxCount: number) => Promise<void>;
-  setTtlKeepalive: (opts: {
-    enabled?: boolean;
-    maxCount?: number;
-    intervalSec?: number;
-    followGlobal?: boolean;
-    resetCount?: boolean;
-  }) => Promise<void>;
-  toggleTtlNotify: () => Promise<void>;
-  warmCacheNow: () => Promise<void>;
-  setErrorViewerOpen: (open: boolean) => void;
-  toggleHandoffDrawer: () => Promise<void>;
-  closeHandoffDrawer: () => void;
-  loadHandoffBrief: () => Promise<void>;
-  setHandoffGreetingMode: (mode: HandoffGreetingMode) => void;
-  setHandoffGreetingCustom: (custom: string) => void;
-  copyHandoffBrief: () => Promise<void>;
-  copyHandoffPrompt: () => Promise<void>;
-  copyCompactCommand: () => Promise<void>;
-  refreshSafetyAudit: () => Promise<void>;
-  toggleSafetyDetails: () => void;
-  toggleSafetyBurnAlert: () => Promise<void>;
-  copySafetyRedactedEvidence: () => Promise<void>;
-
-  // Star Banner
-  handleStarBannerAction: (actionState: 'clicked' | 'dismissed' | 'copied_cli') => Promise<void>;
-
-  // Watchdog & Remote Push Alerts
-  toggleWatchdogDesktopNotify: () => Promise<void>;
-  toggleWatchdogGuard: () => Promise<void>;
-  selectWatchdogSession: (conversationId: string) => Promise<void>;
-  snoozeWatchdog: (conversationId: string) => Promise<void>;
-  markWatchdogIdle: (conversationId: string) => Promise<void>;
-  copyWatchdogRescueBrief: () => Promise<void>;
-  openWatchdogRescueDrawer: () => Promise<void>;
-  toggleRemoteNotifyEnabled: () => void;
-  setRemoteNotifyChannel: (channel: RemoteNotifyChannel) => void;
-  setRemoteNotifyCooldown: (sec: number) => void;
-  setRemoteNotifyField: (field: 'urlInput' | 'tokenInput' | 'targetInput', value: string) => void;
-  clearRemoteNotifyUrl: () => void;
-  clearRemoteNotifyToken: () => void;
-  toggleRemoteNotifyEvent: (evKey: RemoteNotifyEventKey) => void;
-  saveRemoteNotify: () => Promise<boolean>;
-  testRemoteNotify: () => Promise<void>;
-
-  // Search Inspector & Source Chunks
-  setSearchQuery: (query: string) => void;
-  executeSearch: (overrideQuery?: string) => Promise<void>;
-  inspectSource: (sourceId: string, label: string) => Promise<void>;
-  purgeScope: () => Promise<void>;
-
-  // Exempt File Types & Cutoff
-  setWarmMinCtxPct: (pct: number) => void;
-  setCutoffBytes: (bytes: number) => Promise<void>;
-  toggleExemptCategory: (categoryId: string) => Promise<void>;
-  addCustomExemption: (rawExt: string) => Promise<boolean>;
-  removeCustomExemption: (ext: string) => Promise<void>;
-  resetExemptions: () => Promise<void>;
-
-  // Lifecycle Gates & Engine Health
-  toggleCliFilter: () => Promise<void>;
-  toggleReadDedup: () => Promise<void>;
-  runMaintenance: (action: 'optimize' | 'vacuum') => Promise<void>;
-
-  // Frameless Dynamic Island & Popout Companion
-  expandFramelessIsland: (opts?: { lock?: boolean; animate?: boolean }) => void;
-  collapseFramelessIsland: (opts?: { force?: boolean; animate?: boolean; suppressHoverUntilExit?: boolean }) => void;
-  handleFramelessCapsuleClick: () => void;
-  handleFramelessDragMouseDown: (detailCount?: number) => void;
-  toggleFramelessLock: () => void;
-  toggleFramelessHostOnly: () => Promise<void>;
-  toggleFramelessShowQuota: () => Promise<void>;
-  toggleFramelessAutoLaunch: () => Promise<void>;
-  closeFramelessIsland: () => void;
-  quickCopyPopoutHandoff: (kind: 'prompt' | 'brief' | 'compact') => Promise<void>;
-}
+export {
+  ALL_REMOTE_NOTIFY_EVENTS,
+  DEFAULT_ACTIVE_CATEGORIES,
+  type DashboardState,
+  type DashboardStore,
+  type DashboardStoreDeps,
+  type EffectiveTheme,
+  type RemoteNotifyDraft,
+  type RemoteNotifyEventKey,
+  type SectionId,
+  type UpdateSourceMode,
+} from './store-types';
 
 export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardStore {
   const api = deps.api ?? new ApiClient();
@@ -599,9 +215,6 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     handoffGreeting: readStoredHandoffGreetingPref(storage),
     handoffCopyStatus: null,
 
-    starBannerDismissed: readBoolPref(storage, STAR_BANNER_DISMISSED_KEY, false),
-    starCopyStatus: null,
-
     safetyDetailsOpen: false,
     safetyRefreshing: false,
     safetyBurnAlertEnabled: readBoolPref(storage, SAFETY_BURN_ALERT_KEY, false),
@@ -644,30 +257,21 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
   const listeners = new Set<() => void>();
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let streamSub: { stop: () => void } | null = null;
-  let popoutWorker: Worker | null = null;
   let started = false;
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   let searchRequestSeq = 0;
   let handoffRequestSeq = 0;
   let handoffBriefSessionId = '';
-  let handoffInFlight: {
-    seq: number;
-    sessionId: string;
-    promise: Promise<HandoffBriefDTO | null>;
-  } | null = null;
+  let handoffBriefPinnedRescue = false;
   let globalKeepaliveActionSeq = 0;
   let inFlightGlobalKeepaliveCount = 0;
-  let lastAutoPollMs = 0;
 
-  // Frameless Island runtime timers & listeners
-  let hoverExpandTimer: ReturnType<typeof setTimeout> | null = null;
-  let hoverCollapseTimer: ReturnType<typeof setTimeout> | null = null;
-  let suppressHoverExpandUntil = 0;
   let dragSuppressClickUntil = 0;
-  let lastBoundsKey = '';
   let lastPrefsSeq = -1;
   let lastFocusSeq = -1;
-  let framelessCleanupFns: Array<() => void> = [];
+  let lastPartialFailedEndpoints: string[] = [];
+  let lastPartialErrorRaw = '';
+  let lastDisconnectedFallback = false;
 
   function emit(): void {
     for (const fn of listeners) fn();
@@ -681,7 +285,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     if (sessionChanged) {
       handoffRequestSeq++;
       handoffBriefSessionId = '';
-      handoffInFlight = null;
+      handoffBriefPinnedRescue = false;
       if (state.handoffBrief !== null || state.handoffLoading || state.handoffError) {
         state = {
           ...state,
@@ -703,14 +307,17 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
   ): brief is HandoffBriefDTO {
     if (!brief) return false;
     if (handoffBriefSessionId !== expectedSessionId) return false;
-    if (
-      expectedSessionId &&
-      isSpecificSessionId(brief.sessionId) &&
-      brief.sessionId !== expectedSessionId
-    ) {
+    if (expectedSessionId && brief.sessionId !== expectedSessionId) {
       return false;
     }
     return true;
+  }
+
+  function isPinnedRescueBriefForSession(
+    brief: HandoffBriefDTO | null,
+    expectedSessionId: string
+  ): brief is HandoffBriefDTO {
+    return handoffBriefPinnedRescue && isHandoffBriefForSession(brief, expectedSessionId);
   }
 
   function getCurrentHandoffBrief(): HandoffBriefDTO | null {
@@ -739,26 +346,6 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     return '';
   }
 
-  function persistRemoteNotifyUi(rn: RemoteNotifyDraft): void {
-    try {
-      storage?.setItem(
-        REMOTE_NOTIFY_UI_KEY,
-        JSON.stringify({
-          enabled: rn.enabled,
-          channel: rn.channel,
-          cooldownSec: rn.cooldownSec,
-          events: rn.events,
-          urlHint: rn.urlHint,
-          hasToken: rn.hasToken,
-          targetHint: rn.targetHint,
-          configured: rn.configured,
-        })
-      );
-    } catch {
-      // ignore
-    }
-  }
-
   async function copyViaIslandOrClipboard(text: string): Promise<boolean> {
     if (!text) return false;
     if (
@@ -770,259 +357,21 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     return copyTextToClipboard(text, doc);
   }
 
-  function syncFramelessBounds(animate = true, force = false): void {
-    if (!state.isFramelessIsland) return;
-    if (doc) {
-      doc.documentElement.setAttribute(
-        'data-island-state',
-        state.islandExpanded ? 'expanded' : 'collapsed'
-      );
-    }
-    const msg = buildResizeMessage({
-      expanded: state.islandExpanded,
-      locked: state.islandLocked,
-      palette: state.palette,
-      animate,
-      showQuota: state.popoutShowQuota,
-      doc,
-    });
-    const key = `${msg.expanded ? 1 : 0}:${msg.locked ? 1 : 0}:${msg.width}:${msg.height}:${msg.radius}`;
-    if (!force && key === lastBoundsKey) return;
-    lastBoundsKey = key;
-    postFramelessIslandMessage(msg, win ?? undefined);
-  }
 
-  function expandFramelessIsland(opts: { lock?: boolean; animate?: boolean } = {}): void {
-    if (!state.isFramelessIsland) return;
-    if (hoverCollapseTimer !== null) {
-      clearTimeout(hoverCollapseTimer);
-      hoverCollapseTimer = null;
-    }
-    if (hoverExpandTimer !== null) {
-      clearTimeout(hoverExpandTimer);
-      hoverExpandTimer = null;
-    }
-    suppressHoverExpandUntil = 0;
-    const nextLocked = opts.lock ? true : state.islandLocked;
-    patch({ islandExpanded: true, islandLocked: nextLocked });
-    if (opts.lock) {
-      postFramelessIslandMessage({ type: 'setLocked', locked: true }, win ?? undefined);
-    }
-    syncFramelessBounds(opts.animate !== false, true);
-  }
-
-  function collapseFramelessIsland(
-    opts: { force?: boolean; animate?: boolean; suppressHoverUntilExit?: boolean } = {}
-  ): void {
-    if (!state.isFramelessIsland) return;
-    if (hoverExpandTimer !== null) {
-      clearTimeout(hoverExpandTimer);
-      hoverExpandTimer = null;
-    }
-    if (hoverCollapseTimer !== null) {
-      clearTimeout(hoverCollapseTimer);
-      hoverCollapseTimer = null;
-    }
-    if (!opts.force && (state.islandLocked || state.popoutQuickBusyKind || state.appearanceMenuOpen)) {
-      return;
-    }
-    if (opts.force && opts.suppressHoverUntilExit) {
-      suppressHoverExpandUntil = Date.now() + 900;
-    }
-    const clearLock = Boolean(opts.force && state.islandLocked);
-    patch({
-      islandExpanded: false,
-      ...(clearLock ? { islandLocked: false } : {}),
-      ...(opts.force ? { appearanceMenuOpen: false } : {}),
-    });
-    if (clearLock) {
-      postFramelessIslandMessage({ type: 'setLocked', locked: false }, win ?? undefined);
-    }
-    syncFramelessBounds(opts.animate !== false, true);
-  }
-
-  function handleFramelessPointerEnter(): void {
-    if (!state.isFramelessIsland) return;
-    if (hoverCollapseTimer !== null) {
-      clearTimeout(hoverCollapseTimer);
-      hoverCollapseTimer = null;
-    }
-    if (Date.now() < suppressHoverExpandUntil) return;
-    if (!state.islandExpanded && hoverExpandTimer === null) {
-      hoverExpandTimer = setTimeout(() => {
-        hoverExpandTimer = null;
-        if (Date.now() < suppressHoverExpandUntil) return;
-        expandFramelessIsland({ lock: false });
-      }, 110);
-    }
-  }
-
-  function handleFramelessPointerLeave(immediate = false): void {
-    if (!state.isFramelessIsland) return;
-    suppressHoverExpandUntil = 0;
-    if (hoverExpandTimer !== null) {
-      clearTimeout(hoverExpandTimer);
-      hoverExpandTimer = null;
-    }
-    if (!state.islandExpanded || state.islandLocked) return;
-    if (immediate) {
-      if (hoverCollapseTimer !== null) {
-        clearTimeout(hoverCollapseTimer);
-        hoverCollapseTimer = null;
-      }
-      collapseFramelessIsland({ force: false });
-      return;
-    }
-    if (hoverCollapseTimer === null) {
-      hoverCollapseTimer = setTimeout(() => {
-        hoverCollapseTimer = null;
-        collapseFramelessIsland({ force: false });
-      }, 260);
-    }
-  }
-
-  function bindFramelessListeners(): void {
-    if (!state.isFramelessIsland || framelessCleanupFns.length > 0) return;
-
-    if (typeof window !== 'undefined' && (!win || win === window)) {
-      window.__agyIslandNativePointerEnter = () => {
-        handleFramelessPointerEnter();
-      };
-      window.__agyIslandNativePointerLeave = (immediate = false) => {
-        handleFramelessPointerLeave(Boolean(immediate));
-      };
-      window.__agyIslandNativeHostHide = () => {
-        if (state.isFramelessIsland && state.islandExpanded && !state.islandLocked) {
-          collapseFramelessIsland({ force: false, animate: false });
-        }
-      };
-      framelessCleanupFns.push(() => {
-        try {
-          delete window.__agyIslandNativePointerEnter;
-          delete window.__agyIslandNativePointerLeave;
-          delete window.__agyIslandNativeHostHide;
-        } catch {
-          // ignore
-        }
-      });
-    } else if (win) {
-      win.__agyIslandNativePointerEnter = () => {
-        handleFramelessPointerEnter();
-      };
-      win.__agyIslandNativePointerLeave = (immediate = false) => {
-        handleFramelessPointerLeave(Boolean(immediate));
-      };
-      win.__agyIslandNativeHostHide = () => {
-        if (state.isFramelessIsland && state.islandExpanded && !state.islandLocked) {
-          collapseFramelessIsland({ force: false, animate: false });
-        }
-      };
-      framelessCleanupFns.push(() => {
-        try {
-          delete win.__agyIslandNativePointerEnter;
-          delete win.__agyIslandNativePointerLeave;
-          delete win.__agyIslandNativeHostHide;
-        } catch {
-          // ignore
-        }
-      });
-    }
-
-    if (doc) {
-      const rootEl = doc.documentElement;
-      const onEnter = () => handleFramelessPointerEnter();
-      const onLeave = () => handleFramelessPointerLeave(false);
-      rootEl.addEventListener('mouseenter', onEnter);
-      rootEl.addEventListener('mouseleave', onLeave);
-      framelessCleanupFns.push(() => {
-        rootEl.removeEventListener('mouseenter', onEnter);
-        rootEl.removeEventListener('mouseleave', onLeave);
-      });
-
-      const onDocClickCapture = (ev: MouseEvent) => {
-        if (!getFramelessNativeBridge(win ?? undefined)) return;
-        const target = ev.target as HTMLElement | null;
-        const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
-        const href = anchor?.getAttribute('href')?.trim() ?? '';
-        if (!href || !/^https?:\/\//i.test(href)) return;
-        try {
-          const targetOrigin = new URL(href).origin;
-          const curOrigin = win?.location?.href ? new URL(win.location.href).origin : '';
-          if (!curOrigin || targetOrigin !== curOrigin) {
-            ev.preventDefault();
-            postFramelessIslandMessage({ type: 'openExternal', url: href }, win ?? undefined);
-          }
-        } catch {
-          // ignore malformed URL
-        }
-      };
-      doc.addEventListener('click', onDocClickCapture, true);
-      framelessCleanupFns.push(() => doc.removeEventListener('click', onDocClickCapture, true));
-
-      const onEscape = (ev: KeyboardEvent) => {
-        if (ev.key !== 'Escape' || !state.isFramelessIsland || !state.islandExpanded) return;
-        if (state.appearanceMenuOpen) {
-          patch({ appearanceMenuOpen: false });
-          return;
-        }
-        ev.preventDefault();
-        collapseFramelessIsland({ force: true, suppressHoverUntilExit: true });
-      };
-      doc.addEventListener('keydown', onEscape);
-      framelessCleanupFns.push(() => doc.removeEventListener('keydown', onEscape));
-    }
-
-    if (win && typeof win.addEventListener === 'function') {
-      const onBlur = () => {
-        if (state.isFramelessIsland && state.islandExpanded && !state.islandLocked) {
-          handleFramelessPointerLeave(false);
-        }
-      };
-      win.addEventListener('blur', onBlur);
-      framelessCleanupFns.push(() => win.removeEventListener('blur', onBlur));
-    }
-  }
-
-  function unbindFramelessListeners(): void {
-    for (const fn of framelessCleanupFns) fn();
-    framelessCleanupFns = [];
-  }
-
-  function startPopoutWorker(): void {
-    if (!state.isPopoutWindow || popoutWorker || typeof Worker !== 'function') return;
-    try {
-      const worker = new Worker('/ui/popout-worker.js');
-      worker.onmessage = (ev: MessageEvent<{ type?: string }>) => {
-        if (ev.data?.type && ev.data.type !== 'tick') return;
-        const now = Date.now();
-        if (now - lastAutoPollMs < 900) return;
-        lastAutoPollMs = now;
-        void refreshAll(false);
-      };
-      worker.onerror = () => {
-        stopPopoutWorker();
-      };
-      popoutWorker = worker;
-    } catch {
-      popoutWorker = null;
-    }
-  }
-
-  function stopPopoutWorker(): void {
-    if (!popoutWorker) return;
-    try {
-      popoutWorker.postMessage({ type: 'stop' });
-    } catch {
-      // ignore
-    }
-    try {
-      popoutWorker.terminate();
-    } catch {
-      // ignore
-    }
-    popoutWorker = null;
-  }
-
+  const frameless = createFramelessController({
+    getState: () => state,
+    patch,
+    doc,
+    win,
+    onPopoutTick: () => void refreshAll(false),
+  });
+  const syncFramelessBounds = frameless.syncBounds;
+  const expandFramelessIsland = frameless.expand;
+  const collapseFramelessIsland = frameless.collapse;
+  const bindFramelessListeners = frameless.bindListeners;
+  const unbindFramelessListeners = frameless.unbindListeners;
+  const startPopoutWorker = frameless.startPopoutWorker;
+  const stopPopoutWorker = frameless.stopPopoutWorker;
   async function syncAppearanceToBackend(
     themeMode: UIThemeMode,
     palette: UIPalette,
@@ -1066,12 +415,16 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
   async function refreshAll(manual = false): Promise<void> {
     if (manual) patch({ refreshing: true });
-    lastAutoPollMs = Date.now();
+    frameless.markPolled();
     const reqGlobalKeepaliveSeq = globalKeepaliveActionSeq;
     const sessionId = currentSessionId();
     const scope = state.scope;
 
-    void refreshQuotaInBackground();
+    const curQuotaSnap =
+      state.quota && 'quota' in state.quota ? state.quota.quota : state.island?.quota ?? null;
+    if (!manual || !curQuotaSnap || (curQuotaSnap.available && !curQuotaSnap.manualOnly)) {
+      void refreshQuotaInBackground();
+    }
 
     const statsReq = api.request('/api/stats', {
       scope,
@@ -1112,6 +465,13 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
     let anySuccess = false;
     let firstErr = '';
+    const failedEndpoints: string[] = [];
+    const recordFailure = (name: string, reason: unknown): void => {
+      failedEndpoints.push(name);
+      if (!firstErr) {
+        firstErr = reason instanceof Error ? reason.message : String(reason);
+      }
+    };
 
     if (statsRes.status === 'fulfilled') {
       next.stats = statsRes.value;
@@ -1123,20 +483,22 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
           ? statsRes.value.version
           : `v${statsRes.value.version}`;
       }
-    } else if (!firstErr) {
-      firstErr = statsRes.reason instanceof Error ? statsRes.reason.message : String(statsRes.reason);
+    } else {
+      recordFailure('stats', statsRes.reason);
     }
 
     if (doctorRes.status === 'fulfilled') {
       next.doctor = doctorRes.value;
       anySuccess = true;
-    } else if (!firstErr) {
-      firstErr = doctorRes.reason instanceof Error ? doctorRes.reason.message : String(doctorRes.reason);
+    } else {
+      recordFailure('doctor', doctorRes.reason);
     }
 
     if (cacheDiagRes.status === 'fulfilled') {
       next.cacheDiag = cacheDiagRes.value;
       anySuccess = true;
+    } else {
+      recordFailure('cache-diag', cacheDiagRes.reason);
     }
 
     if (watchdogRes.status === 'fulfilled') {
@@ -1144,36 +506,56 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       const rawGlobalMax = watchdogRes.value.globalTtlKeepaliveMaxCount;
       if (typeof rawGlobalMax === 'number' && Number.isFinite(rawGlobalMax)) {
         next.globalKeepaliveHydrated = true;
-        if (
-          inFlightGlobalKeepaliveCount === 0 &&
-          globalKeepaliveActionSeq === reqGlobalKeepaliveSeq
-        ) {
+        if (inFlightGlobalKeepaliveCount === 0 && globalKeepaliveActionSeq === reqGlobalKeepaliveSeq) {
           next.globalKeepaliveMax = Math.max(0, Math.min(20, Math.floor(rawGlobalMax)));
         }
       }
       anySuccess = true;
+    } else {
+      recordFailure('watchdog', watchdogRes.reason);
     }
 
     if (resumeRes.status === 'fulfilled') {
       next.resume = resumeRes.value;
       anySuccess = true;
+    } else {
+      recordFailure('resume', resumeRes.reason);
     }
 
     if (safetyRes.status === 'fulfilled') {
       next.safety = safetyRes.value;
       anySuccess = true;
+    } else {
+      recordFailure('safety', safetyRes.reason);
     }
 
     if (versionRes.status === 'fulfilled') {
       next.versionStatus = versionRes.value;
       anySuccess = true;
+    } else {
+      recordFailure('version', versionRes.reason);
     }
 
     if (anySuccess) {
+      lastDisconnectedFallback = false;
       next.disconnected = false;
-      next.lastError = '';
+      if (failedEndpoints.length > 0) {
+        lastPartialFailedEndpoints = failedEndpoints;
+        lastPartialErrorRaw = firstErr || 'unknown error';
+        next.lastError = t(state.locale, 'partialRefreshError', {
+          endpoints: lastPartialFailedEndpoints.join(', '),
+          err: lastPartialErrorRaw,
+        });
+      } else {
+        lastPartialFailedEndpoints = [];
+        lastPartialErrorRaw = '';
+        next.lastError = '';
+      }
       next.lastUpdatedMs = Date.now();
     } else {
+      lastPartialFailedEndpoints = [];
+      lastPartialErrorRaw = '';
+      lastDisconnectedFallback = !firstErr;
       next.disconnected = true;
       next.lastError = firstErr || t(state.locale, 'disconnected');
     }
@@ -1188,6 +570,12 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       disconnected: false,
       lastUpdatedMs: Date.now(),
     };
+    if (state.disconnected || lastDisconnectedFallback) {
+      lastDisconnectedFallback = false;
+      if (lastPartialFailedEndpoints.length === 0) {
+        patchState.lastError = '';
+      }
+    }
     if (typeof snap.autoFollow === 'boolean') {
       patchState.autoFollow = snap.autoFollow;
     }
@@ -1256,10 +644,12 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
   }
 
   function loadHandoffInternal(
-    mode: 'brief' | 'agent' = 'brief'
+    mode: 'brief' | 'agent' = 'brief',
+    opts: { forCopy?: boolean; pinRescue?: boolean } = {}
   ): Promise<HandoffBriefDTO | null> {
     const reqSessionId = currentSessionId();
     const reqSeq = ++handoffRequestSeq;
+    const pinRescue = Boolean(opts.pinRescue);
     patch({ handoffLoading: true, handoffError: '' });
 
     const promise = (async (): Promise<HandoffBriefDTO | null> => {
@@ -1267,19 +657,18 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         const res = await api.request('/api/handoff', {
           ...(reqSessionId ? { sessionId: reqSessionId } : {}),
           mode,
+          ...(opts.forCopy ? { forCopy: true } : {}),
         });
         if (reqSeq !== handoffRequestSeq || currentSessionId() !== reqSessionId) {
           return null;
         }
         const rawBrief = res.brief ?? null;
         const mismatched = Boolean(
-          rawBrief &&
-            reqSessionId &&
-            isSpecificSessionId(rawBrief.sessionId) &&
-            rawBrief.sessionId !== reqSessionId
+          rawBrief && reqSessionId && rawBrief.sessionId !== reqSessionId
         );
         const validBrief = mismatched ? null : rawBrief;
         handoffBriefSessionId = validBrief ? reqSessionId : '';
+        handoffBriefPinnedRescue = Boolean(validBrief && pinRescue);
         patch({
           handoffLoading: false,
           handoffBrief: validBrief,
@@ -1291,48 +680,44 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
           return null;
         }
         handoffBriefSessionId = '';
+        handoffBriefPinnedRescue = false;
         patch({
           handoffLoading: false,
           handoffBrief: null,
           handoffError: err instanceof Error ? err.message : String(err),
         });
         return null;
-      } finally {
-        if (handoffInFlight?.seq === reqSeq) {
-          handoffInFlight = null;
-        }
       }
     })();
 
-    handoffInFlight = { seq: reqSeq, sessionId: reqSessionId, promise };
     return promise;
   }
 
-  async function ensureCurrentHandoffBrief(
-    mode: 'brief' | 'agent' = 'brief'
+  async function resolveHandoffForCopy(
+    mode: 'brief' | 'agent' = 'brief',
+    opts: { allowPinnedRescue?: boolean; pinRescue?: boolean } = {}
   ): Promise<HandoffBriefDTO | null> {
-    const current = getCurrentHandoffBrief();
-    if (current) return current;
-
     const targetSessionId = currentSessionId();
-    if (
-      handoffInFlight &&
-      handoffInFlight.sessionId === targetSessionId &&
-      handoffInFlight.seq === handoffRequestSeq
-    ) {
-      await handoffInFlight.promise;
-      return getCurrentHandoffBrief();
+    if (opts.allowPinnedRescue && isPinnedRescueBriefForSession(state.handoffBrief, targetSessionId)) {
+      return state.handoffBrief;
     }
 
-    await loadHandoffInternal(mode);
-    return getCurrentHandoffBrief();
+    const loaded = await loadHandoffInternal(mode, {
+      forCopy: true,
+      pinRescue: opts.pinRescue,
+    });
+    if (!loaded || currentSessionId() !== targetSessionId || getCurrentHandoffBrief() !== loaded) {
+      return null;
+    }
+    return loaded;
   }
 
   async function copyCurrentHandoff(
     mode: 'brief' | 'agent',
-    format: (brief: HandoffBriefDTO) => string
+    format: (brief: HandoffBriefDTO) => string,
+    opts: { allowPinnedRescue?: boolean; pinRescue?: boolean } = {}
   ): Promise<boolean> {
-    const brief = await ensureCurrentHandoffBrief(mode);
+    const brief = await resolveHandoffForCopy(mode, opts);
     if (!brief || getCurrentHandoffBrief() !== brief) {
       return false;
     }
@@ -1403,20 +788,14 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     stop: () => {
       started = false;
       handoffRequestSeq++;
-      handoffInFlight = null;
+      handoffBriefSessionId = '';
+      handoffBriefPinnedRescue = false;
       stopThemeSync();
       unbindFramelessListeners();
       stopPopoutWorker();
       streamSub?.stop();
       streamSub = null;
-      if (hoverExpandTimer) {
-        clearTimeout(hoverExpandTimer);
-        hoverExpandTimer = null;
-      }
-      if (hoverCollapseTimer) {
-        clearTimeout(hoverCollapseTimer);
-        hoverCollapseTimer = null;
-      }
+      frameless.clearTimers();
       if (pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
@@ -1433,7 +812,16 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         doc.documentElement.lang = locale;
         doc.title = t(locale, 'pageTitle');
       }
-      patch({ locale });
+      const nextLocaleState: Partial<DashboardState> = { locale };
+      if (!state.disconnected && lastPartialFailedEndpoints.length > 0) {
+        nextLocaleState.lastError = t(locale, 'partialRefreshError', {
+          endpoints: lastPartialFailedEndpoints.join(', '),
+          err: lastPartialErrorRaw || 'unknown error',
+        });
+      } else if (state.disconnected && lastDisconnectedFallback) {
+        nextLocaleState.lastError = t(locale, 'disconnected');
+      }
+      patch(nextLocaleState);
       await Promise.allSettled([
         api.request('/api/watchdog/action', { action: 'setUiLang', lang: locale }),
         api.request('/api/popout', {
@@ -1644,31 +1032,18 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       const clamped = Math.max(0, Math.min(20, Math.round(maxCount)));
       if (clamped === state.globalKeepaliveMax) return;
       const prevMax = state.globalKeepaliveMax;
-      const mySeq = ++globalKeepaliveActionSeq;
+      const reqSeq = ++globalKeepaliveActionSeq;
       inFlightGlobalKeepaliveCount += 1;
       patch({ globalKeepaliveMax: clamped });
       try {
-        const res = await api.request('/api/watchdog/action', {
+        await api.request('/api/watchdog/action', {
           action: 'setGlobalKeepalive' as WatchdogAction,
           maxCount: clamped,
           enabled: clamped > 0,
         });
-        if (
-          globalKeepaliveActionSeq === mySeq &&
-          'globalTtlKeepaliveMaxCount' in res &&
-          typeof res.globalTtlKeepaliveMaxCount === 'number' &&
-          Number.isFinite(res.globalTtlKeepaliveMaxCount)
-        ) {
-          patch({
-            globalKeepaliveMax: Math.max(0, Math.min(20, Math.floor(res.globalTtlKeepaliveMaxCount))),
-          });
-        }
-      } catch (err) {
-        if (globalKeepaliveActionSeq === mySeq) {
-          patch({
-            globalKeepaliveMax: prevMax,
-            lastError: err instanceof Error ? err.message : String(err),
-          });
+      } catch {
+        if (globalKeepaliveActionSeq === reqSeq) {
+          patch({ globalKeepaliveMax: prevMax });
         }
       } finally {
         inFlightGlobalKeepaliveCount = Math.max(0, inFlightGlobalKeepaliveCount - 1);
@@ -1724,19 +1099,20 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     },
     toggleHandoffDrawer: async () => {
       if (state.handoffOpen) {
+        handoffBriefPinnedRescue = false;
         patch({ handoffOpen: false });
         return;
       }
+      handoffBriefPinnedRescue = false;
       patch({ handoffOpen: true });
-      if (!getCurrentHandoffBrief()) {
-        await loadHandoffInternal();
-      }
+      await loadHandoffInternal('brief', { pinRescue: false });
     },
     closeHandoffDrawer: () => {
+      handoffBriefPinnedRescue = false;
       patch({ handoffOpen: false });
     },
     loadHandoffBrief: async () => {
-      await loadHandoffInternal();
+      await loadHandoffInternal('brief', { pinRescue: false });
     },
     setHandoffGreetingMode: (mode) => {
       const saved = persistHandoffGreetingPref(
@@ -1754,18 +1130,24 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       patch({ handoffGreeting: saved });
     },
     copyHandoffBrief: async () => {
-      const ok = await copyCurrentHandoff('brief', (brief) => brief.markdown || '');
+      const ok = await copyCurrentHandoff('brief', (brief) => brief.markdown || '', {
+        allowPinnedRescue: true,
+      });
       setCopyBadge(ok ? 'brief' : 'error');
     },
     copyHandoffPrompt: async () => {
-      const ok = await copyCurrentHandoff('brief', (brief) =>
-        buildSemanticHandoffPrompt(brief, state.locale, state.handoffGreeting)
+      const ok = await copyCurrentHandoff(
+        'brief',
+        (brief) => buildSemanticHandoffPrompt(brief, state.locale, state.handoffGreeting),
+        { allowPinnedRescue: true }
       );
       setCopyBadge(ok ? 'prompt' : 'error');
     },
     copyCompactCommand: async () => {
-      const ok = await copyCurrentHandoff('brief', (brief) =>
-        buildCompactCommand(brief, state.locale)
+      const ok = await copyCurrentHandoff(
+        'brief',
+        (brief) => buildCompactCommand(brief, state.locale),
+        { allowPinnedRescue: true }
       );
       setCopyBadge(ok ? 'compact' : 'error');
     },
@@ -1813,24 +1195,6 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       copyResetTimer = setTimeout(() => {
         patch({ safetyCopyStatus: null });
       }, 2200);
-    },
-
-    // Star Milestone Banner
-    handleStarBannerAction: async (actionState) => {
-      if (actionState === 'copied_cli') {
-        const copied = await copyViaIslandOrClipboard(GH_STAR_CLI_CMD);
-        patch({ starCopyStatus: copied ? 'copied' : 'error' });
-        setTimeout(() => {
-          writeBoolPref(storage, STAR_BANNER_DISMISSED_KEY, true);
-          patch({ starCopyStatus: null, starBannerDismissed: true });
-        }, 2200);
-      } else {
-        writeBoolPref(storage, STAR_BANNER_DISMISSED_KEY, true);
-        patch({ starBannerDismissed: true });
-      }
-      await Promise.allSettled([
-        api.request('/api/star-prompt', { state: actionState, action: actionState }),
-      ]);
     },
 
     // Band 2: Stall Watchdog & Remote Push Alerts
@@ -1886,174 +1250,22 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       await refreshAll(false);
     },
     copyWatchdogRescueBrief: async () => {
-      const ok = await copyCurrentHandoff('agent', (brief) => brief.markdown || '');
+      const ok = await copyCurrentHandoff('agent', (brief) => brief.markdown || '', {
+        allowPinnedRescue: false,
+        pinRescue: true,
+      });
       patch({ watchdogCopyStatus: ok ? 'copied' : 'error' });
       setTimeout(() => patch({ watchdogCopyStatus: null }), 2000);
     },
     openWatchdogRescueDrawer: async () => {
       patch({ handoffOpen: true });
-      await loadHandoffInternal();
+      await loadHandoffInternal('brief', { pinRescue: true });
       const drawer = doc?.getElementById('kv-handoff-drawer');
       if (drawer && typeof drawer.scrollIntoView === 'function') {
         drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
     },
-    toggleRemoteNotifyEnabled: () => {
-      if (state.remoteNotify.envLocked) return;
-      const next = { ...state.remoteNotify, enabled: !state.remoteNotify.enabled, dirty: true };
-      patch({ remoteNotify: next });
-    },
-    setRemoteNotifyChannel: (channel) => {
-      if (state.remoteNotify.envLocked) return;
-      patch({
-        remoteNotify: {
-          ...state.remoteNotify,
-          channel,
-          dirty: true,
-          pendingClearUrl: false,
-          pendingClearToken: false,
-        },
-      });
-    },
-    setRemoteNotifyCooldown: (sec) => {
-      if (state.remoteNotify.envLocked) return;
-      const clamped = Number.isFinite(sec) ? Math.max(30, Math.min(3600, Math.floor(sec))) : 300;
-      patch({ remoteNotify: { ...state.remoteNotify, cooldownSec: clamped, dirty: true } });
-    },
-    setRemoteNotifyField: (field, value) => {
-      if (state.remoteNotify.envLocked) return;
-      patch({ remoteNotify: { ...state.remoteNotify, [field]: value, dirty: true } });
-    },
-    clearRemoteNotifyUrl: () => {
-      if (state.remoteNotify.envLocked) return;
-      patch({
-        remoteNotify: {
-          ...state.remoteNotify,
-          urlInput: '',
-          urlHint: '',
-          pendingClearUrl: true,
-          dirty: true,
-        },
-      });
-    },
-    clearRemoteNotifyToken: () => {
-      if (state.remoteNotify.envLocked) return;
-      patch({
-        remoteNotify: {
-          ...state.remoteNotify,
-          tokenInput: '',
-          hasToken: false,
-          pendingClearToken: true,
-          dirty: true,
-        },
-      });
-    },
-    toggleRemoteNotifyEvent: (evKey) => {
-      if (state.remoteNotify.envLocked) return;
-      const prev = state.remoteNotify.events;
-      const events = prev.includes(evKey)
-        ? prev.filter((x) => x !== evKey)
-        : [...prev, evKey];
-      patch({ remoteNotify: { ...state.remoteNotify, events, dirty: true } });
-    },
-    saveRemoteNotify: async () => {
-      const rn = state.remoteNotify;
-      if (rn.envLocked) {
-        patch({
-          remoteNotify: {
-            ...rn,
-            statusMsg: t(state.locale, 'rnEnvLockedNotice'),
-            statusKind: 'err',
-          },
-        });
-        return false;
-      }
-      const urlVal = rn.urlInput.trim();
-      const targetVal = rn.targetInput.trim();
-      const tokVal = rn.tokenInput.trim();
-      patch({
-        remoteNotify: { ...rn, saving: true, statusMsg: '', statusKind: '' },
-      });
-      try {
-        await api.request('/api/remote-notify', {
-          action: 'save',
-          channel: rn.channel,
-          ...(urlVal ? { url: urlVal, webhook: urlVal } : {}),
-        });
-        const nextUrlHint = rn.pendingClearUrl && !urlVal ? '' : urlVal || rn.urlHint;
-        const nextHasToken = rn.pendingClearToken && !tokVal ? false : Boolean(tokVal) || rn.hasToken;
-        const nextTargetHint = targetVal || rn.targetHint;
-        const nextConfigured = Boolean(
-          nextUrlHint || (rn.channel === 'telegram' && nextHasToken && nextTargetHint)
-        );
-        const saved: RemoteNotifyDraft = {
-          ...state.remoteNotify,
-          saving: false,
-          dirty: false,
-          urlInput: '',
-          tokenInput: '',
-          targetInput: '',
-          urlHint: nextUrlHint,
-          hasToken: nextHasToken,
-          targetHint: nextTargetHint,
-          pendingClearUrl: false,
-          pendingClearToken: false,
-          configured: nextConfigured,
-          statusMsg: t(state.locale, 'rnSavedMsg'),
-          statusKind: 'ok',
-        };
-        persistRemoteNotifyUi(saved);
-        patch({ remoteNotify: saved });
-        return true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'network error';
-        patch({
-          remoteNotify: {
-            ...state.remoteNotify,
-            saving: false,
-            statusMsg: t(state.locale, 'rnSaveFailMsg', { err: msg }),
-            statusKind: 'err',
-          },
-        });
-        return false;
-      }
-    },
-    testRemoteNotify: async () => {
-      const rn = state.remoteNotify;
-      patch({
-        remoteNotify: { ...rn, testing: true, statusMsg: '', statusKind: '' },
-      });
-      const urlVal = rn.urlInput.trim() || rn.urlHint;
-      const startedMs = Date.now();
-      try {
-        await api.request('/api/remote-notify', {
-          action: 'test',
-          channel: rn.channel,
-          ...(urlVal ? { url: urlVal } : {}),
-        });
-        const elapsed = Math.max(1, Date.now() - startedMs);
-        patch({
-          remoteNotify: {
-            ...state.remoteNotify,
-            testing: false,
-            statusMsg: t(state.locale, 'rnTestOkMsg', { ch: rn.channel, ms: elapsed }),
-            statusKind: 'ok',
-          },
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'network error';
-        patch({
-          remoteNotify: {
-            ...state.remoteNotify,
-            testing: false,
-            statusMsg: t(state.locale, 'rnTestFailMsg', { err: msg }),
-            statusKind: 'err',
-          },
-        });
-      }
-    },
-
-    // Band 3: Search Inspector & Source Chunks
+    ...createRemoteNotifyActions({ getState: () => state, patch, api, storage }),
     setSearchQuery: (query) => {
       patch({ searchQuery: query });
     },
@@ -2114,149 +1326,14 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       }
     },
 
-    // Band 4: Exempt File Types & Cutoff
-    setWarmMinCtxPct: (pct) => {
-      const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : 15;
-      try {
-        storage?.setItem(WARM_MIN_CTX_KEY, String(clamped));
-      } catch {
-        // ignore
-      }
-      patch({ warmMinCtxPct: clamped });
-    },
-    setCutoffBytes: async (bytes) => {
-      const prev = state.cutoffBytes;
-      const next = Math.max(0, Math.round(bytes));
-      patch({ cutoffBytes: next, exemptError: '' });
-      try {
-        const convId = currentSessionId();
-        const res = await api.request('/api/cutoff', {
-          cutoffBytes: next,
-          scope: state.scope,
-          ...(convId ? { conversationId: convId } : {}),
-        });
-        patch({ cutoffBytes: res.cutoffBytes });
-      } catch (err) {
-        patch({
-          cutoffBytes: prev,
-          exemptError: err instanceof Error ? err.message : String(err),
-        });
-      }
-    },
-    toggleExemptCategory: async (categoryId) => {
-      const prev = state.activeCategories;
-      const next = prev.includes(categoryId)
-        ? prev.filter((c) => c !== categoryId)
-        : [...prev, categoryId];
-      try {
-        storage?.setItem(EXEMPT_CATEGORIES_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      patch({ activeCategories: next, exemptError: '' });
-      try {
-        await api.request('/api/exemptions', { action: 'toggleCategory', ext: categoryId });
-      } catch (err) {
-        patch({
-          activeCategories: prev,
-          exemptError: err instanceof Error ? err.message : String(err),
-        });
-      }
-    },
-    addCustomExemption: async (rawExt) => {
-      const trimmed = rawExt.trim();
-      if (!trimmed) return false;
-      const cleanExt = trimmed.startsWith('*.') ? trimmed.slice(1) : trimmed;
-      if (!/^\.?[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/.test(cleanExt)) {
-        patch({ exemptError: t(state.locale, 'invalidExtFmt') });
-        return false;
-      }
-      patch({ exemptError: '' });
-      try {
-        const res = await api.request('/api/exemptions', { action: 'add', ext: cleanExt });
-        const nextList = Array.isArray(res.exemptions)
-          ? res.exemptions
-          : Array.from(new Set([...state.customExtensions, cleanExt]));
-        try {
-          storage?.setItem(EXEMPT_CUSTOM_KEY, JSON.stringify(nextList));
-        } catch {
-          // ignore
-        }
-        patch({ customExtensions: nextList });
-        return true;
-      } catch (err) {
-        patch({ exemptError: err instanceof Error ? err.message : String(err) });
-        return false;
-      }
-    },
-    removeCustomExemption: async (ext) => {
-      patch({ exemptError: '' });
-      try {
-        const res = await api.request('/api/exemptions', { action: 'remove', ext });
-        const nextList = Array.isArray(res.exemptions)
-          ? res.exemptions
-          : state.customExtensions.filter((e) => e !== ext);
-        try {
-          storage?.setItem(EXEMPT_CUSTOM_KEY, JSON.stringify(nextList));
-        } catch {
-          // ignore
-        }
-        patch({ customExtensions: nextList });
-      } catch (err) {
-        patch({ exemptError: err instanceof Error ? err.message : String(err) });
-      }
-    },
-    resetExemptions: async () => {
-      const defaults = [...DEFAULT_ACTIVE_CATEGORIES];
-      try {
-        storage?.setItem(EXEMPT_CATEGORIES_KEY, JSON.stringify(defaults));
-        storage?.setItem(EXEMPT_CUSTOM_KEY, JSON.stringify([]));
-      } catch {
-        // ignore
-      }
-      patch({ activeCategories: defaults, customExtensions: [], exemptError: '' });
-      await Promise.allSettled([api.request('/api/exemptions', { action: 'reset' })]);
-    },
-
-    // Band 5: Lifecycle Gates & Engine Health
-    toggleCliFilter: async () => {
-      const prev = state.cliFilterEnabled;
-      const next = !prev;
-      patch({ cliFilterEnabled: next });
-      try {
-        const res = await api.request('/api/cli-filter', { enabled: next });
-        patch({ cliFilterEnabled: res.enabled });
-      } catch {
-        patch({ cliFilterEnabled: prev });
-      }
-    },
-    toggleReadDedup: async () => {
-      const prev = state.readDedupEnabled;
-      const next = !prev;
-      patch({ readDedupEnabled: next });
-      try {
-        const res = await api.request('/api/read-dedup', { enabled: next });
-        patch({ readDedupEnabled: res.enabled });
-      } catch {
-        patch({ readDedupEnabled: prev });
-      }
-    },
-    runMaintenance: async (action) => {
-      patch({ maintenanceStatus: 'running', maintenanceReclaimedBytes: 0 });
-      try {
-        const res = await api.request('/api/maintenance', { action });
-        if ('checkpointStatus' in res) {
-          patch({
-            maintenanceStatus: res.checkpointStatus === 'busy' ? 'deferred' : 'ok',
-          });
-        } else {
-          patch({ maintenanceStatus: 'ok' });
-        }
-        await refreshAll(true);
-      } catch {
-        patch({ maintenanceStatus: 'error' });
-      }
-    },
+    ...createExemptionsAndGatesActions({
+      getState: () => state,
+      patch,
+      api,
+      storage,
+      getSessionId: currentSessionId,
+      onRefresh: () => refreshAll(true),
+    }),
 
     // Frameless Dynamic Island & Popout Companion
     expandFramelessIsland,
@@ -2264,7 +1341,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     handleFramelessCapsuleClick: () => {
       if (!state.isFramelessIsland) return;
       if (Date.now() < dragSuppressClickUntil) return;
-      suppressHoverExpandUntil = 0;
+      frameless.clearHoverSuppress();
       expandFramelessIsland({ lock: false });
     },
     handleFramelessDragMouseDown: (detailCount = 1) => {
@@ -2332,12 +1409,15 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       if (state.popoutQuickBusyKind) return;
       patch({ popoutQuickBusyKind: kind });
       try {
-        const copied = await copyCurrentHandoff('brief', (brief) =>
-          kind === 'prompt'
-            ? buildSemanticHandoffPrompt(brief, state.locale, state.handoffGreeting)
-            : kind === 'compact'
-              ? buildCompactCommand(brief, state.locale)
-              : brief.markdown
+        const copied = await copyCurrentHandoff(
+          'brief',
+          (brief) =>
+            kind === 'prompt'
+              ? buildSemanticHandoffPrompt(brief, state.locale, state.handoffGreeting)
+              : kind === 'compact'
+                ? buildCompactCommand(brief, state.locale)
+                : brief.markdown,
+          { allowPinnedRescue: false, pinRescue: false }
         );
         patch({
           popoutQuickBusyKind: '',

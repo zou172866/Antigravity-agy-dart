@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"agy-dart/internal/identity"
 	"agy-dart/internal/proc"
@@ -336,5 +337,73 @@ func TestRemoteCooldownBurstAndCircuitBreaker(t *testing.T) {
 	}
 	if r.State() != BreakerClosed {
 		t.Fatalf("expected BreakerClosed after recovery, got %s", r.State())
+	}
+}
+
+func TestCooldownKeyUTF8BoundaryAndCollisionSafety(t *testing.T) {
+	lim := NewLimiter()
+	prefix := strings.Repeat("中", 21) // 63 bytes
+	longA := prefix + "甲-suffix-1"
+	longB := prefix + "甲-suffix-2"
+	keyA := lim.cooldownKey(EventStall, longA)
+	keyB := lim.cooldownKey(EventStall, longB)
+	if !strings.Contains(keyA, "中") || !strings.HasPrefix(keyA, "stall:") {
+		t.Fatalf("unexpected keyA: %q", keyA)
+	}
+	if convPart := strings.TrimPrefix(keyA, "stall:"); len(convPart) > 64 {
+		t.Fatalf("cooldown conv key exceeded 64 bytes: %d (%q)", len(convPart), convPart)
+	}
+	if keyA == keyB {
+		t.Fatalf("distinct long conv IDs collided on cooldown key: %q", keyA)
+	}
+	if !utf8.ValidString(keyA) || !utf8.ValidString(keyB) {
+		t.Fatalf("cooldown key contains invalid UTF-8: %q / %q", keyA, keyB)
+	}
+}
+
+func TestKeepaliveExhaustedCompactGuidance(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	highEn := BuildSanitizedPayload(Message{
+		Event:          EventKeepaliveExhausted,
+		WorkspaceLabel: "demo",
+		ConvTitle:      "Long session",
+		Metrics:        map[string]any{"usedCount": 4, "maxCount": 4, "remSec": 45, "contextTokens": 150_000},
+		Lang:           "en",
+	}, now, false)
+	if !strings.Contains(highEn.Summary, "Auto-keepalive exhausted (4/4), warm cache expires in ~45s (150k); /compact before expiry") {
+		t.Fatalf("unexpected high EN summary: %q", highEn.Summary)
+	}
+
+	highZh := BuildSanitizedPayload(Message{
+		Event:          EventKeepaliveExhausted,
+		WorkspaceLabel: "demo",
+		ConvTitle:      "Long session",
+		Metrics:        map[string]any{"usedCount": 4, "maxCount": 4, "remSec": 45, "contextTokens": 150_000},
+		Lang:           "zh",
+	}, now, false)
+	if !strings.Contains(highZh.Summary, "自动续温已达上限（4/4），热缓存约 45s 后过期（150k），建议过期前 /compact") {
+		t.Fatalf("unexpected high ZH summary: %q", highZh.Summary)
+	}
+
+	lowEn := BuildSanitizedPayload(Message{
+		Event:          EventKeepaliveExhausted,
+		WorkspaceLabel: "demo",
+		ConvTitle:      "Short session",
+		Metrics:        map[string]any{"usedCount": 4, "maxCount": 4, "remSec": 45, "contextTokens": 70_000},
+		Lang:           "en",
+	}, now, false)
+	if strings.Contains(lowEn.Summary, "/compact") {
+		t.Fatalf("did not expect /compact hint below 100k: %q", lowEn.Summary)
+	}
+
+	omittedEn := BuildSanitizedPayload(Message{
+		Event:          EventKeepaliveExhausted,
+		WorkspaceLabel: "demo",
+		ConvTitle:      "Legacy metrics",
+		Metrics:        map[string]any{"usedCount": 1, "maxCount": 1, "remSec": 30},
+		Lang:           "en",
+	}, now, false)
+	if strings.Contains(omittedEn.Summary, "/compact") {
+		t.Fatalf("did not expect /compact hint without contextTokens: %q", omittedEn.Summary)
 	}
 }

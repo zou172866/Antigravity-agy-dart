@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"agy-dart/internal/identity"
@@ -61,17 +62,33 @@ type Options struct {
 	CSRFToken      string
 	AgentAPIExe    string
 	SummaryDBPath  pathutil.Abs
-	AnnotationsDir pathutil.Abs
-	BrainDirs      []pathutil.Abs
 	HTTPTimeout    time.Duration
 	CommandTimeout time.Duration
 	HTTPClient     *http.Client
 }
 
 type client struct {
-	opts    Options
-	lru     *metaLRU
-	backoff *endpointBackoff
+	opts       Options
+	lru        *metaLRU
+	summaryLRU *summaryLRU
+	backoff    *endpointBackoff
+	httpOnce   sync.Once
+	httpClient *http.Client
+}
+
+func (c *client) loopbackHTTPClient() *http.Client {
+	c.httpOnce.Do(func() {
+		if c.opts.HTTPClient != nil {
+			c.httpClient = c.opts.HTTPClient
+			return
+		}
+		timeout := c.opts.HTTPTimeout
+		if timeout <= 0 {
+			timeout = defaultConversationAPITimeout
+		}
+		c.httpClient = newLoopbackHTTPClient(timeout)
+	})
+	return c.httpClient
 }
 
 func New(opts Options) Conversations {
@@ -91,8 +108,9 @@ func New(opts Options) Conversations {
 		opts.CommandTimeout = 15 * time.Second
 	}
 	return &client{
-		opts:    opts,
-		lru:     newMetaLRU(64),
-		backoff: newEndpointBackoff(),
+		opts:       opts,
+		lru:        newMetaLRU(64),
+		summaryLRU: newSummaryLRU(summaryCacheMaxEntries),
+		backoff:    newEndpointBackoff(),
 	}
 }

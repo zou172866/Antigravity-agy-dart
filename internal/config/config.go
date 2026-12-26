@@ -1,15 +1,15 @@
 package config
 
 import (
+	"agy-dart/internal/lazyre"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-
-	"agy-dart/internal/lazyre"
 )
 
 type Env interface {
@@ -100,6 +100,7 @@ type Source uint8
 const (
 	SourceDefault Source = iota
 	SourceFile
+	SourceWorkspace
 	SourceEnvLegacy
 	SourceEnv
 	SourceEnvDisable
@@ -109,6 +110,8 @@ func (s Source) String() string {
 	switch s {
 	case SourceFile:
 		return "config"
+	case SourceWorkspace:
+		return "workspace"
 	case SourceEnvLegacy:
 		return "env_legacy"
 	case SourceEnv:
@@ -120,118 +123,138 @@ func (s Source) String() string {
 	}
 }
 
+type WorkspaceRejection struct {
+	Key    string `json:"key"`
+	Value  any    `json:"value,omitempty"`
+	Reason string `json:"reason"`
+}
+
+const (
+	DefaultPostCompactAnchorMaxBytes = 2600
+)
+
 type Snapshot struct {
 	ConfigPath  string
 	FileExists  bool
 	ConfigError string
 
-	DBPath                         string
-	DefaultCwd                     string
-	CompileCache                   bool
-	CompileCacheDir                string
-	StablePrefixOnly               bool
-	SubagentIncludeGit             bool
-	RepoHubs                       bool
-	ReadHook                       bool
-	ReadGuardMode                  string
-	ReadGuardHeadOverwrite         bool
-	ReadDedup                      bool
-	ReadDedupMaxSteps              int
-	ReadDedupMaxTurns              int
-	ReadDedupMaxDeltaTokens        int
-	ReadDedupMinBytes              int
-	DiffRead                       bool
-	DiffReadMaxTurns               int
-	DiffReadMaxAgeMs               int
-	MaxReadBytes                   int
-	InlineOutlineMaxBytes          int
-	NoiseMaxReadBytes              int
-	ReviewMaxReadBytes             int
-	ShellDumpMaxBytes              int
-	ExemptExtensions               []string
-	ExemptPaths                    []string
-	MaxLineRange                   int
-	MaxOutputBytes                 int
-	ExecTimeoutMs                  int
-	ExecEnvAllowlist               []string
-	CLIFilter                      bool
-	CLIFilterAsyncBypassMs         int
-	OutlineDB                      bool
-	SearchCacheTTLMs               int
-	CacheWatch                     bool
-	CacheWatchInlineAlerts         bool
-	QuotaWatch                     bool
-	ThinkingBurnAlert              bool
-	ThinkingBurnMinTokens          int
-	ThinkingBurnMinCostSharePct    int
-	PostCompactAutoInject          bool
-	PostCompactAnchorMaxBytes      int
-	HighReasoningSoftCompactRatio  float64
-	CacheTTLSec                    *float64
-	WindowTokens                   *float64
-	WarnTokens                     *float64
-	CriticalTokens                 *float64
-	SecretRedaction                bool
-	SensitiveFileGuard             string
-	AllowPrivateURLs               bool
-	StallWatchdog                  bool
-	WatchdogPollMs                 int
-	WatchdogSuspectRatio           float64
-	WatchdogLlmLowSec              int
-	WatchdogLlmHighSec             int
-	WatchdogLlmMultimodalSec       int
-	WatchdogLlmReasoningSec        int
-	WatchdogLlmCompoundSec         int
-	WatchdogToolCmdSec             int
-	WatchdogToolFastSec            int
-	WatchdogSubagentSec            int
-	WatchdogDesktopNotify          bool
-	WatchdogNotifyCooldownSec      int
-	IdleWakeupGuard                string
-	IdleWakeupDesktopNotify        bool
-	IdleWakeupSpinCooldownSec      int
-	DaemonAutoPromoteMinTimeoutSec int
-	TTLDesktopNotify               bool
-	TTLNotifyLeadSec               int
-	TTLNotifyMinTokens             int
-	TTLKeepalive                   bool
-	TTLKeepaliveMaxCount           int
-	TTLKeepaliveIntervalSec        int
-	TTLKeepaliveLeadSec            int
-	TTLKeepaliveMinRemainSec       int
-	TTLKeepaliveMinContextPct      int
-	TTLKeepaliveMinTokens          int
-	WatermarkDesktopNotify         *bool
-	ToolLoading                    string
-	AutoUpdateCheck                bool
-	AutoUpdateInstall              bool
-	SafetyAudit                    bool
-	SafetyDesktopNotify            bool
-	SafetyLogPaths                 []string
-	SafetyStatePath                string
-	SafetyWindowHours              int
-	SafetyPrecheckWarnCount        int
-	SafetyPrecheckLimit            int
-	SafetyHeavyBurstCount          int
-	SafetyHeavyBurstWindowMin      int
-	SafetyStickyCharThreshold      int
-	MemoryBank                     bool
-	MemoryDir                      string
-	MemoryAutoDistill              bool
-	MemoryMaxIndexLines            int
-	MemoryMaxTopicBytes            int
-	RemoteNotifyEnabled            bool
-	RemoteNotifyChannel            string
-	RemoteNotifyURL                string
-	RemoteNotifyToken              string
-	RemoteNotifyTarget             string
-	RemoteNotifyEvents             []string
-	RemoteNotifyCooldownSec        int
-	RemoteNotifyTimeoutMs          int
-	PopoutBrowser                  string
-	PopoutBrowserPath              string
-	IslandAutoLaunch               bool
-	UILang                         string
+	DBPath                          string
+	DefaultCwd                      string
+	CompileCache                    bool
+	CompileCacheDir                 string
+	StablePrefixOnly                bool
+	SubagentIncludeGit              bool
+	RepoHubs                        bool
+	ReadHook                        bool
+	ReadGuardMode                   string
+	ReadGuardHeadOverwrite          bool
+	ReadDedup                       bool
+	ReadDedupMaxSteps               int
+	ReadDedupMaxTurns               int
+	ReadDedupMaxDeltaTokens         int
+	ReadDedupMinBytes               int
+	DiffRead                        bool
+	DiffReadMaxTurns                int
+	DiffReadMaxAgeMs                int
+	MaxReadBytes                    int
+	InlineOutlineMaxBytes           int
+	NoiseMaxReadBytes               int
+	ReviewMaxReadBytes              int
+	ShellDumpMaxBytes               int
+	ExemptExtensions                []string
+	ExemptPaths                     []string
+	MaxLineRange                    int
+	MaxOutputBytes                  int
+	ExecTimeoutMs                   int
+	ExecEnvAllowlist                []string
+	CLIFilter                       bool
+	CLIFilterAsyncBypassMs          int
+	OutlineDB                       bool
+	SearchCacheTTLMs                int
+	CacheWatch                      bool
+	CacheWatchInlineAlerts          bool
+	QuotaWatch                      bool
+	ThinkingBurnAlert               bool
+	ThinkingBurnMinTokens           int
+	ThinkingBurnMinCostSharePct     int
+	PostCompactAutoInject           bool
+	PostCompactAnchorMaxBytes       int
+	PostCompactInlineMaxTokens      int
+	HighReasoningSoftCompactRatio   float64
+	CacheTTLSec                     *float64
+	WindowTokens                    *float64
+	WarnTokens                      *float64
+	CriticalTokens                  *float64
+	SecretRedaction                 bool
+	SensitiveFileGuard              string
+	SensitiveFileGuardInvalidValue  string
+	SensitiveFileGuardInvalidSource Source
+	AllowPrivateURLs                bool
+	StallWatchdog                   bool
+	WatchdogPollMs                  int
+	WatchdogSuspectRatio            float64
+	WatchdogLlmLowSec               int
+	WatchdogLlmHighSec              int
+	WatchdogLlmMultimodalSec        int
+	WatchdogLlmReasoningSec         int
+	WatchdogLlmCompoundSec          int
+	WatchdogToolCmdSec              int
+	WatchdogToolFastSec             int
+	WatchdogSubagentSec             int
+	WatchdogDesktopNotify           bool
+	WatchdogNotifyCooldownSec       int
+	IdleWakeupGuard                 string
+	IdleWakeupDesktopNotify         bool
+	IdleWakeupSpinCooldownSec       int
+	DaemonAutoPromoteMinTimeoutSec  int
+	TTLDesktopNotify                bool
+	TTLNotifyLeadSec                int
+	TTLNotifyMinTokens              int
+	TTLKeepalive                    bool
+	TTLKeepaliveMaxCount            int
+	TTLKeepaliveIntervalSec         int
+	TTLKeepaliveLeadSec             int
+	TTLKeepaliveMinRemainSec        int
+	TTLKeepaliveMinContextPct       int
+	TTLKeepaliveMinTokens           int
+	WatermarkDesktopNotify          *bool
+	ToolLoading                     string
+	AutoUpdateCheck                 bool
+	AutoUpdateInstall               bool
+	SafetyAudit                     bool
+	SafetyDesktopNotify             bool
+	SafetyLogPaths                  []string
+	SafetyStatePath                 string
+	SafetyWindowHours               int
+	SafetyPrecheckWarnCount         int
+	SafetyPrecheckLimit             int
+	SafetyHeavyBurstCount           int
+	SafetyHeavyBurstWindowMin       int
+	SafetyStickyCharThreshold       int
+	MemoryBank                      bool
+	MemoryDir                       string
+	MemoryAutoDistill               bool
+	MemoryMaxIndexLines             int
+	MemoryMaxTopicBytes             int
+	RemoteNotifyEnabled             bool
+	RemoteNotifyChannel             string
+	RemoteNotifyURL                 string
+	RemoteNotifyToken               string
+	RemoteNotifyTarget              string
+	RemoteNotifyEvents              []string
+	RemoteNotifyCooldownSec         int
+	RemoteNotifyTimeoutMs           int
+	PopoutBrowser                   string
+	PopoutBrowserPath               string
+	IslandAutoLaunch                bool
+	UILang                          string
+	MaxDatabaseSizeMB               int
+
+	WorkspaceConfigPath  string
+	WorkspaceFileExists  bool
+	WorkspaceConfigError string
+	WorkspaceApplied     []string
+	WorkspaceRejections  []WorkspaceRejection
 
 	src    map[string]Source
 	values map[string]any
@@ -279,6 +302,21 @@ func ConfigPath(env Env) string {
 		}
 	}
 	return filepath.Join(env.Home(), ".agy-dart", "config.json")
+}
+
+// EffectiveDBPath returns the configured DBPath, falling back to
+// ~/.agy-dart/context.db (matching Node store/schema.js getDefaultDbPath).
+func (s Snapshot) EffectiveDBPath(env Env) string {
+	if trimmed := strings.TrimSpace(s.DBPath); trimmed != "" {
+		return trimmed
+	}
+	if env == nil {
+		env = OSEnv()
+	}
+	if home := strings.TrimSpace(env.Home()); home != "" {
+		return filepath.Join(home, ".agy-dart", "context.db")
+	}
+	return ""
 }
 
 type keySpec struct {
@@ -806,7 +844,8 @@ var keys = []keySpec{
 	{name: "thinkingBurnMinTokens", envKey: "AGY_DART_THINKING_BURN_MIN_TOKENS", defaultVal: 30000, parse: posInt(1000, 1000000), apply: func(s *Snapshot, v any) { s.ThinkingBurnMinTokens = v.(int) }},
 	{name: "thinkingBurnMinCostSharePct", envKey: "AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT", defaultVal: 60, parse: posInt(1, 100), apply: func(s *Snapshot, v any) { s.ThinkingBurnMinCostSharePct = v.(int) }},
 	{name: "postCompactAutoInject", envKey: "AGY_DART_POST_COMPACT_AUTO_INJECT", disableKey: "AGY_DART_DISABLE_POST_COMPACT_AUTO_INJECT", defaultVal: true, parse: parseBoolVal, apply: func(s *Snapshot, v any) { s.PostCompactAutoInject = v.(bool) }},
-	{name: "postCompactAnchorMaxBytes", envKey: "AGY_DART_POST_COMPACT_ANCHOR_MAX_BYTES", defaultVal: 1500, parse: posInt(400, 3000), apply: func(s *Snapshot, v any) { s.PostCompactAnchorMaxBytes = v.(int) }},
+	{name: "postCompactAnchorMaxBytes", envKey: "AGY_DART_POST_COMPACT_ANCHOR_MAX_BYTES", defaultVal: DefaultPostCompactAnchorMaxBytes, parse: posInt(400, 4000), apply: func(s *Snapshot, v any) { s.PostCompactAnchorMaxBytes = v.(int) }},
+	{name: "postCompactInlineMaxTokens", envKey: "AGY_DART_POST_COMPACT_INLINE_MAX_TOKENS", defaultVal: 0, parse: nonNegInt(0, 12000), apply: func(s *Snapshot, v any) { s.PostCompactInlineMaxTokens = v.(int) }},
 	{name: "highReasoningSoftCompactRatio", envKey: "AGY_DART_HIGH_REASONING_SOFT_COMPACT_RATIO", defaultVal: 0.50, parse: ratioClamped(0.25, 0.75, true), apply: func(s *Snapshot, v any) { s.HighReasoningSoftCompactRatio = v.(float64) }},
 	{name: "cacheTtlSec", envKey: "AGY_DART_CACHE_TTL_SEC", defaultVal: (*float64)(nil), parse: posFloatPtr, apply: func(s *Snapshot, v any) { s.CacheTTLSec = v.(*float64) }},
 	{name: "windowTokens", envKey: "AGY_DART_WINDOW_TOKENS", defaultVal: (*float64)(nil), parse: posFloatPtr, apply: func(s *Snapshot, v any) { s.WindowTokens = v.(*float64) }},
@@ -877,6 +916,7 @@ var keys = []keySpec{
 	{name: "popoutBrowserPath", envKey: "AGY_DART_POPOUT_BROWSER_PATH", defaultVal: "", parse: parsePopoutBrowserPath, apply: func(s *Snapshot, v any) { s.PopoutBrowserPath = v.(string) }},
 	{name: "islandAutoLaunch", envKey: "AGY_DART_ISLAND_AUTO_LAUNCH", defaultVal: false, parse: parseBoolVal, apply: func(s *Snapshot, v any) { s.IslandAutoLaunch = v.(bool) }},
 	{name: "uiLang", envKey: "AGY_DART_LANG", defaultVal: "en", parse: parseUILang, apply: func(s *Snapshot, v any) { s.UILang = v.(string) }},
+	{name: "maxDatabaseSizeMB", envKey: "AGY_DART_MAX_DB_SIZE_MB", legacyKey: "CONTEXT_MODE_MAX_DATABASE_SIZE_MB", defaultVal: 500, parse: nonNegInt(0, 0), apply: func(s *Snapshot, v any) { s.MaxDatabaseSizeMB = v.(int) }},
 }
 
 func Load(env Env) Snapshot {
@@ -886,6 +926,11 @@ func Load(env Env) Snapshot {
 	cfgPath := ConfigPath(env)
 	rawCfg, exists, cfgErr := readConfigFile(cfgPath)
 	return resolveSnapshot(env, cfgPath, rawCfg, exists, cfgErr)
+}
+
+func LoadWithWorkspace(env Env, workspaceDir string) Snapshot {
+	snap := Load(env)
+	return ApplyWorkspaceLocal(snap, workspaceDir)
 }
 
 func readConfigFile(cfgPath string) (map[string]any, bool, string) {
@@ -926,12 +971,21 @@ func resolveSnapshot(env Env, cfgPath string, rawCfg map[string]any, exists bool
 	for _, spec := range keys {
 		val := spec.defaultVal
 		src := SourceDefault
+		var invalidGuardRaw string
+		invalidGuardSrc := SourceDefault
 
 		if rawCfg != nil {
+			// JSON null is treated as unset across all keys; non-null invalid
+			// values (including "" and whitespace) fail closed below.
 			if fileRaw, ok := rawCfg[spec.name]; ok && fileRaw != nil {
 				if parsed, valid := spec.parse(fileRaw, false); valid {
 					val = parsed
 					src = SourceFile
+				} else if spec.name == "sensitiveFileGuard" {
+					val = "deny"
+					src = SourceFile
+					invalidGuardRaw = fmt.Sprint(fileRaw)
+					invalidGuardSrc = SourceFile
 				}
 			} else if spec.name == "ttlKeepalive" {
 				if maxRaw, ok := rawCfg["ttlKeepaliveMaxCount"]; ok {
@@ -966,6 +1020,14 @@ func resolveSnapshot(env Env, cfgPath string, rawCfg map[string]any, exists bool
 				if parsed, valid := spec.parse(raw, true); valid {
 					val = parsed
 					src = SourceEnv
+					invalidGuardRaw = ""
+					invalidGuardSrc = SourceDefault
+				} else if spec.name == "sensitiveFileGuard" && strings.TrimSpace(raw) != "" {
+					// Blank/whitespace env vars are treated as unset (shell wrapper convention).
+					val = "deny"
+					src = SourceEnv
+					invalidGuardRaw = raw
+					invalidGuardSrc = SourceEnv
 				}
 			}
 		}
@@ -988,9 +1050,30 @@ func resolveSnapshot(env Env, cfgPath string, rawCfg map[string]any, exists bool
 		}
 
 		spec.apply(&snap, val)
+		if spec.name == "sensitiveFileGuard" && invalidGuardSrc != SourceDefault {
+			snap.SensitiveFileGuardInvalidValue = invalidGuardRaw
+			snap.SensitiveFileGuardInvalidSource = invalidGuardSrc
+		}
 		snap.src[spec.name] = src
 		snap.values[spec.name] = val
 	}
 
 	return snap
+}
+
+// SensitiveFileGuardReason describes why sensitiveFileGuard is blocking non-hook access.
+func (s Snapshot) SensitiveFileGuardReason() string {
+	if s.SensitiveFileGuardInvalidSource != SourceDefault {
+		return fmt.Sprintf("invalid sensitiveFileGuard %q (%s) coerced to 'deny'", s.SensitiveFileGuardInvalidValue, s.SensitiveFileGuardInvalidSource)
+	}
+	switch strings.ToLower(strings.TrimSpace(s.SensitiveFileGuard)) {
+	case "deny":
+		return "sensitiveFileGuard is set to 'deny'"
+	case "warn":
+		return "sensitiveFileGuard is set to 'warn' (non-hook tools fail closed; use 'off' to allow explicit file access)"
+	case "":
+		return "sensitiveFileGuard is empty (failing closed)"
+	default:
+		return fmt.Sprintf("sensitiveFileGuard is set to %q (failing closed)", s.SensitiveFileGuard)
+	}
 }

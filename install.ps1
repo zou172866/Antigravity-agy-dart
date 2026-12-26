@@ -25,6 +25,15 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
   if ($ScriptPath) { Write-Error $msg; exit 1 } else { throw $msg }
 }
 
+$projectDir = ""
+if ($PSBoundParameters.ContainsKey("Project") -and -not [string]::IsNullOrWhiteSpace($Project)) {
+  if (-not (Test-Path -LiteralPath $Project -PathType Container)) {
+    $msg = "Project directory not found: $Project"
+    if ($ScriptPath) { Write-Error $msg; exit 1 } else { throw $msg }
+  }
+  $projectDir = (Resolve-Path -LiteralPath $Project).Path
+}
+
 $ScriptDir = if ($ScriptPath) { Split-Path -Parent $ScriptPath } else { "" }
 $TempWorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-dart-bootstrap-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TempWorkDir | Out-Null
@@ -38,11 +47,11 @@ try {
   } else {
     $RepoDir = Join-Path $TempWorkDir "repo"
     if (Get-Command git -ErrorAction SilentlyContinue) {
-      Write-Host "[agy-dart] Fetching latest release from GitHub..."
+      Write-Host "[agy-dart] Fetching source from GitHub (main)..."
       & git clone --depth 1 --quiet "https://github.com/zou172866/Antigravity-agy-dart.git" $RepoDir
       if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
     } else {
-      Write-Host "[agy-dart] Downloading archive from GitHub..."
+      Write-Host "[agy-dart] Downloading source archive from GitHub (main)..."
       $ZipFile = Join-Path $TempWorkDir "agy-dart.zip"
       Invoke-WebRequest -Uri "https://github.com/zou172866/Antigravity-agy-dart/archive/refs/heads/main.zip" -OutFile $ZipFile -UseBasicParsing
       Expand-Archive -Path $ZipFile -DestinationPath $TempWorkDir -Force
@@ -82,13 +91,25 @@ try {
   } elseif ($Command -eq "doctor" -or $Command -eq "status") {
     if ($Json) { $cliArgs += "--json" }
   }
-  if ($Project) {
+  if ($projectDir) {
     $cliArgs += "--project"
   }
 
-  & $BinPath @cliArgs
-  if ($LASTEXITCODE -ne 0) {
-    if ($ScriptPath) { exit $LASTEXITCODE } else { throw "agy-dart installer failed with exit code $LASTEXITCODE" }
+  $runCode = 0
+  if ($projectDir) {
+    Push-Location -LiteralPath $projectDir
+    try {
+      & $BinPath @cliArgs
+      $runCode = $LASTEXITCODE
+    } finally {
+      Pop-Location
+    }
+  } else {
+    & $BinPath @cliArgs
+    $runCode = $LASTEXITCODE
+  }
+  if ($runCode -ne 0) {
+    if ($ScriptPath) { exit $runCode } else { throw "agy-dart installer failed with exit code $runCode" }
   }
 } finally {
   if ($TempWorkDir -and (Test-Path -LiteralPath $TempWorkDir)) {

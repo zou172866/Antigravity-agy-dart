@@ -49,12 +49,28 @@ export interface CacheDiagResponse {
   estimatedTtlSec: number;
   watermark: string;
   modelProfile: CacheDiagModelProfile;
+  transcriptFound?: boolean;
+  turnsWithUsage?: number;
+  checkStatus?: CheckStatus | null;
+  transcriptSampling?: TranscriptSamplingDTO | null;
+}
+
+export interface CheckStatus {
+  latestCheck: TranscriptCheckRecord | null;
+  latestRealFailure: TranscriptCheckRecord | null;
+  unresolvedFailures: TranscriptCheckRecord[];
+  checksByKind: Record<string, TranscriptCheckRecord>;
+  hasConfirmedResult: boolean;
+  unresolvedCount: number;
 }
 
 export interface Chunk {
   ord: number;
   title: string;
   body: string;
+  startLine?: number;
+  endLine?: number;
+  scope?: string;
 }
 
 export interface CutoffRequest {
@@ -75,8 +91,10 @@ export interface DBStats {
   totalRawBytes: number;
   totalReturnedBytes: number;
   keptOutBytes: number;
+  netBytes: number;
   savingsPercent: number;
   tokensKeptOut: number;
+  tokenEstimate: string;
   sourcesCount: number;
   chunksCount: number;
   breakdown: StatsBreakdown;
@@ -136,6 +154,7 @@ export interface ExemptionsResponse {
 export interface FeatureROIMetric {
   calls: number;
   savedBytes: number;
+  netBytes: number;
   estTokensSaved: number;
   avgSavedBytesPerCall: number;
   reductionPct: number;
@@ -162,11 +181,6 @@ export interface HandoffBriefDTO {
   truncated: boolean;
 }
 
-export interface HandoffLocalizedTextDTO {
-  zh: string;
-  en: string;
-}
-
 export interface HandoffRequest {
   scope?: SearchScope;
   conversationId?: string;
@@ -174,20 +188,29 @@ export interface HandoffRequest {
   cwd?: string;
   mode?: string;
   conversationConfirmed?: boolean | null;
+  confirmed?: boolean | null;
   includeHandoffPrompt?: boolean | null;
+  fromSidecarHost?: boolean | null;
+  includeSafety?: boolean | null;
+  forCopy?: boolean | null;
 }
 
 export interface HandoffResponse {
   ok: boolean;
   scope: string;
-  conversationId?: string;
+  conversationId: string;
   sessionId: string;
   mode: string;
-  confirmedConversation: boolean;
   markdown: string;
+  summary: string;
+  bytes: number;
+  truncated: boolean;
+  compactCommand?: LocalizedTextDTO | null;
+  confirmedConversation?: boolean | null;
+  secretRedactionEnabled?: boolean | null;
   anchors?: PromptAnchors | null;
-  handoffPrompt?: HandoffLocalizedTextDTO | null;
-  compactCommand?: HandoffLocalizedTextDTO | null;
+  sampledAt?: string;
+  handoffPrompt?: LocalizedTextDTO | null;
   brief: HandoffBriefDTO;
 }
 
@@ -215,6 +238,9 @@ export interface Hit {
   rrfScore: number;
   matches: number;
   snippet: string;
+  startLine?: number;
+  endLine?: number;
+  context?: string;
 }
 
 export interface HostConversationMetaDTO {
@@ -287,11 +313,16 @@ export interface IslandStateRequest {
   autoFollow?: boolean | null;
 }
 
+export interface LocalizedTextDTO {
+  zh: string;
+  en: string;
+}
+
 export interface MaintenanceRequest {
   action?: string;
-  theme?: string;
-  palette?: string;
-  lang?: string;
+  theme?: UIThemeMode;
+  palette?: UIPalette;
+  lang?: UILocale;
 }
 
 export interface MaintenanceResult {
@@ -299,12 +330,31 @@ export interface MaintenanceResult {
   ftsOptimized: boolean;
   vacuumed: boolean;
   checkpointStatus: string;
+  prunedDeleted?: number;
+  evictedSources?: number;
   storageHealth: StorageHealth;
 }
 
 export interface MaintenanceUIAppearanceResponse {
   ok: boolean;
   appearance: UIAppearance;
+}
+
+export interface NetROIReport {
+  sessionId: string;
+  currentToolLoading?: string;
+  trackedSessions: number;
+  activeSessions: number;
+  zeroTriggerSessions: number;
+  zeroTriggerPct: number;
+  breakEvenSessions: number;
+  standingTaxTokensPerSession: number;
+  lazyStandingTaxTokensPerSession: number;
+  totalStandingTaxTokens: number;
+  honestTokensSaved: number;
+  netTokensSingleTurn: number;
+  recommendedToolLoading: string;
+  recommendation: string;
 }
 
 export interface OkResponse {
@@ -389,6 +439,7 @@ export interface PurgeRequest {
   scope?: string;
   conversationId?: string;
   sessionId?: string;
+  worktree?: string;
 }
 
 export interface PurgeResult {
@@ -426,6 +477,7 @@ export interface QuotaRequest {
 export interface QuotaSnapshot {
   available: boolean;
   status: string;
+  manualOnly: boolean;
   refreshing: boolean;
   fetchedAt: number;
   stale: boolean;
@@ -449,8 +501,6 @@ export interface RemoteNotifyRequest {
   channel?: RemoteNotifyChannel;
   webhook?: string;
   url?: string;
-  enabled?: boolean | null;
-  cooldownSec?: number | null;
 }
 
 export interface RemoteNotifyResponse {
@@ -461,7 +511,7 @@ export interface RemoteNotifyResponse {
 export interface ResumeResponse {
   ok: boolean;
   sessionId: string;
-  sessionCheckpoint?: SessionCheckpoint | null;
+  sessionCheckpoint: SessionCheckpoint | null;
   recentSources: SourceSummary[];
   recentEvents: EventRow[];
 }
@@ -582,6 +632,16 @@ export interface StatsBreakdown {
   cliFilterSavedBytes: number;
   dedupSavedBytes: number;
   fastToolSavedBytes: number;
+  requestedBytes: number;
+  unknownRequests: number;
+  hintBytes: number;
+  indexedBytes: number;
+  retrievedBytes: number;
+  bypasses: number;
+  guardRetries: number;
+  legacyCalls: number;
+  incompleteCalls: number;
+  directNetBytes: number;
 }
 
 export interface StatsResponse {
@@ -591,6 +651,7 @@ export interface StatsResponse {
   version: string;
   stats: DBStats;
   featureRoi: ROIReport;
+  netRoi: NetROIReport;
   quota: QuotaSnapshot;
   paused: boolean;
   cliFilter: boolean;
@@ -626,6 +687,34 @@ export interface ToggleEnabledResponse {
   enabled: boolean;
 }
 
+export interface TranscriptCheckRecord {
+  outcome: string;
+  kind: string;
+  checkKey: string;
+  name: string;
+  command: string;
+  exitCode: number | null;
+  firstErrorLine: string;
+  errorExcerpt: string;
+  missingDetails: boolean;
+  missingFailureCount: number;
+  summaryHeader?: string;
+  files?: string[];
+  editEpoch?: number;
+  launchStep?: number;
+  stepIndex?: number;
+  seq: number;
+  at?: string;
+}
+
+export interface TranscriptSamplingDTO {
+  mode: string;
+  isTailSampled: boolean;
+  sourceBytes: number;
+  retainedSteps: number;
+  droppedSteps: number;
+}
+
 export interface UIAppearance {
   theme?: string;
   palette?: string;
@@ -648,6 +737,13 @@ export interface UnresolvedFailure {
   summary?: string;
   failureExcerpt?: string;
   sourceId?: string;
+  missingDetails?: boolean;
+  missingFailureCount?: number;
+  batchTotalCount?: number;
+  batchKeys?: string[];
+  batchCommands?: BatchCheckItem[];
+  _fileScope?: string;
+  _scopedBatch?: boolean;
   at?: string;
 }
 
@@ -702,11 +798,14 @@ export interface VerificationSlot {
   failureExcerpt?: string;
   sourceId?: string;
   timedOut?: boolean;
+  missingDetails?: boolean;
   batchTotalCount?: number;
+  batchKeys?: string[];
   batchCommands?: BatchCheckItem[];
   unresolvedCount?: number;
   unresolvedFailures?: UnresolvedFailure[];
   unresolvedFailuresOmitted?: number;
+  previousFailure?: UnresolvedFailure | null;
   at: string;
 }
 
@@ -742,8 +841,6 @@ export interface WatchdogActionRequest {
   action: WatchdogAction;
   conversationId?: string;
   snoozeSec?: number | null;
-  reason?: string;
-  source?: string;
   themeMode?: UIThemeMode;
   theme?: UIThemeMode;
   palette?: UIPalette;
@@ -754,7 +851,6 @@ export interface WatchdogActionRequest {
   intervalSec?: number | null;
   followGlobal?: boolean | null;
   resetCount?: boolean | null;
-  skipOSFocus?: boolean | null;
 }
 
 export interface WatchdogActionResult {
@@ -831,7 +927,7 @@ export interface WatchdogUIAppearanceResponse {
 export interface WatchdogUILangResponse {
   ok: boolean;
   action?: string;
-  uiLang: string;
+  uiLang: UILocale;
   uiLangSource?: string;
 }
 
@@ -847,7 +943,7 @@ export interface MaintenanceActionOverloads {
   "": { request: MaintenanceRequest; response: MaintenanceResult };
   "checkpoint": { request: MaintenanceRequest; response: MaintenanceResult };
   "optimize": { request: MaintenanceRequest; response: MaintenanceResult };
-  "uiAppearance": { request: MaintenanceRequest; response: MaintenanceResult | MaintenanceUIAppearanceResponse };
+  "uiAppearance": { request: MaintenanceRequest; response: MaintenanceUIAppearanceResponse };
   "vacuum": { request: MaintenanceRequest; response: MaintenanceResult };
 }
 

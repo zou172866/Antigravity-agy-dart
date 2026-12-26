@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"agy-dart/internal/lazyre"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 )
 
@@ -143,15 +143,14 @@ func ReadTail(path pathutil.Abs, maxBytes int64) (Tail, error) {
 	for {
 		offset := st.Size() - window
 		start := max(int64(0), offset-1)
-		if _, serr := f.Seek(start, io.SeekStart); serr != nil {
-			return Tail{}, serr
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return Tail{}, err
 		}
 		buf := make([]byte, st.Size()-start)
 		n, err := io.ReadFull(f, buf)
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 			return Tail{}, err
 		}
-		_, _ = f.Seek(0, io.SeekStart)
 
 		chunk := buf[:n]
 		if offset > 0 {
@@ -163,22 +162,18 @@ func ReadTail(path pathutil.Abs, maxBytes int64) (Tail, error) {
 		}
 
 		steps = parseJSONLLines(chunk)
-		hasUsage := false
+		hasPrimaryUsage := false
 		for _, s := range steps {
 			var m map[string]any
 			if json.Unmarshal(s, &m) != nil || m == nil {
 				continue
 			}
-			if strings.EqualFold(strField(m, "type"), "CHECKPOINT") {
-				continue
-			}
-			u := extractStepUsageMap(m, "")
-			if u.ContextTokens > 0 || u.OutputTokens > 0 {
-				hasUsage = true
+			if hasPrimaryPlannerUsageMap(m) {
+				hasPrimaryUsage = true
 				break
 			}
 		}
-		if hasUsage || offset == 0 || window >= hardCapTailBytes {
+		if hasPrimaryUsage || offset == 0 || window >= hardCapTailBytes {
 			truncated = offset > 0
 			break
 		}
@@ -211,7 +206,23 @@ func parseJSONLLines(data []byte) []json.RawMessage {
 	return out
 }
 
+func hasPrimaryPlannerUsageMap(m map[string]any) bool {
+	return isPrimaryTurnStep(m) && extractStepUsageMap(m, "").ContextTokens > 0
+}
+
 func populateTailSummary(t *Tail) {
+	hasPrimaryUsage := false
+	for _, raw := range t.Steps {
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil || m == nil {
+			continue
+		}
+		if hasPrimaryPlannerUsageMap(m) {
+			hasPrimaryUsage = true
+			break
+		}
+	}
+
 	pending := make(map[string]struct{})
 	var order []string
 	for _, raw := range t.Steps {
@@ -219,12 +230,19 @@ func populateTailSummary(t *Tail) {
 		if json.Unmarshal(raw, &m) != nil || m == nil {
 			continue
 		}
-		if model := firstNonEmptyStr(strField(m, "model"), strField(m, "model_name"), strField(mapField(m, "message"), "model")); model != "" {
-			t.Model = model
+		ownsContext := !IsContextWorker(m) || !hasPrimaryUsage
+		typeUpper := normalizeStepType(strField(m, "type"))
+		role := strings.ToLower(strField(m, "role"))
+		isPlanner := typeUpper == "PLANNER_RESPONSE" || role == "assistant" || typeUpper == "ASSISTANT"
+		stepModel := firstNonEmptyStr(strField(m, "model"), strField(m, "model_name"), strField(mapField(m, "message"), "model"))
+		if ownsContext && isPlanner && stepModel != "" {
+			t.Model = stepModel
 		}
-		u := extractStepUsageMap(m, t.Model)
-		if u.ContextTokens > 0 || u.OutputTokens > 0 {
-			t.Usage = u
+		if ownsContext && isPlanner {
+			u := extractStepUsageMap(m, firstNonEmptyStr(stepModel, t.Model))
+			if u.ContextTokens > 0 || u.OutputTokens > 0 {
+				t.Usage = u
+			}
 		}
 		if calls, ok := m["tool_calls"].([]any); ok {
 			for _, c := range calls {
@@ -241,7 +259,6 @@ func populateTailSummary(t *Tail) {
 				}
 			}
 		}
-		typeUpper := strings.ToUpper(strField(m, "type"))
 		if typeUpper == "TOOL_RESULT" || typeUpper == "GENERIC" {
 			id := firstNonEmptyStr(strField(m, "tool_call_id"), strField(m, "call_id"), strField(m, "toolCallId"))
 			if id != "" {
@@ -271,7 +288,7 @@ func LastUserInput(path pathutil.Abs) (string, bool) {
 		if json.Unmarshal(tail.Steps[i], &m) != nil || m == nil {
 			continue
 		}
-		t := strings.ToUpper(strField(m, "type"))
+		t := normalizeStepType(strField(m, "type"))
 		role := strings.ToLower(strField(m, "role"))
 		if t == "USER_INPUT" || role == "user" {
 			txt := extractStepText(m["content"])
@@ -293,40 +310,87 @@ func LastUserInput(path pathutil.Abs) (string, bool) {
 const idleNoticePreamble = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to."
 
 var (
-	reIdleHeader = lazyre.New(`^\[Message\]\s+timestamp=\S+\s+sender=system\s+(?:priority=\S+\s+)?content=`)
-	reIdleNotice = lazyre.New(`^\[Notice\]\s+The conversation has been idle for (\d+)m with background tasks or subagents still running\.(?: You can check their status or stop anything that is stuck or no longer needed\.)?$`)
-	reUUID       = lazyre.New(`^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+	reIdleHeader      = lazyre.New(`^\[Message\]\s+timestamp=\S+\s+sender=system\s+(?:priority=\S+\s+)?content=`)
+	reIdleNotice      = lazyre.New(`^\[Notice\]\s+The conversation has been idle for (\d+)m with background tasks or subagents still running\.(?: You can check their status or stop anything that is stuck or no longer needed\.)?$`)
+	reUUID            = lazyre.New(`^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+	reKeepalivePrompt = lazyre.New(`(?i)\[agy-dart TTL(?:保活| Keepalive)(?:\s|\])|^Keepalive ping\s*\(ignore;\s*reply with a single dot\)\.?$`)
 )
 
-func matchIdleNoticeText(text string) (int, bool) {
-	body := strings.TrimSpace(text)
+// IsKeepalivePrompt reports whether text matches an agy-dart Node or Go TTL keepalive prompt.
+func IsKeepalivePrompt(text string) bool {
+	body := strings.TrimSpace(UnwrapUserRequestText(text))
 	if body == "" {
-		return 0, false
+		return false
 	}
-	if strings.HasPrefix(body, idleNoticePreamble) {
-		body = strings.TrimSpace(strings.TrimPrefix(body, idleNoticePreamble))
-	}
-	if strings.HasPrefix(body, "<SYSTEM_MESSAGE>") && strings.HasSuffix(body, "</SYSTEM_MESSAGE>") {
-		body = strings.TrimSpace(body[len("<SYSTEM_MESSAGE>") : len(body)-len("</SYSTEM_MESSAGE>")])
-	}
-	body = reIdleHeader.ReplaceAllString(body, "")
-	m := reIdleNotice.FindStringSubmatch(body)
-	if len(m) < 2 {
-		return 0, false
-	}
-	mins, err := toNonNegInt(m[1])
-	if !err {
-		return 0, false
-	}
-	return mins, true
+	return reKeepalivePrompt.MatchString(body)
 }
 
-type IdleWakeupResult struct {
-	Matched            bool
-	IdleMinutes        int
-	NoticeStepIndex    int
-	NoticeCreatedAt    string
-	PendingUndelivered bool
+// DetectKeepaliveTurn mirrors hooks/pre-invocation.mjs keepalive detection across lastUserInput
+// and trailing transcript steps after the last PLANNER_RESPONSE.
+func DetectKeepaliveTurn(steps []json.RawMessage, lastUserInput string) bool {
+	if IsKeepalivePrompt(lastUserInput) {
+		return true
+	}
+	if len(steps) == 0 {
+		return false
+	}
+	lastPlanner := -1
+	parsed := make([]map[string]any, len(steps))
+	for i, raw := range steps {
+		var m map[string]any
+		if json.Unmarshal(raw, &m) == nil && m != nil {
+			parsed[i] = m
+			t := strings.TrimPrefix(strings.ToUpper(strField(m, "type")), "CORTEX_STEP_TYPE_")
+			if t == "PLANNER_RESPONSE" {
+				lastPlanner = i
+			}
+		}
+	}
+	matchedKeepalive := false
+	sawUserStep := false
+	for i := lastPlanner + 1; i < len(parsed); i++ {
+		st := parsed[i]
+		if st == nil {
+			continue
+		}
+		t := strings.TrimPrefix(strings.ToUpper(strField(st, "type")), "CORTEX_STEP_TYPE_")
+		if t != "USER_INPUT" && t != "SYSTEM_MESSAGE" {
+			continue
+		}
+		if t == "SYSTEM_MESSAGE" && isUIOnlySystemStep(st) {
+			continue
+		}
+		txt := extractTrailingStepText(st)
+		if txt == "" {
+			continue
+		}
+		if IsKeepalivePrompt(txt) {
+			matchedKeepalive = true
+		} else if t == "USER_INPUT" {
+			sawUserStep = true
+		}
+	}
+	return matchedKeepalive && !sawUserStep
+}
+
+func isUIOnlySystemStep(st map[string]any) bool {
+	sysObj := mapField(st, "systemMessage")
+	if sysObj == nil {
+		sysObj = mapField(st, "system_message")
+	}
+	if sysObj == nil {
+		return false
+	}
+	msgStr, hasMsg := sysObj["systemMessage"].(string)
+	if !hasMsg || msgStr != "" {
+		return false
+	}
+	meta := mapField(sysObj, "metadata")
+	if meta == nil {
+		return false
+	}
+	md, _ := meta["user_markdown"].(string)
+	return md != ""
 }
 
 func splitNonEmptyTrimmedLines(s string) []string {
@@ -360,11 +424,6 @@ func isContiguousSubsequence(needle, haystack []string) bool {
 	return false
 }
 
-var (
-	reMergeGrantLine = lazyre.New(`(?i)^(?:[-*+]\s+)?(?:(?:you\s+(?:may|can)\s+(?:now\s+)?|you\s+are\s+(?:now\s+)?(?:allowed|authorized)\s+to\s+)(?:only\s+)?(?:edit|modify|read|view)\b|(?:only\s+)?(?:edit|modify)\s+only\b|(?:现在|现已|目前)?(?:只|仅)?(?:允许|可以)(?:编辑|修改|改动|改|读取|查看))`)
-	reMergeBanLine   = lazyre.New(`(?i)(?:do\s+not|don't|never|must\s+not|no\s+longer|not\s+allowed|revoke|withdraw|rescind|read[- ]only|only\s+edit|禁止|严禁|不要|不得|切勿|请勿|不能|不再允许|不允许|不可以|不可|撤销|撤回|收回|取消|只读|只允许|仅允许)`)
-)
-
 func MergeUserInputText(topText, itemsText string) string {
 	topLines := splitNonEmptyTrimmedLines(topText)
 	itemLines := splitNonEmptyTrimmedLines(itemsText)
@@ -377,21 +436,24 @@ func MergeUserInputText(topText, itemsText string) string {
 	if len(topLines) == len(itemLines) && isContiguousSubsequence(topLines, itemLines) {
 		return topText
 	}
+	if isContiguousSubsequence(itemLines, topLines) {
+		return topText
+	}
 
-	topHasRestriction := false
-	topSet := make(map[string]bool, len(topLines))
+	topHasRestrict := false
 	seen := make(map[string]bool, len(topLines)+len(itemLines))
 	for _, line := range topLines {
-		topSet[line] = true
 		seen[line] = true
-		if reMergeBanLine.MatchString(line) {
-			topHasRestriction = true
+		k := ClassifyInstructionKind(line)
+		if k == InstructionRestriction || k == InstructionRevocation {
+			topHasRestrict = true
 		}
 	}
-	lastTopMatchIdx := -1
+	firstTopIdx := -1
 	for i, line := range itemLines {
-		if topSet[line] {
-			lastTopMatchIdx = i
+		if seen[line] {
+			firstTopIdx = i
+			break
 		}
 	}
 	var preGrants []string
@@ -401,7 +463,7 @@ func MergeUserInputText(topText, itemsText string) string {
 			continue
 		}
 		seen[line] = true
-		if i < lastTopMatchIdx || (topHasRestriction && reMergeGrantLine.MatchString(line)) {
+		if (firstTopIdx >= 0 && i < firstTopIdx) || (topHasRestrict && ClassifyInstructionKind(line) == InstructionGrant) {
 			preGrants = append(preGrants, line)
 		} else {
 			extraLines = append(extraLines, line)
@@ -432,6 +494,37 @@ func extractTrailingStepText(st map[string]any) string {
 		return MergeUserInputText(topText, itemsText)
 	}
 	return ""
+}
+
+func matchIdleNoticeText(text string) (int, bool) {
+	body := strings.TrimSpace(text)
+	if body == "" {
+		return 0, false
+	}
+	if strings.HasPrefix(body, idleNoticePreamble) {
+		body = strings.TrimSpace(strings.TrimPrefix(body, idleNoticePreamble))
+	}
+	if strings.HasPrefix(body, "<SYSTEM_MESSAGE>") && strings.HasSuffix(body, "</SYSTEM_MESSAGE>") {
+		body = strings.TrimSpace(body[len("<SYSTEM_MESSAGE>") : len(body)-len("</SYSTEM_MESSAGE>")])
+	}
+	body = reIdleHeader.ReplaceAllString(body, "")
+	m := reIdleNotice.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return 0, false
+	}
+	mins, err := toNonNegInt(m[1])
+	if !err {
+		return 0, false
+	}
+	return mins, true
+}
+
+type IdleWakeupResult struct {
+	Matched            bool
+	IdleMinutes        int
+	NoticeStepIndex    int
+	NoticeCreatedAt    string
+	PendingUndelivered bool
 }
 
 func DetectIdleWakeup(steps []json.RawMessage, initialNumSteps int, transcriptPath pathutil.Abs, convID identity.ConvID) IdleWakeupResult {
@@ -627,4 +720,70 @@ func inspectPendingIdleMessages(transcriptPath pathutil.Abs, convID identity.Con
 		}
 	}
 	return "idle"
+}
+
+type LatestTurnInfo struct {
+	HasPromptAfterLastPlanner     bool
+	HasCompactionAfterLastPlanner bool
+}
+
+// InspectLatestTurn scans the tail after the last PLANNER_RESPONSE (or from step 0 when
+// the tail contains no planner step) to detect standalone CHECKPOINT or /compact markers
+// that invalidate a pre-compaction IDLE lease.
+func InspectLatestTurn(steps []json.RawMessage) LatestTurnInfo {
+	if len(steps) == 0 {
+		return LatestTurnInfo{}
+	}
+	parsed := make([]map[string]any, len(steps))
+	lastPlannerIdx := -1
+	for i, raw := range steps {
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil || m == nil {
+			continue
+		}
+		parsed[i] = m
+	}
+	for i := len(parsed) - 1; i >= 0; i-- {
+		m := parsed[i]
+		if m == nil {
+			continue
+		}
+		tUpper := normalizeStepType(strField(m, "type"))
+		rLower := strings.ToLower(strField(m, "role"))
+		if tUpper == "PLANNER_RESPONSE" || rLower == "assistant" || tUpper == "ASSISTANT" {
+			lastPlannerIdx = i
+			break
+		}
+	}
+
+	var info LatestTurnInfo
+	for i := lastPlannerIdx + 1; i < len(parsed); i++ {
+		m := parsed[i]
+		if m == nil {
+			continue
+		}
+		tUpper := normalizeStepType(strField(m, "type"))
+		rLower := strings.ToLower(strField(m, "role"))
+		isToolResult := tUpper == "TOOL_RESULT" || tUpper == "GENERIC" ||
+			m["tool_call_id"] != nil || m["toolCallId"] != nil || m["call_id"] != nil
+		if isToolResult {
+			continue
+		}
+		if detectExplicitCompactionStep(m) {
+			info.HasPromptAfterLastPlanner = true
+			info.HasCompactionAfterLastPlanner = true
+			break
+		}
+		if tUpper == "USER_INPUT" || rLower == "user" || tUpper == "SYSTEM_MESSAGE" {
+			txt := strings.TrimSpace(extractTrailingStepText(m))
+			if txt != "" {
+				info.HasPromptAfterLastPlanner = true
+				if IsSlashCompactText(txt) {
+					info.HasCompactionAfterLastPlanner = true
+					break
+				}
+			}
+		}
+	}
+	return info
 }

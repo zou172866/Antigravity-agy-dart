@@ -34,12 +34,12 @@ func (l *Regexp) FindString(s string) string {
 	return l.Get().FindString(s)
 }
 
-func (l *Regexp) FindStringIndex(s string) []int {
-	return l.Get().FindStringIndex(s)
-}
-
 func (l *Regexp) FindStringSubmatch(s string) []string {
 	return l.Get().FindStringSubmatch(s)
+}
+
+func (l *Regexp) FindStringIndex(s string) []int {
+	return l.Get().FindStringIndex(s)
 }
 
 func (l *Regexp) FindStringSubmatchIndex(s string) []int {
@@ -50,16 +50,16 @@ func (l *Regexp) FindAllString(s string, n int) []string {
 	return l.Get().FindAllString(s, n)
 }
 
-func (l *Regexp) FindAllStringIndex(s string, n int) [][]int {
-	return l.Get().FindAllStringIndex(s, n)
-}
-
 func (l *Regexp) FindAllStringSubmatch(s string, n int) [][]string {
 	return l.Get().FindAllStringSubmatch(s, n)
 }
 
 func (l *Regexp) FindAllStringSubmatchIndex(s string, n int) [][]int {
 	return l.Get().FindAllStringSubmatchIndex(s, n)
+}
+
+func (l *Regexp) FindAllStringIndex(s string, n int) [][]int {
+	return l.Get().FindAllStringIndex(s, n)
 }
 
 func (l *Regexp) ReplaceAllString(src, repl string) string {

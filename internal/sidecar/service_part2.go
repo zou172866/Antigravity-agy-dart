@@ -113,7 +113,7 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			if s.deps.Popout != nil {
 				s.deps.Popout.SyncAppearance("", "", lang, true)
 			}
-			return WatchdogUILangResponse{OK: true, Action: action, UILang: lang}, nil
+			return WatchdogUILangResponse{OK: true, Action: action, UILang: UILocale(lang)}, nil
 		}
 		if _, err := s.deps.Watchdog.Act(ctx, ua); err != nil {
 			return nil, err
@@ -123,12 +123,13 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 		return WatchdogUILangResponse{
 			OK:           true,
-			UILang:       lang,
+			UILang:       UILocale(lang),
 			UILangSource: "sqlite",
 		}, nil
 
 	case watchdog.ActionResetTTLKeepalive, watchdog.ActionResetTTLKeepaliveOverride:
-		if !isAllowedKeepaliveConvID(strField(data, "conversationId")) {
+		rawConv := strField(data, "conversationId")
+		if !isAllowedKeepaliveConvID(rawConv) {
 			return nil, badRequest("Invalid 'conversationId' value")
 		}
 		if s.deps.Watchdog == nil {
@@ -173,12 +174,8 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 		if s.deps.Watchdog == nil {
 			maxVal := 0
-			if ua.Enabled != nil && !*ua.Enabled {
-				maxVal = 0
-			} else if ua.MaxCount != nil {
+			if ua.MaxCount != nil {
 				maxVal = *ua.MaxCount
-			} else if ua.Enabled != nil && *ua.Enabled {
-				maxVal = 1
 			}
 			return WatchdogGlobalKeepaliveResponse{
 				OK:                         true,
@@ -197,7 +194,8 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}, nil
 
 	case watchdog.ActionSetTTLKeepalive:
-		if !isAllowedKeepaliveConvID(strField(data, "conversationId")) {
+		rawConv := strField(data, "conversationId")
+		if !isAllowedKeepaliveConvID(rawConv) {
 			return nil, badRequest("Invalid 'conversationId' value")
 		}
 		if rawEnabled, exists := data["enabled"]; exists {
@@ -273,16 +271,17 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 
 	case watchdog.ActionSnooze:
-		if rawSnooze, exists := data["snoozeSec"]; exists && rawSnooze != nil {
-			n, err := parseStrictKeepaliveInt(rawSnooze, 0, 86400, "Invalid 'snoozeSec' value: expected integer between 0 and 86400")
+		if rawSec, exists := data["snoozeSec"]; exists && rawSec != nil {
+			sec, err := parseStrictKeepaliveInt(rawSec, 1, 86400, "Invalid 'snoozeSec' value: expected integer between 1 and 86400")
 			if err != nil {
 				return nil, err
 			}
-			ua.SnoozeSec = n
+			ua.SnoozeSec = sec
 		}
 
 	case watchdog.ActionSetConvKeepalive:
-		if !isAllowedConvKeepaliveID(strField(data, "conversationId")) {
+		rawConv := strField(data, "conversationId")
+		if ua.ConversationID.IsDefaultOrEmpty() || !isAllowedKeepaliveConvID(rawConv) {
 			return nil, badRequest("Invalid 'conversationId' value")
 		}
 		if rawEnabled, exists := data["enabled"]; exists {
@@ -295,8 +294,8 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			}
 			ua.Enabled = &en
 		}
-		if rawMax, exists := data["maxCount"]; exists && rawMax != nil {
-			n, err := parseStrictKeepaliveInt(rawMax, 0, 20, "Invalid 'maxCount' value: expected integer between 0 and 20")
+		if rawMax, exists := data["maxCount"]; exists {
+			n, err := parseStrictKeepaliveInt(rawMax, 1, 20, "Invalid 'maxCount' value: expected integer between 1 and 20")
 			if err != nil {
 				return nil, err
 			}
@@ -316,9 +315,11 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 
 	case watchdog.ActionFocus:
-		if skip, hasSkip, err := boolField(data, "skipOSFocus"); err != nil {
-			return nil, err
-		} else if hasSkip {
+		if rawSkip, exists := data["skipOSFocus"]; exists && rawSkip != nil {
+			skip, _, err := boolField(data, "skipOSFocus")
+			if err != nil {
+				return nil, err
+			}
 			ua.SkipOSFocus = skip
 		}
 	}
@@ -330,19 +331,12 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 }
 
 func isAllowedKeepaliveConvID(rawConv string) bool {
-	lowConv := strings.ToLower(strings.TrimSpace(rawConv))
-	if lowConv == "" || lowConv == "default" || lowConv == "__unbound__" {
+	trimmed := strings.TrimSpace(rawConv)
+	low := strings.ToLower(trimmed)
+	if low == "" || low == "default" || low == "__unbound__" {
 		return true
 	}
-	return !isReservedIslandConvID(rawConv) && isSafeConvIDValue(rawConv)
-}
-
-func isAllowedConvKeepaliveID(rawConv string) bool {
-	trimmed := strings.TrimSpace(rawConv)
-	if trimmed == "" || strings.EqualFold(trimmed, "default") {
-		return false
-	}
-	return isAllowedKeepaliveConvID(rawConv)
+	return !isReservedIslandConvID(trimmed) && isSafeConvIDValue(trimmed)
 }
 
 func parseStrictKeepaliveInt(raw any, minVal, maxVal int, errMsg string) (int, error) {
@@ -392,11 +386,15 @@ func (s *Service) handleRemoteNotify(ctx context.Context, _ *http.Request, data 
 	if err := validateStringFields(data, "action", "channel", "webhook", "url"); err != nil {
 		return nil, err
 	}
+	webhook := strField(data, "webhook")
+	if webhook == "" {
+		webhook = strField(data, "url")
+	}
 	if strField(data, "action") == "test" {
 		rn := notify.NewRemote(notify.RemoteConfig{
 			Enabled: true,
 			Channel: notify.Channel(strField(data, "channel")),
-			URL:     strField(data, "url"),
+			URL:     webhook,
 		}, false)
 		if err := rn.TestSend(ctx); err != nil {
 			return nil, badRequest(err.Error())
@@ -404,39 +402,46 @@ func (s *Service) handleRemoteNotify(ctx context.Context, _ *http.Request, data 
 		tested := true
 		return RemoteNotifyResponse{OK: true, Tested: &tested}, nil
 	}
+	var prev store.RemoteNotifyConfig
+	hasPrev := false
 	if s.deps.DB != nil {
-		existing, hasExisting, _ := store.GetMeta(s.deps.DB.Q, store.KeyRemoteNotifyConfig())
-		enabled := true
-		if hasExisting {
-			enabled = existing.Enabled
+		if existing, ok, err := store.GetMeta(s.deps.DB.Q, store.KeyRemoteNotifyConfig()); err == nil && ok {
+			prev = existing
+			hasPrev = true
 		}
-		if en, hasEn, err := boolField(data, "enabled"); err != nil {
+	}
+	enabled := true
+	if hasPrev {
+		enabled = prev.Enabled
+	}
+	if rawEnabled, exists := data["enabled"]; exists {
+		if rawEnabled == nil {
+			return nil, badRequest("Field 'enabled' must be a boolean")
+		}
+		en, _, err := boolField(data, "enabled")
+		if err != nil {
 			return nil, err
-		} else if hasEn {
-			enabled = en
 		}
-		channel := strField(data, "channel")
-		if channel == "" && hasExisting {
-			channel = existing.Channel
+		enabled = en
+	}
+	cooldownSec := prev.CooldownSec
+	if rawCd, exists := data["cooldownSec"]; exists && rawCd != nil {
+		n, err := parseStrictKeepaliveInt(rawCd, 0, 86400, "Invalid 'cooldownSec' value: expected integer between 0 and 86400")
+		if err != nil {
+			return nil, err
 		}
-		webhook := strField(data, "webhook")
-		if webhook == "" {
-			webhook = strField(data, "url")
+		cooldownSec = n
+	}
+	channel := strField(data, "channel")
+	if _, hasChannel := data["channel"]; !hasChannel && hasPrev {
+		channel = prev.Channel
+	}
+	if _, hasWebhook := data["webhook"]; !hasWebhook {
+		if _, hasURL := data["url"]; !hasURL && hasPrev {
+			webhook = prev.Webhook
 		}
-		if webhook == "" && hasExisting {
-			webhook = existing.Webhook
-		}
-		cooldownSec := 0
-		if hasExisting {
-			cooldownSec = existing.CooldownSec
-		}
-		if rawCD, exists := data["cooldownSec"]; exists && rawCD != nil {
-			n, err := parseStrictKeepaliveInt(rawCD, 0, 86400, "Invalid 'cooldownSec' value: expected integer between 0 and 86400")
-			if err != nil {
-				return nil, err
-			}
-			cooldownSec = n
-		}
+	}
+	if s.deps.DB != nil {
 		cfg := store.RemoteNotifyConfig{
 			Enabled:     enabled,
 			Channel:     channel,
@@ -489,37 +494,19 @@ func (s *Service) handlePopout(ctx context.Context, _ *http.Request, data map[st
 		}
 		enabledPtr = &en
 	}
-	var pinPtr, hostOnlyPtr, showQuotaPtr, autoLaunchPtr *bool
+	var pinPtr *bool
 	if v, ok, err := boolField(data, "alwaysOnTop"); err != nil {
 		return nil, err
 	} else if ok {
 		pinPtr = &v
 	}
-	if v, ok, err := boolField(data, "hostOnly"); err != nil {
-		return nil, err
-	} else if ok {
-		hostOnlyPtr = &v
-	}
-	if v, ok, err := boolField(data, "showQuota"); err != nil {
-		return nil, err
-	} else if ok {
-		showQuotaPtr = &v
-	}
-	if v, ok, err := boolField(data, "autoLaunch"); err != nil {
-		return nil, err
-	} else if ok {
-		autoLaunchPtr = &v
-	}
 	res := s.deps.Popout.Handle(ctx, PopoutRequest{
 		Action:      PopoutAction(strField(data, "action")),
 		Enabled:     enabledPtr,
-		FocusOnly:   hostOnlyPtr,
 		AlwaysOnTop: pinPtr,
 		Theme:       strField(data, "theme"),
 		Palette:     strField(data, "palette"),
 		Lang:        strField(data, "lang"),
-		ShowQuota:   showQuotaPtr,
-		AutoLaunch:  autoLaunchPtr,
 		Browser:     strField(data, "browser"),
 	})
 	if !res.OK {

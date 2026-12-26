@@ -18,6 +18,7 @@ import (
 
 	"agy-dart/internal/identity"
 	"agy-dart/internal/proc"
+	"agy-dart/internal/utf8cap"
 )
 
 const (
@@ -217,6 +218,9 @@ func (c *client) Metadata(ctx context.Context, convID identity.ConvID) (Conversa
 		httpErr = ErrNotConfigured
 	}
 
+	if errors.Is(httpErr, ErrNonLoopback) {
+		return ConversationMeta{}, httpErr
+	}
 	if c.opts.AgentAPIExe != "" || httpErr != nil {
 		meta, err := c.getViaAgentAPI(ctx, safeID)
 		if err == nil {
@@ -243,10 +247,7 @@ func (c *client) getViaHTTP(ctx context.Context, hostHeader string, safeID ident
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("x-antigravity-csrf-token", c.opts.CSRFToken)
 
-	hc := c.opts.HTTPClient
-	if hc == nil {
-		hc = newLoopbackHTTPClient(c.opts.HTTPTimeout)
-	}
+	hc := c.loopbackHTTPClient()
 	resp, err := hc.Do(req)
 	if err != nil {
 		return ConversationMeta{}, err
@@ -411,7 +412,9 @@ func (c *client) Start(ctx context.Context, msg string, o StartOptions) (identit
 		ID               string `json:"id"`
 	}
 	if len(bytes.TrimSpace(res.Stdout.Bytes())) > 0 {
-		_ = json.Unmarshal(res.Stdout.Bytes(), &out)
+		if err := json.Unmarshal(res.Stdout.Bytes(), &out); err != nil {
+			return "", fmt.Errorf("hostapi: decode new-conversation output: %w", err)
+		}
 	}
 	cid := identity.SanitizeConvID(firstNonEmpty(out.ConversationID, out.ConversationIDSn, out.ID))
 	return cid, nil
@@ -435,10 +438,7 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func truncateStr(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen]
+	return utf8cap.Truncate(s, maxLen)
 }
 
 func anyBoolFlag(bags []map[string]any, keys ...string) bool {

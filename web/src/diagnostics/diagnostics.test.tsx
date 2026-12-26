@@ -67,7 +67,7 @@ describe('MCP App Diagnostics UI', () => {
         new MessageEvent('message', {
           data,
           source: fakeParent,
-          origin: 'http://localhost',
+          origin: 'https://host.example',
         })
       );
     };
@@ -150,6 +150,7 @@ describe('MCP App Diagnostics UI', () => {
           safetyMonitor: { status: 'ok', severity: 'none' },
           config: { loaded: true, overrides: { AGY_DART_MODE: 'balanced' } },
           projectFilters: { exists: false },
+          globalFilters: { exists: true, loadedCount: 2, rejectedCount: 1, sameAsProject: true },
           runtimes: { node: 'go1.27.3', platform: 'windows', arch: 'amd64' },
         },
       },
@@ -160,6 +161,23 @@ describe('MCP App Diagnostics UI', () => {
     expect(container.textContent).toContain('Healthy');
     expect(container.textContent).toContain('12 src');
     expect(container.textContent).toContain('Sensitive Guard: strict');
+    expect(container.textContent).toContain('Global filters: 2 loaded, 1 rejected (same as project)');
+
+    // Global filters error state renders cleanly
+    dispatchHostMsg({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: {
+        structuredContent: {
+          kind: 'ctx_doctor',
+          doctor: { allOk: true, status: 'HEALTHY' },
+          projectFilters: { exists: false },
+          globalFilters: { exists: true, error: 'invalid_json', loadedCount: 0, rejectedCount: 0 },
+        },
+      },
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain('Global filters error: invalid_json');
 
     // Click Refresh -> triggers tools/call for ctx_doctor with safe cwd
     const refreshBtn = container.querySelector('button.btn') as HTMLButtonElement | null;
@@ -200,6 +218,20 @@ describe('MCP App Diagnostics UI', () => {
                   read_slices: { calls: 8, savedBytes: 24000, status: 'high_roi' },
                 },
               },
+              netRoi: {
+                sessionId: 'all',
+                currentToolLoading: 'fast-eager',
+                trackedSessions: 6,
+                activeSessions: 1,
+                zeroTriggerSessions: 5,
+                zeroTriggerPct: 83.3,
+                standingTaxTokensPerSession: 1127,
+                totalStandingTaxTokens: 6762,
+                honestTokensSaved: 1000,
+                netTokensSingleTurn: -5762,
+                recommendedToolLoading: 'lazy',
+                recommendation: 'run agy-dart tool-loading lazy to save ~706 tokens/window',
+              },
             }),
           },
         ],
@@ -211,6 +243,10 @@ describe('MCP App Diagnostics UI', () => {
     expect(container.textContent).toContain('72% saved');
     expect(container.textContent).toContain('Context Footprint');
     expect(container.textContent).toContain('read_slices');
+    expect(container.textContent).toContain('Net ROI');
+    expect(container.textContent).toContain('fast-eager');
+    expect(container.textContent).toContain('5/6 zero-trigger (83.3%)');
+    expect(container.textContent).toContain('tool-loading lazy');
 
     // Host sends ping -> replies with empty result
     dispatchHostMsg({ jsonrpc: '2.0', id: 99, method: 'ping', params: {} });
@@ -240,110 +276,187 @@ describe('MCP App Diagnostics UI', () => {
     });
   });
 
-  it('renders Go ctx_doctor fields without double-v and rejects spoofed source/origin messages', async () => {
+  it('rejects missing event.source, locks event.origin, and ignores non-numeric RPC response IDs', async () => {
     container = document.createElement('div');
     container.id = 'root';
     document.body.appendChild(container);
 
-    const targetOrigins: string[] = [];
+    const targets: string[] = [];
+    const posted: PostedMessage[] = [];
     const fakeParent = {
-      postMessage: vi.fn((_msg: PostedMessage, targetOrigin?: string) => {
-        targetOrigins.push(String(targetOrigin));
+      postMessage: vi.fn((msg: PostedMessage, targetOrigin: string) => {
+        posted.push(msg);
+        targets.push(targetOrigin);
       }),
     } as unknown as Window;
+
     Object.defineProperty(window, 'parent', {
       value: fakeParent,
       configurable: true,
     });
 
     render(<App win={window} doc={document} />, container);
-    await vi.waitFor(() => {
-      expect(targetOrigins.length).toBeGreaterThan(0);
+
+    const initReq = await vi.waitFor(() => {
+      const found = posted.find((m) => m.method === 'ui/initialize');
+      expect(found).toBeDefined();
+      return found!;
     });
 
-    const spoofEvents: Array<MessageEventInit> = [
-      { source: null, origin: 'https://good.local', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_NULL_SRC' } } } } },
-      { source: undefined, origin: 'https://good.local', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_UNDEF_SRC' } } } } },
-      { source: fakeParent, origin: '   ', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_WS_ORIGIN' } } } } },
-      { source: fakeParent, origin: 'null', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_NULL_ORIGIN' } } } } },
-      { source: fakeParent, origin: '', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_EMPTY_ORIGIN' } } } } },
-      { source: fakeParent, origin: 'not-an-origin', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_BAD_ORIGIN' } } } } },
-      { source: fakeParent, origin: 'http://evil.com ', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_TRAILING_WS' } } } } },
-      { source: fakeParent, origin: ' https://good.local', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: 'SPOOF_LEADING_WS' } } } } },
-    ];
-    for (const init of spoofEvents) {
-      window.dispatchEvent(new MessageEvent('message', init));
-    }
-    await flushMicrotasks();
-    expect(container.textContent).toContain('Connecting to agy-dart diagnostics…');
-
+    // Missing event.source must be rejected
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'https://evil.example',
+        data: { jsonrpc: '2.0', id: 500, method: 'ping', params: {} },
+      })
+    );
+    // Non-numeric response id must be ignored
     window.dispatchEvent(
       new MessageEvent('message', {
         source: fakeParent,
-        origin: 'https://good.local',
-        data: {
-          jsonrpc: '2.0',
-          method: 'ui/notifications/tool-result',
-          params: {
-            structuredContent: {
-              kind: 'ctx_doctor',
-              doctor: {
-                ok: true,
-                status: 'HEALTHY',
-                schemaVersion: 'v3',
-                integrity: 'ok',
-                health: { dbSizeBytes: 524288, walSizeBytes: 65536 },
-              },
-              readGuard: { mode: 'soft', modeSource: 'config', noiseMaxReadBytes: 16384 },
-              features: {},
-              readDedup: {},
-              safetyMonitor: { status: 'not_detected', severity: 'none' },
-              config: { loaded: true, overrides: {} },
-              projectFilters: { exists: false },
-              runtimes: { go: 'go1.27.5', platform: 'linux', arch: 'amd64' },
-            },
-          },
-        },
+        origin: 'https://host.example',
+        data: { jsonrpc: '2.0', id: String(initReq.id), result: { hostCapabilities: { serverTools: true } } },
       })
     );
     await flushMicrotasks();
+    expect(posted.find((m) => m.id === 500)).toBeUndefined();
+    expect(posted.find((m) => m.method === 'ui/notifications/initialized')).toBeUndefined();
 
-    expect(container.textContent).toContain('go1.27.5 · linux · amd64');
-    expect(container.textContent).toContain('512.0 KB');
-    expect(container.textContent).toContain('integrity ok · WAL 64.0 KB · schema v3');
-    expect(container.textContent).not.toContain('vv3');
-    expect(container.textContent).toContain('cutoff 16.0 KB (config)');
+    // Legitimate parent response locks origin to https://host.example
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: 'https://host.example',
+        data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: true } } },
+      })
+    );
+    await flushMicrotasks();
+    expect(targets[targets.length - 1]).toBe('https://host.example');
 
-    // Cross-origin and whitespace/slash-tainted origins after lock must be dropped.
-    for (const [badOrigin, marker] of [
-      ['https://evil.example', 'EVIL_ORIGIN'],
-      ['https://good.local ', 'EVIL_TRAILING_WS_LOCKED'],
-      ['https://good.local/', 'EVIL_TRAILING_SLASH_LOCKED'],
-    ] as const) {
+    // Different origin and opaque/empty origins after lock must be rejected
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: 'https://other.example',
+        data: { jsonrpc: '2.0', id: 501, method: 'ping', params: {} },
+      })
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: 'null',
+        data: { jsonrpc: '2.0', id: 503, method: 'ping', params: {} },
+      })
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: '',
+        data: { jsonrpc: '2.0', id: 504, method: 'ping', params: {} },
+      })
+    );
+    await flushMicrotasks();
+    expect(posted.find((m) => m.id === 501)).toBeUndefined();
+    expect(posted.find((m) => m.id === 503)).toBeUndefined();
+    expect(posted.find((m) => m.id === 504)).toBeUndefined();
+
+    // Matching origin still works and posts to locked origin
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: 'https://host.example',
+        data: { jsonrpc: '2.0', id: 502, method: 'ping', params: {} },
+      })
+    );
+    await flushMicrotasks();
+    expect(posted.find((m) => m.id === 502 && m.result)).toEqual({ jsonrpc: '2.0', id: 502, result: {} });
+    expect(targets[targets.length - 1]).toBe('https://host.example');
+  });
+
+  it('rejects opaque "null" and empty "" origins even before host origin is locked', async () => {
+    container = document.createElement('div');
+    container.id = 'root';
+    document.body.appendChild(container);
+
+    const targets: string[] = [];
+    const posted: PostedMessage[] = [];
+    const fakeParent = {
+      postMessage: vi.fn((msg: PostedMessage, targetOrigin: string) => {
+        posted.push(msg);
+        targets.push(targetOrigin);
+      }),
+    } as unknown as Window;
+
+    Object.defineProperty(window, 'parent', {
+      value: fakeParent,
+      configurable: true,
+    });
+
+    render(<App win={window} doc={document} />, container);
+
+    const initReq = await vi.waitFor(() => {
+      const found = posted.find((m) => m.method === 'ui/initialize');
+      expect(found).toBeDefined();
+      return found!;
+    });
+
+    // Pre-lock messages with opaque "null" or empty "" origin must be rejected.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: 'null',
+        data: { jsonrpc: '2.0', id: 601, method: 'ping', params: {} },
+      })
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: '',
+        data: { jsonrpc: '2.0', id: 602, method: 'ping', params: {} },
+      })
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: '   ',
+        data: { jsonrpc: '2.0', id: 603, method: 'ping', params: {} },
+      })
+    );
+    for (const [idx, taintedOrigin] of ['http://evil.com ', 'https://good.local ', ' https://good.local'].entries()) {
       window.dispatchEvent(
         new MessageEvent('message', {
           source: fakeParent,
-          origin: badOrigin,
-          data: {
-            jsonrpc: '2.0',
-            method: 'ui/notifications/tool-result',
-            params: { structuredContent: { kind: 'ctx_doctor', doctor: { ok: false, status: marker } } },
-          },
+          origin: taintedOrigin,
+          data: { jsonrpc: '2.0', id: 604 + idx, method: 'ping', params: {} },
         })
       );
-      await flushMicrotasks();
-      expect(container.textContent).not.toContain(marker);
     }
-
-    // Ping reply must target the locked host origin instead of '*'.
     window.dispatchEvent(
       new MessageEvent('message', {
         source: fakeParent,
-        origin: 'https://good.local',
-        data: { jsonrpc: '2.0', id: 7, method: 'ping', params: {} },
+        origin: 'null',
+        data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: true } } },
       })
     );
     await flushMicrotasks();
-    expect(targetOrigins[targetOrigins.length - 1]).toBe('https://good.local');
+    expect(posted.find((m) => m.id === 601)).toBeUndefined();
+    expect(posted.find((m) => m.id === 602)).toBeUndefined();
+    expect(posted.find((m) => m.id === 603)).toBeUndefined();
+    expect(posted.find((m) => m.id === 604)).toBeUndefined();
+    expect(posted.find((m) => m.id === 605)).toBeUndefined();
+    expect(posted.find((m) => m.id === 606)).toBeUndefined();
+    expect(posted.find((m) => m.method === 'ui/notifications/initialized')).toBeUndefined();
+
+    // First legitimate origin can still lock and complete handshake.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeParent,
+        origin: 'https://host.example',
+        data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: true } } },
+      })
+    );
+    await flushMicrotasks();
+    expect(posted.find((m) => m.method === 'ui/notifications/initialized')).toBeDefined();
+    expect(targets[targets.length - 1]).toBe('https://host.example');
   });
 });

@@ -33,8 +33,8 @@ func TestDefaults(t *testing.T) {
 	if !s.ThinkingBurnAlert || s.ThinkingBurnMinTokens != 30000 || s.ThinkingBurnMinCostSharePct != 60 {
 		t.Fatalf("unexpected thinking burn defaults")
 	}
-	if !s.PostCompactAutoInject || s.PostCompactAnchorMaxBytes != 1500 {
-		t.Fatalf("unexpected post-compact defaults")
+	if !s.PostCompactAutoInject || DefaultPostCompactAnchorMaxBytes != 2600 || s.PostCompactAnchorMaxBytes != DefaultPostCompactAnchorMaxBytes || s.PostCompactInlineMaxTokens != 0 {
+		t.Fatalf("unexpected post-compact defaults: auto=%v maxBytes=%d inlineTokens=%d", s.PostCompactAutoInject, s.PostCompactAnchorMaxBytes, s.PostCompactInlineMaxTokens)
 	}
 	if !s.SecretRedaction || s.SensitiveFileGuard != "off" || s.AllowPrivateURLs {
 		t.Fatalf("unexpected security defaults")
@@ -61,6 +61,13 @@ func TestDefaults(t *testing.T) {
 	}
 	if s.SourceOf("readHook") != SourceDefault {
 		t.Fatalf("expected SourceDefault, got %v", s.SourceOf("readHook"))
+	}
+	wantDB := filepath.Join(tmp, ".agy-dart", "context.db")
+	if got := s.EffectiveDBPath(MapEnv{HomeDir: tmp, CwdDir: tmp}); got != wantDB {
+		t.Fatalf("expected EffectiveDBPath fallback %q, got %q", wantDB, got)
+	}
+	if got := s.EffectiveDBPath(MapEnv{}); got != "" {
+		t.Fatalf("expected empty EffectiveDBPath with empty HomeDir, got %q", got)
 	}
 }
 

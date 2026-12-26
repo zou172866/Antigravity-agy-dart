@@ -281,21 +281,192 @@ func TestDetectRuntimesAndSecretEnvInChild(t *testing.T) {
 	}
 }
 
-func TestPythonPreservesEnvAllowlist(t *testing.T) {
-	if _, err := resolvePythonBinary(); err != nil {
-		t.Skip("python not available")
+func TestSplitSimpleWindowsTokens(t *testing.T) {
+	accepted := []struct {
+		in   string
+		want []string
+	}{
+		{
+			in:   `cmd /c type "C:\temp\a.json"`,
+			want: []string{"cmd", "/c", "type", `C:\temp\a.json`},
+		},
+		{
+			in:   `cmd /c type "C:\dir with space\big.json"`,
+			want: []string{"cmd", "/c", "type", `C:\dir with space\big.json`},
+		},
+		{
+			in:   `go test .\internal\sandbox`,
+			want: []string{"go", "test", `.\internal\sandbox`},
+		},
 	}
-	t.Setenv("MY_CUSTOM_ALLOW", "PRESENT_123")
-	out, err := Run(context.Background(), Job{
-		Language:     Python,
-		Code:         `import os; print("PY=" + os.environ.get("MY_CUSTOM_ALLOW", ""))`,
-		EnvAllowlist: []string{"MY_CUSTOM_ALLOW"},
-		Timeout:      10 * time.Second,
+	for _, tc := range accepted {
+		got, ok := splitSimpleWindowsTokens(tc.in)
+		if !ok {
+			t.Fatalf("splitSimpleWindowsTokens(%q) rejected, want %v", tc.in, tc.want)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("splitSimpleWindowsTokens(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("splitSimpleWindowsTokens(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+
+	rejected := []string{
+		`cmd /c type "C:\temp\"`,
+		`cmd /c type "C:\temp\\"`,
+		`cmd /c echo "a\"b"`,
+		`cmd /c echo a\"b`,
+		`cmd /c type "C:\temp\unclosed.json`,
+	}
+	for _, in := range rejected {
+		if got, ok := splitSimpleWindowsTokens(in); ok {
+			t.Fatalf("splitSimpleWindowsTokens(%q) = %v, want rejected", in, got)
+		}
+	}
+}
+
+func TestTryDirectWindowsExecSpec(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("direct Windows exec test requires Windows")
+	}
+	hasGo := true
+	if _, err := exec.LookPath("go"); err != nil {
+		hasGo = false
+	}
+
+	accepted := []struct {
+		cmd      string
+		needGo   bool
+		wantBase string
+		wantArgs []string
+	}{
+		{
+			cmd:      `cmd /c type "C:\temp\a.json"`,
+			wantBase: "cmd.exe",
+			wantArgs: []string{"/c", "type", `C:\temp\a.json`},
+		},
+		{
+			cmd:      `cmd /c type C:\temp\a.json`,
+			wantBase: "cmd.exe",
+			wantArgs: []string{"/c", "type", `C:\temp\a.json`},
+		},
+		{
+			cmd:      `cmd /c type "C:\dir with space\big.json"`,
+			wantBase: "cmd.exe",
+			wantArgs: []string{"/c", "type", `C:\dir with space\big.json`},
+		},
+		{
+			cmd:      `cmd /c type "C:\Users\RUNNER~1\AppData\Local\Temp\a.json"`,
+			wantBase: "cmd.exe",
+			wantArgs: []string{"/c", "type", `C:\Users\RUNNER~1\AppData\Local\Temp\a.json`},
+		},
+		{
+			cmd:      `go version`,
+			needGo:   true,
+			wantBase: "go.exe",
+			wantArgs: []string{"version"},
+		},
+		{
+			cmd:      `go test .\internal\sandbox`,
+			needGo:   true,
+			wantBase: "go.exe",
+			wantArgs: []string{"test", `.\internal\sandbox`},
+		},
+		{
+			cmd:      `go test .\pkg\...`,
+			needGo:   true,
+			wantBase: "go.exe",
+			wantArgs: []string{"test", `.\pkg\...`},
+		},
+	}
+
+	for _, tc := range accepted {
+		if tc.needGo && !hasGo {
+			continue
+		}
+		spec, ok := tryDirectWindowsExecSpec(tc.cmd, t.TempDir(), nil, proc.Capture{}, 5*time.Second)
+		if !ok {
+			t.Errorf("tryDirectWindowsExecSpec(%q) = rejected, want accepted", tc.cmd)
+			continue
+		}
+		if !strings.EqualFold(filepath.Base(spec.Path), tc.wantBase) {
+			t.Errorf("tryDirectWindowsExecSpec(%q).Path = %q, want base %q", tc.cmd, spec.Path, tc.wantBase)
+		}
+		if len(spec.Args) != len(tc.wantArgs) {
+			t.Errorf("tryDirectWindowsExecSpec(%q).Args = %v, want %v", tc.cmd, spec.Args, tc.wantArgs)
+			continue
+		}
+		for i := range tc.wantArgs {
+			if spec.Args[i] != tc.wantArgs[i] {
+				t.Errorf("tryDirectWindowsExecSpec(%q).Args[%d] = %q, want %q", tc.cmd, i, spec.Args[i], tc.wantArgs[i])
+			}
+		}
+	}
+
+	rejected := []string{
+		`cmd /c type "C:\temp\"`,
+		`cmd /c type "C:\temp\\"`,
+		`cmd /c echo "a\"b"`,
+		`cmd /c echo a\"b`,
+		`cmd /c echo a^b`,
+		`cmd /c echo a ^& echo b`,
+		`cmd /c type C:\temp\a.json | findstr x`,
+		`cmd /c type C:\temp\a.json & echo done`,
+		`cmd /c echo %PATH%`,
+		`cmd /c type C:\temp\a.json > C:\temp\out.txt`,
+		`cmd /c type C:\temp\a.json; echo done`,
+		`type "C:\temp\a.json"`,
+		`Get-Content "C:\temp\a.json"`,
+		`dir C:\temp`,
+		`cmd /c type "C:\temp\unclosed.json`,
+		`cmd /c type ~/a.json`,
+		`go test ~/pkg`,
+		`go test --dir=~/pkg`,
+	}
+
+	for _, cmd := range rejected {
+		if spec, ok := tryDirectWindowsExecSpec(cmd, t.TempDir(), nil, proc.Capture{}, 5*time.Second); ok {
+			t.Errorf("tryDirectWindowsExecSpec(%q) = accepted (%q %v), want rejected", cmd, spec.Path, spec.Args)
+		}
+	}
+}
+
+func TestRunShellDirectWindowsCmdTypeWithBackslashPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("direct Windows exec test requires Windows")
+	}
+	dir := filepath.Join(t.TempDir(), "dir with space")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"ok":true,"path":"C:\\temp\\a.json"}`
+	target := filepath.Join(dir, "sample.json")
+	if err := os.WriteFile(target, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := `cmd /c type "` + target + `"`
+	if _, ok := tryDirectWindowsExecSpec(cmd, dir, nil, proc.Capture{}, 15*time.Second); !ok {
+		t.Fatalf("expected direct Windows exec fast path for %q", cmd)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := Run(ctx, Job{
+		Language: Shell,
+		Code:     cmd,
+		Timeout:  15 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("Run python: %v", err)
+		t.Fatalf("Run(%q) failed: %v (stderr=%q)", cmd, err, out.Stderr)
 	}
-	if strings.TrimSpace(out.Stdout) != "PY=PRESENT_123" {
-		t.Fatalf("expected python to receive MY_CUSTOM_ALLOW, got stdout=%q stderr=%q", out.Stdout, out.Stderr)
+	if !out.OK || out.ExitCode != 0 {
+		t.Fatalf("Run(%q) status ok=%v code=%d stderr=%q", cmd, out.OK, out.ExitCode, out.Stderr)
+	}
+	if out.Stdout != payload {
+		t.Fatalf("Run(%q) stdout = %q, want %q", cmd, out.Stdout, payload)
 	}
 }

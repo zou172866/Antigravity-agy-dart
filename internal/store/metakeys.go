@@ -284,8 +284,25 @@ type PendingRange struct {
 }
 
 type SessionWorkspace struct {
-	Workspace string `json:"workspace"`
-	UpdatedTs int64  `json:"updatedTs"`
+	Workspace     string          `json:"workspace,omitempty"`
+	Cwd           string          `json:"cwd,omitempty"`
+	Active        *bool           `json:"active,omitempty"`
+	UpdatedTs     int64           `json:"updatedTs"`
+	IsSubagent    bool            `json:"isSubagent,omitempty"`
+	RootSessionID identity.ConvID `json:"rootSessionId,omitempty"`
+}
+
+// Dir returns the workspace directory from either Node ("cwd") or Go ("workspace") JSON shapes.
+func (s SessionWorkspace) Dir() string {
+	if strings.TrimSpace(s.Cwd) != "" {
+		return s.Cwd
+	}
+	return s.Workspace
+}
+
+// IsActive reports whether the session workspace record is explicitly marked active.
+func (s SessionWorkspace) IsActive() bool {
+	return s.Active != nil && *s.Active
 }
 
 type LastPrimaryTurn struct {
@@ -340,8 +357,20 @@ type PendingJump struct {
 	Source         string `json:"source,omitempty"`
 }
 
+type JITSourceMeta struct {
+	SourceID    string `json:"sourceId"`
+	MtimeNs     int64  `json:"mtimeNs"`
+	Size        int64  `json:"size"`
+	ContentHash string `json:"contentHash,omitempty"`
+	Redacted    bool   `json:"redacted"`
+}
+
 func KeySchemaVersion() MetaKey[string] {
 	return raw("schema_version")
+}
+
+func KeyAppStartTs() MetaKey[int64] {
+	return int64Str("app_start_ts")
 }
 
 func KeyWatchdogLease(c identity.ConvID) MetaKey[lease.Lease] {
@@ -464,6 +493,14 @@ func KeyLastVacuumTs() MetaKey[int64] {
 
 func KeyQuotaCache() MetaKey[string] {
 	return raw("quota_cache_v1")
+}
+
+func KeyJITSource(keyHash string) MetaKey[JITSourceMeta] {
+	return jsonOf[JITSourceMeta]("jit_idx:" + keyHash)
+}
+
+func KeyMemoryDistillFP(c identity.ConvID) MetaKey[Timed[string]] {
+	return timed[string]("memory_distill_fp:" + string(c))
 }
 
 var convScopedExact = []func(identity.ConvID) string{
@@ -600,6 +637,33 @@ func UpdateLease(tx *Tx, c identity.ConvID, fn func(lease.Lease) (lease.Lease, b
 		next.V = 1
 	}
 	return SetMeta(tx.Q, key, next)
+}
+
+// DeleteLeaseIfUnchanged deletes watchdog_lease:<c> inside tx only if the stored row
+// still matches expectUpdatedTs and expectPhase. If another writer modified the row,
+// deleted is false and current returns the latest stored lease.
+func DeleteLeaseIfUnchanged(tx *Tx, c identity.ConvID, expectUpdatedTs int64, expectPhase lease.Phase) (deleted bool, current *lease.Lease, err error) {
+	if tx == nil {
+		return false, nil, errors.New("store: DeleteLeaseIfUnchanged requires non-nil Tx")
+	}
+	if c.IsDefaultOrEmpty() {
+		return false, nil, nil
+	}
+	key := KeyWatchdogLease(c)
+	cur, ok, err := GetMeta(tx.Q, key)
+	if err != nil {
+		return false, nil, err
+	}
+	if !ok {
+		return true, nil, nil
+	}
+	if cur.UpdatedTs != expectUpdatedTs || cur.Phase != expectPhase {
+		return false, &cur, nil
+	}
+	if err := DelMeta(tx.Q, key); err != nil {
+		return false, nil, err
+	}
+	return true, nil, nil
 }
 
 type LeaseRow struct {

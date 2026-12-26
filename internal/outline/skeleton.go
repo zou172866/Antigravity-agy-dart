@@ -1,6 +1,7 @@
 package outline
 
 import (
+	"agy-dart/internal/lazyre"
 	"os"
 	"path"
 	"path/filepath"
@@ -8,7 +9,6 @@ import (
 	"strings"
 
 	"agy-dart/internal/ignore"
-	"agy-dart/internal/lazyre"
 )
 
 type TreeNode struct {

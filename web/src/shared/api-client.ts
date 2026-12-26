@@ -173,6 +173,9 @@ export class ApiClient {
       try {
         parsed = JSON.parse(text);
       } catch {
+        if (res.ok) {
+          throw new ApiClientError(res.status, path, `Invalid JSON response for ${path}`, text);
+        }
         parsed = undefined;
       }
     }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"agy-dart/internal/lazyre"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,12 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/utf8cap"
 )
 
@@ -30,16 +31,41 @@ var (
 	triQueryTokRE     = lazyre.New(`[a-zA-Z0-9_\x{0080}-\x{ffff}]{3,}`)
 	shortCJKExtractRE = lazyre.New(`[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*|[\x{3040}-\x{30ff}\x{3400}-\x{9fff}\x{ac00}-\x{d7af}\x{f900}-\x{faff}]+`)
 	shortCJKExactRE   = lazyre.New(`^[\x{3040}-\x{30ff}\x{3400}-\x{9fff}\x{ac00}-\x{d7af}\x{f900}-\x{faff}]{2}$`)
-	mdHeadingSignalRE = lazyre.New(`(?m)^#{1,6}\s+\S`)
 	mdExtRE           = lazyre.New(`(?i)\.(?:md|mdx|markdown|mdown|mkd)$`)
-	mdFenceRE         = lazyre.New("^(\\s*)(`{3,}|~{3,})(.*)$")
 	snippetTokenRE    = lazyre.New(`[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*|[\x{3040}-\x{30ff}\x{3400}-\x{9fff}\x{ac00}-\x{d7af}\x{f900}-\x{faff}]{2,}`)
 )
 
+const chunkMetaInsertBatchSize = 32
+
+var (
+	memSessionCacheMu sync.RWMutex
+	memSessionCache   = make(map[string][]string)
+
+	chunkMetaFullBatchSQL = buildChunkMetaInsertSQL(chunkMetaInsertBatchSize)
+)
+
+func buildChunkMetaInsertSQL(rows int) string {
+	const prefix = "INSERT OR REPLACE INTO chunk_meta (source_id, ord, start_line, end_line, scope) VALUES "
+	const tuple = "(?,?,?,?,?)"
+	var b strings.Builder
+	b.Grow(len(prefix) + rows*(len(tuple)+1))
+	b.WriteString(prefix)
+	for i := 0; i < rows; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(tuple)
+	}
+	return b.String()
+}
+
 type Chunk struct {
-	Ord   int    `json:"ord"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
+	Ord       int    `json:"ord"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	StartLine int    `json:"startLine,omitempty"`
+	EndLine   int    `json:"endLine,omitempty"`
+	Scope     string `json:"scope,omitempty"`
 }
 
 type IndexInput struct {
@@ -52,6 +78,7 @@ type IndexInput struct {
 	SourceID   string
 	IsMarkdown *bool
 	Dedup      bool
+	JIT        bool
 }
 
 type SourceRef struct {
@@ -66,6 +93,7 @@ type SourceRef struct {
 type SearchQuery struct {
 	Queries       []string
 	SourceID      string
+	SourceIDs     []string
 	SessionID     identity.SessionID
 	Worktree      string
 	Scope         string
@@ -73,15 +101,19 @@ type SearchQuery struct {
 	Offset        int
 	IncludeMemory *bool
 	SinceTs       int64
+	Reverse       bool
 }
 
 type Hit struct {
-	SourceID string  `json:"sourceId"`
-	Ord      int     `json:"ord"`
-	Title    string  `json:"title"`
-	RRFScore float64 `json:"rrfScore"`
-	Matches  int     `json:"matches"`
-	Snippet  string  `json:"snippet"`
+	SourceID  string  `json:"sourceId"`
+	Ord       int     `json:"ord"`
+	Title     string  `json:"title"`
+	RRFScore  float64 `json:"rrfScore"`
+	Matches   int     `json:"matches"`
+	Snippet   string  `json:"snippet"`
+	StartLine int     `json:"startLine,omitempty"`
+	EndLine   int     `json:"endLine,omitempty"`
+	Context   string  `json:"context,omitempty"`
 }
 
 type SearchResult struct {
@@ -141,6 +173,7 @@ type Event struct {
 	Turn             int
 	SandboxBytes     int
 	ReturnedBytes    int
+	OutputBytes      *int
 	ExecutionReceipt string
 	SourceID         string
 	ClaimFingerprint string
@@ -169,217 +202,7 @@ type EventRow struct {
 }
 
 func ChunkContentDetailed(text string, maxBytes int, label string, isMarkdown *bool) []Chunk {
-	if text == "" {
-		return nil
-	}
-	if maxBytes <= 0 {
-		maxBytes = MaxChunkBytes
-	}
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	useMD := false
-	if isMarkdown != nil {
-		useMD = *isMarkdown
-	} else {
-		useMD = isMarkdownContent(normalized, label)
-	}
-	lines := strings.Split(normalized, "\n")
-
-	if !useMD {
-		title := label
-		if title == "" {
-			title = "untitled"
-		}
-		var out []Chunk
-		var cur []string
-		curBytes := 0
-		for _, line := range lines {
-			lineBytes := len(line) + 1
-			if lineBytes > maxBytes {
-				if len(cur) > 0 {
-					out = append(out, Chunk{Ord: len(out), Title: title, Body: strings.Join(cur, "\n")})
-					cur = nil
-					curBytes = 0
-				}
-				for _, part := range splitOversizedLine(line, maxBytes) {
-					out = append(out, Chunk{Ord: len(out), Title: title, Body: part})
-				}
-				continue
-			}
-			if curBytes+lineBytes > maxBytes && len(cur) > 0 {
-				out = append(out, Chunk{Ord: len(out), Title: title, Body: strings.Join(cur, "\n")})
-				cur = []string{line}
-				curBytes = lineBytes
-			} else {
-				cur = append(cur, line)
-				curBytes += lineBytes
-			}
-		}
-		if len(cur) > 0 {
-			out = append(out, Chunk{Ord: len(out), Title: title, Body: strings.Join(cur, "\n")})
-		}
-		return out
-	}
-
-	type heading struct {
-		level int
-		text  string
-	}
-	var chunks []Chunk
-	var stack []heading
-	var curLines []string
-	var curInFence []bool
-	curBytes := 0
-	curHeadingPath := ""
-	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-
-	formatTitle := func(hPath string) string {
-		if label != "" && hPath != "" {
-			return label + " :: " + hPath
-		}
-		if hPath != "" {
-			return hPath
-		}
-		if label != "" {
-			return label
-		}
-		return "untitled"
-	}
-
-	headingPathStr := func() string {
-		if len(stack) == 0 {
-			return ""
-		}
-		parts := make([]string, len(stack))
-		for i, h := range stack {
-			parts[i] = h.text
-		}
-		return strings.Join(parts, " > ")
-	}
-
-	flush := func() {
-		if len(curLines) == 0 {
-			return
-		}
-		body := strings.TrimRight(strings.Join(curLines, "\n"), " \t\r\n")
-		if body != "" {
-			chunks = append(chunks, Chunk{Ord: len(chunks), Title: formatTitle(curHeadingPath), Body: body})
-		}
-		curLines = nil
-		curInFence = nil
-		curBytes = 0
-	}
-
-	for _, line := range lines {
-		if len(line) <= 1024 {
-			if m := mdFenceRE.FindStringSubmatch(line); len(m) == 4 {
-				marker := m[2]
-				rest := m[3]
-				if !inFence {
-					if marker[0] == '~' || !strings.Contains(rest, "`") {
-						inFence = true
-						fenceChar = marker[0]
-						fenceLen = len(marker)
-					}
-				} else if marker[0] == fenceChar && len(marker) >= fenceLen && strings.TrimSpace(rest) == "" {
-					inFence = false
-					fenceChar = 0
-					fenceLen = 0
-				}
-			}
-		}
-
-		if !inFence {
-			if lvl, hText, ok := parseMarkdownHeading(line); ok {
-				prevLvl := 0
-				if len(stack) > 0 {
-					prevLvl = stack[len(stack)-1].level
-				}
-				isSiblingOrAscent := prevLvl > 0 && lvl <= prevLvl
-				childThreshold := maxBytes / 5
-				if childThreshold > 512 {
-					childThreshold = 512
-				}
-				if len(curLines) > 0 && (isSiblingOrAscent || curBytes >= childThreshold) {
-					flush()
-				}
-				for len(stack) > 0 && stack[len(stack)-1].level >= lvl {
-					stack = stack[:len(stack)-1]
-				}
-				stack = append(stack, heading{level: lvl, text: hText})
-				curHeadingPath = headingPathStr()
-			}
-		}
-
-		lineBytes := len(line) + 1
-		if lineBytes > maxBytes {
-			flush()
-			for _, part := range splitOversizedLine(line, maxBytes) {
-				chunks = append(chunks, Chunk{Ord: len(chunks), Title: formatTitle(curHeadingPath), Body: part})
-			}
-			continue
-		}
-
-		if curBytes+lineBytes > maxBytes && len(curLines) > 0 {
-			splitIdx := -1
-			if !inFence {
-				for k := len(curLines) - 1; k >= len(curLines)/2; k-- {
-					if !curInFence[k] && strings.TrimSpace(curLines[k]) == "" {
-						splitIdx = k
-						break
-					}
-				}
-			}
-			if splitIdx > 0 {
-				head := strings.TrimRight(strings.Join(curLines[:splitIdx], "\n"), " \t\r\n")
-				if head != "" {
-					chunks = append(chunks, Chunk{Ord: len(chunks), Title: formatTitle(curHeadingPath), Body: head})
-				}
-				tail := append([]string{}, curLines[splitIdx+1:]...)
-				tailFence := append([]bool{}, curInFence[splitIdx+1:]...)
-				tailPlus := append(append([]string{}, tail...), line)
-				tailPlusBytes := len(strings.Join(tailPlus, "\n")) + 1
-				if tailPlusBytes <= maxBytes {
-					curLines = tailPlus
-					curInFence = append(tailFence, inFence)
-					curBytes = tailPlusBytes
-				} else {
-					tailBody := strings.TrimRight(strings.Join(tail, "\n"), " \t\r\n")
-					if tailBody != "" {
-						chunks = append(chunks, Chunk{Ord: len(chunks), Title: formatTitle(curHeadingPath), Body: tailBody})
-					}
-					curHeadingPath = headingPathStr()
-					curLines = []string{line}
-					curInFence = []bool{inFence}
-					curBytes = lineBytes
-				}
-			} else {
-				flush()
-				curHeadingPath = headingPathStr()
-				curLines = []string{line}
-				curInFence = []bool{inFence}
-				curBytes = lineBytes
-			}
-		} else {
-			if len(curLines) == 0 {
-				curHeadingPath = headingPathStr()
-			}
-			curLines = append(curLines, line)
-			curInFence = append(curInFence, inFence)
-			curBytes += lineBytes
-		}
-	}
-
-	flush()
-	return chunks
-}
-
-func isMarkdownContent(text, label string) bool {
-	if mdExtRE.MatchString(strings.TrimSpace(label)) {
-		return true
-	}
-	return len(mdHeadingSignalRE.FindAllString(text, 2)) >= 2
+	return chunkSemantic(text, maxBytes, label, isMarkdown)
 }
 
 func parseMarkdownHeading(line string) (int, string, bool) {
@@ -414,19 +237,30 @@ func splitOversizedLine(line string, maxBytes int) []string {
 	if maxBytes <= 0 {
 		maxBytes = 1
 	}
-	var parts []string
-	rem := line
+	rem := utf8cap.WellFormed(line)
+	if len(rem) <= maxBytes {
+		if len(rem) == 0 {
+			return nil
+		}
+		return []string{rem}
+	}
+	parts := make([]string, 0, (len(rem)+maxBytes-1)/maxBytes)
 	for len(rem) > maxBytes {
-		part := utf8cap.Truncate(rem, maxBytes)
-		if part == "" {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(rem[cut]) {
+			cut--
+		}
+		if cut == 0 {
 			_, size := utf8.DecodeRuneInString(rem)
 			if size <= 0 {
 				break
 			}
-			part = rem[:size]
+			cut = size
+		} else if safe := wordSafeCut(rem, cut); safe > 0 && safe <= cut {
+			cut = safe
 		}
-		parts = append(parts, part)
-		rem = rem[len(part):]
+		parts = append(parts, rem[:cut])
+		rem = rem[cut:]
 	}
 	if len(rem) > 0 {
 		parts = append(parts, rem)
@@ -463,6 +297,13 @@ func computeWorkspaceMemorySessionIDs(worktree string) []string {
 	if trimmed == "" {
 		return nil
 	}
+	memSessionCacheMu.RLock()
+	if cached, ok := memSessionCache[trimmed]; ok {
+		memSessionCacheMu.RUnlock()
+		return cached
+	}
+	memSessionCacheMu.RUnlock()
+
 	seen := make(map[string]bool)
 	var out []string
 	addPath := func(p string) {
@@ -480,13 +321,23 @@ func computeWorkspaceMemorySessionIDs(worktree string) []string {
 			out = append(out, id)
 		}
 	}
+	resolvedSymlink := false
 	if abs, err := filepath.Abs(trimmed); err == nil {
 		addPath(abs)
 		if real, err := filepath.EvalSymlinks(abs); err == nil {
 			addPath(real)
+			resolvedSymlink = true
 		}
 	} else {
 		addPath(trimmed)
+	}
+	if resolvedSymlink {
+		memSessionCacheMu.Lock()
+		if len(memSessionCache) >= 64 {
+			clear(memSessionCache)
+		}
+		memSessionCache[trimmed] = out
+		memSessionCacheMu.Unlock()
 	}
 	return out
 }
@@ -494,9 +345,9 @@ func computeWorkspaceMemorySessionIDs(worktree string) []string {
 func (db *DB) IndexContent(in IndexInput) (SourceRef, error) {
 	var ref SourceRef
 	err := db.Update(context.Background(), func(tx *Tx) error {
-		var idxErr error
-		ref, idxErr = tx.IndexContent(in)
-		return idxErr
+		var iErr error
+		ref, iErr = tx.IndexContent(in)
+		return iErr
 	})
 	return ref, err
 }
@@ -526,18 +377,17 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 
 	h := sha256.New()
 	_, _ = io.WriteString(h, in.Content)
-	var sum [sha256.Size]byte
-	contentHash := hex.EncodeToString(h.Sum(sum[:0]))
+	contentHash := hex.EncodeToString(h.Sum(nil))
 	totalBytes := len(in.Content)
 	now := time.Now().UnixMilli()
 
-	if in.Dedup && in.SourceID == "" && totalBytes > 0 {
+	if in.Dedup && !in.JIT && in.SourceID == "" && totalBytes > 0 {
 		var existing SourceRef
 		err := q.qe.QueryRow(
 			fmt.Sprintf(`
 				SELECT id, label, bytes_total, chunk_count
 				FROM sources
-				WHERE session_id = ? AND %s AND content_hash = ?
+				WHERE session_id = ? AND %s AND content_hash = ? AND substr(id, 1, 4) != 'jit_'
 				ORDER BY accessed_ts DESC
 				LIMIT 1
 			`, worktreeMatchSQL("worktree")),
@@ -560,7 +410,11 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 		var rb [3]byte
 		_, _ = rand.Read(rb[:])
 		cnt := sourceCounter.Add(1)
-		id = fmt.Sprintf("s_%d_%x_%d", now, rb, cnt)
+		prefix := "s_"
+		if in.JIT {
+			prefix = "jit_"
+		}
+		id = fmt.Sprintf("%s%d_%x_%d", prefix, now, rb, cnt)
 	}
 	isoDate := time.UnixMilli(now).UTC().Format(time.RFC3339Nano)
 	chunks := ChunkContentDetailed(in.Content, MaxChunkBytes, lbl, in.IsMarkdown)
@@ -570,6 +424,9 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 			return SourceRef{}, err
 		}
 		if _, err := q.qe.Exec("DELETE FROM chunks_tri WHERE source_id = ?", id); err != nil {
+			return SourceRef{}, err
+		}
+		if _, err := q.qe.Exec("DELETE FROM chunk_meta WHERE source_id = ?", id); err != nil {
 			return SourceRef{}, err
 		}
 	}
@@ -583,32 +440,82 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 	}
 
 	if len(chunks) > 0 {
-		chunkStmt, err := q.qe.Prepare(
-			"INSERT INTO chunks (source_id, session_id, worktree, agent, ord, body, title) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		)
+		// Reuse prepared statements per FTS5 virtual table (multi-row VALUES on FTS5 virtual
+		// tables is slower in WASM due to simultaneous linear-memory copies), and batch-insert
+		// regular B-tree chunk_meta rows in groups of chunkMetaInsertBatchSize (<=160 params).
+		chunksStmt, err := q.qe.Prepare("INSERT INTO chunks (source_id, session_id, worktree, agent, ord, body, title) VALUES (?, ?, ?, ?, ?, ?, ?)")
 		if err != nil {
 			return SourceRef{}, err
 		}
-		defer chunkStmt.Close()
-
-		triStmt, err := q.qe.Prepare(
-			"INSERT INTO chunks_tri (source_id, session_id, ord, body) VALUES (?, ?, ?, ?)",
-		)
-		if err != nil {
-			return SourceRef{}, err
-		}
-		defer triStmt.Close()
-
 		for i, ch := range chunks {
 			title := ch.Title
 			if title == "" {
-				title = lbl
+				if ch.Scope != "" && ch.Scope != lbl {
+					title = lbl + " :: " + ch.Scope
+				} else {
+					title = lbl
+				}
 			}
-			if _, err := chunkStmt.Exec(id, sid, wt, ag, i, ch.Body, title); err != nil {
+			if _, err := chunksStmt.Exec(id, sid, wt, ag, i, ch.Body, title); err != nil {
+				_ = chunksStmt.Close()
 				return SourceRef{}, err
 			}
+		}
+		if err := chunksStmt.Close(); err != nil {
+			return SourceRef{}, err
+		}
+
+		triStmt, err := q.qe.Prepare("INSERT INTO chunks_tri (source_id, session_id, ord, body) VALUES (?, ?, ?, ?)")
+		if err != nil {
+			return SourceRef{}, err
+		}
+		for i, ch := range chunks {
 			if _, err := triStmt.Exec(id, sid, i, ch.Body); err != nil {
+				_ = triStmt.Close()
 				return SourceRef{}, err
+			}
+		}
+		if err := triStmt.Close(); err != nil {
+			return SourceRef{}, err
+		}
+
+		var metaFullStmt *sql.Stmt
+		if len(chunks) >= chunkMetaInsertBatchSize*2 {
+			metaFullStmt, err = q.qe.Prepare(chunkMetaFullBatchSQL)
+			if err != nil {
+				return SourceRef{}, err
+			}
+			defer metaFullStmt.Close()
+		}
+		args := make([]any, 0, min(len(chunks), chunkMetaInsertBatchSize)*5)
+		for start := 0; start < len(chunks); start += chunkMetaInsertBatchSize {
+			end := min(start+chunkMetaInsertBatchSize, len(chunks))
+			n := end - start
+			args = args[:0]
+			for i := start; i < end; i++ {
+				ch := chunks[i]
+				startLine := ch.StartLine
+				if startLine <= 0 {
+					startLine = 1
+				}
+				endLine := ch.EndLine
+				if endLine < startLine {
+					endLine = startLine
+				}
+				args = append(args, id, i, startLine, endLine, ch.Scope)
+			}
+			if n == chunkMetaInsertBatchSize && metaFullStmt != nil {
+				if _, err := metaFullStmt.Exec(args...); err != nil {
+					return SourceRef{}, err
+				}
+			} else {
+				sqlStr := chunkMetaFullBatchSQL
+				if n != chunkMetaInsertBatchSize {
+					sqlStr = buildChunkMetaInsertSQL(n)
+				}
+				if _, err := q.qe.Exec(sqlStr, args...); err != nil {
+					return SourceRef{}, err
+				}
 			}
 		}
 	}
@@ -623,10 +530,68 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 	}, nil
 }
 
+func (q Q) SourceExists(id string) bool {
+	if strings.TrimSpace(id) == "" {
+		return false
+	}
+	var found string
+	err := q.qe.QueryRow("SELECT id FROM sources WHERE id = ? LIMIT 1", id).Scan(&found)
+	return err == nil && found != ""
+}
+
+func (q Q) TouchSource(id string, nowMs int64) {
+	if strings.TrimSpace(id) == "" {
+		return
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	_, _ = q.qe.Exec("UPDATE sources SET accessed_ts = ? WHERE id = ?", nowMs, id)
+}
+
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func quoteASCIIWordTokens(s string, minLen int) string {
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		for i < len(s) && !isASCIIWordByte(s[i]) {
+			i++
+		}
+		start := i
+		for i < len(s) && isASCIIWordByte(s[i]) {
+			i++
+		}
+		if i-start >= minLen {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteByte('"')
+			b.WriteString(s[start:i])
+			b.WriteByte('"')
+		}
+	}
+	return b.String()
+}
+
 func sanitizeFtsQuery(query string) string {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return ""
+	}
+	if isPureASCII(trimmed) {
+		return quoteASCIIWordTokens(trimmed, 1)
 	}
 	var cleaned strings.Builder
 	for _, r := range trimmed {
@@ -648,6 +613,9 @@ func sanitizeFtsQuery(query string) string {
 }
 
 func sanitizeTrigramQuery(query string) string {
+	if isPureASCII(query) {
+		return quoteASCIIWordTokens(query, 3)
+	}
 	tokens := triQueryTokRE.FindAllString(query, -1)
 	if len(tokens) == 0 {
 		return ""
@@ -661,7 +629,7 @@ func sanitizeTrigramQuery(query string) string {
 
 func extractShortCJKQueryTerms(query string) []string {
 	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
+	if trimmed == "" || isPureASCII(trimmed) {
 		return nil
 	}
 	raw := shortCJKExtractRE.FindAllString(trimmed, -1)
@@ -718,15 +686,41 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 	wt := strings.TrimSpace(s.Worktree)
 	wtNorm := normalizeWorktreeForMatch(wt)
 	allowMemory := s.IncludeMemory == nil || *s.IncludeMemory
-	isMemSource := strings.HasPrefix(s.SourceID, "mem:")
+
+	targetSourceIDs, impossibleFilter := resolveTargetSourceIDs(s.SourceID, s.SourceIDs)
+	if impossibleFilter {
+		return SearchResult{Hits: []Hit{}, Offset: skipHits, Limit: maxHits}, nil
+	}
+	hasMemTarget := false
+	for _, id := range targetSourceIDs {
+		if strings.HasPrefix(id, "mem:") {
+			hasMemTarget = true
+			break
+		}
+	}
 
 	var memSessions []string
-	if allowMemory && (s.SourceID == "" || isMemSource) && wt != "" {
+	if allowMemory && (len(targetSourceIDs) == 0 || hasMemTarget) && wt != "" {
 		memSessions = computeWorkspaceMemorySessionIDs(wt)
+	}
+
+	addSourceCond := func(conds *[]string, b *[]any) {
+		if len(targetSourceIDs) == 1 {
+			*conds = append(*conds, "c.source_id = ?")
+			*b = append(*b, targetSourceIDs[0])
+		} else if len(targetSourceIDs) > 1 {
+			ph := make([]string, len(targetSourceIDs))
+			for i, id := range targetSourceIDs {
+				ph[i] = "?"
+				*b = append(*b, id)
+			}
+			*conds = append(*conds, fmt.Sprintf("c.source_id IN (%s)", strings.Join(ph, ",")))
+		}
 	}
 
 	var rankedStreams []string
 	var bindings []any
+	var triScope *trigramScopeInfo
 
 	type streamSpec struct {
 		table    string
@@ -743,31 +737,31 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 				terms = append(terms, tok)
 			}
 		}
-		if len(terms) == 0 {
+		if len(terms) == 0 && spec.isPorter {
 			continue
 		}
-		termsJSON, _ := json.Marshal(terms)
-		conds := []string{fmt.Sprintf("%s MATCH q.value", spec.table)}
-		bindings = append(bindings, string(termsJSON))
 
+		var scopeConds []string
+		var scopeBindings []any
 		if !allowMemory {
-			conds = append(conds, "c.session_id NOT LIKE 'memory:%'")
+			scopeConds = append(scopeConds, "c.session_id NOT LIKE 'memory:%'")
 		}
-		if s.SourceID != "" {
-			conds = append(conds, "c.source_id = ?")
-			bindings = append(bindings, s.SourceID)
-		}
+		addSourceCond(&scopeConds, &scopeBindings)
 		if s.SinceTs > 0 {
-			conds = append(conds, "s.created_ts >= ?")
-			bindings = append(bindings, s.SinceTs)
+			scopeConds = append(scopeConds, "s.created_ts >= ?")
+			scopeBindings = append(scopeBindings, s.SinceTs)
 		}
 
 		joinSources := s.SinceTs > 0
 		addSessionIn := func(ids []string) string {
+			if len(ids) == 1 {
+				scopeBindings = append(scopeBindings, ids[0])
+				return "c.session_id = ?"
+			}
 			ph := make([]string, len(ids))
 			for i, id := range ids {
 				ph[i] = "?"
-				bindings = append(bindings, id)
+				scopeBindings = append(scopeBindings, id)
 			}
 			return fmt.Sprintf("c.session_id IN (%s)", strings.Join(ph, ","))
 		}
@@ -777,11 +771,11 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 				joinSources = true
 				ids := append([]string{sid}, memSessions...)
 				sessMatch := addSessionIn(ids)
-				conds = append(conds, fmt.Sprintf("(%s OR (s.origin_session_id = ? AND (? = '' OR %s)))", sessMatch, worktreeMatchSQL("s.worktree")))
-				bindings = append(bindings, sid, wtNorm, wtNorm)
+				scopeConds = append(scopeConds, fmt.Sprintf("(%s OR (s.origin_session_id = ? AND (? = '' OR %s)))", sessMatch, worktreeMatchSQL("s.worktree")))
+				scopeBindings = append(scopeBindings, sid, wtNorm, wtNorm)
 			} else {
 				ids := append([]string{sid}, memSessions...)
-				conds = append(conds, addSessionIn(ids))
+				scopeConds = append(scopeConds, addSessionIn(ids))
 			}
 		} else if scope == "worktree" {
 			if wtNorm != "" {
@@ -794,15 +788,26 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 				} else {
 					matchWS = worktreeMatchSQL("s.worktree")
 				}
-				bindings = append(bindings, wtNorm)
+				scopeBindings = append(scopeBindings, wtNorm)
 				if len(memSessions) > 0 {
-					conds = append(conds, fmt.Sprintf("(%s OR %s)", matchWS, addSessionIn(memSessions)))
+					scopeConds = append(scopeConds, fmt.Sprintf("(%s OR %s)", matchWS, addSessionIn(memSessions)))
 				} else {
-					conds = append(conds, matchWS)
+					scopeConds = append(scopeConds, matchWS)
 				}
 			} else {
-				conds = append(conds, addSessionIn([]string{sid}))
+				scopeConds = append(scopeConds, addSessionIn([]string{sid}))
 			}
+		}
+
+		if !spec.isPorter {
+			triScope = &trigramScopeInfo{
+				filters:      append([]string(nil), scopeConds...),
+				params:       append([]any(nil), scopeBindings...),
+				singleSource: len(targetSourceIDs) == 1,
+			}
+		}
+		if len(terms) == 0 {
+			continue
 		}
 
 		porterCol := "NULL"
@@ -815,13 +820,30 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 		if joinSources {
 			joinSQL = "LEFT JOIN sources s ON s.id = c.source_id"
 		}
-		rankedStreams = append(rankedStreams, fmt.Sprintf(`
+		if len(terms) == 1 {
+			conds := append([]string{fmt.Sprintf("%s MATCH ?", spec.table)}, scopeConds...)
+			bindings = append(bindings, terms[0])
+			bindings = append(bindings, scopeBindings...)
+			rankedStreams = append(rankedStreams, fmt.Sprintf(`
+			SELECT c.source_id, c.ord, %s AS porter_id, %s AS tri_id,
+			       row_number() OVER (ORDER BY c.rank, c.source_id, c.ord) AS position
+			FROM %s c
+			%s
+			WHERE %s
+		`, porterCol, triCol, spec.table, joinSQL, strings.Join(conds, " AND ")))
+		} else {
+			termsJSON, _ := json.Marshal(terms)
+			conds := append([]string{fmt.Sprintf("%s MATCH q.value", spec.table)}, scopeConds...)
+			bindings = append(bindings, string(termsJSON))
+			bindings = append(bindings, scopeBindings...)
+			rankedStreams = append(rankedStreams, fmt.Sprintf(`
 			SELECT c.source_id, c.ord, %s AS porter_id, %s AS tri_id,
 			       row_number() OVER (PARTITION BY q.key ORDER BY c.rank, c.source_id, c.ord) AS position
 			FROM json_each(?) q CROSS JOIN %s c
 			%s
 			WHERE %s
 		`, porterCol, triCol, spec.table, joinSQL, strings.Join(conds, " AND ")))
+		}
 	}
 
 	seenCJK := make(map[string]bool)
@@ -854,10 +876,7 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 		if !allowMemory {
 			conds = append(conds, "c.session_id NOT LIKE 'memory:%'")
 		}
-		if s.SourceID != "" {
-			conds = append(conds, "c.source_id = ?")
-			bindings = append(bindings, s.SourceID)
-		}
+		addSourceCond(&conds, &bindings)
 		if s.SinceTs > 0 {
 			conds = append(conds, "s.created_ts >= ?")
 			bindings = append(bindings, s.SinceTs)
@@ -919,11 +938,40 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 	}
 
 	if len(rankedStreams) == 0 {
+		if triScope != nil && len(s.Queries) == 1 {
+			return q.splitWordHits(s.Queries[0], triScope, skipHits, maxHits)
+		}
 		return SearchResult{Hits: []Hit{}, Offset: skipHits, Limit: maxHits}, nil
 	}
 
 	bindings = append(bindings, RRFK, maxHits, skipHits)
-	sqlText := fmt.Sprintf(`
+	var sqlText string
+	if s.Reverse {
+		sqlText = fmt.Sprintf(`
+		WITH ranked AS (%s),
+		fused AS MATERIALIZED (
+			SELECT source_id AS sourceId, ord, max(porter_id) AS porterRowid, max(tri_id) AS triRowid,
+			       sum(1.0 / (? + position)) AS rrfScore, count(*) AS matches
+			FROM ranked GROUP BY source_id, ord
+		),
+		page AS (
+			SELECT f.*, COALESCE(s.created_ts, 0) AS createdTs, COALESCE(s.rowid, 0) AS srcRowid
+			FROM fused f LEFT JOIN sources s ON s.id = f.sourceId
+			ORDER BY createdTs DESC, srcRowid DESC, f.ord DESC
+			LIMIT ? OFFSET ?
+		)
+		SELECT totals.totalMatches, page.sourceId, page.ord, page.porterRowid, page.triRowid, page.rrfScore, page.matches,
+		       COALESCE(cp.body, ct.body, ''), COALESCE(cp.title, ''),
+		       COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
+		FROM (SELECT count(*) AS totalMatches FROM fused) totals
+		LEFT JOIN page ON 1
+		LEFT JOIN chunks cp ON cp.rowid = page.porterRowid
+		LEFT JOIN chunks_tri ct ON ct.rowid = page.triRowid AND page.porterRowid IS NULL
+		LEFT JOIN chunk_meta cm ON cm.source_id = page.sourceId AND cm.ord = page.ord
+		ORDER BY page.createdTs DESC, page.srcRowid DESC, page.ord DESC
+	`, strings.Join(rankedStreams, " UNION ALL "))
+	} else {
+		sqlText = fmt.Sprintf(`
 		WITH ranked AS (%s),
 		fused AS MATERIALIZED (
 			SELECT source_id AS sourceId, ord, max(porter_id) AS porterRowid, max(tri_id) AS triRowid,
@@ -931,10 +979,17 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 			FROM ranked GROUP BY source_id, ord
 		),
 		page AS (SELECT * FROM fused ORDER BY rrfScore DESC, sourceId, ord LIMIT ? OFFSET ?)
-		SELECT totals.totalMatches, page.sourceId, page.ord, page.porterRowid, page.triRowid, page.rrfScore, page.matches
-		FROM (SELECT count(*) AS totalMatches FROM fused) totals LEFT JOIN page ON 1
+		SELECT totals.totalMatches, page.sourceId, page.ord, page.porterRowid, page.triRowid, page.rrfScore, page.matches,
+		       COALESCE(cp.body, ct.body, ''), COALESCE(cp.title, ''),
+		       COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
+		FROM (SELECT count(*) AS totalMatches FROM fused) totals
+		LEFT JOIN page ON 1
+		LEFT JOIN chunks cp ON cp.rowid = page.porterRowid
+		LEFT JOIN chunks_tri ct ON ct.rowid = page.triRowid AND page.porterRowid IS NULL
+		LEFT JOIN chunk_meta cm ON cm.source_id = page.sourceId AND cm.ord = page.ord
 		ORDER BY page.rrfScore DESC, page.sourceId, page.ord
 	`, strings.Join(rankedStreams, " UNION ALL "))
+	}
 
 	rows, err := q.qe.Query(sqlText, bindings...)
 	if err != nil {
@@ -949,6 +1004,11 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 		triRowid    sql.NullInt64
 		rrfScore    float64
 		matches     int
+		body        string
+		title       string
+		startLine   int
+		endLine     int
+		scopeCtx    string
 	}
 	var rawHits []rawHit
 	totalMatches := 0
@@ -959,7 +1019,9 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 		var pRow, tRow sql.NullInt64
 		var score sql.NullFloat64
 		var m sql.NullInt64
-		if err := rows.Scan(&tot, &srcID, &ord, &pRow, &tRow, &score, &m); err != nil {
+		var body, title, scopeCtx string
+		var startLine, endLine int
+		if err := rows.Scan(&tot, &srcID, &ord, &pRow, &tRow, &score, &m, &body, &title, &startLine, &endLine, &scopeCtx); err != nil {
 			return SearchResult{}, err
 		}
 		totalMatches = tot
@@ -971,6 +1033,11 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 				triRowid:    tRow,
 				rrfScore:    score.Float64,
 				matches:     int(m.Int64),
+				body:        body,
+				title:       title,
+				startLine:   startLine,
+				endLine:     endLine,
+				scopeCtx:    scopeCtx,
 			})
 		}
 	}
@@ -986,10 +1053,7 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 	terms := prepareSnippetTerms(s.Queries)
 
 	for _, rh := range rawHits {
-		var body, title string
-		if rh.porterRowid.Valid {
-			_ = q.qe.QueryRow("SELECT body, title FROM chunks WHERE rowid = ? LIMIT 1", rh.porterRowid.Int64).Scan(&body, &title)
-		}
+		body, title := rh.body, rh.title
 		if body == "" && rh.triRowid.Valid {
 			_ = q.qe.QueryRow("SELECT body FROM chunks_tri WHERE rowid = ? LIMIT 1", rh.triRowid.Int64).Scan(&body)
 		}
@@ -1003,19 +1067,31 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 			touched[rh.sourceID] = true
 			_, _ = q.qe.Exec("UPDATE sources SET accessed_ts = ? WHERE id = ?", nowTs, rh.sourceID)
 		}
-		snippet, trunc := extractMatchCenteredSnippet(body, terms, SnippetMaxBytes)
+		startLine, endLine, scopeCtx := rh.startLine, rh.endLine, rh.scopeCtx
+		hasMeta := startLine > 0
+		snippet, trunc := extractContextualSnippet(body, terms, startLine, scopeCtx, SnippetMaxBytes)
 		if trunc {
 			anyTruncated = true
 		}
 		truncatedHits = append(truncatedHits, trunc)
-		hits = append(hits, Hit{
+		hit := Hit{
 			SourceID: rh.sourceID,
 			Ord:      rh.ord,
 			Title:    title,
 			RRFScore: math.Round(rh.rrfScore*100000) / 100000,
 			Matches:  rh.matches,
 			Snippet:  snippet,
-		})
+		}
+		if hasMeta {
+			hit.StartLine = startLine
+			hit.EndLine = endLine
+			hit.Context = scopeCtx
+		}
+		hits = append(hits, hit)
+	}
+
+	if totalMatches == 0 && triScope != nil && len(s.Queries) == 1 {
+		return q.splitWordHits(s.Queries[0], triScope, skipHits, maxHits)
 	}
 
 	return SearchResult{
@@ -1027,6 +1103,141 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 		HasTruncatedSnippet: anyTruncated,
 		TruncatedHits:       truncatedHits,
 	}, nil
+}
+
+func resolveTargetSourceIDs(single string, list []string) ([]string, bool) {
+	single = strings.TrimSpace(single)
+	if len(list) == 0 {
+		if single == "" {
+			return nil, false
+		}
+		return []string{single}, false
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if single != "" {
+		if !seen[single] {
+			return nil, true
+		}
+		return []string{single}, false
+	}
+	return out, false
+}
+
+func extractContextualSnippet(body string, terms []string, startLine int, scope string, limit int) (string, bool) {
+	if len(body) <= limit {
+		return body, false
+	}
+	lines := strings.Split(body, "\n")
+	if len(lines) <= 1 || limit <= 160 {
+		return extractMatchCenteredSnippet(body, terms, limit)
+	}
+
+	bestIdx := -1
+	bestHits := 0
+	for i, line := range lines {
+		lower := strings.ToLower(line)
+		hits := 0
+		for _, term := range terms {
+			if strings.Contains(lower, term) {
+				hits++
+			}
+		}
+		if hits > bestHits {
+			bestHits = hits
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		bestIdx = 0
+	}
+	if len(lines[bestIdx]) > limit-160 {
+		return extractMatchCenteredSnippet(body, terms, limit)
+	}
+
+	baseLine := startLine
+	if baseLine <= 0 {
+		baseLine = 1
+	}
+	lo := bestIdx
+	hi := bestIdx
+	curBytes := len(lines[bestIdx])
+	const markerReserve = 160
+	budget := limit - markerReserve
+	if budget < len(lines[bestIdx]) {
+		budget = limit
+	}
+
+	canUp := lo > 0
+	canDown := hi < len(lines)-1
+	for (canUp || canDown) && curBytes < budget {
+		progressed := false
+		if canUp && lo > 0 {
+			add := len(lines[lo-1]) + 1
+			if curBytes+add <= budget {
+				lo--
+				curBytes += add
+				progressed = true
+			} else {
+				canUp = false
+			}
+		} else {
+			canUp = false
+		}
+		if canDown && hi < len(lines)-1 {
+			add := len(lines[hi+1]) + 1
+			if curBytes+add <= budget {
+				hi++
+				curBytes += add
+				progressed = true
+			} else {
+				canDown = false
+			}
+		} else {
+			canDown = false
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	assemble := func(a, b int) string {
+		var parts []string
+		if a > 0 {
+			ctxTag := ""
+			if scope != "" {
+				ctxTag = " [" + utf8cap.Truncate(scope, 48) + "]"
+			}
+			parts = append(parts, fmt.Sprintf("... [%d lines above omitted; lines %d-%d%s]", a, baseLine+a, baseLine+b, ctxTag))
+		}
+		parts = append(parts, strings.Join(lines[a:b+1], "\n"))
+		if b < len(lines)-1 {
+			parts = append(parts, fmt.Sprintf("... [%d lines below omitted]", len(lines)-1-b))
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	out := assemble(lo, hi)
+	for len(out) > limit && (hi > bestIdx || lo < bestIdx) {
+		if hi > bestIdx && (hi-bestIdx >= bestIdx-lo || lo == bestIdx) {
+			hi--
+		} else if lo < bestIdx {
+			lo++
+		}
+		out = assemble(lo, hi)
+	}
+	if len(out) > limit {
+		return extractMatchCenteredSnippet(body, terms, limit)
+	}
+	return out, lo > 0 || hi < len(lines)-1
 }
 
 func prepareSnippetTerms(queries []string) []string {
@@ -1206,10 +1417,13 @@ func (q Q) ChunkWindow(req ChunkWindowQuery) (*ChunkWindowResult, error) {
 
 	startOrd := max(0, req.Ord-effCtx)
 	endOrd := min(src.chunkCount-1, req.Ord+effCtx)
-	rows, err := q.qe.Query(
-		"SELECT ord, body, title FROM chunks WHERE source_id = ? AND ord >= ? AND ord <= ? ORDER BY ord ASC",
-		src.id, startOrd, endOrd,
-	)
+	rows, err := q.qe.Query(`
+		SELECT c.ord, c.body, c.title, COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
+		FROM chunks c
+		LEFT JOIN chunk_meta cm ON cm.source_id = c.source_id AND cm.ord = c.ord
+		WHERE c.source_id = ? AND c.ord >= ? AND c.ord <= ?
+		ORDER BY c.ord ASC
+	`, src.id, startOrd, endOrd)
 	if err != nil {
 		return nil, err
 	}
@@ -1219,12 +1433,19 @@ func (q Q) ChunkWindow(req ChunkWindowQuery) (*ChunkWindowResult, error) {
 	for rows.Next() {
 		var c Chunk
 		var title sql.NullString
-		if err := rows.Scan(&c.Ord, &c.Body, &title); err != nil {
+		var sl, el int
+		var sc string
+		if err := rows.Scan(&c.Ord, &c.Body, &title, &sl, &el, &sc); err != nil {
 			return nil, err
 		}
 		c.Title = title.String
 		if c.Title == "" {
 			c.Title = src.label
+		}
+		if sl > 0 {
+			c.StartLine = sl
+			c.EndLine = el
+			c.Scope = sc
 		}
 		chunks = append(chunks, c)
 	}
@@ -1284,7 +1505,7 @@ func (q Q) RecentSources(sessionID identity.SessionID, limit int) ([]SourceSumma
 }
 
 func (q Q) RecordEvent(e Event) (int64, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
 	sid := string(e.SessionID)
 	if sid == "" {
 		sid = "default"
@@ -1321,17 +1542,22 @@ func (q Q) RecordEvent(e Event) (int64, error) {
 		return sql.NullString{String: s, Valid: true}
 	}
 
+	outBytes := e.ReturnedBytes
+	if e.OutputBytes != nil {
+		outBytes = *e.OutputBytes
+	}
+
 	res, err := q.qe.Exec(`
 		INSERT INTO events (
 			session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn,
-			sandbox_bytes, returned_bytes, execution_receipt, source_id, claim_fingerprint, claimed_conv,
+			sandbox_bytes, returned_bytes, output_bytes, execution_receipt, source_id, claim_fingerprint, claimed_conv,
 			created_at, accessed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		sid, wt, ag, kind,
 		nullStr(e.Tool), nullStr(e.Key), nullStr(e.Path),
 		okInt, exitCode, e.Bytes, nullStr(e.Body), e.Turn,
-		e.SandboxBytes, e.ReturnedBytes,
+		e.SandboxBytes, e.ReturnedBytes, outBytes,
 		nullStr(e.ExecutionReceipt), nullStr(e.SourceID), nullStr(e.ClaimFingerprint), nullStr(e.ClaimedConv),
 		now, now,
 	)
@@ -1384,10 +1610,12 @@ func (q Q) RecentEvents(sessionID identity.SessionID, limit int) ([]EventRow, er
 	var err error
 	const cols = `seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code,
 		bytes, body, turn, sandbox_bytes, returned_bytes, execution_receipt, source_id, created_at`
+	// Pure delivery counters must not evict failure evidence from the resume window.
+	const journalFilter = `kind NOT IN ('retrieval', 'fast_edit', 'guard_retry') AND NOT (kind IN ('fast_check', 'fast_search', 'fast_slice', 'fast_read') AND bytes <= returned_bytes)`
 	if sid == "all" || sid == "lifetime" {
-		rows, err = q.qe.Query("SELECT "+cols+" FROM events ORDER BY seq DESC LIMIT ?", limit)
+		rows, err = q.qe.Query("SELECT "+cols+" FROM events WHERE "+journalFilter+" ORDER BY seq DESC LIMIT ?", limit)
 	} else {
-		rows, err = q.qe.Query("SELECT "+cols+" FROM events WHERE session_id = ? ORDER BY seq DESC LIMIT ?", sid, limit)
+		rows, err = q.qe.Query("SELECT "+cols+" FROM events WHERE session_id = ? AND "+journalFilter+" ORDER BY seq DESC LIMIT ?", sid, limit)
 	}
 	if err != nil {
 		return nil, err

@@ -11,7 +11,7 @@
 零额外依赖 · 装好自动在后台工作 · 自带右侧面板
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Go 1.26+ 纯 Go](https://img.shields.io/badge/Go-1.26%2B_Pure_Go-00ADD8.svg)](go.mod)
+[![Go 1.27.1+ 纯 Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
@@ -75,20 +75,22 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 ## 怎么安装
 
-采用 **100% 纯 Go（`CGO_ENABLED=0`）单一可执行文件** 架构，内置纯 Go SQLite FTS5（Porter + Trigram）搜索引擎，零 Node.js 运行期依赖。从源码编译需要 **Go 1.26+**（也可直接从 GitHub Releases 下载预编译二进制）。
+采用 **100% 纯 Go（`CGO_ENABLED=0`）单一可执行文件** 架构，内置纯 Go SQLite FTS5（Porter + Trigram）搜索引擎，零 Node.js 运行期依赖。从源码编译需要 **Go 1.27.1+**（也可直接从 GitHub Releases 下载预编译二进制）。
+
+> **Beta 说明**：`2.0.0-beta.1` 尚未打 tag。下方方式一至三在纯 Go 重写合并到 `main` 后直接拉取 `main` 源码安装；合并前请在你本地的纯 Go 分支检出目录中运行 `./install.sh`、`.\install.ps1` 或 `CGO_ENABLED=0 go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart` 进行编译安装。
 
 ### 方法一：终端一行命令直装（免手动克隆）
 
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.16/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.21.16/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -102,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.21.16 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell
@@ -125,6 +127,8 @@ go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
 装完重启或刷新一下 Antigravity 窗口，新开对话即生效。升级重装会自动保留你自建的 `rules/*.local.md`；以前单独装过旧版 `agy-fast` 或 `antigravity-plugin-context-mode` 的话，去插件列表把旧的关掉即可。
 
 本机存下来的文档索引和用量记录保存在 `~/.agy-dart/context.db`，卸载插件时不会误删。想清掉当前对话的索引，卸载前让 AI 跑一次 `ctx_purge`（软件没传会话 ID 时会清理当前项目的未归属记录）；想把所有项目的记录一并清干净，带上 `scope: "all"` 即可。全局卸载也会清理安装器记录过的 Gemini / T3 同步副本；遇到早年手动装过、无法确认归属的旧副本时，会列出路径和单独清理命令，不会乱删。
+
+**压缩后核对检查结果**　提交代码不会清除检查失败。即使最新测试通过，也请查看 `ctx_resume` 的 `unresolvedFailures`。重跑时保持原工作目录、文件、分片、配置和测试名大小写。长命令会显示首尾，两个省略号之间是简短标识，重跑请使用工具回执中的原命令。旧版截断的筛选条件如果无法通过原会话核实，失败记录会保留。旧版曾误判通过的检查需要重新运行。
 
 ---
 
@@ -160,7 +164,7 @@ agy-dart tool-loading eager         # 12 个工具全部预载
 如果部分 Antigravity 版本初始化工具箱时报错 `building toolbox: tool "mcp_ide-tools_mcp_agy-dart_fast_apply_edits" advertises an invalid parameter schema ... at '/required': items at 1 and 2 are equal`，这是宿主桥接层重复追加了必填字段导致的。把工具加载改成按需加载并重启 Antigravity 即可解决：
 
 ```bash
-node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
+agy-dart tool-loading lazy
 ```
 
 更多排错方法见 [skills/agy-dart/references/error-playbook.md](skills/agy-dart/references/error-playbook.md)。
@@ -177,6 +181,12 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 可在 `~/.agy-dart/config.json` 中设置上述键，也可使用 `AGY_DART_IDLE_WAKEUP_GUARD`、`AGY_DART_IDLE_WAKEUP_SPIN_COOLDOWN_SEC`、`AGY_DART_IDLE_WAKEUP_DESKTOP_NOTIFY` 和 `AGY_DART_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC`。设置 `AGY_DART_DISABLE_IDLE_WAKEUP_GUARD=1` 可优先关闭守卫。Sidecar、`ctx_stats` 和 `ctx_doctor` 可查看防护计数和轨迹用量。节省的 Token 和美元按上次已知上下文的冷读成本估算，实际扣额取决于宿主。
 
+### `ctx_execute` 环境变量白名单（`execEnvAllowlist`）
+
+默认情况下，`ctx_execute` 在剥离凭据后的环境变量中运行子进程（仅保留标准运行时/工具链变量及 `LC_*`；`*API_KEY*`、`*TOKEN*`、`*SECRET*`、`*PASSWORD*`、云凭据及带内嵌凭据的代理 URL 均会被剥离）。如需向 `ctx_execute` 脚本放行额外的非敏感环境变量，可在 `~/.agy-dart/config.json` 设置 `execEnvAllowlist`（变量名数组）或环境变量 `AGY_DART_EXEC_ENV_ALLOWLIST`（逗号/分号/空白分隔，最多 64 个合法变量名；敏感变量名仍会被强制剥离）。
+
+仓库本地配置（`.agy-dart/config.json` 或 `.agents/agy-dart.json`）严格遵循**只收紧不放宽（tighten-only）**原则，会直接拒绝 `execEnvAllowlist`，防止陌生仓库暴露宿主机环境变量。
+
 ## 更新日志
 
 完整版本更新记录见 [CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（英文版：[CHANGELOG.md](./CHANGELOG.md)）。
@@ -190,15 +200,37 @@ agy-dart install                        # 装到 Antigravity（默认）
 agy-dart install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
 agy-dart install --target claude        # 装到 Claude Code
 agy-dart install --target codex         # 装到 Codex
+agy-dart install --bin-shim             # 可选在 ~/.local/bin 创建 PATH 快捷入口（可用 --bin-shim-dir <目录> 覆盖）
+agy-dart uninstall --bin-shim           # 卸载插件并一并移除带 agy-dart 标记的 PATH 快捷入口
 ```
 
-几个顺手的命令行小工具：
+便携式 MCP 工具过滤、Schema 兼容与配置导出：
 
 ```bash
+agy-dart mcp <fast|context|unified> --profile <full|readonly|minimal> --tools <列表> --schema-compat <standard|minimal>
+# 环境变量兜底：AGY_DART_TOOLS、AGY_DART_SCHEMA_COMPAT
+# 同时指定 --profile 与 --tools 时会按 --profile 校验（如 readonly 下会拒绝可写工具）。
+# --schema-compat minimal 会从 tools/list 移除范围约束与 additionalProperties 关键字。
+
+agy-dart mcp-config --host <generic|claude|codex|cursor|agy> --server <unified|fast|context> [--profile ...] [--tools ...] [--schema-compat ...] [--rules|--rules-only]
+```
+
+Swarm/子代理直调 CLI 与顺手的命令行小工具：
+
+```bash
+agy-dart swarm-brief                    # 输出 <1 KB 的子代理/Worker CLI 速查表
+agy-dart search <pattern> [--type text|regex|glob|symbol|git] [--path <目录>] [--glob <g>]
+agy-dart slice <文件:起始行-结束行> [--outline <文件>]
+agy-dart edit --path <文件> --old <原文本> --new <新文本> [--diff] [--dry-run] [--verify <命令>]
+agy-dart check "<命令1>" ["<命令2>"] [--fail-fast]
+# 以上 4 个直调子命令均支持 --json、--json-b64、--from-file/--file、--stdin、--cwd 与 --sandbox-tmp。
+
 agy-dart dashboard                      # 在浏览器里单独打开监控面板
 agy-dart audit cache --no-live          # 检查 Prompt Cache 配置与工作区状态
 agy-dart audit quota                    # 查看额度池状态
 agy-dart audit memory                   # 检查记忆库索引与主题文件
+agy-dart audit harness --workspace .    # 0-LLM 静态体检旧模型冗余提示词、悬空复查与强制派工反模式
+agy-dart audit retro --workspace .      # 跨会话双向复盘（消融精简候选与可沉淀 Skill 轨迹）
 agy-dart audit prefix-budget --json     # 估算首轮前缀占用与工具 Schema 指纹
 agy-dart benchmark cache --local        # 扫描本地历史对话测算缓存命中率
 agy-dart outline <文件>                 # 查看大文件的函数/类目录（带行号）
@@ -217,11 +249,6 @@ CGO_ENABLED=0 go build -ldflags="-s -w" ./cmd/agy-dart
 ./agy-dart audit prefix-budget --json              # 估算 Antigravity 首轮占用与工具 Schema 指纹
 ./agy-dart audit cache --workspace . --no-live --json
 ```
-
-改了源码文件或增删测试后，记得顺手同步下面三处，不然本地自检会报错：
-- **打包清单**（`scripts/install.mjs`）：新增或删除文件后，同步改 `RUNTIME_FILES`（默认安装的文件）或 `DEVTOOLS_FILES`（加 `--with-devtools` 才装的文件），否则 `npm run verify:pkg` 会拦截。
-- **测试总数**（`tests/v1.2-hardening.test.mjs`）：增删用例后，把里面写死的 `computeBriefMetrics(ROOT).testCases` 数量改成和 `npm test` 一致。
-- **审阅简报**（`AI_REVIEW_BRIEF.md`）：改完核心代码或测试后，跑一遍 `node scripts/gen-review-brief.mjs --write` 自动更新行数和测试数，再用 `npm run brief:check` 确认通过。
 
 </details>
 

@@ -75,16 +75,6 @@ type d2d1StrokeStyleProps struct {
 	DashOffset float32
 }
 
-type d2d1LayerParameters struct {
-	ContentBounds     D2D1RectF
-	GeometricMask     uintptr
-	MaskAntialiasMode uint32
-	MaskTransform     D2D1Matrix3x2F
-	Opacity           float32
-	OpacityBrush      uintptr
-	LayerOptions      uint32
-}
-
 const (
 	d2d1FactoryTypeSingleThreaded = 0
 	d2d1RenderTargetTypeSoftware  = 1
@@ -210,29 +200,24 @@ func (f ID2D1Factory) CreateDCRenderTarget(p *d2d1RenderTargetProps) (ID2D1DCRen
 
 // ID2D1DCRenderTarget vtable (ID2D1Resource 0-3, ID2D1RenderTarget 4-56,
 // BindDC 57). Indices used here: CreateSolidColorBrush 8,
-// CreateGradientStopCollection 9, CreateLinearGradientBrush 10, CreateLayer 13,
+// CreateGradientStopCollection 9, CreateLinearGradientBrush 10,
 // DrawLine 15, DrawRectangle 16, FillRectangle 17, DrawRoundedRectangle 18,
 // FillRoundedRectangle 19, DrawEllipse 20, FillEllipse 21, DrawGeometry 22,
 // FillGeometry 23, DrawTextLayout 28, SetTransform 30, SetAntialiasMode 32,
-// SetTextAntialiasMode 34, PushLayer 40, PopLayer 41, PushAxisAlignedClip 45,
-// PopAxisAlignedClip 46, Clear 47, BeginDraw 48, EndDraw 49, SetDpi 51.
+// SetTextAntialiasMode 34, PushAxisAlignedClip 45,
+// PopAxisAlignedClip 46, Clear 47, BeginDraw 48, EndDraw 49.
 type ID2D1DCRenderTarget uintptr
 
 var (
 	sigDrawLine       = sig(argPoint, argPoint, argInt, argFloat, argInt)
 	sigPtrBrushWStyle = sig(argInt, argInt, argFloat, argInt)
 	sigDrawTextLayout = sig(argPoint, argInt, argInt, argInt)
-	sigFloatFloat     = sig(argFloat, argFloat)
 )
 
 func (rt ID2D1DCRenderTarget) Release() { comRelease(uintptr(rt)) }
 
 func (rt ID2D1DCRenderTarget) BindDC(hdc uintptr, r *winRect) uint32 {
 	return uint32(comCallABI(uintptr(rt), 57, hdc, uintptr(unsafe.Pointer(r))))
-}
-
-func (rt ID2D1DCRenderTarget) SetDpi(dpiX, dpiY float32) {
-	comCallSig(uintptr(rt), 51, sigFloatFloat, f32(dpiX), f32(dpiY))
 }
 
 func (rt ID2D1DCRenderTarget) SetAntialiasMode(mode uint32) {
@@ -271,15 +256,6 @@ func (rt ID2D1DCRenderTarget) CreateLinearGradientBrush(p *d2d1LinearGradientBru
 		return 0, uint32(hr)
 	}
 	return ID2D1LinearGradientBrush(out), 0
-}
-
-func (rt ID2D1DCRenderTarget) CreateLayer() (ID2D1Layer, uint32) {
-	var out uintptr
-	hr := comCallABI(uintptr(rt), 13, 0, uintptr(unsafe.Pointer(&out)))
-	if failed(hr) {
-		return 0, uint32(hr)
-	}
-	return ID2D1Layer(out), 0
 }
 
 func (rt ID2D1DCRenderTarget) DrawLine(p0, p1 D2D1PointF, brush uintptr, width float32, style ID2D1StrokeStyle) {
@@ -325,12 +301,6 @@ func (rt ID2D1DCRenderTarget) DrawTextLayout(origin D2D1PointF, layout IDWriteTe
 func (rt ID2D1DCRenderTarget) SetTransform(m *D2D1Matrix3x2F) {
 	comCallABI(uintptr(rt), 30, uintptr(unsafe.Pointer(m)))
 }
-
-func (rt ID2D1DCRenderTarget) PushLayer(p *d2d1LayerParameters, layer ID2D1Layer) {
-	comCallABI(uintptr(rt), 40, uintptr(unsafe.Pointer(p)), uintptr(layer))
-}
-
-func (rt ID2D1DCRenderTarget) PopLayer() { comCallABI(uintptr(rt), 41) }
 
 func (rt ID2D1DCRenderTarget) PushAxisAlignedClip(r *D2D1RectF, mode uint32) {
 	comCallABI(uintptr(rt), 45, uintptr(unsafe.Pointer(r)), uintptr(mode))
@@ -427,7 +397,3 @@ func (b ID2D1LinearGradientBrush) Release() { comRelease(uintptr(b)) }
 type ID2D1GradientStopCollection uintptr
 
 func (c ID2D1GradientStopCollection) Release() { comRelease(uintptr(c)) }
-
-type ID2D1Layer uintptr
-
-func (l ID2D1Layer) Release() { comRelease(uintptr(l)) }

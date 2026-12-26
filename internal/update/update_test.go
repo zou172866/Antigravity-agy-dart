@@ -16,7 +16,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,6 +173,35 @@ func generateTestEd25519Keypair(t *testing.T) (string, ed25519.PrivateKey) {
 	return string(pemBytes), priv
 }
 
+// TestRepoLatestJSONMatchesSchema keeps the published manifest installable:
+// its signature must verify, and only known schema fields (plus the legacy
+// islandWinX64 entry kept for uncached v1.21.x clients until the next
+// single-binary release) may appear in latest.json.
+func TestRepoLatestJSONMatchesSchema(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "latest.json"))
+	if err != nil {
+		t.Fatalf("read repo latest.json: %v", err)
+	}
+	var manifest struct {
+		Release
+		PublishedAt  string          `json:"publishedAt"`
+		AssetFormat  string          `json:"assetFormat"`
+		IslandWinX64 json.RawMessage `json:"islandWinX64,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&manifest); err != nil {
+		t.Fatalf("latest.json does not match the update schema: %v", err)
+	}
+	var release Release
+	if err := json.Unmarshal(raw, &release); err != nil {
+		t.Fatalf("Release must ignore legacy islandWinX64 field: %v", err)
+	}
+	if err := VerifyManifestSignature(release, DefaultPublicKeyPEM, ManifestKeyID); err != nil {
+		t.Fatalf("latest.json signature: %v", err)
+	}
+}
+
 func TestSHA256AndEd25519Verification(t *testing.T) {
 	data := []byte("release-payload-bytes")
 	sum := sha256.Sum256(data)
@@ -315,178 +343,187 @@ func TestApplyRefusesNonSingleBinaryForGoExecutable(t *testing.T) {
 	if err := os.WriteFile(exePath, []byte("go-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pubPEM, priv := generateTestEd25519Keypair(t)
 	payload := []byte("legacy-node-tarball")
 	sum := sha256.Sum256(payload)
-	rel := Release{
-		Version:        "2.0.0",
-		Tag:            "v2.0.0",
-		AssetName:      "node.tar.gz",
-		AssetURL:       "https://github.com/" + Repo + "/releases/download/v2.0.0/node.tar.gz",
-		AssetSHA256:    hex.EncodeToString(sum[:]),
-		SignatureAlg:   ManifestSignatureAlg,
-		SignatureKeyID: ManifestKeyID,
-		SingleBinary:   false,
-	}
-	sigPayload, err := BuildManifestSigningPayload(rel)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rel.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(sigPayload)))
 	coord := NewCoordinator(
 		WithExecutablePath(exePath),
 		WithInstallDir(dir),
-		WithPublicKeyPEM(pubPEM),
+		WithRequireSignature(false),
 		WithFetcher(func(context.Context, string, int64) ([]byte, error) {
 			return payload, nil
 		}),
 	)
-	err = coord.Apply(context.Background(), rel)
+	err := coord.Apply(context.Background(), Release{
+		Version:      "2.0.0",
+		AssetURL:     "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.0/node.tar.gz",
+		AssetSHA256:  hex.EncodeToString(sum[:]),
+		SingleBinary: false,
+	})
 	if !errors.Is(err, ErrNonSingleBinaryRelease) {
 		t.Fatalf("expected ErrNonSingleBinaryRelease, got %v", err)
 	}
 }
 
-func TestDefaultSignatureAndURLValidation(t *testing.T) {
-	pubPEM, priv := generateTestEd25519Keypair(t)
+func TestCoordinatorRequiresSignatureByDefaultAndRestrictsRepoURLs(t *testing.T) {
 	dir := t.TempDir()
-	exePath := filepath.Join(dir, "agy-dart")
-	if err := os.WriteFile(exePath, []byte("orig"), 0o755); err != nil {
+	exe := filepath.Join(dir, "agy-dart")
+	if err := os.WriteFile(exe, []byte("legit-v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	evil := []byte("evil-binary")
+	evil := []byte("attacker-binary")
 	sum := sha256.Sum256(evil)
-	unsignedRel := Release{
-		Version:      "9.9.9",
-		Tag:          "v9.9.9",
+	hexSum := hex.EncodeToString(sum[:])
+
+	unsignedOfficial, _ := json.Marshal(Release{
+		Version:      "99.0.0",
+		Tag:          "v99.0.0",
 		AssetName:    "agy-dart",
-		AssetURL:     "https://github.com/" + Repo + "/releases/download/v9.9.9/agy-dart",
-		AssetSHA256:  hex.EncodeToString(sum[:]),
+		AssetURL:     "https://github.com/" + Repo + "/releases/download/v99.0.0/agy-dart",
+		AssetSHA256:  hexSum,
 		SingleBinary: true,
-	}
-	unsignedJSON, _ := json.Marshal(unsignedRel)
-	coord := NewCoordinator(
+	})
+	c := NewCoordinator(
 		WithCurrentVersion("1.0.0"),
-		WithExecutablePath(exePath),
+		WithExecutablePath(exe),
 		WithFetcher(func(_ context.Context, rawURL string, _ int64) ([]byte, error) {
 			if bytes.Contains([]byte(rawURL), []byte("latest.json")) {
-				return unsignedJSON, nil
+				return unsignedOfficial, nil
 			}
 			return evil, nil
 		}),
 	)
-	if _, err := coord.Check(context.Background(), SourceCN); !errors.Is(err, ErrSignature) {
-		t.Fatalf("expected default coordinator to reject unsigned manifest with ErrSignature, got %v", err)
+	if _, err := c.Check(context.Background(), SourceAuto); !errors.Is(err, ErrSignature) {
+		t.Fatalf("expected ErrSignature for unsigned manifest by default, got %v", err)
 	}
-	if err := coord.Apply(context.Background(), unsignedRel); !errors.Is(err, ErrSignature) {
-		t.Fatalf("expected default coordinator Apply to reject unsigned release with ErrSignature, got %v", err)
-	}
-	if got, _ := os.ReadFile(exePath); string(got) != "orig" {
-		t.Fatalf("executable was modified despite unsigned manifest: %q", string(got))
+	if err := c.Apply(context.Background(), Release{
+		Version:      "99.0.0",
+		Tag:          "v99.0.0",
+		AssetName:    "agy-dart",
+		AssetURL:     "https://github.com/" + Repo + "/releases/download/v99.0.0/agy-dart",
+		AssetSHA256:  hexSum,
+		SingleBinary: true,
+	}); !errors.Is(err, ErrSignature) {
+		t.Fatalf("expected Apply ErrSignature for unsigned manifest by default, got %v", err)
 	}
 
 	for _, badAsset := range []string{
-		"https://github.com/evil/other-repo/releases/download/v1.0.0/agy-dart",
-		"https://ghfast.top/https://github.com/evil/other-repo/releases/download/v1.0.0/agy-dart",
-		"https://github.com/" + Repo + "/releases/download/../../evil/repo/releases/download/v1/x",
+		"https://github.com/attacker/evil/releases/download/v99/agy-dart",
+		"http://github.com/" + Repo + "/releases/download/v99/agy-dart",
+		"javascript:alert(1)",
+		"https://github.com/" + Repo + "/releases/download/../../../attacker/evil/agy-dart",
 		"https://github.com/" + Repo + "/releases/download/%2e%2e/evil",
 		"https://github.com/" + Repo + "/releases/download/%252e%252e/evil",
-		"https://github.com/" + Repo + "/releases/download/%252f/evil",
-		"https://github.com/" + Repo + "/releases/download/%255c/evil",
-		"https://github.com/" + Repo + `\releases\download\v1.0.0\agy-dart`,
-		"https://github.com/" + Repo + "/releases/download/v1.0.0/agy-dart?next=https://evil.com",
-		"https://ghfast.top/https://github.com/" + Repo + "/releases/download/v1.0.0/agy-dart?next=https://evil.com",
-		"http://github.com/" + Repo + "/releases/download/v1.0.0/agy-dart",
+		"https://github.com/" + Repo + "/releases/download/v99/a%252fb",
+		"https://github.com/" + Repo + "/releases/download/v99/a%255cb",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart?foo=bar",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart?x=%5c",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart?x=%5C",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart#a%5cb",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart#a%5Cb",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart#frag",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart#",
+		"https://github.com/" + Repo + "/releases/download/v99/agy-dart?",
+		"https://github.com/" + Repo + `/releases/download/v99/agy-dart\evil`,
+		"https://ghfast.top/https://github.com/attacker/evil/releases/download/v99/agy-dart",
+		"https://ghfast.top/https://gh-proxy.com/https://github.com/" + Repo + "/releases/download/v99/agy-dart",
+		"https://objects.githubusercontent.com/attacker/evil",
 	} {
 		if _, err := ValidateAssetURL(badAsset); !errors.Is(err, ErrDisallowedURL) {
 			t.Errorf("ValidateAssetURL(%q) = %v, want ErrDisallowedURL", badAsset, err)
 		}
-		if cands := BuildDownloadCandidates(badAsset, SourceCN, "zh"); len(cands) != 0 {
-			t.Errorf("BuildDownloadCandidates(%q) = %v, want nil", badAsset, cands)
+		if cands := BuildDownloadCandidates(badAsset, SourceCN, "zh"); cands != nil {
+			t.Errorf("BuildDownloadCandidates(%q, SourceCN) = %v, want nil", badAsset, cands)
 		}
-	}
-	goodAsset := "https://github.com/" + Repo + "/releases/download/v1.22.0/agy-dart"
-	if _, err := ValidateAssetURL(goodAsset); err != nil {
-		t.Fatalf("ValidateAssetURL(canonical) failed: %v", err)
-	}
-	if _, err := ValidateAssetURL("https://ghfast.top/" + goodAsset); err != nil {
-		t.Fatalf("ValidateAssetURL(mirrored canonical) failed: %v", err)
-	}
-	upperAsset := "HTTPS://github.com/" + Repo + "/releases/download/v1.22.0/agy-dart"
-	cands := BuildDownloadCandidates(upperAsset, SourceCN, "zh")
-	if len(cands) < 2 || !strings.HasPrefix(cands[0], CNMirrorPrefixes[0]+"https://github.com/") || cands[len(cands)-1] != goodAsset {
-		t.Fatalf("BuildDownloadCandidates(uppercase scheme) = %v, want mirrors + canonical", cands)
-	}
-	mirroredAsset := CNMirrorPrefixes[0] + goodAsset
-	mirroredCands := BuildDownloadCandidates(mirroredAsset, SourceCN, "zh")
-	wantMirrored := make([]string, 0, len(CNMirrorPrefixes)+1)
-	for _, pfx := range CNMirrorPrefixes {
-		wantMirrored = append(wantMirrored, pfx+goodAsset)
-	}
-	wantMirrored = append(wantMirrored, goodAsset)
-	if len(mirroredCands) != len(wantMirrored) {
-		t.Fatalf("BuildDownloadCandidates(mirrored canonical) = %v, want %v", mirroredCands, wantMirrored)
-	}
-	for i := range wantMirrored {
-		if mirroredCands[i] != wantMirrored[i] {
-			t.Fatalf("BuildDownloadCandidates(mirrored canonical)[%d] = %q, want %q (all=%v)", i, mirroredCands[i], wantMirrored[i], mirroredCands)
+		if cands := BuildDownloadCandidates(badAsset, SourceOfficial, "en"); cands != nil {
+			t.Errorf("BuildDownloadCandidates(%q, SourceOfficial) = %v, want nil", badAsset, cands)
 		}
 	}
 
-	for _, badRel := range []string{
+	for _, badRelease := range []string{
 		"javascript:alert(1)",
 		"http://github.com/" + Repo + "/releases/tag/v1.0.0",
-		"https://github.com/evil/repo/releases/tag/v1.0.0",
-		"https://github.com/" + Repo + "/releases/tag/../../evil/repo",
+		"https://github.com/attacker/evil/releases/tag/v1.0.0",
+		"https://evil.example/releases/tag/v1.0.0",
+		"https://github.com/" + Repo + "/../../attacker/evil",
 		"https://github.com/" + Repo + "/releases/tag/%252e%252e/evil",
-		"https://github.com/" + Repo + `\releases\tag\v1.0.0`,
-		"https://github.com/" + Repo + "/releases/tag/v1.0.0?next=https://evil.com",
+		"https://github.com/" + Repo + "/releases/tag/v1%255cfoo",
+		"https://github.com/" + Repo + "/releases/tag/v1%5cfoo",
+		"https://github.com/" + Repo + "/releases/tag/v1%5Cfoo",
+		"https://github.com/" + Repo + "/releases/tag/v1?x=%5c",
+		"https://github.com/" + Repo + "/releases/tag/v1?x=%5C",
+		"https://github.com/" + Repo + "/releases/tag/v1#a%5cb",
+		"https://github.com/" + Repo + "/releases/tag/v1#a%5Cb",
+		"https://github.com/" + Repo + "/releases/tag/v1#frag",
+		"https://github.com/" + Repo + "/releases/tag/v1#",
+		"https://github.com/" + Repo + `/releases/tag/v1\evil`,
+		"https://github.com/" + Repo + "/releases/tag/v1.0.0?foo=bar",
+		"https://github.com/" + Repo + "/releases/tag/v1.0.0?",
 	} {
-		if err := ValidateReleaseURL(badRel); !errors.Is(err, ErrDisallowedURL) {
-			t.Errorf("ValidateReleaseURL(%q) = %v, want ErrDisallowedURL", badRel, err)
+		if _, err := ValidateReleaseURL(badRelease); !errors.Is(err, ErrDisallowedURL) {
+			t.Errorf("ValidateReleaseURL(%q) = %v, want ErrDisallowedURL", badRelease, err)
 		}
 	}
-	if err := ValidateReleaseURL("https://github.com/" + Repo + "/releases/tag/v1.22.0"); err != nil {
-		t.Fatalf("ValidateReleaseURL(canonical) failed: %v", err)
+	if _, err := ValidateReleaseURL("https://github.com/" + Repo + "/releases/tag/v1.22.2"); err != nil {
+		t.Fatalf("valid ReleaseURL rejected: %v", err)
+	}
+	if _, err := ValidateDownloadURL("https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc"); err != nil {
+		t.Fatalf("valid redirect target with query params rejected: %v", err)
 	}
 
-	signedBadRel := unsignedRel
-	signedBadRel.ReleaseURL = "javascript:alert(1)"
-	p, _ := BuildManifestSigningPayload(signedBadRel)
-	signedBadRel.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(p)))
-	signedBadJSON, _ := json.Marshal(signedBadRel)
-	coord2 := NewCoordinator(
+	pubPEM, priv := generateTestEd25519Keypair(t)
+	badRel := Release{
+		Version:        "99.0.0",
+		Tag:            "v99.0.0",
+		AssetName:      "agy-dart",
+		AssetURL:       "https://github.com/" + Repo + "/releases/download/v99.0.0/agy-dart",
+		AssetSHA256:    hexSum,
+		ReleaseURL:     "javascript:alert(1)",
+		SignatureAlg:   ManifestSignatureAlg,
+		SignatureKeyID: ManifestKeyID,
+	}
+	sigPayload, _ := BuildManifestSigningPayload(badRel)
+	badRel.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(sigPayload)))
+	badRelJSON, _ := json.Marshal(badRel)
+	c2 := NewCoordinator(
 		WithCurrentVersion("1.0.0"),
 		WithPublicKeyPEM(pubPEM),
-		WithExecutablePath(exePath),
-		WithFetcher(func(_ context.Context, _ string, _ int64) ([]byte, error) { return signedBadJSON, nil }),
+		WithFetcher(func(_ context.Context, _ string, _ int64) ([]byte, error) { return badRelJSON, nil }),
 	)
-	if _, err := coord2.Check(context.Background(), SourceOfficial); !errors.Is(err, ErrDisallowedURL) {
-		t.Fatalf("expected Check to reject javascript: releaseUrl, got %v", err)
+	if _, err := c2.Check(context.Background(), SourceOfficial); !errors.Is(err, ErrDisallowedURL) {
+		t.Fatalf("expected ErrDisallowedURL for javascript: ReleaseURL, got %v", err)
 	}
 }
 
-func TestRepoLatestJSONMatchesSchema(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "latest.json"))
-	if err != nil {
-		t.Fatalf("read repo latest.json: %v", err)
-	}
-	var manifest struct {
-		Release
-		PublishedAt  string          `json:"publishedAt"`
-		AssetFormat  string          `json:"assetFormat"`
-		IslandWinX64 json.RawMessage `json:"islandWinX64,omitempty"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&manifest); err != nil {
-		t.Fatalf("latest.json does not match the update schema: %v", err)
-	}
-	var release Release
-	if err := json.Unmarshal(raw, &release); err != nil {
-		t.Fatalf("Release must ignore legacy islandWinX64 field: %v", err)
-	}
-	if err := VerifyManifestSignature(release, DefaultPublicKeyPEM, ManifestKeyID); err != nil {
-		t.Fatalf("latest.json signature: %v", err)
+func TestBuildDownloadCandidatesNormalizesUppercaseGitHubPrefix(t *testing.T) {
+	canonical := "https://github.com/" + Repo + "/releases/download/v1.22.0/agy-dart"
+	for _, input := range []string{
+		"HTTPS://github.com/" + Repo + "/releases/download/v1.22.0/agy-dart",
+		"https://GitHub.com/" + Repo + "/releases/download/v1.22.0/agy-dart",
+		CNMirrorPrefixes[0] + canonical,
+		CNMirrorPrefixes[1] + canonical,
+		"HTTPS://GHFAST.TOP/https://GitHub.com/" + Repo + "/releases/download/v1.22.0/agy-dart",
+	} {
+		cn := BuildDownloadCandidates(input, SourceCN, "zh")
+		if len(cn) != len(CNMirrorPrefixes)+1 {
+			t.Fatalf("BuildDownloadCandidates(%q, SourceCN) len = %d, got %v", input, len(cn), cn)
+		}
+		for i, pfx := range CNMirrorPrefixes {
+			if cn[i] != pfx+canonical {
+				t.Errorf("cn[%d] = %q, want %q", i, cn[i], pfx+canonical)
+			}
+		}
+		if cn[len(cn)-1] != canonical {
+			t.Errorf("cn[last] = %q, want %q", cn[len(cn)-1], canonical)
+		}
+
+		official := BuildDownloadCandidates(input, SourceOfficial, "en")
+		if len(official) != len(CNMirrorPrefixes)+1 || official[0] != canonical {
+			t.Fatalf("BuildDownloadCandidates(%q, SourceOfficial) = %v, want %q first", input, official, canonical)
+		}
+		for i, pfx := range CNMirrorPrefixes {
+			if official[i+1] != pfx+canonical {
+				t.Errorf("official[%d] = %q, want %q", i+1, official[i+1], pfx+canonical)
+			}
+		}
 	}
 }

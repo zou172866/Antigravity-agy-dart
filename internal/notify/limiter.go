@@ -1,11 +1,15 @@
 package notify
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"sync"
 	"time"
+
+	"agy-dart/internal/utf8cap"
 )
 
 const (
@@ -155,7 +159,8 @@ func (l *Limiter) cooldownKey(ev EventKind, conv string) string {
 		conv = "global"
 	}
 	if len(conv) > 64 {
-		conv = conv[:64]
+		sum := sha256.Sum256([]byte(conv))
+		conv = utf8cap.Truncate(conv, 47) + ":" + hex.EncodeToString(sum[:8])
 	}
 	return string(ev) + ":" + conv
 }

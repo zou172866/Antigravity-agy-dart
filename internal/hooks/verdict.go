@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"encoding/json"
+	"runtime"
+	"strings"
 
 	"agy-dart/internal/clifilter"
 )
@@ -90,8 +92,11 @@ func Deny(reason string) PreToolVerdict {
 }
 
 func RewriteCommand(inv clifilter.Invocation, bin string, permOverrides []string, isClaudeBash bool) PreToolVerdict {
+	if isClaudeBash && runtime.GOOS == "windows" {
+		bin = strings.ReplaceAll(bin, `\`, "/")
+	}
 	argv := inv.Argv(bin)
-	quoted := quoteArgv(argv)
+	quoted := quoteArgvForShell(argv, runtime.GOOS == "windows" && !isClaudeBash)
 	field := "CommandLine"
 	if isClaudeBash {
 		field = "command"
@@ -103,7 +108,7 @@ func RewriteCommand(inv clifilter.Invocation, bin string, permOverrides []string
 	}
 }
 
-func RewriteReadRange(startLine, endLine int, isViewFile bool, isClaudeRead bool) PreToolVerdict {
+func RewriteReadRange(startLine, endLine int, _ bool, isClaudeRead bool) PreToolVerdict {
 	if isClaudeRead {
 		limit := endLine - startLine + 1
 		if limit < 1 {
@@ -114,15 +119,6 @@ func RewriteReadRange(startLine, endLine int, isViewFile bool, isClaudeRead bool
 			overwrite: map[string]any{
 				"offset": startLine,
 				"limit":  limit,
-			},
-		}
-	}
-	if isViewFile {
-		return PreToolVerdict{
-			decision: "allow",
-			overwrite: map[string]any{
-				"StartLine": startLine,
-				"EndLine":   endLine,
 			},
 		}
 	}
@@ -139,6 +135,13 @@ func RewriteDaemon() PreToolVerdict {
 	return PreToolVerdict{
 		decision:  "allow",
 		overwrite: map[string]any{"WaitMsBeforeAsync": 500},
+	}
+}
+
+func RewriteRunCommandFields(fields map[string]any) PreToolVerdict {
+	return PreToolVerdict{
+		decision:  "allow",
+		overwrite: fields,
 	}
 }
 
@@ -284,13 +287,21 @@ func (StopVerdict) neutral() bool                    { return false }
 func (StopVerdict) render(_ Dialect, _ *Call) []byte { return []byte(`{"decision":"allow"}`) }
 
 func quoteArgv(argv []string) string {
+	return quoteArgvForShell(argv, runtime.GOOS == "windows")
+}
+
+func quoteArgvForShell(argv []string, isPowerShell bool) string {
 	if len(argv) == 0 {
 		return ""
 	}
 	out := make([]string, len(argv))
 	for i, a := range argv {
-		if i == 0 || needsQuotes(a) {
-			out[i] = `"` + a + `"`
+		if needsQuotes(a) {
+			if i == 0 && isPowerShell {
+				out[i] = `& "` + a + `"`
+			} else {
+				out[i] = `"` + a + `"`
+			}
 		} else {
 			out[i] = a
 		}

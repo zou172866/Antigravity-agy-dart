@@ -41,6 +41,16 @@ func TestResolve6BranchPrecedence(t *testing.T) {
 			want: Policy{Enabled: true, MaxCount: 3, Explicit: true},
 		},
 		{
+			name: "branch 2: convMax=0 disables even if globalMax=2",
+			src:  Sources{ConvMax: intPtr(0), GlobalMax: 2, GlobalMaxExplicit: true},
+			want: Policy{Enabled: false, MaxCount: 0, Explicit: false},
+		},
+		{
+			name: "branch 2: convMax=0 disables even if config explicit enabled",
+			src:  Sources{ConvMax: intPtr(0), ConfigEnabled: true, ConfigMaxCount: 2, ConfigExplicit: true},
+			want: Policy{Enabled: false, MaxCount: 0, Explicit: false},
+		},
+		{
 			name: "branch 3: envMaxCount >= 1",
 			src:  Sources{EnvMaxCount: intPtr(2)},
 			want: Policy{Enabled: true, MaxCount: 2, Explicit: true},

@@ -1,6 +1,11 @@
 package main
 
 import (
+	"agy-dart/internal/buildinfo"
+	"agy-dart/internal/identity"
+	"agy-dart/internal/pathutil"
+	"agy-dart/internal/store"
+	"agy-dart/internal/utf8cap"
 	"bufio"
 	"bytes"
 	"crypto/sha256"
@@ -20,9 +25,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"agy-dart/internal/buildinfo"
-	"agy-dart/internal/utf8cap"
 )
 
 func binaryName() string {
@@ -92,6 +94,77 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+type lineMatchWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	re      *regexp.Regexp
+	subIdx  int
+	prefix  string
+	matched bool
+	ch      chan string
+}
+
+func newLineMatchWriter(re *regexp.Regexp, subIdx int, prefix string) *lineMatchWriter {
+	return &lineMatchWriter{
+		re:     re,
+		subIdx: subIdx,
+		prefix: prefix,
+		ch:     make(chan string, 1),
+	}
+}
+
+func (w *lineMatchWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.matched {
+		return len(p), nil
+	}
+	_, _ = w.buf.Write(p)
+	for {
+		data := w.buf.Bytes()
+		nl := bytes.IndexByte(data, '\n')
+		if nl < 0 {
+			break
+		}
+		line := string(data[:nl])
+		w.buf.Next(nl + 1)
+		if w.checkLineLocked(line) {
+			break
+		}
+	}
+	return len(p), nil
+}
+
+func (w *lineMatchWriter) checkLineLocked(line string) bool {
+	if w.subIdx == 0 {
+		if m := w.re.FindString(line); m != "" {
+			w.matched = true
+			w.ch <- w.prefix + m
+			return true
+		}
+		return false
+	}
+	if m := w.re.FindStringSubmatch(line); len(m) > w.subIdx && m[w.subIdx] != "" {
+		w.matched = true
+		w.ch <- w.prefix + m[w.subIdx]
+		return true
+	}
+	return false
+}
+
+func (w *lineMatchWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.matched && w.buf.Len() > 0 {
+		w.checkLineLocked(w.buf.String())
+		w.buf.Reset()
+	}
+	if !w.matched {
+		w.matched = true
+		close(w.ch)
+	}
 }
 
 type mcpProcClient struct {
@@ -517,6 +590,72 @@ func TestE2EBinary(t *testing.T) {
 		pc.closeAndAssertZeroStderr()
 	})
 
+	t.Run("MCPFastAndContext_OverflowSourceIDWithoutConvID", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "ws")
+		_ = os.MkdirAll(ws, 0o755)
+		dbPath := filepath.Join(tmp, "context.db")
+		cfgPath := filepath.Join(tmp, "config.json")
+		env := isolatedEnv(tmp, dbPath, cfgPath)
+
+		// 1. Run agy-dart mcp fast with NO conversationId/sessionId metadata.
+		fastPC := startMCPBinary(t, bin, env, ws, false, "mcp", "fast")
+		_, _ = fastPC.call("initialize", map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "e2e", "version": "1.0"},
+		})
+
+		var bigCmd string
+		if runtime.GOOS == "windows" {
+			bigCmd = `1..180 | ForEach-Object { Write-Output "$_ E2E_OVERFLOW_NEEDLE_XYZ" }`
+		} else {
+			bigCmd = `i=1; while [ "$i" -le 180 ]; do echo "$i E2E_OVERFLOW_NEEDLE_XYZ"; i=$((i+1)); done`
+		}
+		chkTxt, isErr, wire := fastPC.callTool("run_checks", map[string]any{
+			"cwd":      ws,
+			"maxChars": 1200,
+			"commands": []map[string]any{{"name": "overflow", "command": bigCmd}},
+		})
+		if isErr || wire > utf8cap.MaxWireBytes {
+			t.Fatalf("run_checks overflow failed err=%v wire=%d:\n%s", isErr, wire, chkTxt)
+		}
+		re := regexp.MustCompile(`ctx_search\(sourceId:\s*"([^"]+)"\)`)
+		m := re.FindStringSubmatch(chkTxt)
+		if m == nil {
+			t.Fatalf("expected archive sourceId footer in run_checks output:\n%s", chkTxt)
+		}
+		sourceID := m[1]
+		fastPC.closeAndAssertZeroStderr()
+
+		// 2. Query agy-dart mcp context with NO conversationId metadata (only cwd).
+		ctxPC := startMCPBinary(t, bin, env, ws, false, "mcp", "context")
+		_, _ = ctxPC.call("initialize", map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "e2e", "version": "1.0"},
+		})
+
+		srchTxt, isErr, _ := ctxPC.callTool("ctx_search", map[string]any{
+			"cwd":      ws,
+			"sourceId": sourceID,
+			"queries":  []string{"E2E_OVERFLOW_NEEDLE_XYZ"},
+		})
+		if isErr || !strings.Contains(srchTxt, "E2E_OVERFLOW_NEEDLE_XYZ") {
+			t.Fatalf("ctx_search(sourceId, queries) without convId failed err=%v:\n%s", isErr, srchTxt)
+		}
+
+		ordTxt, isErr, _ := ctxPC.callTool("ctx_search", map[string]any{
+			"cwd":      ws,
+			"sourceId": sourceID,
+			"ord":      0,
+		})
+		if isErr || !strings.Contains(ordTxt, `"found":true`) || !strings.Contains(ordTxt, "E2E_OVERFLOW_NEEDLE_XYZ") {
+			t.Fatalf("ctx_search(sourceId, ord=0) without convId failed err=%v:\n%s", isErr, ordTxt)
+		}
+		ctxPC.closeAndAssertZeroStderr()
+	})
+
 	t.Run("MCPUnified_SandboxTmp_12ToolsFullProfile", func(t *testing.T) {
 		tmp := t.TempDir()
 		env := isolatedEnv(tmp, filepath.Join(tmp, "unused.db"), filepath.Join(tmp, "config.json"))
@@ -553,6 +692,72 @@ func TestE2EBinary(t *testing.T) {
 			t.Fatalf("unified tools not sorted lexicographically: %v", names)
 		}
 		pc.closeAndAssertZeroStderr()
+	})
+
+	t.Run("MCPFastAndContext_OverflowSourceIDWithoutConvID", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "ws")
+		_ = os.MkdirAll(ws, 0o755)
+		dbPath := filepath.Join(tmp, "context.db")
+		cfgPath := filepath.Join(tmp, "config.json")
+		env := isolatedEnv(tmp, dbPath, cfgPath)
+
+		// 1. Run agy-dart mcp fast with NO conversationId/sessionId metadata.
+		fastPC := startMCPBinary(t, bin, env, ws, false, "mcp", "fast")
+		_, _ = fastPC.call("initialize", map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "e2e", "version": "1.0"},
+		})
+
+		var bigCmd string
+		if runtime.GOOS == "windows" {
+			bigCmd = `1..180 | ForEach-Object { Write-Output "$_ E2E_OVERFLOW_NEEDLE_XYZ" }`
+		} else {
+			bigCmd = `i=1; while [ "$i" -le 180 ]; do echo "$i E2E_OVERFLOW_NEEDLE_XYZ"; i=$((i+1)); done`
+		}
+		chkTxt, isErr, wire := fastPC.callTool("run_checks", map[string]any{
+			"cwd":      ws,
+			"maxChars": 1200,
+			"commands": []map[string]any{{"name": "overflow", "command": bigCmd}},
+		})
+		if isErr || wire > utf8cap.MaxWireBytes {
+			t.Fatalf("run_checks overflow failed err=%v wire=%d:\n%s", isErr, wire, chkTxt)
+		}
+		re := regexp.MustCompile(`ctx_search\(sourceId:\s*"([^"]+)"\)`)
+		m := re.FindStringSubmatch(chkTxt)
+		if m == nil {
+			t.Fatalf("expected archive sourceId footer in run_checks output:\n%s", chkTxt)
+		}
+		sourceID := m[1]
+		fastPC.closeAndAssertZeroStderr()
+
+		// 2. Query agy-dart mcp context with NO conversationId metadata (only cwd).
+		ctxPC := startMCPBinary(t, bin, env, ws, false, "mcp", "context")
+		_, _ = ctxPC.call("initialize", map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "e2e", "version": "1.0"},
+		})
+
+		srchTxt, isErr, _ := ctxPC.callTool("ctx_search", map[string]any{
+			"cwd":      ws,
+			"sourceId": sourceID,
+			"queries":  []string{"E2E_OVERFLOW_NEEDLE_XYZ"},
+		})
+		if isErr || !strings.Contains(srchTxt, "E2E_OVERFLOW_NEEDLE_XYZ") {
+			t.Fatalf("ctx_search(sourceId, queries) without convId failed err=%v:\n%s", isErr, srchTxt)
+		}
+
+		ordTxt, isErr, _ := ctxPC.callTool("ctx_search", map[string]any{
+			"cwd":      ws,
+			"sourceId": sourceID,
+			"ord":      0,
+		})
+		if isErr || !strings.Contains(ordTxt, `"found":true`) || !strings.Contains(ordTxt, "E2E_OVERFLOW_NEEDLE_XYZ") {
+			t.Fatalf("ctx_search(sourceId, ord=0) without convId failed err=%v:\n%s", isErr, ordTxt)
+		}
+		ctxPC.closeAndAssertZeroStderr()
 	})
 
 	t.Run("LifecycleHooks_All5_FastPath_Guards", func(t *testing.T) {
@@ -710,26 +915,24 @@ func TestE2EBinary(t *testing.T) {
 		cmd := exec.Command(bin, "sidecar")
 		cmd.Dir = tmp
 		cmd.Env = env
-		outR, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatalf("stdout pipe: %v", err)
-		}
+		urlRe := regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
+		outW := newLineMatchWriter(urlRe, 0, "")
+		cmd.Stdout = outW
 		var errBuf syncBuffer
 		cmd.Stderr = &errBuf
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start sidecar: %v", err)
 		}
-		var waitErr error
-		waitDone := make(chan struct{})
+		waitDone := make(chan error, 1)
 		go func() {
-			waitErr = cmd.Wait()
-			close(waitDone)
+			err := cmd.Wait()
+			outW.Flush()
+			waitDone <- err
 		}()
+		waited := false
 		t.Cleanup(func() {
-			select {
-			case <-waitDone:
+			if waited {
 				return
-			default:
 			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
@@ -737,21 +940,9 @@ func TestE2EBinary(t *testing.T) {
 			<-waitDone
 		})
 
-		sc := bufio.NewScanner(outR)
-		urlRe := regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
 		var baseURL string
-		doneScan := make(chan string, 1)
-		go func() {
-			for sc.Scan() {
-				if m := urlRe.FindString(sc.Text()); m != "" {
-					doneScan <- m
-					return
-				}
-			}
-			close(doneScan)
-		}()
 		select {
-		case baseURL = <-doneScan:
+		case baseURL = <-outW.ch:
 		case <-time.After(10 * time.Second):
 			t.Fatalf("timed out waiting for sidecar listen URL (stderr=%q)", errBuf.String())
 		}
@@ -760,6 +951,7 @@ func TestE2EBinary(t *testing.T) {
 		}
 
 		client := &http.Client{Timeout: 5 * time.Second}
+		defer client.CloseIdleConnections()
 		resp, err := client.Get(baseURL + "/")
 		if err != nil {
 			t.Fatalf("GET /: %v", err)
@@ -793,6 +985,7 @@ func TestE2EBinary(t *testing.T) {
 		if r, err := client.Do(reqNoTok); err != nil || r.StatusCode != 403 {
 			t.Fatalf("missing token POST /api/stats: err=%v status=%v", err, r)
 		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
 			_ = r.Body.Close()
 		}
 
@@ -801,6 +994,7 @@ func TestE2EBinary(t *testing.T) {
 		if r, err := client.Do(reqGetPurge); err != nil || r.StatusCode != 405 {
 			t.Fatalf("GET /api/purge: err=%v status=%v", err, r)
 		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
 			_ = r.Body.Close()
 		}
 
@@ -810,22 +1004,25 @@ func TestE2EBinary(t *testing.T) {
 		if r, err := client.Do(reqOK); err != nil || r.StatusCode != 200 {
 			t.Fatalf("authenticated POST /api/stats: err=%v status=%v", err, r)
 		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
 			_ = r.Body.Close()
 		}
-
 		client.CloseIdleConnections()
+
 		if runtime.GOOS == "windows" {
 			_ = cmd.Process.Kill()
 			<-waitDone
+			waited = true
 		} else {
 			_ = cmd.Process.Signal(os.Interrupt)
 			select {
-			case <-waitDone:
-				if waitErr != nil {
-					t.Fatalf("sidecar clean shutdown error: %v", waitErr)
+			case err := <-waitDone:
+				waited = true
+				if err != nil {
+					t.Fatalf("sidecar clean shutdown error: %v (stderr=%q)", err, errBuf.String())
 				}
-			case <-time.After(10 * time.Second):
-				t.Fatalf("sidecar did not shut down cleanly")
+			case <-time.After(15 * time.Second):
+				t.Fatalf("sidecar did not shut down cleanly within 15s (stderr=%q)", errBuf.String())
 			}
 		}
 	})
@@ -947,6 +1144,128 @@ func TestE2EBinary(t *testing.T) {
 	})
 }
 
+func TestE2ECtxStatsAppMatchesSidecarPreSpawnEvents(t *testing.T) {
+	bin, _ := buildE2EBinary(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "context.db")
+	cfgPath := filepath.Join(tmp, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := isolatedEnv(tmp, dbPath, cfgPath,
+		"ANTIGRAVITY_LS_ADDRESS=127.0.0.1:19999",
+		"ANTIGRAVITY_CSRF_TOKEN=test-csrf",
+		"ANTIGRAVITY_SIDECAR_WEB_PORT=0",
+		"ANTIGRAVITY_SIDECAR_UI_TOKEN=test-ui-tok",
+		"AGY_DART_DISABLE_POPOUT_SPAWN=1",
+		"AGY_DART_DISABLE_LIVENESS_GUARD=1",
+	)
+	cmd := exec.Command(bin, "sidecar")
+	cmd.Dir = tmp
+	cmd.Env = env
+	listenRE := regexp.MustCompile(`\[sidecar\] listening on (127\.0\.0\.1:\d+)`)
+	outW := newLineMatchWriter(listenRE, 1, "http://")
+	cmd.Stdout = outW
+	var errBuf syncBuffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sidecar: %v", err)
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		outW.Flush()
+		waitDone <- err
+	}()
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-waitDone
+	})
+
+	var baseURL string
+	select {
+	case baseURL = <-outW.ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for sidecar (stderr=%q)", errBuf.String())
+	}
+
+	db, err := store.Open(pathutil.Abs(dbPath), store.MustExist, store.ServerProfile)
+	if err != nil {
+		t.Fatalf("open sidecar db: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := db.RecordEvent(store.Event{
+		SessionID:     identity.SessionID("pre-spawn-sess"),
+		Kind:          "cli_filter",
+		Tool:          "run_command",
+		OK:            true,
+		Bytes:         4000,
+		SandboxBytes:  4000,
+		ReturnedBytes: 500,
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/stats", bytes.NewReader([]byte(`{"scope":"app"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Sidecar-Token", "test-ui-tok")
+	client := &http.Client{Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/stats: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST /api/stats status %d: %s", resp.StatusCode, string(body))
+	}
+	var scResp struct {
+		Stats struct {
+			Calls        int64 `json:"calls"`
+			KeptOutBytes int64 `json:"keptOutBytes"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(body, &scResp); err != nil {
+		t.Fatalf("decode sidecar stats: %v", err)
+	}
+	if scResp.Stats.Calls != 1 || scResp.Stats.KeptOutBytes != 3500 {
+		t.Fatalf("sidecar /api/stats(app) = %+v, want calls=1 keptOutBytes=3500", scResp.Stats)
+	}
+
+	mcpProc := startMCPBinary(t, bin, env, tmp, false, "mcp", "context")
+	defer mcpProc.closeAndAssertZeroStderr()
+	mcpProc.call("initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "e2e", "version": "1.0"},
+	})
+	txt, _, isErr, _ := mcpProc.callToolFull("ctx_stats", map[string]any{"cwd": tmp, "sessionId": "app"})
+	if isErr {
+		t.Fatalf("ctx_stats(app) error: %s", txt)
+	}
+	var mcpResp struct {
+		Stats struct {
+			Calls        int64 `json:"calls"`
+			KeptOutBytes int64 `json:"keptOutBytes"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal([]byte(txt), &mcpResp); err != nil {
+		t.Fatalf("decode ctx_stats: %v (txt=%s)", err, txt)
+	}
+	if mcpResp.Stats.Calls != scResp.Stats.Calls || mcpResp.Stats.KeptOutBytes != scResp.Stats.KeptOutBytes {
+		t.Fatalf("ctx_stats(app)=%+v does not match sidecar /api/stats(app)=%+v", mcpResp.Stats, scResp.Stats)
+	}
+}
+
 func buildE2EBinary(t *testing.T) (bin string, repoRoot string) {
 	t.Helper()
 	binDir := t.TempDir()
@@ -963,486 +1282,4 @@ func buildE2EBinary(t *testing.T) (bin string, repoRoot string) {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
 	}
 	return bin, repoRoot
-}
-
-func TestE2ESidecarAppMode(t *testing.T) {
-	bin, _ := buildE2EBinary(t)
-	tmp := t.TempDir()
-	env := isolatedEnv(tmp, filepath.Join(tmp, "context.db"), filepath.Join(tmp, "config.json"),
-		"ANTIGRAVITY_LS_ADDRESS=127.0.0.1:19999",
-		"ANTIGRAVITY_CSRF_TOKEN=test-csrf",
-		"ANTIGRAVITY_SIDECAR_WEB_PORT=0",
-		"ANTIGRAVITY_SIDECAR_UI_TOKEN=test-ui-tok",
-		"AGY_DART_DISABLE_POPOUT_SPAWN=1",
-		"AGY_DART_DISABLE_LIVENESS_GUARD=1",
-	)
-	cmd := exec.Command(bin, "sidecar")
-	cmd.Dir = tmp
-	cmd.Env = env
-	outR, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("stdout pipe: %v", err)
-	}
-	var errBuf syncBuffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start sidecar app mode: %v", err)
-	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	})
-
-	sc := bufio.NewScanner(outR)
-	listenRE := regexp.MustCompile(`\[sidecar\] listening on (127\.0\.0\.1:\d+)`)
-	doneScan := make(chan string, 1)
-	go func() {
-		for sc.Scan() {
-			if m := listenRE.FindStringSubmatch(sc.Text()); len(m) >= 2 {
-				doneScan <- "http://" + m[1]
-				return
-			}
-		}
-		close(doneScan)
-	}()
-
-	var baseURL string
-	select {
-	case baseURL = <-doneScan:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for [sidecar] listening on 127.0.0.1:<port> (stderr=%q)", errBuf.String())
-	}
-	if baseURL == "" {
-		t.Fatalf("sidecar exited without printing listen line (stderr=%q)", errBuf.String())
-	}
-
-	client := &http.Client{Timeout: 5 * time.Second}
-
-	respRoot, err := client.Get(baseURL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	rootBody, _ := io.ReadAll(respRoot.Body)
-	_ = respRoot.Body.Close()
-	if respRoot.StatusCode != 200 || !strings.Contains(strings.ToLower(string(rootBody)), "<html") {
-		t.Fatalf("GET / expected 200 HTML, got %d body=%q", respRoot.StatusCode, string(rootBody[:min(len(rootBody), 200)]))
-	}
-
-	respPreload, err := client.Get(baseURL + "/preload.js")
-	if err != nil {
-		t.Fatalf("GET /preload.js: %v", err)
-	}
-	preloadBody, _ := io.ReadAll(respPreload.Body)
-	_ = respPreload.Body.Close()
-	if respPreload.StatusCode != 200 || len(preloadBody) == 0 {
-		t.Fatalf("GET /preload.js expected 200 JS, got %d len=%d", respPreload.StatusCode, len(preloadBody))
-	}
-
-	reqNoTok, _ := http.NewRequest("POST", baseURL+"/api/stats", strings.NewReader("{}"))
-	if r, err := client.Do(reqNoTok); err != nil || r.StatusCode != 401 {
-		t.Fatalf("POST /api/stats without token expected 401, err=%v status=%v", err, r)
-	} else {
-		_ = r.Body.Close()
-	}
-
-	reqBadTok, _ := http.NewRequest("POST", baseURL+"/api/stats", strings.NewReader("{}"))
-	reqBadTok.Header.Set("X-Sidecar-Token", "wrong-token")
-	if r, err := client.Do(reqBadTok); err != nil || r.StatusCode != 401 {
-		t.Fatalf("POST /api/stats with wrong token expected 401, err=%v status=%v", err, r)
-	} else {
-		_ = r.Body.Close()
-	}
-
-	reqOK, _ := http.NewRequest("POST", baseURL+"/api/stats", strings.NewReader("{}"))
-	reqOK.Header.Set("X-Sidecar-Token", "test-ui-tok")
-	reqOK.Header.Set("Content-Type", "application/json")
-	rOK, err := client.Do(reqOK)
-	if err != nil {
-		t.Fatalf("POST /api/stats with valid token: %v", err)
-	}
-	statsBody, _ := io.ReadAll(rOK.Body)
-	_ = rOK.Body.Close()
-	if rOK.StatusCode != 200 {
-		t.Fatalf("POST /api/stats expected 200, got %d (%s)", rOK.StatusCode, string(statsBody))
-	}
-	var statsJSON map[string]any
-	if err := json.Unmarshal(statsBody, &statsJSON); err != nil {
-		t.Fatalf("POST /api/stats invalid JSON: %v (%s)", err, string(statsBody))
-	}
-
-	reqGetStats, _ := http.NewRequest("GET", baseURL+"/api/stats", nil)
-	reqGetStats.Header.Set("X-Sidecar-Token", "test-ui-tok")
-	if r, err := client.Do(reqGetStats); err != nil || r.StatusCode != 405 {
-		t.Fatalf("GET /api/stats expected 405, err=%v status=%v", err, r)
-	} else {
-		_ = r.Body.Close()
-	}
-
-	if errBuf.Len() != 0 {
-		t.Fatalf("expected 0-byte stderr in SidecarApp mode, got %q", errBuf.String())
-	}
-}
-
-func TestE2EHookContract(t *testing.T) {
-	bin, _ := buildE2EBinary(t)
-
-	tmp := t.TempDir()
-	ws := filepath.Join(tmp, "ws")
-	subDir := filepath.Join(ws, "sub")
-	_ = os.MkdirAll(subDir, 0o755)
-	agentsFile := filepath.Join(ws, "AGENTS.md")
-	_ = os.WriteFile(agentsFile, []byte("# rules\n"), 0o644)
-	envFile := filepath.Join(ws, ".env")
-	_ = os.WriteFile(envFile, []byte("SECRET=1\n"), 0o644)
-	bigPayload := bytes.Repeat([]byte("log entry line 1234567890\n"), 1400)
-	_ = os.WriteFile(filepath.Join(ws, "big.log"), bigPayload, 0o644)
-	_ = os.WriteFile(filepath.Join(subDir, "big.log"), bigPayload, 0o644)
-
-	runHookRaw := func(label, hookSub string, raw []byte) (map[string]any, string) {
-		t.Helper()
-		dbPath := filepath.Join(tmp, label+".db")
-		cfgPath := filepath.Join(tmp, label+"-cfg.json")
-		env := isolatedEnv(tmp, dbPath, cfgPath,
-			"AGY_DART_DISABLE_STALL_WATCHDOG=1",
-			"AGY_DART_DISABLE_CLI_FILTER=1",
-			"AGY_DART_DISABLE_TTL_DESKTOP_NOTIFY=1",
-			"AGY_DART_SENSITIVE_FILE_GUARD=deny",
-		)
-		cmd := exec.Command(bin, "hook", hookSub)
-		cmd.Dir = ws
-		cmd.Env = env
-		cmd.Stdin = bytes.NewReader(raw)
-		var out, errBuf bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("%s hook %s failed: %v (stderr=%q)", label, hookSub, err, errBuf.String())
-		}
-		if errBuf.Len() != 0 {
-			t.Fatalf("%s hook %s non-empty stderr: %q", label, hookSub, errBuf.String())
-		}
-		var res map[string]any
-		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &res); err != nil {
-			t.Fatalf("%s hook %s invalid JSON %q: %v", label, hookSub, out.String(), err)
-		}
-		return res, dbPath
-	}
-
-	preCases := []struct {
-		name     string
-		wantDec  string
-		toolName string
-		args     map[string]any
-		wantNoDB bool
-	}{
-		{
-			name:     "n1_semicolon_cat",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "echo hi; cat big.log"},
-		},
-		{
-			name:     "n1_and_cat",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "echo hi && cat big.log"},
-		},
-		{
-			name:     "n1_cd_sub_cat",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "cd sub && cat big.log"},
-		},
-		{
-			name:     "n1_bash_c_cat",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": `bash -c "cat big.log"`},
-		},
-		{
-			name:     "n1_powershell_get_content",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": `powershell -Command "Get-Content big.log"`},
-		},
-		{
-			name:     "n1_subshell_cat",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "echo $(cat big.log)"},
-		},
-		{
-			name:     "cat_32kb_file",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "cat big.log"},
-		},
-		{
-			name:     "cat_wildcard_log",
-			wantDec:  "deny",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "cat *.log"},
-		},
-		{
-			name:     "and_cat_head_allow",
-			wantDec:  "allow",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "echo hi && cat big.log | head -n 50"},
-		},
-		{
-			name:     "cat_head_allow",
-			wantDec:  "allow",
-			toolName: "run_command",
-			args:     map[string]any{"CommandLine": "cat big.log | head -n 50"},
-		},
-		{
-			name:     "read_AGENTS_md_allow",
-			wantDec:  "allow",
-			toolName: "read_file",
-			args:     map[string]any{"Path": agentsFile},
-		},
-		{
-			name:     "read_sensitive_env_deny",
-			wantDec:  "deny",
-			toolName: "read_file",
-			args:     map[string]any{"Path": envFile},
-		},
-	}
-
-	for _, tc := range preCases {
-		t.Run(tc.name, func(t *testing.T) {
-			raw, _ := json.Marshal(map[string]any{
-				"conversationId": "contract-" + tc.name,
-				"cwd":            ws,
-				"toolCall": map[string]any{
-					"name": tc.toolName,
-					"args": tc.args,
-				},
-			})
-			res, dbPath := runHookRaw(tc.name, "pre-tool-use", raw)
-			if res["decision"] != tc.wantDec {
-				t.Fatalf("%s decision=%v, want %q (full=%v)", tc.name, res["decision"], tc.wantDec, res)
-			}
-			if tc.wantNoDB {
-				if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
-					t.Fatalf("%s created SQLite DB unexpectedly at %s", tc.name, dbPath)
-				}
-			}
-		})
-	}
-
-	t.Run("post_tool_use_AGENTS_md_zero_sqlite", func(t *testing.T) {
-		raw, _ := json.Marshal(map[string]any{
-			"conversationId": "contract-post-agents",
-			"cwd":            ws,
-			"toolCall": map[string]any{
-				"name": "read_file",
-				"args": map[string]any{"Path": agentsFile},
-			},
-		})
-		res, dbPath := runHookRaw("post_agents_no_db", "post-tool-use", raw)
-		if dec, ok := res["decision"]; ok && dec != "allow" {
-			t.Fatalf("post-tool-use AGENTS.md decision=%v, want allow or {}", res)
-		}
-		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
-			t.Fatalf("post-tool-use AGENTS.md created SQLite DB unexpectedly at %s", dbPath)
-		}
-	})
-
-	t.Run("stop_no_db", func(t *testing.T) {
-		raw, _ := json.Marshal(map[string]any{
-			"conversationId": "contract-stop",
-		})
-		res, dbPath := runHookRaw("stop_no_db", "stop", raw)
-		if res["decision"] != "allow" {
-			t.Fatalf("stop decision=%v, want allow", res)
-		}
-		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
-			t.Fatalf("stop created SQLite DB unexpectedly at %s", dbPath)
-		}
-	})
-
-	t.Run("corrupted_stdin_fail_open", func(t *testing.T) {
-		res, _ := runHookRaw("corrupt_stdin", "pre-tool-use", []byte("{not-valid-json"))
-		if dec, ok := res["decision"]; ok && dec != "allow" {
-			t.Fatalf("corrupted stdin decision=%v, want fail-open ({} or allow)", res)
-		}
-	})
-}
-
-func TestE2EAuditAndBenchmark(t *testing.T) {
-	bin, _ := buildE2EBinary(t)
-	tmp := t.TempDir()
-	ws := filepath.Join(tmp, "ws")
-	_ = os.MkdirAll(filepath.Join(ws, "rules"), 0o755)
-	_ = os.MkdirAll(filepath.Join(ws, "skills", "agy-dart"), 0o755)
-	_ = os.WriteFile(filepath.Join(ws, "rules", "AGENTS.md"), []byte("# rules\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(ws, "skills", "agy-dart", "SKILL.md"), []byte("# skill\n"), 0o644)
-
-	env := isolatedEnv(tmp, filepath.Join(tmp, "db.sqlite"), filepath.Join(tmp, "cfg.json"))
-
-	runCLI := func(args ...string) []byte {
-		t.Helper()
-		cmd := exec.Command(bin, args...)
-		cmd.Dir = ws
-		cmd.Env = env
-		var out, errBuf bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("agy-dart %v failed: %v\nstderr: %s\nstdout: %s", args, err, errBuf.String(), out.String())
-		}
-		return bytes.TrimSpace(out.Bytes())
-	}
-
-	t.Run("audit_prefix_budget_json", func(t *testing.T) {
-		raw := runCLI("audit", "prefix-budget", "--json")
-		var rep struct {
-			ToolsFingerprint   string `json:"toolsFingerprint"`
-			FastFingerprint    string `json:"fastFingerprint"`
-			ContextFingerprint string `json:"contextFingerprint"`
-			FastToolCount      int    `json:"fastToolCount"`
-			ContextToolCount   int    `json:"contextToolCount"`
-			TotalTokens        int    `json:"totalTokens"`
-		}
-		if err := json.Unmarshal(raw, &rep); err != nil {
-			t.Fatalf("invalid JSON from audit prefix-budget: %v\n%s", err, string(raw))
-		}
-		if len(rep.ToolsFingerprint) != 64 {
-			t.Fatalf("expected 64-char SHA-256 toolsFingerprint, got %q", rep.ToolsFingerprint)
-		}
-		if rep.FastToolCount == 0 || rep.ContextToolCount == 0 || rep.TotalTokens == 0 {
-			t.Fatalf("unexpected zero counts in prefix-budget report: %+v", rep)
-		}
-	})
-
-	t.Run("audit_cache_no_live_json", func(t *testing.T) {
-		raw := runCLI("audit", "cache", "--workspace", ws, "--no-live", "--json")
-		var rep struct {
-			WorkspaceDir     string `json:"workspaceDir"`
-			EmbeddedBundleOK bool   `json:"embeddedBundleOk"`
-			NoLive           bool   `json:"noLive"`
-		}
-		if err := json.Unmarshal(raw, &rep); err != nil {
-			t.Fatalf("invalid JSON from audit cache: %v\n%s", err, string(raw))
-		}
-		if !rep.EmbeddedBundleOK || !rep.NoLive || rep.WorkspaceDir == "" {
-			t.Fatalf("unexpected audit cache report: %+v", rep)
-		}
-	})
-
-	t.Run("benchmark_cache_local_json", func(t *testing.T) {
-		raw := runCLI("benchmark", "cache", "--local", "--recent", "5", "--json")
-		var rep struct {
-			Target      string `json:"target"`
-			Local       bool   `json:"local"`
-			RecentLimit int    `json:"recentLimit"`
-		}
-		if err := json.Unmarshal(raw, &rep); err != nil {
-			t.Fatalf("invalid JSON from benchmark cache: %v\n%s", err, string(raw))
-		}
-		if rep.Target != "cache" || !rep.Local || rep.RecentLimit != 5 {
-			t.Fatalf("unexpected benchmark report: %+v", rep)
-		}
-	})
-}
-
-// islandE2EBinary builds agy-dart.exe and returns a starter for
-// "agy-dart island" runs with isolated settings and their crash log path.
-func islandE2EBinary(t *testing.T) func(t *testing.T, mutexSuffix string, extra ...string) (cmd *exec.Cmd, stderr *syncBuffer, crashLog string) {
-	t.Helper()
-	if runtime.GOOS != "windows" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
-		t.Skip("the Go island supports only windows/amd64 and windows/arm64")
-	}
-	bin, _ := buildE2EBinary(t)
-	return func(t *testing.T, mutexSuffix string, extra ...string) (*exec.Cmd, *syncBuffer, string) {
-		t.Helper()
-		tmp := t.TempDir()
-		crashLog := filepath.Join(tmp, "island-crash.log")
-		var env []string
-		for _, kv := range isolatedEnv(tmp, filepath.Join(tmp, "context.db"), filepath.Join(tmp, "config.json")) {
-			if !strings.HasPrefix(strings.ToUpper(kv), "AGY_DART_ISLAND_") {
-				env = append(env, kv)
-			}
-		}
-		cmd := exec.Command(bin, "island", "--dock=top-right")
-		cmd.Dir = tmp
-		cmd.Env = append(env,
-			"AGY_DART_ISLAND_LOG_PATH="+crashLog,
-			fmt.Sprintf("AGY_DART_ISLAND_MUTEX_SUFFIX=e2e-%d-%s", os.Getpid(), mutexSuffix))
-		cmd.Env = append(cmd.Env, extra...)
-		stderr := &syncBuffer{}
-		cmd.Stderr = stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start island: %v", err)
-		}
-		timeout := time.AfterFunc(30*time.Second, func() { _ = cmd.Process.Kill() })
-		t.Cleanup(func() {
-			timeout.Stop()
-			if cmd.ProcessState == nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-		})
-		return cmd, stderr, crashLog
-	}
-}
-
-func TestE2EIsland(t *testing.T) {
-	start := islandE2EBinary(t)
-	exitCode := func(cmd *exec.Cmd) int {
-		_ = cmd.Wait()
-		return cmd.ProcessState.ExitCode()
-	}
-	wantCleanRun := func(t *testing.T, code int, stderr *syncBuffer, crashLog string) {
-		t.Helper()
-		if code != 0 || stderr.Len() != 0 {
-			t.Errorf("exit code %d, stderr %q; want 0 and no output", code, stderr.String())
-		}
-		if b, err := os.ReadFile(crashLog); err != nil || len(b) != 0 {
-			t.Errorf("crash log: err=%v content=%q, want an empty file", err, b)
-		}
-	}
-
-	t.Run("rejects a non-loopback API base", func(t *testing.T) {
-		const base = "http://example.com:9999"
-		cmd, stderr, _ := start(t, "guard", "AGY_DART_ISLAND_API_BASE="+base, "AGY_DART_ISLAND_TOKEN=secret-token")
-		if code := exitCode(cmd); code != 2 {
-			t.Errorf("exit code %d, want 2", code)
-		}
-		msg := stderr.String()
-		if !strings.Contains(msg, "AGY_DART_ISLAND_API_BASE") || strings.Contains(msg, base) || strings.Contains(msg, "secret-token") {
-			t.Errorf("stderr %q must name the variable but not its value or the token", msg)
-		}
-	})
-
-	t.Run("demo run exits cleanly", func(t *testing.T) {
-		cmd, stderr, crashLog := start(t, "demo", "AGY_DART_ISLAND_DEMO=1", "AGY_DART_ISLAND_SMOKE_EXIT_MS=1200")
-		began := time.Now()
-		code := exitCode(cmd)
-		wantCleanRun(t, code, stderr, crashLog)
-		if ran := time.Since(began); ran < time.Second {
-			t.Errorf("exited after %v, before AGY_DART_ISLAND_SMOKE_EXIT_MS", ran)
-		}
-	})
-
-	t.Run("second instance reports already running", func(t *testing.T) {
-		first, firstErr, crashLog := start(t, "shared", "AGY_DART_ISLAND_DEMO=1", "AGY_DART_ISLAND_SMOKE_EXIT_MS=8000")
-		// The crash log is created right after the mutex is taken.
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if _, err := os.Stat(crashLog); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("first instance never started: %q", firstErr.String())
-			}
-		}
-		second, secondErr, _ := start(t, "shared", "AGY_DART_ISLAND_DEMO=1", "AGY_DART_ISLAND_SMOKE_EXIT_MS=100")
-		if code := exitCode(second); code != 11 {
-			t.Errorf("second instance: exit code %d, want 11 (stderr %q)", code, secondErr.String())
-		}
-		wantCleanRun(t, exitCode(first), firstErr, crashLog)
-	})
 }

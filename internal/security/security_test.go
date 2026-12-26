@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRedact(t *testing.T) {
@@ -39,6 +40,154 @@ func TestRedact(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in output:\n%s", want, out)
 		}
+	}
+}
+
+func TestRedactANSIEscapes(t *testing.T) {
+	ghSecret := "ghp_1234567890abcdef1234567890abcdef1234"
+	awsSecret := "AKIAIOSFODNN7EXAMPLE"
+	openaiSecret := "sk-proj-abcdefghijklmnopqrstuvwxyz1234"
+
+	cases := []struct {
+		name         string
+		in           string
+		wantHits     int
+		wantSubstr   []string
+		forbidSubstr []string
+		wantExact    string
+	}{
+		{
+			name:         "ansi_wrapped_ghp",
+			in:           "\x1b[31m" + ghSecret + "\x1b[0m",
+			wantHits:     1,
+			wantSubstr:   []string{"\x1b[31m[REDACTED:GITHUB_TOKEN]\x1b[0m"},
+			forbidSubstr: []string{"ghp_", "1234567890"},
+		},
+		{
+			name:         "ansi_wrapped_akia",
+			in:           "key=\x1b[33m" + awsSecret + "\x1b[0m",
+			wantHits:     1,
+			wantSubstr:   []string{"key=\x1b[33m[REDACTED:AWS_ACCESS_KEY]\x1b[0m"},
+			forbidSubstr: []string{"AKIA", "EXAMPLE"},
+		},
+		{
+			name:         "ansi_wrapped_openai",
+			in:           "\x1b[32m" + openaiSecret + "\x1b[0m",
+			wantHits:     1,
+			wantSubstr:   []string{"\x1b[32m[REDACTED:OPENAI_KEY]\x1b[0m"},
+			forbidSubstr: []string{"sk-proj-", "abcdefghijklmnopqrstuvwxyz"},
+		},
+		{
+			name:         "ansi_split_mid_token",
+			in:           "ghp_1234\x1b[0m567890abcdef1234567890abcdef1234",
+			wantHits:     1,
+			wantSubstr:   []string{"[REDACTED:GITHUB_TOKEN]"},
+			forbidSubstr: []string{"ghp_", "567890abcdef"},
+		},
+		{
+			name:         "256_color_split_openai",
+			in:           "\x1b[38;5;196msk-proj-\x1b[38;5;208mabcdefghijklmnopqrstuvwxyz1234\x1b[0m",
+			wantHits:     1,
+			wantSubstr:   []string{"\x1b[38;5;196m[REDACTED:OPENAI_KEY]\x1b[0m"},
+			forbidSubstr: []string{"sk-proj-", "abcdefghijklmnopqrstuvwxyz1234"},
+		},
+		{
+			name:         "osc_hyperlink_bel_and_st",
+			in:           "\x1b]8;;https://example.com\x07\x1b[31m" + ghSecret + "\x1b[0m\x1b]8;;\x07 and \x1b]8;;https://example.com\x1b\\" + awsSecret + "\x1b]8;;\x1b\\",
+			wantHits:     2,
+			wantSubstr:   []string{"\x1b]8;;https://example.com\x07\x1b[31m[REDACTED:GITHUB_TOKEN]\x1b[0m\x1b]8;;\x07", "[REDACTED:AWS_ACCESS_KEY]\x1b]8;;\x1b\\"},
+			forbidSubstr: []string{"ghp_", "AKIA"},
+		},
+		{
+			name:         "two_byte_escape_and_multi_rule",
+			in:           "\x1b[36mAPI_KEY=\x1b[31mghp_1234\x1bM567890abcdef1234567890abcdef1234\x1b[0m \x1b[35mAuthorization: Bearer abcdefghij1234567890\x1b[0m",
+			wantHits:     2,
+			wantSubstr:   []string{"\x1b[36mAPI_KEY=\x1b[31m[REDACTED:GITHUB_TOKEN]\x1b[0m", "\x1b[35mAuthorization: Bearer [REDACTED:BEARER_TOKEN]\x1b[0m"},
+			forbidSubstr: []string{"ghp_", "567890abcdef", "abcdefghij1234567890"},
+		},
+		{
+			name:         "ansi_inside_bearer_span",
+			in:           "Authorization: Bearer \x1b[35mabcdefghij1234567890\x1b[0m",
+			wantHits:     1,
+			wantSubstr:   []string{"Authorization: Bearer [REDACTED:BEARER_TOKEN]\x1b[0m"},
+			forbidSubstr: []string{"abcdefghij1234567890"},
+		},
+		{
+			name:      "non_secret_colored_text_untouched",
+			in:        "\x1b[32mPASS\x1b[0m \x1b[38;5;39mbuild ok\x1b[0m \x1b]8;;https://example.com\x07docs\x1b]8;;\x07",
+			wantHits:  0,
+			wantExact: "\x1b[32mPASS\x1b[0m \x1b[38;5;39mbuild ok\x1b[0m \x1b]8;;https://example.com\x07docs\x1b]8;;\x07",
+		},
+		{
+			name:      "placeholder_with_ansi_untouched",
+			in:        "\x1b[31mAuthorization: Bearer your_token_here_1234567890\x1b[0m",
+			wantHits:  0,
+			wantExact: "\x1b[31mAuthorization: Bearer your_token_here_1234567890\x1b[0m",
+		},
+		{
+			name:         "csi_colon_256color_and_truecolor",
+			in:           "\x1b[38:5:196mghp_1234567890abcdef1234567890abcdef1234\x1b[0m \x1b[38:2::255:0:0mAKIAIOSFODNN7EXAMPLE\x1b[0m",
+			wantHits:     2,
+			wantSubstr:   []string{"[REDACTED:GITHUB_TOKEN]", "[REDACTED:AWS_ACCESS_KEY]"},
+			forbidSubstr: []string{"ghp_", "AKIA"},
+		},
+		{
+			name:         "csi_colon_underline_wrapped_and_split",
+			in:           "\x1b[4:3mghp_123456\x1b[4:0m7890abcdef1234567890abcdef1234\x1b[0m",
+			wantHits:     1,
+			wantSubstr:   []string{"[REDACTED:GITHUB_TOKEN]"},
+			forbidSubstr: []string{"ghp_", "7890abcdef"},
+		},
+		{
+			name:         "tput_sgr0_nf_charset_sequence",
+			in:           "\x1b(B\x1b[mghp_1234567890abcdef1234567890abcdef1234",
+			wantHits:     1,
+			wantSubstr:   []string{"[REDACTED:GITHUB_TOKEN]"},
+			forbidSubstr: []string{"ghp_"},
+		},
+		{
+			name:         "osc8_hyperlink_url_password_redacted",
+			in:           "\x1b]8;;https://bob:hunter2secret@x.example/p\x07link\x1b]8;;\x07",
+			wantHits:     1,
+			wantSubstr:   []string{"https://bob:[REDACTED:URL_PASS]@x.example/p"},
+			forbidSubstr: []string{"hunter2secret"},
+		},
+		{
+			name:         "osc0_window_title_token_redacted",
+			in:           "\x1b]0;ghp_1234567890abcdef1234567890abcdef1234\x07",
+			wantHits:     1,
+			wantSubstr:   []string{"[REDACTED:GITHUB_TOKEN]"},
+			forbidSubstr: []string{"ghp_"},
+		},
+		{
+			name:         "bare_esc_before_token_redacted",
+			in:           "\x1bghp_1234567890abcdef1234567890abcdef1234",
+			wantHits:     1,
+			wantSubstr:   []string{"[REDACTED:GITHUB_TOKEN]"},
+			forbidSubstr: []string{"ghp_"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := Redact(tc.in)
+			if hits != tc.wantHits {
+				t.Fatalf("hits = %d, want %d; out=%q", hits, tc.wantHits, out)
+			}
+			if tc.wantExact != "" && out != tc.wantExact {
+				t.Fatalf("out = %q, want exact %q", out, tc.wantExact)
+			}
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(out, sub) {
+					t.Errorf("expected %q in out %q", sub, out)
+				}
+			}
+			for _, bad := range tc.forbidSubstr {
+				if strings.Contains(out, bad) {
+					t.Errorf("secret substring %q leaked in out %q", bad, out)
+				}
+			}
+		})
 	}
 }
 
@@ -215,39 +364,112 @@ func TestValidateReadOnlyGitArgs(t *testing.T) {
 		{"remote", "add", "x", "https://example.com"},
 		{"status", "-v"},
 		{"blame", "-S", "rev", "file"},
-		{"grep", "-O", "sh", "needle"},
-		{"grep", "-Osh", "needle"},
-		{"grep", "-nOsh", "needle"},
-		{"grep", "--open-files-in-pager=sh", "needle"},
-		{"grep", "--open-files-in-pager", "sh", "needle"},
-		{"grep", "--op=sh", "needle"},
-		{"grep", "-f", "/etc/passwd"},
-		{"grep", "-f/etc/passwd"},
-		{"grep", "--file=/etc/passwd"},
-		{"grep", "--file", "/etc/passwd"},
-		{"ls-files", "-X", "/etc/passwd"},
-		{"ls-files", "-X/etc/passwd"},
-		{"ls-files", "-cX/etc/passwd"},
-		{"ls-files", "--exclude-from=/etc/passwd"},
-		{"ls-files", "--exclude-from", "/etc/passwd"},
-		{"ls-files", "--exclude-f=/etc/passwd"},
-		{"ls-files", "--exclude-per-directory", ".env"},
-		{"ls-files", "--exclude-per-directory=.env"},
-		{"ls-files", "--exclude-p=.env"},
+		{"grep", "-O", "cat", "foo"},
+		{"grep", "--open-files-in-pager=sh", "foo"},
+		{"grep", "--ext-diff", "foo"},
+		{"grep", "--textconv", "foo"},
+		{"grep", "--no-index", "foo", "/etc/passwd"},
+		{"grep", "-m0xf", "foo"},
+		{"grep", "-m", "-0xf", "foo"},
+		{"grep", "--unknown-flag", "foo"},
+		{"cat-file", "--textconv", "HEAD:a"},
+		{"cat-file", "-textconv", "HEAD:a"},
+		{"cat-file", "--batch"},
+		{"rev-list", "--stdin"},
+		{"rev-list", "--filter=blob:none", "HEAD"},
+		{"rev-list", "--unknown-flag", "HEAD"},
+		{"log", "-p", "--decorate-refs", "--", "--output=../victim.txt", "HEAD"},
+		{"show", "--decorate-refs", "--", "--output=PWN2"},
+		{"blame", "--since", "--", "--ignore-revs-file=/etc/passwd", "file"},
+		{"blame", "--encoding", "--", "-S", "rev", "file"},
+		{"status", "--column", "--", "-v"},
+		{"grep", "--config=core.pager=sh", "foo"},
+		{"grep", "-c=core.pager=sh", "foo"},
+		{"grep", "-f", "/etc/passwd", "--", "go.mod"},
+		{"grep", "-f/etc/passwd", "--", "go.mod"},
+		{"grep", "-if", "/etc/passwd", "--", "go.mod"},
+		{"grep", "-if/etc/passwd", "--", "go.mod"},
+		{"grep", "--file", "/etc/passwd", "--", "go.mod"},
+		{"grep", "--file=/etc/passwd", "--", "go.mod"},
+		{"diff", "-O", "/etc/hostname", "--stat", "HEAD~1..HEAD"},
+		{"diff", "-O/etc/hostname", "--stat", "HEAD~1..HEAD"},
+		{"diff", "-pO/etc/hostname", "--stat", "HEAD~1..HEAD"},
+		{"diff", "--orderfile", "/etc/hostname", "--stat", "HEAD~1..HEAD"},
+		{"diff", "--orderfile=/etc/hostname", "--stat", "HEAD~1..HEAD"},
+		{"diff", "--sort", "--orderfile=.env", "HEAD~1"},
+		{"diff", "--format", "--orderfile=.env", "HEAD~1"},
+		{"diff", "--sort", "-O.env"},
+		{"log", "--format", "--orderfile=.env"},
+		{"log", "-p", "-O/etc/hostname", "-n", "1"},
+		{"show", "--orderfile=/etc/hostname", "HEAD"},
+		{"shortlog", "-O/etc/hostname", "-sn"},
+		{"log", "-p", "--decorate-refs", "--", "--orderfile=/etc/hostname", "HEAD"},
+		{"log", "-c", "MakeWidget"},
+		{"ls-files", "--others", "--ignored", "-X", "/tmp/secret_pat.txt"},
+		{"ls-files", "-X/tmp/secret_pat.txt"},
+		{"ls-files", "-oX", "/tmp/secret_pat.txt"},
+		{"ls-files", "--others", "--exclude-from=/tmp/secret_pat.txt"},
+		{"ls-files", "--others", "--exclude-from", "/tmp/secret_pat.txt"},
+		{"ls-files", "--exclude-f=/tmp/secret_pat.txt"},
+		{"ls-files", "--others", "--ignored", "--exclude-per-directory", "/tmp/secret_pat.txt"},
+		{"ls-files", "--others", "--ignored", "--exclude-per-directory=/tmp/secret_pat.txt"},
+		{"ls-files", "--others", "--ignored", "--exclude-p=/tmp/secret_pat.txt"},
+		{"ls-files", "--others", "--ignored", "--exclude-p", "/tmp/secret_pat.txt"},
 	} {
 		if _, err := ValidateReadOnlyGitArgs(bad); err == nil {
 			t.Errorf("ValidateReadOnlyGitArgs(%v) unexpectedly succeeded", bad)
 		}
 	}
+
 	for _, good := range [][]string{
-		{"grep", "needle"},
-		{"grep", "-n", "--", "-O"},
-		{"ls-files", "--exclude-standard"},
+		{"grep", "-c", "MakeWidget"},
+		{"grep", "-c", "foo"},
+		{"grep", "-cn", "foo"},
+		{"grep", "-ci", "foo"},
+		{"grep", "-cl", "foo"},
+		{"grep", "-A3", "foo"},
+		{"grep", "-m", "5", "foo"},
+		{"grep", "--count", "foo"},
+		{"grep", "--context=2", "foo"},
+		{"diff", "--stat", "--no-color"},
+		{"diff", "-SOPEN", "--stat"},
+		{"log", "--relative", "--full-diff", "-n", "50", "--name-only", "--format=%x1e", "--", "go.mod"},
+		{"log", "--format=%H", "-n", "1"},
+		{"log", "--format=oneline", "-n", "1"},
+		{"show", "--stat", "HEAD"},
+		{"shortlog", "-sn"},
+		{"cat-file", "-p", "HEAD"},
+		{"cat-file", "--allow-unknown-type", "-t", "HEAD"},
+		{"rev-list", "-n", "5", "HEAD"},
+		{"rev-list", "--count", "--first-parent", "HEAD"},
+		{"ls-files", "--others", "--exclude-standard"},
+		{"ls-files", "--others", "--no-exclude-per-directory"},
+		{"ls-files", "-o", "-x", "*.X"},
 		{"ls-files", "--", "-X"},
 	} {
 		if _, err := ValidateReadOnlyGitArgs(good); err != nil {
-			t.Errorf("ValidateReadOnlyGitArgs(%v) unexpectedly failed: %v", good, err)
+			t.Errorf("ValidateReadOnlyGitArgs(%v) failed: %v", good, err)
 		}
+	}
+
+	toks, err := TokenizeGitArgs(`log -n 5 --format="%h %s"`)
+	if err != nil || len(toks) != 4 || toks[3] != "--format=%h %s" {
+		t.Fatalf("TokenizeGitArgs unexpected: %+v err=%v", toks, err)
+	}
+	winToks, err := TokenizeGitArgs(`log --oneline -- lib\widget.go`)
+	if err != nil || len(winToks) != 4 || winToks[3] != `lib\widget.go` {
+		t.Fatalf("TokenizeGitArgs Windows path unexpected: %+v err=%v", winToks, err)
+	}
+	quotedToks, err := TokenizeGitArgs(`grep "hello world" C:\repo\lib\widget.go`)
+	if err != nil || len(quotedToks) != 3 || quotedToks[1] != "hello world" || quotedToks[2] != `C:\repo\lib\widget.go` {
+		t.Fatalf("TokenizeGitArgs quoted pattern + Windows path unexpected: %+v err=%v", quotedToks, err)
+	}
+	escapedToks, err := TokenizeGitArgs(`grep "say \"hi\" \\x" 'a\b'`)
+	if err != nil || len(escapedToks) != 3 || escapedToks[1] != `say "hi" \x` || escapedToks[2] != `a\b` {
+		t.Fatalf("TokenizeGitArgs quote escaping unexpected: %+v err=%v", escapedToks, err)
+	}
+	if _, err := TokenizeGitArgs(`grep "unterminated`); err == nil {
+		t.Fatal("expected unterminated quote error")
 	}
 }
 
@@ -321,5 +543,248 @@ func TestSSRFIPsAndFetch(t *testing.T) {
 
 	if _, err := FetchText(context.Background(), srv.URL+"/big", FetchLimits{AllowPrivate: true, MaxBodyBytes: 100}); err == nil {
 		t.Errorf("expected MaxBodyBytes error")
+	}
+}
+
+func TestRedactPrefilterLosslessCoverage(t *testing.T) {
+	samples := []string{
+		"API_KEY=AbCdEfGhIjKlMnOpQrSt",
+		"apikey: AbCdEfGhIjKlMnOpQrSt",
+		"MY-PRIVATE-KEY = AbCdEfGhIjKlMnOpQrSt",
+		"refreshToken=AbCdEfGhIjKlMnOpQrSt",
+		"jwt-secret: AbCdEfGhIjKlMnOpQrSt",
+		"postgresql_passwd=AbCdEfGhIjKlMnOpQrSt",
+		"mongodb_pass=AbCdEfGhIjKlMnOpQrSt",
+		"ghp_" + strings.Repeat("a", 36),
+		"gho_" + strings.Repeat("b", 36),
+		"ghu_" + strings.Repeat("c", 36),
+		"ghs_" + strings.Repeat("d", 36),
+		"ghr_" + strings.Repeat("e", 36),
+		"github_pat_" + strings.Repeat("f", 36),
+	}
+	for _, s := range samples {
+		out, hits := Redact(s)
+		if hits == 0 || !strings.Contains(out, "[REDACTED:") {
+			t.Errorf("Redact(%q) missed secret: out=%q hits=%d", s, out, hits)
+		}
+	}
+
+	if hasEnvSecretHint("cacheKey := mapKey + tokenLen") {
+		t.Errorf("normal Go identifiers without secret stems should not trigger ENV_SECRET regex")
+	}
+}
+
+func TestRedactPEMBoundedFooterAndOverlappingDelimiters(t *testing.T) {
+	begin := "-----BEGIN PRIVATE KEY-----"
+	block := begin + "\nSYNTHETICBODY\n-----END PRIVATE KEY-----"
+	mask := "[REDACTED:PRIVATE_KEY]"
+
+	// Bare header before ordinary log text must keep intervening text intact and only redact the real block.
+	prefix := begin + "\nordinary log.\n"
+	out, hits := Redact(prefix + block + "\ntail")
+	if hits != 1 || out != prefix+mask+"\ntail" {
+		t.Fatalf("intervening text mismatch: hits=%d out=%q", hits, out)
+	}
+
+	// Adjacent blocks sharing delimiter hyphens (0..5 char overlap).
+	for overlap := 0; overlap <= 5; overlap++ {
+		in := block + block[overlap:] + "\ntail"
+		got, gHits := Redact(in)
+		want := mask + mask + "\ntail"
+		if gHits != 2 || got != want {
+			t.Fatalf("overlap=%d: got=(%q, %d), want=(%q, 2)", overlap, got, gHits, want)
+		}
+	}
+
+	// Truncated multi-line, trailing log, ellipsis, JSON-escaped, and >16KB PEM blocks.
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "truncated_multiline",
+			in:   "before-line\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\nMIIEowIBAAKCAQEA9876543210fedcba",
+			want: "before-line\n[REDACTED:PRIVATE_KEY]",
+		},
+		{
+			name: "truncated_with_log_after",
+			in:   "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE\n2026-12-09 [INFO] normal trailing log",
+			want: "[REDACTED:PRIVATE_KEY]\n2026-12-09 [INFO] normal trailing log",
+		},
+		{
+			name: "truncated_ellipsis",
+			in:   "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBK... [truncated]",
+			want: "[REDACTED:PRIVATE_KEY]... [truncated]",
+		},
+		{
+			name: "truncated_json_escaped",
+			in:   `{"key":"-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIPsecretBase64BodyHere"}`,
+			want: `{"key":"[REDACTED:PRIVATE_KEY]"}`,
+		},
+		{
+			name: "large_complete_pem",
+			in:   "prefix\n-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat(strings.Repeat("A", 64)+"\n", 380) + "-----END RSA PRIVATE KEY-----\nsuffix",
+			want: "prefix\n[REDACTED:PRIVATE_KEY]\nsuffix",
+		},
+		{
+			name: "large_truncated_pem",
+			in:   "prefix\n-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("B", 22000),
+			want: "prefix\n[REDACTED:PRIVATE_KEY]",
+		},
+		{
+			name: "code_literal_untouched",
+			in:   `if (line.includes("-----BEGIN PRIVATE KEY-----")) return true;`,
+			want: `if (line.includes("-----BEGIN PRIVATE KEY-----")) return true;`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := Redact(tc.in)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Adversarial repeated bare BEGIN markers stay linear-time.
+	adv := strings.Repeat("-----BEGIN PRIVATE KEY-----\n", 3000)
+	start := time.Now()
+	gotAdv, advHits := Redact(adv)
+	elapsed := time.Since(start)
+	if advHits != 0 || gotAdv != adv {
+		t.Fatalf("adversarial bare headers should stay untouched, hits=%d", advHits)
+	}
+	maxPEMElapsed := 500 * time.Millisecond
+	if raceDetectorEnabled {
+		maxPEMElapsed = 5 * time.Second
+	}
+	if elapsed > maxPEMElapsed {
+		t.Fatalf("adversarial PEM scan took %v (expected linear time <= %v)", elapsed, maxPEMElapsed)
+	}
+}
+
+func TestRedactRedteamBypassesAndLinearTime(t *testing.T) {
+	cases := []struct {
+		name         string
+		in           string
+		wantHits     int
+		wantSubstr   []string
+		forbidSubstr []string
+	}{
+		{
+			name:         "colon_env",
+			in:           ".env:SECRET_API_KEY=real_secret_token_abcdefghijk\nfoo:API_KEY=real_secret_token_1234567890",
+			wantHits:     2,
+			wantSubstr:   []string{".env:SECRET_API_KEY=[REDACTED:SECRET]", "foo:API_KEY=[REDACTED:SECRET]"},
+			forbidSubstr: []string{"real_secret_token_abcdefghijk", "real_secret_token_1234567890"},
+		},
+		{
+			name:         "paren_pw",
+			in:           "DB_PASSWORD=MyStrong(Pass)2026!",
+			wantHits:     1,
+			wantSubstr:   []string{"DB_PASSWORD=[REDACTED:SECRET]"},
+			forbidSubstr: []string{"MyStrong(Pass)2026!"},
+		},
+		{
+			name:         "paren_code_calls_untouched",
+			in:           "API_KEY=os.Getenv(MY_SECRET_KEY_NAME)\nAPI_TOKEN=getSecret()\nDB_PASSWORD=vault.readSecret(db_pass_key)",
+			wantHits:     0,
+			wantSubstr:   []string{"os.Getenv(MY_SECRET_KEY_NAME)", "getSecret()", "vault.readSecret(db_pass_key)"},
+			forbidSubstr: []string{"[REDACTED:"},
+		},
+		{
+			name:         "under_ant",
+			in:           "key_sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456\nprefix_ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+			wantHits:     2,
+			wantSubstr:   []string{"key_[REDACTED:ANTHROPIC_KEY]", "prefix_[REDACTED:GITHUB_TOKEN]"},
+			forbidSubstr: []string{"sk-ant-", "ghp_"},
+		},
+		{
+			name:         "short_jwt",
+			in:           "token=eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+			wantHits:     1,
+			wantSubstr:   []string{"token=[REDACTED:JWT]"},
+			forbidSubstr: []string{"eyJhbGciOiJIUzI1NiJ9"},
+		},
+		{
+			name:         "hyphen_pem",
+			in:           "-----BEGIN PKCS8-ENCRYPTED PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretBody123456\n-----END PKCS8-ENCRYPTED PRIVATE KEY-----",
+			wantHits:     1,
+			wantSubstr:   []string{"[REDACTED:PRIVATE_KEY]"},
+			forbidSubstr: []string{"MIIEowIBAAKCAQEAsecretBody123456"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := Redact(tc.in)
+			if hits != tc.wantHits {
+				t.Fatalf("hits = %d, want %d; out=%q", hits, tc.wantHits, out)
+			}
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(out, want) {
+					t.Errorf("expected %q in out %q", want, out)
+				}
+			}
+			for _, bad := range tc.forbidSubstr {
+				if strings.Contains(out, bad) {
+					t.Errorf("secret substring %q leaked in out %q", bad, out)
+				}
+			}
+		})
+	}
+
+	// Verify PEMStreamFilter also handles hyphenated PEM headers across chunk splits.
+	pemPayload := "before\n-----BEGIN PKCS8-ENCRYPTED PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END PKCS8-ENCRYPTED PRIVATE KEY-----\nafter"
+	pf := NewPEMStreamFilter()
+	var gotPEM strings.Builder
+	for i := 0; i < len(pemPayload); i++ {
+		gotPEM.Write(pf.Write([]byte{pemPayload[i]}))
+	}
+	gotPEM.Write(pf.Flush())
+	if pf.RedactedCount() != 1 || gotPEM.String() != "before\n[REDACTED:PRIVATE_KEY]\nafter" {
+		t.Fatalf("PEMStreamFilter hyphenated PEM mismatch: count=%d out=%q", pf.RedactedCount(), gotPEM.String())
+	}
+
+	// Linear-time ReDoS guard on large adversarial inputs (scaling ratio + generous sanity cap).
+	buildAdvInput := func(n int) string {
+		return strings.Repeat("DB_PASSWORD=os.Getenv(SOME_KEY_NAME) ", n) +
+			strings.Repeat("key_sk-ant-short ", n) +
+			strings.Repeat("eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.short ", n) +
+			strings.Repeat("-----BEGIN PKCS8-ENCRYPTED PRIVATE KEY-----\n", n)
+	}
+	smallAdv := buildAdvInput(250)
+	largeAdv := buildAdvInput(1000)
+	_, _ = Redact(buildAdvInput(50))
+	var minSmall, minLarge time.Duration
+	for i := 0; i < 5; i++ {
+		t0 := time.Now()
+		_, _ = Redact(smallAdv)
+		ds := time.Since(t0)
+		if i == 0 || ds < minSmall {
+			minSmall = ds
+		}
+		t1 := time.Now()
+		_, _ = Redact(largeAdv)
+		dl := time.Since(t1)
+		if i == 0 || dl < minLarge {
+			minLarge = dl
+		}
+	}
+	baseline := minSmall
+	if baseline < 5*time.Millisecond {
+		baseline = 5 * time.Millisecond
+	}
+	const maxScaleRatio = 10.0 // 4x input scales ~4x if linear vs ~16x if quadratic.
+	if ratio := float64(minLarge) / float64(baseline); ratio > maxScaleRatio {
+		t.Fatalf("adversarial redaction scaled superlinearly: 4N=%v vs N=%v (ratio=%.2f > %.1f)", minLarge, minSmall, ratio, maxScaleRatio)
+	}
+	maxRedteamElapsed := 5 * time.Second
+	if raceDetectorEnabled {
+		maxRedteamElapsed = 20 * time.Second
+	}
+	if minLarge > maxRedteamElapsed {
+		t.Fatalf("adversarial redaction took %v (sanity cap <= %v)", minLarge, maxRedteamElapsed)
 	}
 }

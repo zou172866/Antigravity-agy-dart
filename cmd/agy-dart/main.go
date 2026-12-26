@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	stdlibio "io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"agy-dart/internal/outline"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/proc"
+	"agy-dart/internal/security"
 	"agy-dart/internal/sidecar"
 	"agy-dart/internal/store"
 	"agy-dart/internal/utf8cap"
@@ -35,6 +37,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "mcp" || os.Args[1] == "hook") {
+		proc.SilenceStderr()
+	}
 	os.Exit(run(os.Args[1:], proc.Std()))
 }
 
@@ -43,9 +48,20 @@ func run(args []string, io proc.Stdio) int {
 }
 
 func runWithEnv(args []string, io proc.Stdio, env config.Env) int {
+	if len(args) > 0 && (args[0] == "mcp" || args[0] == "hook") {
+		isOSSerr := io.Err == os.Stderr
+		proc.SilenceStderr()
+		if isOSSerr {
+			io.Err = stdlibio.Discard
+		}
+	}
 	cmd, err := cli.Parse(args)
 	if cmd.Role.SilentStderr() {
+		isOSSerr := io.Err == os.Stderr
 		proc.SilenceStderr()
+		if isOSSerr {
+			io.Err = stdlibio.Discard
+		}
 	}
 	if err != nil {
 		if cmd.Role == cli.RoleHook {
@@ -82,6 +98,12 @@ func runWithEnv(args []string, io proc.Stdio, env config.Env) int {
 		return runInstaller(cmd, io, env)
 	case cli.RoleOutline:
 		return runOutline(cmd, io, env)
+	case cli.RoleSearch, cli.RoleSlice, cli.RoleEdit, cli.RoleCheck:
+		return runFastToolCLI(cmd, io, env)
+	case cli.RoleSwarmBrief:
+		return runSwarmBrief(cmd, io)
+	case cli.RoleMCPConfig:
+		return runMCPConfig(cmd, io, env)
 	case cli.RoleAudit:
 		return runAudit(cmd, io, env)
 	case cli.RoleBenchmark:
@@ -112,43 +134,95 @@ func runHook(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	return hooks.Run(ev, io, env)
 }
 
-func runMCP(cmd cli.Command, io proc.Stdio, env config.Env) int {
-	mcpEnv := config.WithSandboxTmp(env, cmd.SandboxTmp)
-	cfgProv := config.NewProvider(mcpEnv)
+type fastRuntime struct {
+	cfgProv  *config.Provider
+	fastDeps fasttools.Deps
+	closeFn  func()
+}
+
+func (r *fastRuntime) close() {
+	if r != nil && r.closeFn != nil {
+		r.closeFn()
+	}
+}
+
+func newFastRuntime(toolEnv config.Env) *fastRuntime {
+	cfgProv := config.NewProvider(toolEnv)
 	pool := index.NewPool(0, 0)
-	if home := strings.TrimSpace(mcpEnv.Home()); home != "" {
+	pool.EnableWatch()
+	if home := strings.TrimSpace(toolEnv.Home()); home != "" {
 		pool.SetSnapshotDir(filepath.Join(home, ".agy-dart", "index-snapshots"))
 	}
-	defer pool.Close()
-	ws := workspace.NewResolver(cfgProv, mcpEnv)
-	host := hostapi.New(hostapi.Options{})
+	ws := workspace.NewResolver(cfgProv, toolEnv)
 
 	var (
 		dbMu sync.Mutex
 		db   *store.DB
 	)
-	storeFn := func() (*store.DB, error) {
+	storeOpenFn := func(pres store.Presence) (*store.DB, error) {
 		dbMu.Lock()
 		defer dbMu.Unlock()
 		if db != nil {
 			return db, nil
 		}
 		snap := cfgProv.Current()
-		if snap.DBPath == "" {
+		dbPath := snap.EffectiveDBPath(toolEnv)
+		if dbPath == "" {
 			return nil, fmt.Errorf("store path is not configured")
 		}
-		absDB, err := pathutil.Resolve(mcpEnv.Cwd(), snap.DBPath)
+		absDB, err := pathutil.Resolve(toolEnv.Cwd(), dbPath)
 		if err != nil {
 			return nil, err
 		}
-		opened, err := store.Open(absDB, store.CreateIfMissing, store.ServerProfile)
+		opened, err := store.Open(absDB, pres, store.ServerProfile)
 		if err != nil {
 			return nil, err
 		}
 		db = opened
 		return db, nil
 	}
-	defer func() {
+	storeFn := func() (*store.DB, error) {
+		return storeOpenFn(store.CreateIfMissing)
+	}
+	ws.SetExistingStore(func() (*store.DB, error) {
+		return storeOpenFn(store.MustExist)
+	})
+
+	var (
+		evMu     sync.Mutex
+		evClosed bool
+		evCh     = make(chan store.Event, 64)
+		evWG     sync.WaitGroup
+	)
+	evWG.Add(1)
+	go func() {
+		defer evWG.Done()
+		for ev := range evCh {
+			if opened, err := storeFn(); err == nil && opened != nil {
+				_, _ = opened.RecordEvent(ev)
+			}
+		}
+	}()
+	recordEventAsync := func(ev store.Event) {
+		evMu.Lock()
+		if !evClosed {
+			select {
+			case evCh <- ev:
+			default:
+			}
+		}
+		evMu.Unlock()
+	}
+
+	closeFn := func() {
+		evMu.Lock()
+		if !evClosed {
+			evClosed = true
+			close(evCh)
+		}
+		evMu.Unlock()
+		evWG.Wait()
+		pool.Close()
 		dbMu.Lock()
 		opened := db
 		db = nil
@@ -156,23 +230,53 @@ func runMCP(cmd cli.Command, io proc.Stdio, env config.Env) int {
 		if opened != nil {
 			_ = opened.Close()
 		}
-	}()
+	}
+	return &fastRuntime{
+		cfgProv: cfgProv,
+		fastDeps: fasttools.Deps{
+			Config:        cfgProv,
+			Pool:          pool,
+			Workspace:     ws,
+			Store:         storeFn,
+			RecordEventFn: recordEventAsync,
+		},
+		closeFn: closeFn,
+	}
+}
+
+func runMCP(cmd cli.Command, io proc.Stdio, env config.Env) int {
+	mcpEnv := config.WithSandboxTmp(env, cmd.SandboxTmp)
+	allowedNames, _, err := resolveAllowedToolNames(
+		cmd.MCPServer,
+		cmd.Profile,
+		cmd.ToolsRaw,
+		cmd.ToolsSet,
+		mcpEnv,
+		true,
+	)
+	if err != nil {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart mcp: %v\n", err)
+		return 2
+	}
+	schemaCompat, _, err := resolveSchemaCompat(cmd, mcpEnv, true)
+	if err != nil {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart mcp: %v\n", err)
+		return 2
+	}
+
+	rt := newFastRuntime(mcpEnv)
+	defer rt.close()
+	host := hostapi.New(hostapi.Options{})
 
 	profile := mcp.Compact
 	if cmd.SchemaProfile == "full" {
 		profile = mcp.Full
 	}
 
-	fastDeps := fasttools.Deps{
-		Config:    cfgProv,
-		Pool:      pool,
-		Workspace: ws,
-		Store:     storeFn,
-	}
 	ctxDeps := contexttools.Deps{
-		Config:    cfgProv,
-		Workspace: ws,
-		Store:     storeFn,
+		Config:    rt.cfgProv,
+		Workspace: rt.fastDeps.Workspace,
+		Store:     rt.fastDeps.Store,
 		Host:      host,
 		Profile:   profile,
 		Env:       mcpEnv,
@@ -183,22 +287,24 @@ func runMCP(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	}
 
 	opts := mcp.Options{
-		Version: buildinfo.Version,
-		Profile: profile,
+		Version:      buildinfo.Version,
+		Profile:      profile,
+		SchemaCompat: schemaCompat,
 	}
 	switch cmd.MCPServer {
 	case "fast":
 		opts.Name = "agy-dart_fast"
-		opts.Tools = fasttools.Tools(fastDeps)
+		opts.Tools = filterMCPTools(fasttools.Tools(rt.fastDeps), allowedNames)
 	case "context":
 		opts.Name = "agy-dart_context"
 		opts.Instructions = instructions
-		opts.Tools = contexttools.Tools(ctxDeps)
+		opts.Tools = filterMCPTools(contexttools.Tools(ctxDeps), allowedNames)
 		opts.Resources = contexttools.Resources(buildinfo.Version)
 	case "unified":
 		opts.Name = "agy-dart"
 		opts.Instructions = instructions
-		opts.Tools = append(fasttools.Tools(fastDeps), contexttools.Tools(ctxDeps)...)
+		all := append(fasttools.Tools(rt.fastDeps), contexttools.Tools(ctxDeps)...)
+		opts.Tools = filterMCPTools(all, allowedNames)
 		opts.Resources = contexttools.Resources(buildinfo.Version)
 	default:
 		_, _ = fmt.Fprintf(io.Err, "agy-dart: unknown mcp server %q\n", cmd.MCPServer)
@@ -260,6 +366,8 @@ func runInstaller(cmd cli.Command, io proc.Stdio, env config.Env) int {
 		Project:     projectAbs,
 		JSON:        cmd.JSON,
 		Purge:       cmd.Purge,
+		BinShim:     cmd.BinShim,
+		BinShimDir:  cmd.BinShimDir,
 	})
 }
 
@@ -301,26 +409,81 @@ func runOutline(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	if !filepath.IsAbs(absPath) && cwd != "" {
 		absPath = filepath.Join(cwd, absPath)
 	}
-	src, err := os.ReadFile(absPath)
+	cfg := config.LoadWithWorkspace(env, cwd)
+	guard := strings.ToLower(strings.TrimSpace(cfg.SensitiveFileGuard))
+	denySensitive := guard != "off" && guard != "allow" && guard != "ignore"
+	realAbs := absPath
+	if resolved, rErr := filepath.EvalSymlinks(absPath); rErr == nil {
+		realAbs = resolved
+	}
+	if denySensitive && (security.IsSensitivePath(absPath) || security.IsSensitivePath(realAbs)) {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart outline: blocked sensitive file %q because %s\n", filepath.Base(absPath), cfg.SensitiveFileGuardReason())
+		return 1
+	}
+	const maxOutlineFileBytes = 10 * 1024 * 1024
+	st, err := os.Stat(absPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(io.Err, "agy-dart outline: %v\n", err)
 		return 1
 	}
+	if !st.Mode().IsRegular() {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart outline: not a regular file: %s\n", cmd.OutlinePath)
+		return 1
+	}
+	if st.Size() > maxOutlineFileBytes {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart outline: file exceeds 10 MiB outline limit: %s\n", cmd.OutlinePath)
+		return 1
+	}
+	rawBytes, err := os.ReadFile(absPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart outline: %v\n", err)
+		return 1
+	}
+	dec, err := utf8cap.DecodeText(rawBytes)
+	if err != nil {
+		_, _ = fmt.Fprintf(io.Err, "agy-dart outline: %v\n", err)
+		return 1
+	}
+	src := dec.Data
 
 	lineCount := countLines(src)
 	syms := outline.Symbols(cmd.OutlinePath, src, cmd.Depth)
 	if cmd.JSON {
-		enc := json.NewEncoder(io.Out)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(struct {
-			Path    string           `json:"path"`
-			Lines   int              `json:"lines"`
-			Symbols []outline.Symbol `json:"symbols"`
-		}{
-			Path:    cmd.OutlinePath,
-			Lines:   lineCount,
-			Symbols: syms,
-		})
+		type outlineJSONDoc struct {
+			Path      string           `json:"path"`
+			Lines     int              `json:"lines"`
+			Symbols   []outline.Symbol `json:"symbols"`
+			Truncated bool             `json:"truncated,omitempty"`
+		}
+		encode := func(items []outline.Symbol, truncated bool) ([]byte, error) {
+			return json.MarshalIndent(outlineJSONDoc{
+				Path:      cmd.OutlinePath,
+				Lines:     lineCount,
+				Symbols:   items,
+				Truncated: truncated,
+			}, "", "  ")
+		}
+		outBytes, mErr := encode(syms, false)
+		if mErr != nil {
+			_, _ = fmt.Fprintf(io.Err, "agy-dart outline: %v\n", mErr)
+			return 1
+		}
+		if len(outBytes)+1 > utf8cap.MaxWireBytes {
+			lo, hi := 0, len(syms)
+			best, _ := encode(nil, true)
+			for lo <= hi {
+				mid := (lo + hi) / 2
+				cand, cErr := encode(syms[:mid], true)
+				if cErr == nil && len(cand)+1 <= utf8cap.MaxWireBytes {
+					best = cand
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			outBytes = best
+		}
+		_, _ = fmt.Fprintf(io.Out, "%s\n", outBytes)
 		return 0
 	}
 
@@ -354,6 +517,20 @@ func writeTree(io proc.Stdio, nodes []outline.TreeNode, indent string) {
 }
 
 func runAudit(cmd cli.Command, io proc.Stdio, env config.Env) int {
+	if cmd.Help {
+		switch cmd.AuditTarget {
+		case "harness":
+			_, _ = fmt.Fprintln(io.Out, devtools.HarnessAuditHelp())
+			return 0
+		case "retro":
+			_, _ = fmt.Fprintln(io.Out, devtools.RetroAuditHelp())
+			return 0
+		case "":
+			_, _ = fmt.Fprintln(io.Out, "Usage: agy-dart audit <cache|quota|memory|prefix-budget|harness|prompt|retro> [options]")
+			return 0
+		}
+	}
+
 	var (
 		out string
 		err error
@@ -361,11 +538,14 @@ func runAudit(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	switch cmd.AuditTarget {
 	case "cache":
 		out, err = devtools.RunCacheAudit(context.Background(), env, devtools.CacheAuditOptions{
-			WorkspaceDir: cmd.Workspace,
-			SafetyAudit:  cmd.SafetyAudit,
-			NoLive:       cmd.NoLive,
-			JSON:         cmd.JSON,
-			Recent:       cmd.Recent,
+			WorkspaceDir:  cmd.Workspace,
+			ConfigDir:     cmd.ConfigDir,
+			WorkspaceOnly: cmd.WorkspaceOnly,
+			SkillsOnly:    cmd.SkillsOnly,
+			SafetyAudit:   cmd.SafetyAudit,
+			NoLive:        cmd.NoLive,
+			JSON:          cmd.JSON,
+			Recent:        cmd.Recent,
 		})
 	case "quota":
 		out, err = devtools.RunQuotaAudit(context.Background(), env, devtools.QuotaAuditOptions{
@@ -375,6 +555,7 @@ func runAudit(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	case "memory":
 		out, err = devtools.RunMemoryAudit(context.Background(), env, devtools.MemoryAuditOptions{
 			WorkspaceDir: cmd.Workspace,
+			MemoryDir:    cmd.MemoryDir,
 			Consolidate:  cmd.Consolidate,
 			JSON:         cmd.JSON,
 		})
@@ -405,6 +586,28 @@ func runAudit(cmd cli.Command, io proc.Stdio, env config.Env) int {
 			SkillMarkdown:       skillMD,
 			ContextInstructions: contexttools.CompactInstructions,
 			JSON:                cmd.JSON,
+		})
+	case "harness":
+		out, err = devtools.RunHarnessAudit(context.Background(), env, devtools.HarnessAuditOptions{
+			Workspace:     cmd.Workspace,
+			ConfigDir:     cmd.ConfigDir,
+			WorkspaceOnly: cmd.WorkspaceOnly,
+			MaxBytes:      cmd.MaxBytes,
+			JSON:          cmd.JSON,
+			Env:           env,
+		})
+	case "retro":
+		out, err = devtools.RunRetroAudit(context.Background(), env, devtools.RetroAuditOptions{
+			Days:            cmd.Days,
+			Recent:          cmd.Recent,
+			Workspace:       cmd.Workspace,
+			Format:          cmd.Format,
+			JSON:            cmd.JSON,
+			HTMLPath:        cmd.HTMLPath,
+			BrainRoots:      cmd.BrainRoots,
+			MemoryDir:       cmd.MemoryDir,
+			SafetyStatePath: cmd.SafetyState,
+			Env:             env,
 		})
 	default:
 		_, _ = fmt.Fprintf(io.Err, "agy-dart audit: unknown target %q\n", cmd.AuditTarget)

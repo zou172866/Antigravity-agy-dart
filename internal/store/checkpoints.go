@@ -1,6 +1,9 @@
 package store
 
 import (
+	"agy-dart/internal/checkid"
+	"agy-dart/internal/identity"
+	"agy-dart/internal/pathutil"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -8,12 +11,9 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
-
-	"agy-dart/internal/identity"
-	"agy-dart/internal/pathutil"
-	"agy-dart/internal/utf8cap"
 )
 
 const maxCheckpointFiles = 30
@@ -25,6 +25,7 @@ type ModifiedFileEntry struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+// BatchCheckItem represents a named check command inside a run_checks batch.
 type BatchCheckItem struct {
 	Name           string `json:"name,omitempty"`
 	Command        string `json:"command"`
@@ -34,16 +35,29 @@ type BatchCheckItem struct {
 }
 
 type UnresolvedFailure struct {
-	Kind           string `json:"kind,omitempty"`
-	Name           string `json:"name,omitempty"`
-	Command        string `json:"command"`
-	CheckKey       string `json:"checkKey,omitempty"`
-	ExitCode       *int   `json:"exitCode,omitempty"`
-	Summary        string `json:"summary,omitempty"`
-	FailureExcerpt string `json:"failureExcerpt,omitempty"`
-	SourceID       string `json:"sourceId,omitempty"`
-	At             string `json:"at,omitempty"`
+	Kind                string           `json:"kind,omitempty"`
+	Name                string           `json:"name,omitempty"`
+	Command             string           `json:"command"`
+	CheckKey            string           `json:"checkKey,omitempty"`
+	ExitCode            *int             `json:"exitCode,omitempty"`
+	Summary             string           `json:"summary,omitempty"`
+	FailureExcerpt      string           `json:"failureExcerpt,omitempty"`
+	SourceID            string           `json:"sourceId,omitempty"`
+	MissingDetails      bool             `json:"missingDetails,omitempty"`
+	MissingFailureCount int              `json:"missingFailureCount,omitempty"`
+	BatchTotalCount     int              `json:"batchTotalCount,omitempty"`
+	BatchKeys           []string         `json:"batchKeys,omitempty"`
+	BatchCommands       []BatchCheckItem `json:"batchCommands,omitempty"`
+	FileScope           string           `json:"_fileScope,omitempty"`
+	ScopedBatch         bool             `json:"_scopedBatch,omitempty"`
+	batchIdentities     []checkid.Identity
+	At                  string `json:"at,omitempty"`
 }
+
+// LegacyRestoreFn enriches a legacy unresolved failure entry from verified transcript receipts.
+// For missing-detail batches, the returned identity slice supplies the proven member identities
+// for in-memory deduplication and resolution without persisting private markers to SQLite.
+type LegacyRestoreFn func(UnresolvedFailure) (UnresolvedFailure, []checkid.Identity)
 
 type VerificationSlot struct {
 	Command                   string              `json:"command"`
@@ -57,11 +71,14 @@ type VerificationSlot struct {
 	FailureExcerpt            string              `json:"failureExcerpt,omitempty"`
 	SourceID                  string              `json:"sourceId,omitempty"`
 	TimedOut                  bool                `json:"timedOut,omitempty"`
+	MissingDetails            bool                `json:"missingDetails,omitempty"`
 	BatchTotalCount           int                 `json:"batchTotalCount,omitempty"`
+	BatchKeys                 []string            `json:"batchKeys,omitempty"`
 	BatchCommands             []BatchCheckItem    `json:"batchCommands,omitempty"`
 	UnresolvedCount           int                 `json:"unresolvedCount,omitempty"`
 	UnresolvedFailures        []UnresolvedFailure `json:"unresolvedFailures,omitempty"`
 	UnresolvedFailuresOmitted int                 `json:"unresolvedFailuresOmitted,omitempty"`
+	PreviousFailure           *UnresolvedFailure  `json:"previousFailure,omitempty"`
 	At                        string              `json:"at"`
 }
 
@@ -75,24 +92,27 @@ type SessionCheckpoint struct {
 }
 
 type Verification struct {
-	Kind            string
-	Name            string
-	Command         string
-	RuleID          string
-	CheckKey        string
-	ExitCode        *int
-	Passed          *bool
-	Outcome         string
-	TimedOut        bool
-	Summary         string
-	FailureExcerpt  string
-	SourceID        string
-	Worktree        string
-	Cwd             string
-	BatchCommands   []BatchCheckItem
-	PassedCommands  []BatchCheckItem
-	FailedCommands  []BatchCheckItem
-	BatchTotalCount int
+	Kind                string
+	Name                string
+	Command             string
+	RuleID              string
+	CheckKey            string
+	ExitCode            *int
+	Passed              *bool
+	Outcome             string
+	TimedOut            bool
+	Summary             string
+	FailureExcerpt      string
+	SourceID            string
+	Worktree            string
+	Cwd                 string
+	BatchCommands       []BatchCheckItem
+	PassedCommands      []BatchCheckItem
+	FailedCommands      []BatchCheckItem
+	BatchTotalCount     int
+	MissingDetails      bool
+	MissingFailureCount int
+	RestoreLegacy       LegacyRestoreFn
 }
 
 type FileStat struct {
@@ -108,19 +128,21 @@ func normCheckpointFileKey(p string) string {
 	return slashed
 }
 
-func normalizeSlotUnresolvedCount(slot *VerificationSlot) {
-	if slot == nil || len(slot.UnresolvedFailures) == 0 {
-		return
-	}
-	if slot.UnresolvedCount < len(slot.UnresolvedFailures) {
-		slot.UnresolvedCount = len(slot.UnresolvedFailures)
-	}
+func (q Q) Checkpoint(sess identity.SessionID) (SessionCheckpoint, error) {
+	return q.checkpoint(sess, true)
 }
 
-func (q Q) Checkpoint(sess identity.SessionID) (SessionCheckpoint, error) {
+// CheckpointRaw returns the persisted checkpoint including internal _fileScope and _scopedBatch
+// provenance markers for legacy-evidence recovery checks. Callers exposing checkpoints externally
+// must use Checkpoint instead.
+func (q Q) CheckpointRaw(sess identity.SessionID) (SessionCheckpoint, error) {
+	return q.checkpoint(sess, false)
+}
+
+func (q Q) checkpoint(sess identity.SessionID, stripPrivate bool) (SessionCheckpoint, error) {
 	sid := normSessionID(sess)
 	var row *sql.Row
-	if sid == "all" || sid == "lifetime" || sid == "app" {
+	if sid == "all" || sid == "lifetime" {
 		row = q.qe.QueryRow("SELECT worktree, modified_files_json, last_test_json, last_build_json, updated_at FROM session_checkpoints ORDER BY updated_ts DESC LIMIT 1")
 	} else {
 		row = q.qe.QueryRow("SELECT worktree, modified_files_json, last_test_json, last_build_json, updated_at FROM session_checkpoints WHERE session_id = ?", sid)
@@ -147,18 +169,10 @@ func (q Q) Checkpoint(sess identity.SessionID) (SessionCheckpoint, error) {
 
 	var lastTest, lastBuild *VerificationSlot
 	if testJSON.Valid && testJSON.String != "" {
-		var slot VerificationSlot
-		if json.Unmarshal([]byte(testJSON.String), &slot) == nil {
-			normalizeSlotUnresolvedCount(&slot)
-			lastTest = &slot
-		}
+		lastTest = unmarshalVerificationSlot(testJSON.String, stripPrivate)
 	}
 	if buildJSON.Valid && buildJSON.String != "" {
-		var slot VerificationSlot
-		if json.Unmarshal([]byte(buildJSON.String), &slot) == nil {
-			normalizeSlotUnresolvedCount(&slot)
-			lastBuild = &slot
-		}
+		lastBuild = unmarshalVerificationSlot(buildJSON.String, stripPrivate)
 	}
 
 	return SessionCheckpoint{
@@ -272,49 +286,128 @@ func (q Q) RecordModifiedFile(sess identity.SessionID, filePaths []string, workt
 	return q.Checkpoint(sess)
 }
 
-func cloneIntPtr(p *int) *int {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func extractPriorFailures(raw sql.NullString, fallbackKind string) (VerificationSlot, []UnresolvedFailure, bool) {
-	if !raw.Valid || raw.String == "" {
-		return VerificationSlot{}, nil, false
-	}
-	var s VerificationSlot
-	if json.Unmarshal([]byte(raw.String), &s) != nil {
-		return VerificationSlot{}, nil, false
-	}
-	var failures []UnresolvedFailure
-	if len(s.UnresolvedFailures) > 0 {
-		for _, f := range s.UnresolvedFailures {
-			if f.Kind == "" {
-				f.Kind = fallbackKind
-			}
-			f.CheckKey = canonicalizeCheckKey(f.CheckKey, f.Kind, f.Name, f.Command, "", "")
-			failures = append(failures, f)
-		}
-	} else if !s.OK && !s.TimedOut && s.Command != "" {
-		ck := canonicalizeCheckKey(s.CheckKey, fallbackKind, s.Name, s.Command, "", "")
-		failures = append(failures, UnresolvedFailure{
-			Kind:           fallbackKind,
-			Name:           s.Name,
-			Command:        s.Command,
-			CheckKey:       ck,
-			ExitCode:       cloneIntPtr(s.ExitCode),
-			Summary:        s.Summary,
-			FailureExcerpt: s.FailureExcerpt,
-			SourceID:       s.SourceID,
-			At:             s.At,
-		})
-	}
-	return s, failures, true
-}
-
 func (q Q) RecordVerification(sess identity.SessionID, v Verification) (SessionCheckpoint, error) {
+	if v.RuleID == "run_checks" && (len(v.FailedCommands) > 0 || len(v.PassedCommands) > 0) {
+		var testFails, buildFails []BatchCheckItem
+		for _, fc := range v.FailedCommands {
+			if checkid.ClassifyCheckKind(fc.Name, fc.Command) == "build" {
+				buildFails = append(buildFails, fc)
+			} else {
+				testFails = append(testFails, fc)
+			}
+		}
+		var testPasses, buildPasses []BatchCheckItem
+		for _, pc := range v.PassedCommands {
+			if checkid.ClassifyCheckKind(pc.Name, pc.Command) == "build" {
+				buildPasses = append(buildPasses, pc)
+			} else {
+				testPasses = append(testPasses, pc)
+			}
+		}
+		fillItemCwd := func(items []BatchCheckItem, baseCwd string) []BatchCheckItem {
+			if len(items) == 0 || baseCwd == "" {
+				return items
+			}
+			out := make([]BatchCheckItem, len(items))
+			for i, it := range items {
+				if it.Cwd == "" {
+					it.Cwd = baseCwd
+				}
+				out[i] = it
+			}
+			return out
+		}
+		applySlotItem := func(dst *Verification, item BatchCheckItem, baseCwd string) {
+			cmd := strings.TrimSpace(item.Command)
+			name := strings.TrimSpace(item.Name)
+			if cmd == "" {
+				cmd = name
+			}
+			dst.Command = cmd
+			dst.Name = name
+			dst.CheckKey = ""
+			if item.Cwd != "" {
+				dst.Cwd = item.Cwd
+			} else {
+				dst.Cwd = baseCwd
+			}
+		}
+		baseCwd := v.Cwd
+		if len(buildFails) > 0 {
+			if len(testFails) > 0 || len(testPasses) > 0 || v.MissingDetails {
+				tv := v
+				tv.Kind = "test"
+				tv.FailedCommands = fillItemCwd(testFails, baseCwd)
+				tv.PassedCommands = fillItemCwd(testPasses, baseCwd)
+				tv.BatchCommands = fillItemCwd(v.BatchCommands, baseCwd)
+				if len(testFails) == 0 && !v.MissingDetails {
+					okTrue := true
+					zero := 0
+					tv.Passed = &okTrue
+					tv.Outcome = "pass"
+					tv.ExitCode = &zero
+					tv.FailureExcerpt = ""
+					if len(testPasses) > 0 {
+						applySlotItem(&tv, testPasses[0], baseCwd)
+					}
+				} else if len(testFails) > 0 {
+					applySlotItem(&tv, testFails[0], baseCwd)
+					tv.ExitCode = testFails[0].ExitCode
+					tv.FailureExcerpt = testFails[0].FailureExcerpt
+				} else {
+					tv.Command = "run_checks"
+					tv.Name = ""
+					tv.CheckKey = ""
+					tv.ExitCode = nil
+					tv.FailureExcerpt = ""
+				}
+				if _, err := q.recordVerificationSlot(sess, tv); err != nil {
+					return SessionCheckpoint{}, err
+				}
+			}
+			bv := v
+			bv.Kind = "build"
+			bv.FailedCommands = fillItemCwd(buildFails, baseCwd)
+			bv.PassedCommands = fillItemCwd(buildPasses, baseCwd)
+			bv.BatchCommands = fillItemCwd(v.BatchCommands, baseCwd)
+			bv.MissingDetails = false
+			applySlotItem(&bv, buildFails[0], baseCwd)
+			bv.ExitCode = buildFails[0].ExitCode
+			bv.FailureExcerpt = buildFails[0].FailureExcerpt
+			return q.recordVerificationSlot(sess, bv)
+		}
+		if len(testFails) > 0 && len(buildPasses) > 0 && !v.TimedOut && v.Outcome != "timeout" {
+			tv := v
+			tv.Kind = "test"
+			tv.FailedCommands = fillItemCwd(testFails, baseCwd)
+			tv.PassedCommands = fillItemCwd(testPasses, baseCwd)
+			tv.BatchCommands = fillItemCwd(v.BatchCommands, baseCwd)
+			applySlotItem(&tv, testFails[0], baseCwd)
+			tv.ExitCode = testFails[0].ExitCode
+			tv.FailureExcerpt = testFails[0].FailureExcerpt
+			if _, err := q.recordVerificationSlot(sess, tv); err != nil {
+				return SessionCheckpoint{}, err
+			}
+			bv := v
+			bv.Kind = "build"
+			bv.FailedCommands = nil
+			bv.PassedCommands = fillItemCwd(buildPasses, baseCwd)
+			bv.BatchCommands = fillItemCwd(v.BatchCommands, baseCwd)
+			bv.MissingDetails = false
+			okTrue := true
+			zero := 0
+			bv.Passed = &okTrue
+			bv.Outcome = "pass"
+			bv.ExitCode = &zero
+			bv.FailureExcerpt = ""
+			applySlotItem(&bv, buildPasses[0], baseCwd)
+			return q.recordVerificationSlot(sess, bv)
+		}
+	}
+	return q.recordVerificationSlot(sess, v)
+}
+
+func (q Q) recordVerificationSlot(sess identity.SessionID, v Verification) (SessionCheckpoint, error) {
 	sid := normSessionID(sess)
 	now := time.Now().UnixMilli()
 	nowIso := time.UnixMilli(now).UTC().Format(time.RFC3339Nano)
@@ -336,256 +429,363 @@ func (q Q) RecordVerification(sess identity.SessionID, v Verification) (SessionC
 		outcome = "pass"
 	}
 
+	slot := VerificationSlot{
+		Command:         strings.TrimSpace(v.Command),
+		Name:            redactAndTruncate(strings.TrimSpace(v.Name), 60),
+		RuleID:          v.RuleID,
+		CheckKey:        v.CheckKey,
+		OK:              ok,
+		Outcome:         outcome,
+		ExitCode:        v.ExitCode,
+		Summary:         redactAndTruncate(strings.TrimSpace(v.Summary), 220),
+		SourceID:        v.SourceID,
+		TimedOut:        isTimeout,
+		MissingDetails:  v.MissingDetails,
+		BatchTotalCount: v.BatchTotalCount,
+		At:              nowIso,
+	}
 	kindName := "test"
-	col := "last_test_json"
 	if isBuild {
 		kindName = "build"
-		col = "last_build_json"
 	}
 	effBase := v.Cwd
 	if effBase == "" {
 		effBase = v.Worktree
 	}
-
-	slot := VerificationSlot{
-		Command:         utf8cap.Truncate(strings.TrimSpace(v.Command), 508),
-		Name:            utf8cap.Truncate(strings.TrimSpace(v.Name), 60),
-		RuleID:          v.RuleID,
-		CheckKey:        v.CheckKey,
-		OK:              ok,
-		Outcome:         outcome,
-		ExitCode:        cloneIntPtr(v.ExitCode),
-		Summary:         utf8cap.Truncate(strings.TrimSpace(v.Summary), 220),
-		SourceID:        v.SourceID,
-		TimedOut:        isTimeout,
-		BatchTotalCount: v.BatchTotalCount,
-		At:              nowIso,
+	effCwd := checkid.ResolveCommandCwd(v.Command, v.Cwd, v.Worktree)
+	baseCwdKey := checkid.CheckDirectoryKey(effCwd, v.Worktree)
+	newID := ExtractCheckIdentityWithCwd(kindName, slot.RuleID, v.Command, baseCwdKey)
+	if slot.CheckKey == "" {
+		slot.CheckKey = newID.CheckKey
 	}
-	if slot.CheckKey == "" && (v.Command != "" || v.Name != "") {
-		slot.CheckKey = buildCheckKey(kindName, slot.Name, v.Command, effBase, v.Worktree)
-	}
+	slot.Command = redactAndPreviewCmd(strings.TrimSpace(v.Command), 140, slot.CheckKey)
 	if outcome == "fail" && strings.TrimSpace(v.FailureExcerpt) != "" {
-		slot.FailureExcerpt = utf8cap.Truncate(strings.TrimSpace(v.FailureExcerpt), 500)
+		slot.FailureExcerpt = redactAndTruncate(strings.TrimSpace(v.FailureExcerpt), 500)
 	}
 
-	isBatch := v.RuleID == "run_checks" || len(v.BatchCommands) > 0 || len(v.PassedCommands) > 0 || len(v.FailedCommands) > 0 || v.BatchTotalCount > 0
-	if len(v.BatchCommands) > 0 {
-		stored := make([]BatchCheckItem, 0, min(12, len(v.BatchCommands)))
-		for _, bc := range v.BatchCommands {
-			name := utf8cap.Truncate(strings.TrimSpace(bc.Name), 60)
-			cmd := utf8cap.Truncate(strings.TrimSpace(bc.Command), 200)
-			if name == "" && cmd == "" {
-				continue
-			}
-			stored = append(stored, BatchCheckItem{
-				Name:    name,
-				Command: cmd,
-			})
-			if len(stored) >= 12 {
-				break
-			}
-		}
-		if len(stored) > 0 {
-			slot.BatchCommands = stored
-		}
+	isBatch := v.RuleID == "run_checks" || len(v.BatchCommands) > 0 || len(v.PassedCommands) > 0 || len(v.FailedCommands) > 0 || v.BatchTotalCount > 0 || v.MissingDetails
+	batchIds, batchKeys, storedBatchCmds := extractBatchCheckIdentities(v.BatchCommands, false, effBase)
+	if len(storedBatchCmds) > 0 {
+		slot.BatchCommands = storedBatchCmds
+		slot.BatchKeys = batchKeys
 	}
 
+	// Merge / prune prior unresolved failures against this check.
 	var prevJSON sql.NullString
-	_ = q.qe.QueryRow("SELECT "+col+" FROM session_checkpoints WHERE session_id = ?", sid).Scan(&prevJSON)
-	prevSlot, existingFailures, hasPrev := extractPriorFailures(prevJSON, kindName)
-	prevByKey := make(map[string]UnresolvedFailure, len(existingFailures))
-	for _, pf := range existingFailures {
-		if pf.CheckKey != "" {
-			if _, exists := prevByKey[pf.CheckKey]; !exists {
-				prevByKey[pf.CheckKey] = pf
+	col := "last_test_json"
+	otherCol := "last_build_json"
+	otherKind := "build"
+	if isBuild {
+		col = "last_build_json"
+		otherCol = "last_test_json"
+		otherKind = "test"
+	}
+	var otherJSON sql.NullString
+	_ = q.qe.QueryRow("SELECT "+col+", "+otherCol+" FROM session_checkpoints WHERE session_id = ?", sid).Scan(&prevJSON, &otherJSON)
+	extractSlotFailures := func(raw sql.NullString, fallbackKind string) (VerificationSlot, []UnresolvedFailure, bool) {
+		if !raw.Valid || raw.String == "" {
+			return VerificationSlot{}, nil, false
+		}
+		var s VerificationSlot
+		if json.Unmarshal([]byte(raw.String), &s) != nil {
+			return VerificationSlot{}, nil, false
+		}
+		var failures []UnresolvedFailure
+		if len(s.UnresolvedFailures) > 0 {
+			failures = append(failures, s.UnresolvedFailures...)
+		} else if !s.OK && !s.TimedOut && (s.Command != "" || s.MissingDetails) {
+			failures = append(failures, UnresolvedFailure{
+				Kind:            fallbackKind,
+				Name:            s.Name,
+				Command:         s.Command,
+				CheckKey:        s.CheckKey,
+				ExitCode:        s.ExitCode,
+				Summary:         s.Summary,
+				FailureExcerpt:  s.FailureExcerpt,
+				SourceID:        s.SourceID,
+				MissingDetails:  s.MissingDetails,
+				BatchTotalCount: s.BatchTotalCount,
+				BatchKeys:       s.BatchKeys,
+				BatchCommands:   s.BatchCommands,
+				At:              s.At,
+			})
+		}
+		return s, failures, true
+	}
+	_, existingFailures, _ := extractSlotFailures(prevJSON, kindName)
+	applyRestoreLegacy := func(items []UnresolvedFailure) []UnresolvedFailure {
+		if v.RestoreLegacy == nil || len(items) == 0 {
+			return items
+		}
+		out := make([]UnresolvedFailure, len(items))
+		for i, f := range items {
+			if f.MissingDetails {
+				restored, ids := v.RestoreLegacy(f)
+				restored.batchIdentities = ids
+				out[i] = restored
+			} else {
+				restored, _ := v.RestoreLegacy(f)
+				out[i] = restored
 			}
 		}
+		return out
 	}
+	existingFailures = applyRestoreLegacy(existingFailures)
 
-	var passIDs []checkIdentity
+	var passIds []checkid.Identity
 	if !isTimeout {
-		addPassItem := func(item BatchCheckItem) {
-			cwd := item.Cwd
-			if cwd == "" {
-				cwd = effBase
-			}
-			if id := buildCheckIdentity(kindName, item.Name, item.Command, cwd, v.Worktree); id.checkKey != "" {
-				passIDs = append(passIDs, id)
-			}
-		}
 		if isBatch {
-			for _, pc := range v.PassedCommands {
-				addPassItem(pc)
-			}
-		} else if ok && (v.Command != "" || v.Name != "") {
-			if id := buildCheckIdentity(kindName, slot.Name, v.Command, effBase, v.Worktree); id.checkKey != "" {
-				passIDs = append(passIDs, id)
-			}
+			passIds, _, _ = extractBatchCheckIdentities(v.PassedCommands, true, effBase)
+		} else if ok {
+			passIds = extractCompoundPassIdentitiesWithRawCwd(kindName, slot.RuleID, v.Command, v.Cwd, v.Worktree)
 		}
 	}
-
-	remainingPrior := make([]UnresolvedFailure, 0, len(existingFailures))
-	for _, f := range existingFailures {
-		if f.CheckKey != "" && len(passIDs) > 0 {
-			failID := resolveStoredFailureIdentity(f)
-			resolved := false
-			for _, passID := range passIDs {
-				if passID.checkKey == f.CheckKey || doesPassResolveFailure(passID, failID) {
-					resolved = true
-					break
-				}
-			}
-			if resolved {
-				continue
+	resolves := checkResolution(passIds, isBatch && ok)
+	filterUnresolved := func(items []UnresolvedFailure) []UnresolvedFailure {
+		var kept []UnresolvedFailure
+		for _, f := range items {
+			if !resolves(f) {
+				kept = append(kept, f)
 			}
 		}
-		remainingPrior = append(remainingPrior, f)
+		return kept
 	}
 
-	switch {
-	case isTimeout:
+	if isTimeout {
 		if len(existingFailures) > 0 {
 			slot.UnresolvedFailures = existingFailures
+			prevCopy := existingFailures[0]
+			slot.PreviousFailure = &prevCopy
 		}
-	case outcome == "pass":
-		if len(remainingPrior) > 0 {
-			slot.UnresolvedFailures = remainingPrior
-		}
-	case outcome == "fail":
+	} else if outcome == "pass" {
+		slot.UnresolvedFailures = filterUnresolved(existingFailures)
+	} else if outcome == "fail" {
+		remainingPrior := filterUnresolved(existingFailures)
+		var newFailures []UnresolvedFailure
 		if len(v.FailedCommands) > 0 {
-			newFailures := make([]UnresolvedFailure, 0, len(v.FailedCommands))
-			seenNew := make(map[string]bool, len(v.FailedCommands))
 			for _, fc := range v.FailedCommands {
-				fName := utf8cap.Truncate(strings.TrimSpace(fc.Name), 60)
-				fCmdRaw := strings.TrimSpace(fc.Command)
-				fCmd := utf8cap.Truncate(fCmdRaw, 508)
+				fCmd := strings.TrimSpace(fc.Command)
+				fName := strings.TrimSpace(fc.Name)
+				fKind := checkid.ClassifyCheckKind(fName, fCmd)
 				fCwd := fc.Cwd
 				if fCwd == "" {
 					fCwd = effBase
 				}
-				fKey := buildCheckKey(kindName, fName, fCmdRaw, fCwd, v.Worktree)
-				fcExit := cloneIntPtr(fc.ExitCode)
-				if fcExit == nil && !isBatch && len(v.FailedCommands) == 1 {
-					fcExit = cloneIntPtr(slot.ExitCode)
+				fEffCwd := checkid.ResolveCommandCwd(fCmd, fCwd, v.Worktree)
+				fCwdKey := checkid.CheckDirectoryKey(fEffCwd, v.Worktree)
+				fID := ExtractCheckIdentityWithCwd(fKind, fName, fCmd, fCwdKey)
+				var fcExit *int
+				if fc.ExitCode != nil {
+					exitVal := *fc.ExitCode
+					fcExit = &exitVal
+				} else if !isBatch && len(v.FailedCommands) == 1 {
+					fcExit = slot.ExitCode
 				}
-				fcExcerpt := utf8cap.Truncate(strings.TrimSpace(fc.FailureExcerpt), 500)
-				if fcExcerpt == "" && !isBatch && len(v.FailedCommands) == 1 {
+				fcExcerpt := ""
+				if trimmedExcerpt := strings.TrimSpace(fc.FailureExcerpt); trimmedExcerpt != "" {
+					fcExcerpt = redactAndTruncate(trimmedExcerpt, 500)
+				} else if !isBatch && len(v.FailedCommands) == 1 {
 					fcExcerpt = slot.FailureExcerpt
 				}
-				if prev, matched := prevByKey[fKey]; matched {
-					if fcExit == nil && prev.ExitCode != nil {
-						fcExit = cloneIntPtr(prev.ExitCode)
-					}
-					if fcExcerpt == "" && prev.FailureExcerpt != "" {
-						fcExcerpt = prev.FailureExcerpt
-					}
-					if fName == "" && prev.Name != "" {
-						fName = prev.Name
-					}
-					if fCmd == "" && prev.Command != "" {
-						fCmd = prev.Command
-					}
+				ufSummary := slot.Summary
+				if fcExcerpt != "" && isBatch {
+					ufSummary = ""
 				}
-				if fKey != "" {
-					seenNew[fKey] = true
+				fileScope := ""
+				if len(fCmd) >= 137 {
+					fileScope = checkid.CheckFileScope(fID)
 				}
-				newFailures = append(newFailures, UnresolvedFailure{
-					Kind:           kindName,
-					Name:           fName,
-					Command:        fCmd,
-					CheckKey:       fKey,
+				itemSlot := VerificationSlot{
+					Name:           redactAndTruncate(fName, 60),
 					ExitCode:       fcExit,
 					FailureExcerpt: fcExcerpt,
+					SourceID:       slot.SourceID,
+				}
+				if v.RuleID != "run_checks" || !strings.ContainsAny(fCmd, "\r\n") {
+					if compoundFails := extractCompoundFailUnresolved(fKind, itemSlot, fCmd, fCwd, v.Worktree, nowIso); len(compoundFails) > 1 {
+						newFailures = append(newFailures, compoundFails...)
+						continue
+					}
+				}
+				newFailures = append(newFailures, UnresolvedFailure{
+					Kind:           fKind,
+					Name:           redactAndTruncate(fName, 60),
+					Command:        redactAndPreviewCmd(fCmd, 140, fID.CheckKey),
+					CheckKey:       fID.CheckKey,
+					ExitCode:       fcExit,
+					Summary:        ufSummary,
+					FailureExcerpt: fcExcerpt,
+					SourceID:       slot.SourceID,
+					FileScope:      fileScope,
 					At:             nowIso,
 				})
 			}
-			merged := make([]UnresolvedFailure, 0, len(newFailures)+len(remainingPrior))
-			merged = append(merged, newFailures...)
-			for _, pf := range remainingPrior {
-				if pf.CheckKey != "" && seenNew[pf.CheckKey] {
-					continue
+		}
+		if v.MissingDetails {
+			if len(batchKeys) == 0 && len(batchIds) > 0 {
+				for _, bid := range batchIds {
+					batchKeys = append(batchKeys, bid.CheckKey)
 				}
-				merged = append(merged, pf)
 			}
-			slot.UnresolvedFailures = merged
-		} else {
-			isDegradedBatch := isBatch && len(remainingPrior) > 0 &&
-				(slot.Command == "" || slot.Command == "run_checks" || (slot.ExitCode == nil && slot.FailureExcerpt == ""))
-			if isDegradedBatch {
-				slot.UnresolvedFailures = remainingPrior
+			missingCount := 1
+			if v.MissingFailureCount > 1 {
+				missingCount = v.MissingFailureCount
+			}
+			missingKind := kindName
+			missingName := slot.Name
+			missingCmd := slot.Command
+			missingKey := slot.CheckKey
+			if len(v.FailedCommands) == 0 && len(batchIds) == 1 && batchIds[0].CheckKey != "" {
+				missingKey = batchIds[0].CheckKey
+				for _, bc := range v.BatchCommands {
+					bn := strings.TrimSpace(bc.Name)
+					bcmd := strings.TrimSpace(bc.Command)
+					if bn != "" || bcmd != "" {
+						missingKind = checkid.ClassifyCheckKind(bn, bcmd)
+						break
+					}
+				}
+			} else if len(v.FailedCommands) == 0 && isBatch && strings.TrimSpace(v.Command) != "" && strings.TrimSpace(v.Command) != "run_checks" {
+				missingKind = checkid.ClassifyCheckKind(slot.Name, v.Command)
+				missingKey = ExtractCheckIdentityWithCwd(missingKind, slot.RuleID, v.Command, baseCwdKey).CheckKey
+			}
+			missingExit := slot.ExitCode
+			missingExcerpt := slot.FailureExcerpt
+			if len(v.FailedCommands) > 0 {
+				missingName = ""
+				missingCmd = "run_checks"
+				missingKey = ""
+				missingExit = nil
+				missingExcerpt = ""
+			}
+			var unaccounted []UnresolvedFailure
+			if len(v.FailedCommands) > 0 && len(v.BatchCommands) > 0 && missingCount > 0 {
+				accountedKeys := make(map[string]int)
+				for _, nf := range newFailures {
+					if nf.CheckKey != "" {
+						accountedKeys[nf.CheckKey]++
+					}
+				}
+				for _, pid := range passIds {
+					if pid.CheckKey != "" {
+						accountedKeys[pid.CheckKey]++
+					}
+				}
+				for _, bc := range v.BatchCommands {
+					bCmd := strings.TrimSpace(bc.Command)
+					bName := strings.TrimSpace(bc.Name)
+					bKind := checkid.ClassifyCheckKind(bName, bCmd)
+					bCwd := bc.Cwd
+					if bCwd == "" {
+						bCwd = effBase
+					}
+					bEffCwd := checkid.ResolveCommandCwd(bCmd, bCwd, v.Worktree)
+					bCwdKey := checkid.CheckDirectoryKey(bEffCwd, v.Worktree)
+					bID := ExtractCheckIdentityWithCwd(bKind, bName, bCmd, bCwdKey)
+					if accountedKeys[bID.CheckKey] > 0 {
+						accountedKeys[bID.CheckKey]--
+						continue
+					}
+					bFileScope := ""
+					if len(bCmd) >= 137 {
+						bFileScope = checkid.CheckFileScope(bID)
+					}
+					unaccounted = append(unaccounted, UnresolvedFailure{
+						Kind:           bKind,
+						Name:           redactAndTruncate(bName, 60),
+						Command:        redactAndPreviewCmd(bCmd, 140, bID.CheckKey),
+						CheckKey:       bID.CheckKey,
+						MissingDetails: true,
+						FileScope:      bFileScope,
+						At:             nowIso,
+					})
+				}
+			}
+			if len(unaccounted) == missingCount {
+				newFailures = append(newFailures, unaccounted...)
 			} else {
-				entry := UnresolvedFailure{
+				sortedBatchKeys := append([]string(nil), batchKeys...)
+				sort.Strings(sortedBatchKeys)
+				newFailures = append(newFailures, UnresolvedFailure{
+					Kind:                missingKind,
+					Name:                missingName,
+					Command:             missingCmd,
+					CheckKey:            missingKey,
+					ExitCode:            missingExit,
+					Summary:             slot.Summary,
+					FailureExcerpt:      missingExcerpt,
+					SourceID:            slot.SourceID,
+					MissingDetails:      true,
+					MissingFailureCount: missingCount,
+					BatchTotalCount:     v.BatchTotalCount,
+					BatchKeys:           sortedBatchKeys,
+					BatchCommands:       storedBatchCmds,
+					ScopedBatch:         true,
+					At:                  nowIso,
+				})
+			}
+		} else if len(v.FailedCommands) == 0 {
+			if compoundFails := extractCompoundFailUnresolved(kindName, slot, v.Command, v.Cwd, v.Worktree, nowIso); len(compoundFails) > 1 {
+				newFailures = append(newFailures, compoundFails...)
+			} else {
+				fullSingleCmd := strings.TrimSpace(v.Command)
+				singleFileScope := ""
+				if len(fullSingleCmd) >= 137 {
+					singleFileScope = checkid.CheckFileScope(newID)
+				}
+				newFailures = append(newFailures, UnresolvedFailure{
 					Kind:           kindName,
 					Name:           slot.Name,
 					Command:        slot.Command,
 					CheckKey:       slot.CheckKey,
-					ExitCode:       cloneIntPtr(slot.ExitCode),
+					ExitCode:       slot.ExitCode,
 					Summary:        slot.Summary,
 					FailureExcerpt: slot.FailureExcerpt,
 					SourceID:       slot.SourceID,
+					FileScope:      singleFileScope,
 					At:             nowIso,
-				}
-				if prev, matched := prevByKey[slot.CheckKey]; matched {
-					if entry.ExitCode == nil && prev.ExitCode != nil {
-						entry.ExitCode = cloneIntPtr(prev.ExitCode)
-						slot.ExitCode = cloneIntPtr(prev.ExitCode)
-					}
-					if entry.FailureExcerpt == "" && prev.FailureExcerpt != "" {
-						entry.FailureExcerpt = prev.FailureExcerpt
-						slot.FailureExcerpt = prev.FailureExcerpt
-					}
-					if entry.Name == "" && prev.Name != "" {
-						entry.Name = prev.Name
-						slot.Name = prev.Name
-					}
-					if entry.Summary == "" && prev.Summary != "" {
-						entry.Summary = prev.Summary
-						slot.Summary = prev.Summary
-					}
-					if entry.SourceID == "" && prev.SourceID != "" {
-						entry.SourceID = prev.SourceID
-						slot.SourceID = prev.SourceID
-					}
-				}
-				merged := make([]UnresolvedFailure, 0, 1+len(remainingPrior))
-				merged = append(merged, entry)
-				for _, pf := range remainingPrior {
-					if pf.CheckKey != "" && pf.CheckKey == entry.CheckKey {
-						continue
-					}
-					merged = append(merged, pf)
-				}
-				slot.UnresolvedFailures = merged
+				})
 			}
 		}
-
-		if len(slot.UnresolvedFailures) > 0 {
-			head := slot.UnresolvedFailures[0]
-			if slot.ExitCode == nil && head.ExitCode != nil {
-				slot.ExitCode = cloneIntPtr(head.ExitCode)
+		merged := make([]UnresolvedFailure, 0, len(newFailures)+len(remainingPrior))
+		seenKey := make(map[string]bool)
+		dedupKeyFor := func(f UnresolvedFailure) string {
+			fk := f.Kind
+			if fk == "" {
+				fk = kindName
 			}
-			if slot.FailureExcerpt == "" && head.FailureExcerpt != "" {
-				slot.FailureExcerpt = head.FailureExcerpt
+			cwdK := checkid.CheckDirectory(f.CheckKey)
+			id := ExtractCheckIdentityWithCwd(fk, f.Name, f.Command, cwdK)
+			dk := checkid.StoredFailureKey(toFailureRef(f), id)
+			if dk == "" {
+				dk = f.Kind + ":" + f.Command
 			}
-			if (slot.Command == "" || slot.Command == "run_checks") && head.Command != "" {
-				slot.Command = head.Command
-			}
-			if slot.Name == "" && head.Name != "" {
-				slot.Name = head.Name
-			}
+			return dk
 		}
-		if hasPrev && isBatch {
-			if len(slot.BatchCommands) == 0 && len(prevSlot.BatchCommands) > 0 {
-				slot.BatchCommands = prevSlot.BatchCommands
+		for _, nf := range newFailures {
+			dk := dedupKeyFor(nf)
+			if dk != "" {
+				if seenKey[dk] {
+					continue
+				}
+				seenKey[dk] = true
 			}
-			if slot.BatchTotalCount == 0 && prevSlot.BatchTotalCount > 0 {
-				slot.BatchTotalCount = prevSlot.BatchTotalCount
-			}
+			merged = append(merged, nf)
 		}
+		for _, f := range remainingPrior {
+			dk := dedupKeyFor(f)
+			if dk != "" && seenKey[dk] {
+				continue
+			}
+			if dk != "" {
+				seenKey[dk] = true
+			}
+			merged = append(merged, f)
+		}
+		slot.UnresolvedFailures = merged
 	}
-
 	if len(slot.UnresolvedFailures) > 0 {
-		slot.UnresolvedCount = len(slot.UnresolvedFailures)
+		slot.UnresolvedCount = countUnresolvedFailures(slot.UnresolvedFailures)
 	}
 	slotBytes, _ := json.Marshal(slot)
 	slotStr := string(slotBytes)
@@ -595,6 +795,62 @@ func (q Q) RecordVerification(sess identity.SessionID, v Verification) (SessionC
 		buildVal = sql.NullString{String: slotStr, Valid: true}
 	} else {
 		testVal = sql.NullString{String: slotStr, Valid: true}
+	}
+
+	// Cross-slot clearing: if passing checks resolve open failures in the other slot, clear them too.
+	if !isTimeout && len(passIds) > 0 {
+		if otherSlot, otherFailures, okOther := extractSlotFailures(otherJSON, otherKind); okOther && len(otherFailures) > 0 {
+			otherFailures = applyRestoreLegacy(otherFailures)
+			remainingOther := filterUnresolved(otherFailures)
+			if len(remainingOther) < len(otherFailures) {
+				otherSlot.UnresolvedFailures = remainingOther
+				otherSlot.UnresolvedCount = countUnresolvedFailures(remainingOther)
+				wasTimeout := otherSlot.Outcome == "timeout" || otherSlot.TimedOut
+				if len(remainingOther) > 0 {
+					top := remainingOther[0]
+					if !otherSlot.OK && !wasTimeout && !otherSlot.MissingDetails && otherSlot.CheckKey != top.CheckKey {
+						cmdText := top.Command
+						if cmdText == "" {
+							cmdText = top.Name
+						}
+						otherSlot.Command = redactAndPreviewCmd(cmdText, 140, top.CheckKey)
+						otherSlot.Name = top.Name
+						otherSlot.CheckKey = top.CheckKey
+						otherSlot.ExitCode = top.ExitCode
+						otherSlot.FailureExcerpt = top.FailureExcerpt
+						otherSlot.Summary = top.Summary
+						otherSlot.SourceID = top.SourceID
+						otherSlot.BatchTotalCount = 0
+						otherSlot.BatchKeys = nil
+						otherSlot.BatchCommands = nil
+						if top.At != "" {
+							otherSlot.At = top.At
+						}
+					}
+					if otherSlot.PreviousFailure != nil {
+						prevCopy := top
+						otherSlot.PreviousFailure = &prevCopy
+					}
+				} else if !otherSlot.OK && !wasTimeout && !otherSlot.MissingDetails {
+					zero := 0
+					otherSlot.OK = true
+					otherSlot.Outcome = "pass"
+					otherSlot.ExitCode = &zero
+					otherSlot.FailureExcerpt = ""
+					otherSlot.PreviousFailure = nil
+					otherSlot.At = nowIso
+				} else if wasTimeout {
+					otherSlot.PreviousFailure = nil
+				}
+				if ob, oErr := json.Marshal(otherSlot); oErr == nil {
+					if isBuild {
+						testVal = sql.NullString{String: string(ob), Valid: true}
+					} else {
+						buildVal = sql.NullString{String: string(ob), Valid: true}
+					}
+				}
+			}
+		}
 	}
 
 	if _, err := q.qe.Exec(`
@@ -765,25 +1021,349 @@ func (q Q) PutRepoCache(workspaceDir pathutil.Abs, headSHA, kind, payload string
 	return err
 }
 
-func (q Q) GetReadHistoryMeta(convID string) (string, bool) {
-	if q.qe == nil || strings.TrimSpace(convID) == "" {
-		return "", false
-	}
-	var val string
-	err := q.qe.QueryRow("SELECT value FROM meta WHERE key = ?", "read_history:"+strings.TrimSpace(convID)).Scan(&val)
-	if err != nil || strings.TrimSpace(val) == "" {
-		return "", false
-	}
-	return val, true
+// MetaWorkspaceRow holds a raw key/value pair from SQLite meta for workspace inference.
+type MetaWorkspaceRow struct {
+	Key   string
+	Value string
 }
 
-func (q Q) SetReadHistoryMeta(convID, val string) error {
-	if q.qe == nil || strings.TrimSpace(convID) == "" {
+// QueryMetaWorkspaceRows returns hook-persisted session_workspace:* and watchdog_lease:*
+// meta rows scoped by sessionID ("all", "lifetime", "app", or a specific session/conversation ID).
+// Strictly fail-open: returns nil on query errors.
+func (q Q) QueryMetaWorkspaceRows(sessionID string) []MetaWorkspaceRow {
+	if q.qe == nil {
 		return nil
 	}
-	_, err := q.qe.Exec(`
-		INSERT INTO meta(key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, "read_history:"+strings.TrimSpace(convID), val)
-	return err
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = "default"
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sid == "all" || sid == "lifetime" || sid == "app" {
+		rows, err = q.qe.Query(`SELECT key, value FROM meta WHERE key LIKE 'session\_workspace:%' ESCAPE '\' OR key LIKE 'watchdog\_lease:%' ESCAPE '\'`)
+	} else {
+		rows, err = q.qe.Query("SELECT key, value FROM meta WHERE key IN (?, ?)", "session_workspace:"+sid, "watchdog_lease:"+sid)
+	}
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []MetaWorkspaceRow
+	for rows.Next() {
+		var r MetaWorkspaceRow
+		if rows.Scan(&r.Key, &r.Value) == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// QueryWorkspaceWorktrees returns candidate worktree strings from session_checkpoints,
+// sources, and events in precedence order, scoped by sessionID and optional sinceTs (ms).
+func (q Q) QueryWorkspaceWorktrees(sessionID string, sinceTs *int64, limit int) []string {
+	if q.qe == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = "default"
+	}
+	isAll := sid == "all" || sid == "lifetime"
+	isApp := sid == "app" && sinceTs != nil
+	var sinceNum int64
+	var sinceFloor string
+	if isApp {
+		sinceNum = *sinceTs
+		sinceFloor = sinceFloorISO(sinceNum)
+	}
+
+	var out []string
+	if isApp {
+		if rows, err := q.qe.Query("SELECT DISTINCT worktree FROM session_checkpoints WHERE worktree != '' AND updated_ts >= ? ORDER BY updated_ts DESC LIMIT ?", sinceNum, limit); err == nil {
+			for rows.Next() {
+				var wt string
+				if rows.Scan(&wt) == nil && strings.TrimSpace(wt) != "" {
+					out = append(out, wt)
+				}
+			}
+			_ = rows.Close()
+		}
+		if rows, err := q.qe.Query("SELECT worktree, created_ts, created_at FROM sources WHERE worktree != '' AND (created_ts >= ? OR created_at >= ?) ORDER BY created_ts DESC", sinceNum, sinceFloor); err == nil {
+			seen := make(map[string]struct{}, limit)
+			for rows.Next() && len(seen) < limit {
+				var wt, createdAt string
+				var createdTs int64
+				if rows.Scan(&wt, &createdTs, &createdAt) != nil || strings.TrimSpace(wt) == "" {
+					continue
+				}
+				if createdTs < sinceNum && !createdAtOnOrAfter(createdAt, sinceNum) {
+					continue
+				}
+				if _, dup := seen[wt]; dup {
+					continue
+				}
+				seen[wt] = struct{}{}
+				out = append(out, wt)
+			}
+			_ = rows.Close()
+		}
+		if rows, err := q.qe.Query("SELECT worktree, created_at FROM events WHERE worktree != '' AND created_at >= ? ORDER BY seq DESC", sinceFloor); err == nil {
+			seen := make(map[string]struct{}, limit)
+			for rows.Next() && len(seen) < limit {
+				var wt, createdAt string
+				if rows.Scan(&wt, &createdAt) != nil || strings.TrimSpace(wt) == "" {
+					continue
+				}
+				if !createdAtOnOrAfter(createdAt, sinceNum) {
+					continue
+				}
+				if _, dup := seen[wt]; dup {
+					continue
+				}
+				seen[wt] = struct{}{}
+				out = append(out, wt)
+			}
+			_ = rows.Close()
+		}
+		return out
+	}
+
+	type querySpec struct {
+		sql  string
+		args []any
+	}
+	var specs []querySpec
+	if isAll {
+		specs = []querySpec{
+			{sql: "SELECT DISTINCT worktree FROM session_checkpoints WHERE worktree != '' ORDER BY updated_ts DESC LIMIT ?", args: []any{limit}},
+			{sql: "SELECT DISTINCT worktree FROM sources WHERE worktree != '' ORDER BY created_ts DESC LIMIT ?", args: []any{limit}},
+			{sql: "SELECT DISTINCT worktree FROM events WHERE worktree != '' ORDER BY seq DESC LIMIT ?", args: []any{limit}},
+		}
+	} else {
+		specs = []querySpec{
+			{sql: "SELECT worktree FROM session_checkpoints WHERE session_id = ? AND worktree != '' LIMIT ?", args: []any{sid, limit}},
+			{sql: "SELECT DISTINCT worktree FROM sources WHERE session_id = ? AND worktree != '' ORDER BY created_ts DESC LIMIT ?", args: []any{sid, limit}},
+			{sql: "SELECT DISTINCT worktree FROM events WHERE session_id = ? AND worktree != '' ORDER BY seq DESC LIMIT ?", args: []any{sid, limit}},
+		}
+	}
+
+	for _, sp := range specs {
+		rows, err := q.qe.Query(sp.sql, sp.args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var wt string
+			if rows.Scan(&wt) == nil && strings.TrimSpace(wt) != "" {
+				out = append(out, wt)
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
+func firstPipeStageFast(clause string) string {
+	if !strings.ContainsRune(clause, '|') {
+		return strings.TrimSpace(clause)
+	}
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(clause); i++ {
+		ch := clause[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			if i+1 < len(clause) {
+				next := clause[i+1]
+				if next == '"' || next == '\'' || (!inDouble && (next == ' ' || next == '\t')) {
+					escaped = true
+					continue
+				}
+			}
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && ch == '|' {
+			return strings.TrimSpace(clause[:i])
+		}
+	}
+	return strings.TrimSpace(clause)
+}
+
+func tokenizeStageSimple(stage string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(stage); i++ {
+		ch := stage[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			if i+1 < len(stage) {
+				next := stage[i+1]
+				if next == '"' || next == '\'' || (!inDouble && (next == ' ' || next == '\t')) {
+					escaped = true
+					continue
+				}
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && (ch == ' ' || ch == '\t') {
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return out
+}
+
+func stripEnvPrefixSimple(stage string) string {
+	s := strings.TrimSpace(stage)
+	for {
+		toks := strings.Fields(s)
+		if len(toks) == 0 {
+			return s
+		}
+		first := toks[0]
+		if strings.EqualFold(first, "env") {
+			s = strings.TrimSpace(s[len(first):])
+			continue
+		}
+		if eq := strings.IndexByte(first, '='); eq > 0 && isSimpleIdent(first[:eq]) {
+			s = strings.TrimSpace(s[len(first):])
+			continue
+		}
+		return s
+	}
+}
+
+func isSimpleIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSetupStageSimple(stage string) bool {
+	low := strings.ToLower(strings.TrimSpace(stage))
+	return strings.HasPrefix(low, "cd ") ||
+		strings.HasPrefix(low, "pushd ") ||
+		strings.HasPrefix(low, "popd") ||
+		strings.HasPrefix(low, "set-location ") ||
+		strings.HasPrefix(low, "push-location ") ||
+		strings.HasPrefix(low, "pop-location") ||
+		strings.HasPrefix(low, "export ") ||
+		strings.HasPrefix(low, "set ") ||
+		strings.HasPrefix(low, "$env:")
+}
+
+func normalizeExeHead(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.LastIndexAny(h, `/\`); idx >= 0 {
+		h = h[idx+1:]
+	}
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".ps1"} {
+		h = strings.TrimSuffix(h, ext)
+	}
+	return h
+}
+
+func isDartTool(tool string) bool {
+	return checkid.IsDartTool(tool)
+}
+
+func countUnresolvedFailures(items []UnresolvedFailure) int {
+	total := 0
+	for _, f := range items {
+		if f.MissingDetails && f.MissingFailureCount > 1 {
+			total += f.MissingFailureCount
+		} else {
+			total++
+		}
+	}
+	return total
+}
+
+func toFailureRef(f UnresolvedFailure) checkid.FailureRef {
+	cmds := make([]checkid.BatchCommandRef, 0, len(f.BatchCommands))
+	for _, bc := range f.BatchCommands {
+		cmds = append(cmds, checkid.BatchCommandRef{
+			Kind:    checkid.ClassifyCheckKind(bc.Name, bc.Command),
+			Name:    bc.Name,
+			Command: bc.Command,
+			CwdKey:  checkid.CheckDirectoryKey(bc.Cwd, ""),
+		})
+	}
+	return checkid.FailureRef{
+		Kind:                f.Kind,
+		Name:                f.Name,
+		Command:             f.Command,
+		CheckKey:            f.CheckKey,
+		MissingDetails:      f.MissingDetails,
+		FileScope:           f.FileScope,
+		ScopedBatch:         f.ScopedBatch,
+		BatchTotalCount:     f.BatchTotalCount,
+		MissingFailureCount: f.MissingFailureCount,
+		BatchKeys:           f.BatchKeys,
+		BatchCommands:       cmds,
+		BatchIdentities:     f.batchIdentities,
+	}
+}
+
+// HasLegacyChecks reports whether any unresolved failure in cp requires historical transcript evidence.
+func HasLegacyChecks(cp SessionCheckpoint, forRetry bool) bool {
+	var refs []checkid.FailureRef
+	for _, slot := range []*VerificationSlot{cp.LastTest, cp.LastBuild} {
+		if slot == nil {
+			continue
+		}
+		for _, f := range slot.UnresolvedFailures {
+			refs = append(refs, toFailureRef(f))
+		}
+	}
+	return checkid.HasLegacyChecks(refs, forRetry)
 }

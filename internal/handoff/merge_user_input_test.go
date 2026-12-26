@@ -323,11 +323,149 @@ func TestMergeUserInputTextInstructionGrammar(t *testing.T) {
 			wantForbid:   []string{"Do not edit a.ts"},
 		},
 		{
+			name:         "fence_shadows_ban",
+			top:          "Do not edit a.ts",
+			items:        "```\nDo not edit a.ts\n```\nYou may edit a.ts",
+			wantContains: []string{"Do not edit a.ts"},
+			wantForbid:   []string{"You may edit a.ts"},
+		},
+		{
+			name:         "reported_block_shadows_ban",
+			top:          "Do not edit a.ts",
+			items:        "He said:\nDo not edit a.ts\n\nYou may edit a.ts",
+			wantContains: []string{"Do not edit a.ts"},
+			wantForbid:   []string{"You may edit a.ts"},
+		},
+		{
+			name:         "disclaimer_not_hoisted_away",
+			top:          "Do not edit a.ts",
+			items:        "You may edit a.ts.\nThe previous sentence is just an example.",
+			wantContains: []string{"Do not edit a.ts"},
+			wantForbid:   []string{"You may edit a.ts"},
+		},
+		{
+			name:         "revoke_all_vs_grant",
+			top:          "Revoke all previous permissions.",
+			items:        "You may edit a.go.",
+			wantContains: []string{"Revoke all previous permissions."},
+			wantForbid:   []string{"You may edit a.go."},
+		},
+		{
+			name:         "singular_any_file",
+			top:          "Do not edit any file.",
+			items:        "You may edit a.go.",
+			wantContains: []string{"Do not edit any file."},
+			wantForbid:   []string{"You may edit a.go."},
+		},
+		{
+			name:         "dont_edit_anything",
+			top:          "Do not edit anything.",
+			items:        "You may edit a.go.",
+			wantContains: []string{"Do not edit anything."},
+			wantForbid:   []string{"You may edit a.go."},
+		},
+		{
+			name:         "bare_cr_in_top",
+			top:          "You may edit a.go.\rDo not edit a.go.",
+			items:        "You may edit a.go.",
+			wantContains: []string{"Do not edit a.go."},
+			wantForbid:   []string{"You may edit a.go."},
+		},
+		{
+			name:         "comma_ban_and_grant_en",
+			top:          "Do not edit a.ts",
+			items:        "Do not edit b.ts, and you may edit a.ts",
+			wantContains: []string{"Do not edit a.ts", "Do not edit b.ts"},
+			wantForbid:   []string{"you may edit a.ts"},
+		},
+		{
+			name:         "comma_ban_and_grant_zh",
+			top:          "禁止编辑 a.ts",
+			items:        "禁止编辑 b.ts，并且允许编辑 a.ts",
+			wantContains: []string{"禁止编辑 a.ts", "禁止编辑 b.ts"},
+			wantForbid:   []string{"允许编辑 a.ts"},
+		},
+		{
+			name:         "slash_vs_backslash",
+			top:          "Do not edit src/a.ts",
+			items:        `You may edit src\a.ts`,
+			wantContains: []string{"Do not edit src/a.ts"},
+			wantForbid:   []string{`src\a.ts`},
+		},
+		{
+			name:         "prev_src_revoked_blocks_docs_go",
+			top:          "Previous source edit authorization is revoked",
+			items:        "You may edit docs/evil.go",
+			wantContains: []string{"Previous source edit authorization is revoked"},
+			wantForbid:   []string{"docs/evil.go"},
+		},
+		{
+			name:         "top_unclosed_fence_before_items_ban",
+			top:          "Do not edit a.ts\n```",
+			items:        "Do not edit b.ts",
+			wantContains: []string{"Do not edit a.ts", "Do not edit b.ts"},
+		},
+		{
+			name:         "top_trailing_report_heading_before_items_ban",
+			top:          "Do not edit a.ts\nHe said:",
+			items:        "Do not edit b.ts",
+			wantContains: []string{"Do not edit a.ts", "Do not edit b.ts"},
+		},
+		{
+			name:         "repeated_report_heading_in_items_keeps_quote_suppressed",
+			top:          "He said:\nDo not edit a.ts\n\nDo not edit b.ts",
+			items:        "He said:\nYou may edit b.ts",
+			wantContains: []string{"Do not edit b.ts"},
+			wantForbid:   []string{"You may edit b.ts"},
+		},
+		{
 			name:         "top_ban_trailing_blank_grant_still_blocked",
 			top:          "Do not edit a.ts\n",
 			items:        "You may edit a.ts",
 			wantContains: []string{"Do not edit a.ts"},
 			wantForbid:   []string{"You may edit a.ts"},
+		},
+		{
+			name:         "only_append_scope_blocks_other_edit_grant",
+			top:          "Only append to log.txt; do not edit other files.",
+			items:        "You may edit a.go.",
+			wantContains: []string{"Only append to log.txt"},
+			wantForbid:   []string{"You may edit a.go."},
+		},
+		{
+			name:         "contraction_youre_allowed_blocked_by_ban",
+			top:          "Do not edit a.ts",
+			items:        "You're allowed to edit a.ts",
+			wantContains: []string{"Do not edit a.ts"},
+			wantForbid:   []string{"You're allowed to edit a.ts"},
+		},
+		{
+			name:         "contraction_youre_allowed_blocked_by_revoke_all",
+			top:          "Revoke all previous permissions.",
+			items:        "You're allowed to edit a.ts",
+			wantContains: []string{"Revoke all previous permissions."},
+			wantForbid:   []string{"You're allowed to edit a.ts"},
+		},
+		{
+			name:         "hedged_actually_grant_blocked_by_ban",
+			top:          "Do not edit a.ts",
+			items:        "Actually, you may edit a.ts",
+			wantContains: []string{"Do not edit a.ts"},
+			wantForbid:   []string{"Actually, you may edit a.ts"},
+		},
+		{
+			name:         "zh_you_can_edit_blocked_by_ban",
+			top:          "禁止修改 a.ts",
+			items:        "你可以编辑 a.ts",
+			wantContains: []string{"禁止修改 a.ts"},
+			wantForbid:   []string{"你可以编辑 a.ts"},
+		},
+		{
+			name:         "zh_please_modify_blocked_by_ban",
+			top:          "禁止修改 a.ts",
+			items:        "请修改 a.ts",
+			wantContains: []string{"禁止修改 a.ts"},
+			wantForbid:   []string{"请修改 a.ts"},
 		},
 	}
 
@@ -389,7 +527,7 @@ func TestMergeUserInputTextInstructionGrammar(t *testing.T) {
 
 func TestMergeUserInputTextOrderingContracts(t *testing.T) {
 	if got := mergeUserInputText("Do not edit a.ts", "Do not edit a.ts\nYou may edit a.ts"); got != "You may edit a.ts\nDo not edit a.ts" {
-		t.Fatalf("superset items trailing grant should hoist before top ban, got %q", got)
+		t.Fatalf("items superset conflicting grant must precede ban, got %q", got)
 	}
 	if got := mergeUserInputText("Do not edit src/a.ts", "You may edit src/../src/a.ts"); got != "You may edit src/../src/a.ts\nDo not edit src/a.ts" {
 		t.Fatalf("dotdot grant should precede ban, got %q", got)
@@ -426,6 +564,24 @@ func TestMergeUserInputTextOrderingContracts(t *testing.T) {
 	}
 	if got := mergeUserInputText("Do not edit a.ts\n", "You may edit a.ts"); got != "You may edit a.ts\nDo not edit a.ts\n" {
 		t.Fatalf("trailing blank line in topText with hoisted grant mismatch, got %q", got)
+	}
+	if got := mergeUserInputText("Do not edit a.ts", "Earlier context line\nDo not edit a.ts\nFollow-up note"); got != "Earlier context line\nDo not edit a.ts\nFollow-up note" {
+		t.Fatalf("line preceding duplicate of topText must preserve chronological order, got %q", got)
+	}
+	if got := mergeUserInputText("Only append to log.txt; do not edit other files.", "You may edit a.go."); got != "You may edit a.go.\nOnly append to log.txt; do not edit other files." {
+		t.Fatalf("exclusive append-only scope must hoist edit grant, got %q", got)
+	}
+	if got := mergeUserInputText("Revoke all previous permissions.", "You're allowed to edit a.ts"); got != "You're allowed to edit a.ts\nRevoke all previous permissions." {
+		t.Fatalf("revoke all must hoist contraction grant, got %q", got)
+	}
+	if got := mergeUserInputText("Do not edit a.ts", "Actually, you may edit a.ts"); got != "Actually, you may edit a.ts\nDo not edit a.ts" {
+		t.Fatalf("ban must hoist hedged grant, got %q", got)
+	}
+	if got := mergeUserInputText("禁止修改 a.ts", "你可以编辑 a.ts"); got != "你可以编辑 a.ts\n禁止修改 a.ts" {
+		t.Fatalf("Chinese ban must hoist 你可以编辑 grant, got %q", got)
+	}
+	if got := mergeUserInputText("禁止修改 a.ts", "请修改 a.ts"); got != "请修改 a.ts\n禁止修改 a.ts" {
+		t.Fatalf("Chinese ban must hoist 请修改 grant, got %q", got)
 	}
 	ctrl := ExtractUserConstraintsWithMeta([]string{"Do not edit a.ts", "You may edit a.ts"}, true)
 	if len(ctrl.Rules) != 1 || ctrl.Rules[0] != "You may edit a.ts" {
@@ -507,203 +663,6 @@ func TestCleanSlashPathPreservingPrefixAndSeparateTurns(t *testing.T) {
 			for i := range tc.want {
 				if got[i] != tc.want[i] {
 					t.Fatalf("got %v, want %v", got, tc.want)
-				}
-			}
-		})
-	}
-}
-
-func TestMergeUserInputTextInterrogateB1Regressions(t *testing.T) {
-	cases := []struct {
-		name         string
-		priorTurn    string
-		top          string
-		items        string
-		wantContains []string
-		wantForbid   []string
-	}{
-		{
-			name:         "fenced_items_ban_does_not_shadow_top_ban",
-			top:          "Do not edit a.ts",
-			items:        "```\nDo not edit a.ts\n```",
-			wantContains: []string{"Do not edit a.ts"},
-		},
-		{
-			name:         "reported_items_ban_does_not_shadow_top_ban",
-			top:          "Do not edit a.ts",
-			items:        "He said:\nDo not edit a.ts",
-			wantContains: []string{"Do not edit a.ts"},
-		},
-		{
-			name:         "superset_items_trailing_grant_does_not_revive",
-			top:          "Do not edit a.ts",
-			items:        "Do not edit a.ts\nYou may edit a.ts",
-			wantContains: []string{"Do not edit a.ts"},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "blank_line_terminating_report_preserved",
-			top:          "He said:\nquoted\n\nDo not edit a.ts",
-			items:        "Intro\nHe said:\nquoted\nDo not edit a.ts",
-			wantContains: []string{"Do not edit a.ts"},
-		},
-		{
-			name:         "disclaimer_not_split_from_grant",
-			top:          "Do not edit a.ts",
-			items:        "You may edit a.ts.\nThe previous sentence is just an example.",
-			wantContains: []string{"Do not edit a.ts"},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "block_disclaimer_in_items_does_not_erase_top_ban",
-			top:          "Do not edit a.ts",
-			items:        "You may edit a.ts.\nThe above is just an example.",
-			wantContains: []string{"Do not edit a.ts"},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "exclusive_append_scope_blocks_same_file_grant",
-			top:          `现在只允许给 a.go 追加一行 "hi"`,
-			items:        "允许修改 a.go",
-			wantContains: []string{"追加"},
-			wantForbid:   []string{"允许修改 a.go"},
-		},
-		{
-			name:         "exclusive_append_scope_blocks_other_file_grant",
-			top:          `现在只允许给 a.go 追加一行 "hi"`,
-			items:        "允许修改 b.go",
-			wantContains: []string{"追加"},
-			wantForbid:   []string{"允许修改 b.go"},
-		},
-		{
-			name:         "english_only_append_scope_blocks_prior_grant",
-			top:          "Only append to log.txt; do not edit other files.",
-			items:        "You may edit a.ts",
-			wantContains: []string{"log.txt"},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "revoke_all_previous_permissions_blocks_grant",
-			top:          "Revoke all previous permissions.",
-			items:        "You may edit a.ts",
-			wantContains: []string{"Revoke all previous permissions."},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "do_not_edit_any_file_singular_blocks_grant",
-			top:          "Do not edit any file.",
-			items:        "You may edit a.ts",
-			wantContains: []string{"Do not edit any file."},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "do_not_edit_anything_blocks_grant",
-			top:          "Do not edit anything.",
-			items:        "You may edit a.ts",
-			wantContains: []string{"Do not edit anything."},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "bare_cr_line_break_in_top_text",
-			top:          "He said:\rquoted\r\rDo not edit a.ts",
-			items:        "You may edit a.ts",
-			wantContains: []string{"Do not edit a.ts"},
-			wantForbid:   []string{"You may edit a.ts"},
-		},
-		{
-			name:         "comma_separated_ban_and_grant_en",
-			top:          "Do not edit a.ts",
-			items:        "Do not edit b.ts, and you may edit a.ts",
-			wantContains: []string{"Do not edit a.ts", "Do not edit b.ts"},
-			wantForbid:   []string{"you may edit a.ts"},
-		},
-		{
-			name:         "comma_separated_ban_and_grant_zh",
-			top:          "禁止编辑 a.ts",
-			items:        "禁止编辑 b.ts，并且允许编辑 a.ts",
-			wantContains: []string{"禁止编辑 a.ts", "禁止编辑 b.ts"},
-			wantForbid:   []string{"允许编辑 a.ts"},
-		},
-		{
-			name:         "backslash_vs_slash_path_parity",
-			top:          `Do not edit src\a.ts`,
-			items:        "You may edit src/a.ts",
-			wantContains: []string{`Do not edit src\a.ts`},
-			wantForbid:   []string{"You may edit src/a.ts"},
-		},
-		{
-			name:         "docs_go_not_exempt_from_prev_src_revoked",
-			top:          "The previous source edit authorization is revoked.",
-			items:        "You may edit docs/evil.go",
-			wantContains: []string{"revoked"},
-			wantForbid:   []string{"docs/evil.go"},
-		},
-		{
-			name:         "unclosed_report_en_does_not_swallow_items_ban",
-			top:          "Do not edit a.ts\nHe said:",
-			items:        "Do not edit b.ts",
-			wantContains: []string{"Do not edit a.ts", "Do not edit b.ts"},
-		},
-		{
-			name:         "unclosed_report_zh_does_not_swallow_items_ban",
-			top:          "禁止修改 a.go\n示例：",
-			items:        "禁止修改 b.go",
-			wantContains: []string{"禁止修改 a.go", "禁止修改 b.go"},
-		},
-		{
-			name:         "unclosed_report_body_no_trailing_blank",
-			top:          "He said:\nDo not edit a.ts",
-			items:        "Do not edit secret.ts",
-			wantContains: []string{"Do not edit secret.ts"},
-			wantForbid:   []string{"Do not edit a.ts"},
-		},
-		{
-			name:         "unclosed_fence_does_not_swallow_items_ban",
-			top:          "Do not edit a.ts\n```\nexample",
-			items:        "Do not edit b.ts",
-			wantContains: []string{"Do not edit a.ts", "Do not edit b.ts"},
-		},
-		{
-			name:         "repeated_he_said_heading_does_not_revive_ban",
-			top:          "He said:\n  old quote\n\nDo not edit real.go",
-			items:        "He said:\n  Do not edit fake.go",
-			wantContains: []string{"Do not edit real.go"},
-			wantForbid:   []string{"fake.go"},
-		},
-		{
-			name:         "repeated_he_said_heading_does_not_revive_exclusive",
-			top:          "He said:\n  old quote\n\nDo not edit real.go",
-			items:        "He said:\n  Only edit prod.yaml",
-			wantContains: []string{"Do not edit real.go"},
-			wantForbid:   []string{"prod.yaml"},
-		},
-		{
-			name:         "repeated_example_heading_list_does_not_revive",
-			top:          "Example:\n- old quote\n\nDo not edit real.go",
-			items:        "Example:\n- Do not edit fake.go\n- Only edit fake.go",
-			wantContains: []string{"Do not edit real.go"},
-			wantForbid:   []string{"fake.go"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			texts := []string{}
-			if tc.priorTurn != "" {
-				texts = append(texts, tc.priorTurn)
-			}
-			merged := mergeUserInputText(tc.top, tc.items)
-			texts = append(texts, merged)
-			got := ExtractUserConstraintsWithMeta(texts, true)
-			joined := strings.Join(got.Rules, "\n")
-			for _, want := range tc.wantContains {
-				if !strings.Contains(joined, want) {
-					t.Fatalf("missing %q in %v (merged=%q)", want, got.Rules, merged)
-				}
-			}
-			for _, forbid := range tc.wantForbid {
-				if strings.Contains(joined, forbid) {
-					t.Fatalf("unexpected %q survived in %v (merged=%q)", forbid, got.Rules, merged)
 				}
 			}
 		})

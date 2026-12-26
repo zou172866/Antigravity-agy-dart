@@ -1,12 +1,51 @@
 package contexttools
 
 import (
+	"context"
 	"sync"
 	"time"
 
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
+	"agy-dart/internal/store"
 )
+
+type dbSnapshotSink struct {
+	ctx       context.Context
+	db        *store.DB
+	sessionID identity.SessionID
+	worktree  string
+}
+
+func (s *dbSnapshotSink) SaveSnapshot(id, label, content string) error {
+	if s == nil || s.db == nil || content == "" {
+		return nil
+	}
+	err := s.db.Update(s.ctx, func(tx *store.Tx) error {
+		_, iErr := tx.IndexContent(store.IndexInput{
+			SourceID:  id,
+			SessionID: s.sessionID,
+			Worktree:  s.worktree,
+			Agent:     "antigravity",
+			Kind:      "execution-snapshot",
+			Label:     label,
+			Content:   content,
+			Dedup:     false,
+		})
+		return iErr
+	})
+	if err == nil {
+		_, _ = s.db.PruneExecutionSnapshots(s.ctx, 32)
+	}
+	return err
+}
+
+func (s *dbSnapshotSink) DiscardSnapshot(id string) error {
+	if s == nil || s.db == nil || id == "" {
+		return nil
+	}
+	return s.db.DeleteSourceByID(s.ctx, id)
+}
 
 type issuedInstructionEntry struct {
 	src       handoff.UserInstructionSource

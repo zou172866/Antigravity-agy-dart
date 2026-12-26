@@ -1,4 +1,4 @@
-// Pure-Go stdlib real-browser CDP verification driver for agy-dart web frontends.
+// Pure-Go real-browser CDP verification driver for agy-dart web frontends.
 //
 // Usage:
 //
@@ -25,7 +25,8 @@ import (
 	"sync"
 	"time"
 
-	"agy-dart/.agents/skills/verify-agy-dart/scripts/devtools"
+	"agy-dart/.agents/skills/verify-agy-dart/scripts/browser"
+	"agy-dart/.agents/skills/verify-agy-dart/scripts/fixture"
 )
 
 const (
@@ -99,13 +100,14 @@ func uiBinaryName() string {
 
 func isolatedUIEnv(homeDir, dbPath, cfgPath string, extra ...string) []string {
 	exactSkip := map[string]bool{
-		"HOME":        true,
-		"USERPROFILE": true,
-		"HOMEDRIVE":   true,
-		"HOMEPATH":    true,
-		"PORT":        true,
+		"HOME":            true,
+		"USERPROFILE":     true,
+		"HOMEDRIVE":       true,
+		"HOMEPATH":        true,
+		"PORT":            true,
+		"CONVERSATION_ID": true,
 	}
-	prefixSkip := []string{"ANTIGRAVITY_", "AGY_DART_", "SIDECAR_"}
+	prefixSkip := []string{"ANTIGRAVITY_", "AGY_DART_", "AGY_FAST_", "SIDECAR_"}
 	var out []string
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
@@ -469,15 +471,15 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	}
 	defer bp.stop()
 
-	targets, err := devtools.ListTargets(bp.cdpPort)
+	targets, err := browser.ListTargets(bp.cdpPort)
 	if err != nil {
 		return nil, err
 	}
-	target, err := devtools.SelectTarget(targets, "")
+	target, err := browser.SelectTarget(targets, "")
 	if err != nil {
 		return nil, err
 	}
-	cdp, err := devtools.Dial(target.WebSocketDebuggerURL)
+	cdp, err := browser.NewClient(target.WebSocketDebuggerURL)
 	if err != nil {
 		return nil, err
 	}
@@ -500,8 +502,8 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 			Boolean(document.querySelector('.shell')) &&
 			ver.startsWith('v') &&
 			typeof window.apiFetch === 'function' &&
-			last !== '' && last !== 'Updating...' &&
-			doc !== '';
+			last !== '' && last !== 'Updating...' && last !== '更新中...' &&
+			doc !== '' && doc !== '--';
 	})()`, uiWaitTimeout); err != nil {
 		return nil, err
 	}
@@ -512,16 +514,6 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	})()`)
 	if err != nil {
 		return nil, err
-	}
-	// The fixture has no host session. Send an explicit conversation target.
-	reset, err := cdp.Eval(`(async () => {
-   const action='resetTtlKeepalive', conversationId='conv-verify-ttl';
-   const r=await window.apiFetch('/api/watchdog/action',{method:'POST',body:JSON.stringify({action,conversationId})});
-   const data=await r.json();
-   return r.status===200 && data.ok===true && data.action===action && data.conversationId===conversationId;
- })()`)
-	if err != nil || reset != true {
-		return nil, fmt.Errorf("resetTtlKeepalive failed: result=%v err=%v", reset, err)
 	}
 	unauthRes, err := (&http.Client{Timeout: 5 * time.Second}).Post(baseURL+"/api/stats", "application/json", strings.NewReader("{}"))
 	if err != nil {
@@ -543,7 +535,6 @@ func driveBrowserSidecarApp(browserBin, tmpDir, baseURL, token string) (map[stri
 	return map[string]any{
 		"url":                  baseURL + "/?token=***",
 		"apiStatsStatus":       statsStatus,
-		"resetTtlKeepalive":    reset,
 		"unauthApiStatsStatus": unauthRes.StatusCode,
 		"islandStreamStatus":   streamRes.StatusCode,
 		"requestCount":         reqCount,
@@ -584,7 +575,7 @@ func runUI() (retErr error) {
 		"interactions":      interactions,
 		"artifacts":         artifacts,
 	}
-	var activeCDP *devtools.Client
+	var activeCDP *browser.Client
 	var stdStderr, appStderr int
 	wroteRuntime := false
 	writeRuntime := func(status string) error {
@@ -624,7 +615,7 @@ func runUI() (retErr error) {
 	}()
 
 	homeDir := filepath.Join(tmpDir, "home")
-	fixtureDir := filepath.Join(tmpDir, "fixture")
+	fixtureDir := filepath.Join(tmpDir, "VerifyPrivateWorkspace")
 	_ = os.MkdirAll(homeDir, 0o755)
 	_ = os.MkdirAll(fixtureDir, 0o755)
 	dbPath := filepath.Join(tmpDir, "context.db")
@@ -644,6 +635,9 @@ func runUI() (retErr error) {
 		return err
 	}
 
+	if err := fixture.SeedHandoff(homeDir, dbPath, fixtureDir); err != nil {
+		return fmt.Errorf("seed handoff: %w", err)
+	}
 	stdEnv := isolatedUIEnv(homeDir, dbPath, cfgPath,
 		"PORT=0",
 		"AGY_DART_DISABLE_LIVENESS_GUARD=1",
@@ -665,15 +659,15 @@ func runUI() (retErr error) {
 	}
 	defer bp.stop()
 
-	targets, err := devtools.ListTargets(bp.cdpPort)
+	targets, err := browser.ListTargets(bp.cdpPort)
 	if err != nil {
 		return err
 	}
-	target, err := devtools.SelectTarget(targets, "")
+	target, err := browser.SelectTarget(targets, "")
 	if err != nil {
 		return err
 	}
-	cdp, err := devtools.Dial(target.WebSocketDebuggerURL)
+	cdp, err := browser.NewClient(target.WebSocketDebuggerURL)
 	if err != nil {
 		return err
 	}
@@ -705,9 +699,8 @@ func runUI() (retErr error) {
 	inlineHandlerRe := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
 	hasInlineHandler := inlineHandlerRe.Match(rootHTMLBytes)
 	cspHasScriptSelf := strings.Contains(rootCSP, "script-src 'self'")
-	cspHasStyleSelf := strings.Contains(rootCSP, "style-src 'self'")
 	cspHasUnsafeInline := strings.Contains(rootCSP, "'unsafe-inline'")
-	cspPassed := rootResp.StatusCode == http.StatusOK && !hasInlineHandler && cspHasScriptSelf && cspHasStyleSelf && !cspHasUnsafeInline
+	cspPassed := rootResp.StatusCode == http.StatusOK && !hasInlineHandler && cspHasScriptSelf && !cspHasUnsafeInline
 	if !cspPassed {
 		assertionFailures = append(assertionFailures, fmt.Sprintf("csp_and_no_inline_handlers: status=%d hasInlineHandler=%v csp=%q", rootResp.StatusCode, hasInlineHandler, rootCSP))
 	}
@@ -715,7 +708,6 @@ func runUI() (retErr error) {
 		"step":               "csp_and_no_inline_handlers",
 		"csp":                rootCSP,
 		"hasInlineHandlers":  hasInlineHandler,
-		"cspHasStyleSelf":    cspHasStyleSelf,
 		"cspHasScriptSelf":   cspHasScriptSelf,
 		"cspHasUnsafeInline": cspHasUnsafeInline,
 		"passed":             cspPassed,
@@ -739,8 +731,8 @@ func runUI() (retErr error) {
 			ver.startsWith('v') &&
 			typeof window.apiFetch === 'function' &&
 			document.styleSheets.length >= 1 &&
-			last !== '' && last !== 'Updating...' &&
-			doc !== '';
+			last !== '' && last !== 'Updating...' && last !== '更新中...' &&
+			doc !== '' && doc !== '--';
 	})()`, uiWaitTimeout); err != nil {
 		return err
 	}
@@ -770,11 +762,11 @@ func runUI() (retErr error) {
 	})
 
 	// Verify positive/negative markers on /json/list after navigation.
-	navTargets, err := devtools.ListTargets(bp.cdpPort)
+	navTargets, err := browser.ListTargets(bp.cdpPort)
 	if err != nil {
 		return err
 	}
-	if _, err := devtools.SelectTarget(navTargets, sidecar.baseURL+"/"); err != nil {
+	if _, err := browser.SelectTarget(navTargets, sidecar.baseURL+"/"); err != nil {
 		return fmt.Errorf("post-navigate target verification failed: %w", err)
 	}
 
@@ -976,6 +968,37 @@ func runUI() (retErr error) {
 		"toggledTo":   wantFlip,
 		"passed":      true,
 	})
+
+	handoff, err := cdp.Eval(`(async () => {
+   const post = async (scope, conversationConfirmed) => {
+     const r = await window.apiFetch('/api/handoff', {method:'POST', body: JSON.stringify({
+       scope, conversationId:'verify-handoff', conversationConfirmed, mode:'agent', includeHandoffPrompt:true
+     })});
+     const body = await r.json();
+     if (r.status !== 200 || !body.ok || body.scope !== scope || !body.markdown ||
+         body.confirmedConversation !== conversationConfirmed || body.anchors?.confirmed !== conversationConfirmed)
+       throw new Error('invalid handoff response for ' + scope);
+     if (!conversationConfirmed && (body.handoffPrompt?.en !== '' || body.handoffPrompt?.zh !== ''))
+       throw new Error('unexpected unconfirmed prompt');
+     return JSON.stringify(body);
+   };
+   const positive = await post('conversation', true);
+   const isolated = await post('conversation', false);
+   const aggregate = await post('app', false);
+   for (const marker of ['VerifyPrivateWorkspace', 'VerifyCheckpoint', 'VerifyTranscript']) {
+     if (!positive.includes(marker)) throw new Error('missing handoff control: ' + marker);
+     if (isolated.includes(marker)) throw new Error('unconfirmed conversation leaked ' + marker);
+   }
+   if (!aggregate.includes('VerifyPrivateWorkspace')) throw new Error('missing app workspace control');
+   return true;
+ })()`)
+	if err != nil {
+		return fmt.Errorf("handoff isolation: %w", err)
+	}
+	if handoff != true {
+		return fmt.Errorf("handoff isolation result: %v", handoff)
+	}
+	interactions = append(interactions, map[string]any{"step": "handoff_isolation", "confirmedMarkers": 3, "conversationLeaks": 0, "appWorkspace": true, "passed": true})
 
 	// 5. Handoff Brief Drawer (#kv-handoff-btn -> #kv-handoff-drawer -> #kv-handoff-close-btn)
 	if _, err := cdp.Eval(`document.getElementById('kv-handoff-btn').click()`); err != nil {

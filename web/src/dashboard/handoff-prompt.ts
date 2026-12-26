@@ -1,4 +1,9 @@
-import type { HandoffBriefDTO, UILocale } from '../generated/api-contract';
+import type {
+  HandoffBriefDTO,
+  UILocale,
+  UnresolvedFailure,
+  VerificationSlot,
+} from '../generated/api-contract';
 
 export const HANDOFF_GREETING_STORAGE_KEY = 'agy-dart-handoff-greeting';
 export const HANDOFF_GREETING_MODES = ['baby', 'partner', 'wingman', 'none', 'custom'] as const;
@@ -433,6 +438,137 @@ export function formatSemanticPrompt(input: SemanticPromptInput): string {
   return `${header}\n\n${sectionLabel}\n${anchorLines.join('\n')}`;
 }
 
+function firstNonEmptyLine(raw: string | undefined): string {
+  if (!raw) return '';
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
+}
+
+function effectiveUnresolvedCount(slot: VerificationSlot): number {
+  const listed = Array.isArray(slot.unresolvedFailures) ? slot.unresolvedFailures.length : 0;
+  const omitted = Math.max(0, Number(slot.unresolvedFailuresOmitted ?? 0) || 0);
+  const declared = Math.max(0, Number(slot.unresolvedCount ?? 0) || 0);
+  return Math.max(declared, listed + omitted);
+}
+
+function slotMatchesFailure(slot: VerificationSlot, f: UnresolvedFailure): boolean {
+  if (slot.checkKey && f.checkKey) return slot.checkKey === f.checkKey;
+  if (slot.command && f.command) return slot.command.trim() === f.command.trim();
+  return false;
+}
+
+function redactOptionalPromptField(raw: string | undefined): string {
+  if (!raw) return '';
+  return redactDisplayAnchor(raw);
+}
+
+function formatUnresolvedBadge(total: number, omitted: number, lang: UILocale): string {
+  if (lang === 'zh') {
+    return omitted > 0
+      ? `未解决 ${total} 项；另 ${omitted} 项未解决，调用 ctx_resume 恢复`
+      : `未解决 ${total} 项`;
+  }
+  return omitted > 0
+    ? `${total} unresolved; +${omitted} more unresolved; recover via ctx_resume`
+    : `${total} unresolved`;
+}
+
+function attachUnresolvedBadge(msg: string, badge: string, lang: UILocale): string {
+  if (!badge) return msg;
+  if (!msg) return badge;
+  return lang === 'zh' ? `${msg}（${badge}）` : `${msg} (${badge})`;
+}
+
+function appendPromptChecksForSlot(
+  kind: 'test' | 'build',
+  slot: VerificationSlot | null | undefined,
+  lang: UILocale,
+  passingChecks: SemanticPromptCheck[],
+  failingChecks: SemanticPromptCheck[]
+): void {
+  if (!slot) return;
+  const totalUnresolved = effectiveUnresolvedCount(slot);
+  const failures = Array.isArray(slot.unresolvedFailures) ? slot.unresolvedFailures : [];
+
+  if (slot.ok) {
+    passingChecks.push({
+      kind,
+      command: redactOptionalPromptField(slot.command) || undefined,
+      summary: redactOptionalPromptField(slot.summary) || undefined,
+      sourceId: redactOptionalPromptField(slot.sourceId) || undefined,
+    });
+    if (totalUnresolved === 0) return;
+
+    const omitted = Math.max(0, totalUnresolved - failures.length);
+    if (failures.length > 0) {
+      const badge = formatUnresolvedBadge(totalUnresolved, omitted, lang);
+      failures.forEach((f, idx) => {
+        const fk = f.kind || kind;
+        const cmd = redactOptionalPromptField(f.command);
+        const rawMsg = redactOptionalPromptField(firstNonEmptyLine(f.failureExcerpt) || f.summary);
+        const msg = idx === 0 ? attachUnresolvedBadge(rawMsg, badge, lang) : rawMsg;
+        const srcId = redactOptionalPromptField(f.sourceId);
+        failingChecks.push({
+          kind: fk,
+          command: cmd || undefined,
+          firstErrorLine: msg || undefined,
+          sourceId: srcId || undefined,
+        });
+      });
+      return;
+    }
+
+    const srcId = redactOptionalPromptField(slot.previousFailure?.sourceId || slot.sourceId);
+    failingChecks.push({
+      kind,
+      summary:
+        lang === 'zh'
+          ? `未解决 ${totalUnresolved} 项失败（详情已省略；调用 ctx_resume 恢复）`
+          : `${totalUnresolved} unresolved failure(s) omitted; recover via ctx_resume`,
+      sourceId: srcId || undefined,
+    });
+    return;
+  }
+
+  const slotInFailures = failures.some((f) => slotMatchesFailure(slot, f));
+  const shownCount = failures.length > 0 ? failures.length + (slotInFailures ? 0 : 1) : 1;
+  const effectiveTotal = Math.max(totalUnresolved, shownCount);
+  const omitted = Math.max(0, effectiveTotal - shownCount);
+  const badge =
+    effectiveTotal > 1 || omitted > 0 ? formatUnresolvedBadge(effectiveTotal, omitted, lang) : '';
+  let badged = false;
+
+  const pushFailure = (
+    fk: string,
+    command: string | undefined,
+    excerpt: string | undefined,
+    summary: string | undefined,
+    sourceId: string | undefined
+  ): void => {
+    const cmd = redactOptionalPromptField(command);
+    const rawMsg = redactOptionalPromptField(firstNonEmptyLine(excerpt) || summary);
+    const msg = !badged && badge ? attachUnresolvedBadge(rawMsg, badge, lang) : rawMsg;
+    if (badge) badged = true;
+    const srcId = redactOptionalPromptField(sourceId);
+    failingChecks.push({
+      kind: fk,
+      command: cmd || undefined,
+      firstErrorLine: msg || undefined,
+      sourceId: srcId || undefined,
+    });
+  };
+
+  if (failures.length === 0 || !slotInFailures) {
+    pushFailure(kind, slot.command, slot.failureExcerpt, slot.summary, slot.sourceId);
+  }
+  for (const f of failures) {
+    pushFailure(f.kind || kind, f.command, f.failureExcerpt, f.summary, f.sourceId);
+  }
+}
+
 export function buildSemanticHandoffPrompt(
   brief: HandoffBriefDTO,
   lang: UILocale,
@@ -440,24 +576,8 @@ export function buildSemanticHandoffPrompt(
 ): string {
   const failingChecks: SemanticPromptCheck[] = [];
   const passingChecks: SemanticPromptCheck[] = [];
-  if (brief.checkpoint?.lastTest) {
-    const chk: SemanticPromptCheck = {
-      kind: 'test',
-      command: brief.checkpoint.lastTest.command,
-      summary: brief.checkpoint.lastTest.summary,
-    };
-    if (brief.checkpoint.lastTest.ok) passingChecks.push(chk);
-    else failingChecks.push(chk);
-  }
-  if (brief.checkpoint?.lastBuild) {
-    const chk: SemanticPromptCheck = {
-      kind: 'build',
-      command: brief.checkpoint.lastBuild.command,
-      summary: brief.checkpoint.lastBuild.summary,
-    };
-    if (brief.checkpoint.lastBuild.ok) passingChecks.push(chk);
-    else failingChecks.push(chk);
-  }
+  appendPromptChecksForSlot('test', brief.checkpoint?.lastTest, lang, passingChecks, failingChecks);
+  appendPromptChecksForSlot('build', brief.checkpoint?.lastBuild, lang, passingChecks, failingChecks);
   return formatSemanticPrompt({
     confirmedConversation: true,
     secretRedactionEnabled: true,
@@ -475,25 +595,85 @@ export function buildSemanticHandoffPrompt(
       recentSources: brief.recentSources?.slice(0, 6).map((s) => ({ id: s.id, label: s.label })),
       nextTasks: brief.openTasks?.slice(0, 5),
       resumeSameWindow: brief.sessionId ? `ctx_resume(sessionId='${brief.sessionId}')` : undefined,
-      resumeCrossWindow: brief.sessionId ? `ctx_resume(sessionId='${brief.sessionId}')` : undefined,
+      resumeCrossWindow: brief.sessionId
+        ? `ctx_resume({"sessionId":${JSON.stringify(brief.sessionId)}})`
+        : undefined,
     },
   });
 }
 
+function formatCompactUnresolvedPart(
+  key: 'unresolvedTests' | 'unresolvedBuilds',
+  failures: UnresolvedFailure[],
+  total: number
+): string {
+  if (failures.length === 0) return `${key}=${total}`;
+  const first = failures[0]!;
+  const cmd = flattenDisplayAnchor(redactDisplayAnchor(first.command || ''), 48);
+  const err = flattenDisplayAnchor(
+    redactDisplayAnchor(firstNonEmptyLine(first.failureExcerpt) || first.summary || ''),
+    72
+  );
+  const detail = cmd && err ? `${cmd}: ${err}` : cmd || err;
+  if (!detail) return `${key}=${total}`;
+  const more = total > 1 ? `; +${total - 1} more` : '';
+  return `${key}=${total}(${detail}${more})`;
+}
+
+function appendCompactSlotParts(
+  kind: 'test' | 'build',
+  slot: VerificationSlot | null | undefined,
+  parts: string[]
+): void {
+  if (!slot) return;
+  const totalUnresolved = effectiveUnresolvedCount(slot);
+  const failures = Array.isArray(slot.unresolvedFailures) ? slot.unresolvedFailures : [];
+  const passKey = kind === 'build' ? 'passingBuild' : 'passingTest';
+  const failKey = kind === 'build' ? 'failingBuild' : 'failingTest';
+  const unresolvedKey = kind === 'build' ? 'unresolvedBuilds' : 'unresolvedTests';
+
+  if (slot.ok) {
+    if (totalUnresolved === 0) return;
+    const passCmd = flattenDisplayAnchor(redactDisplayAnchor(slot.command || ''), 48);
+    if (passCmd) parts.push(`${passKey}=${passCmd}`);
+    parts.push(formatCompactUnresolvedPart(unresolvedKey, failures, totalUnresolved));
+    return;
+  }
+
+  const failCmd = flattenDisplayAnchor(redactDisplayAnchor(slot.command || kind), 48);
+  const failErr = flattenDisplayAnchor(
+    redactDisplayAnchor(firstNonEmptyLine(slot.failureExcerpt) || slot.summary || ''),
+    72
+  );
+  parts.push(failErr ? `${failKey}=${failCmd}: ${failErr}` : `${failKey}=${failCmd}`);
+  if (totalUnresolved > 1) {
+    const distinct = failures.filter((f) => !slotMatchesFailure(slot, f));
+    parts.push(
+      formatCompactUnresolvedPart(
+        unresolvedKey,
+        distinct.length > 0 ? distinct : failures,
+        totalUnresolved
+      )
+    );
+  }
+}
+
 export function buildCompactCommand(brief: HandoffBriefDTO, lang: UILocale): string {
   const parts: string[] = [];
-  if (brief.branch) parts.push(`branch=${brief.branch}`);
+  if (brief.branch) {
+    parts.push(`branch=${flattenDisplayAnchor(redactDisplayAnchor(brief.branch), 64)}`);
+  }
   if (brief.checkpoint?.modifiedFiles?.length) {
-    parts.push(`files=${brief.checkpoint.modifiedFiles.slice(0, 6).join(',')}`);
+    const safeFiles = brief.checkpoint.modifiedFiles
+      .slice(0, 6)
+      .map((f) => flattenDisplayAnchor(redactDisplayAnchor(f), 64))
+      .filter(Boolean);
+    if (safeFiles.length > 0) parts.push(`files=${safeFiles.join(',')}`);
   }
-  if (brief.checkpoint?.lastTest && !brief.checkpoint.lastTest.ok) {
-    parts.push(`failingTest=${brief.checkpoint.lastTest.command}`);
-  }
-  if (brief.checkpoint?.lastBuild && !brief.checkpoint.lastBuild.ok) {
-    parts.push(`failingBuild=${brief.checkpoint.lastBuild.command}`);
-  }
+  appendCompactSlotParts('test', brief.checkpoint?.lastTest, parts);
+  appendCompactSlotParts('build', brief.checkpoint?.lastBuild, parts);
   if (brief.sessionId) {
-    parts.push(`ctx_resume(${brief.sessionId})`);
+    parts.push(`ctx_resume(${flattenDisplayAnchor(redactDisplayAnchor(brief.sessionId), 64)})`);
   }
   const suffix = parts.length > 0 ? ` [${parts.join(' | ')}]` : '';
   return lang === 'zh'

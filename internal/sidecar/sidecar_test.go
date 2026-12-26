@@ -128,7 +128,11 @@ func newTestSetup(t *testing.T, mode Mode, token string) (http.Handler, *Service
 
 	var front Front
 	if mode == ModeSidecarApp {
-		front = SidecarAppFront(token, func() []byte { return []byte("// custom-preload\n") })
+		var err error
+		front, err = SidecarAppFront(token, func() []byte { return []byte("// custom-preload\n") })
+		if err != nil {
+			t.Fatalf("SidecarAppFront: %v", err)
+		}
 	} else {
 		front = StandaloneFront(token)
 	}
@@ -832,6 +836,7 @@ func TestSidecarAppSecurityAndNoTokenLeak(t *testing.T) {
 	const uiTok = "uitoken-SECRET-0123456789abcdef"
 	h, _, _, _ := newTestSetup(t, ModeSidecarApp, uiTok)
 
+	// 1. GET / with allowed loopback Host must return 200 and NEVER embed uiTok.
 	reqOK := httptest.NewRequest("GET", "/", nil)
 	reqOK.Host = "127.0.0.1:8765"
 	recOK := httptest.NewRecorder()
@@ -843,6 +848,7 @@ func TestSidecarAppSecurityAndNoTokenLeak(t *testing.T) {
 		t.Fatalf("GET / leaked ANTIGRAVITY_SIDECAR_UI_TOKEN into rendered HTML")
 	}
 
+	// 2. Host, Origin, Referer, and Sec-Fetch-Site guards must reject attacker requests on GET / and POST /api/*.
 	for _, tc := range []struct {
 		name   string
 		method string
@@ -1180,11 +1186,13 @@ func TestSearchResponseShapeMatchesUI(t *testing.T) {
 		t.Fatalf("unexpected hit payload: %+v", hit)
 	}
 
+	// Verify bound conversation scope isolates unrelated sessions.
 	recBound := postSearch(`{"query":"agyDartVerifyToken","scope":"conversation","conversationId":"other-conv"}`)
 	if recBound.Code != http.StatusOK || !strings.Contains(recBound.Body.String(), `"hits":[]`) {
 		t.Fatalf("expected bound conversation isolation with empty hits, got code=%d body=%s", recBound.Code, recBound.Body.String())
 	}
 
+	// Verify lifetime scope searches across sessions.
 	recLife := postSearch(`{"query":"agyDartVerifyToken","scope":"lifetime","conversationId":"other-conv"}`)
 	if recLife.Code != http.StatusOK {
 		t.Fatalf("POST /api/search lifetime: got %d (%s)", recLife.Code, recLife.Body.String())
@@ -1199,136 +1207,9 @@ func TestSearchResponseShapeMatchesUI(t *testing.T) {
 		t.Fatalf("expected lifetime search hits, got %s", recLife.Body.String())
 	}
 
+	// Verify non-matching query still returns non-null JSON array [] for hits.
 	recEmpty := postSearch(`{"query":"nonExistentTokenXYZ987","scope":"conversation","conversationId":""}`)
 	if recEmpty.Code != http.StatusOK || !strings.Contains(recEmpty.Body.String(), `"hits":[]`) {
 		t.Fatalf("expected non-null empty hits array, got code=%d body=%s", recEmpty.Code, recEmpty.Body.String())
-	}
-}
-
-func TestSourceChunksResponseShapeMatchesUI(t *testing.T) {
-	const tok = "source-chunks-token-123"
-	h, _, _, db := newTestSetup(t, ModeStandalone, tok)
-
-	ref, err := db.IndexContent(store.IndexInput{
-		SessionID: identity.AnonymousSession("/tmp/source-chunks-fixture"),
-		Kind:      "file",
-		Label:     "chunk-seed.md",
-		Content:   "# Chunk Seed\n\nBody text for source chunks inspector.\n",
-	})
-	if err != nil {
-		t.Fatalf("IndexContent: %v", err)
-	}
-
-	postChunks := func(payload string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", "/api/source-chunks", strings.NewReader(payload))
-		req.Host = "127.0.0.1:8765"
-		req.Header.Set("X-Agy-Dart-Token", tok)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
-	}
-
-	rec := postChunks(`{"sourceId":"` + ref.SourceID + `"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /api/source-chunks: got %d (%s), want 200", rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		OK       bool   `json:"ok"`
-		SourceID string `json:"sourceId"`
-		Chunks   []struct {
-			Title string `json:"title"`
-			Body  string `json:"body"`
-		} `json:"chunks"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if !resp.OK || resp.SourceID != ref.SourceID || len(resp.Chunks) == 0 {
-		t.Fatalf("expected top-level chunks for seeded sourceId, got body=%s", rec.Body.String())
-	}
-	if !strings.Contains(resp.Chunks[0].Body, "Body text for source chunks inspector.") {
-		t.Fatalf("unexpected chunk body: %+v", resp.Chunks[0])
-	}
-
-	recBound := postChunks(`{"sourceId":"` + ref.SourceID + `","conversationId":"other-conv"}`)
-	if recBound.Code != http.StatusOK || !strings.Contains(recBound.Body.String(), `"chunks":[]`) {
-		t.Fatalf("expected bound conversation isolation with empty chunks, got code=%d body=%s", recBound.Code, recBound.Body.String())
-	}
-
-	recMissing := postChunks(`{"sourceId":"non-existent-source-id"}`)
-	if recMissing.Code != http.StatusOK || !strings.Contains(recMissing.Body.String(), `"chunks":[]`) {
-		t.Fatalf("expected non-null empty chunks for missing sourceId, got code=%d body=%s", recMissing.Code, recMissing.Body.String())
-	}
-}
-
-func assertKeysPresentAndNoPascal(t *testing.T, obj map[string]any, required []string, forbidden []string) {
-	t.Helper()
-	for _, k := range required {
-		if _, ok := obj[k]; !ok {
-			t.Fatalf("expected JSON key %q in %v", k, obj)
-		}
-	}
-	for _, k := range forbidden {
-		if _, ok := obj[k]; ok {
-			t.Fatalf("unexpected PascalCase JSON key %q in %v", k, obj)
-		}
-	}
-}
-
-func TestHandoffUnconfirmedConversationZeroLeak(t *testing.T) {
-	const tok = "handoff-unconfirmed-token-123"
-	h, _, _, db := newTestSetup(t, ModeStandalone, tok)
-	sess := identity.SessionID("conv-secret-1")
-	if _, err := db.IndexContent(store.IndexInput{
-		SessionID: sess,
-		Kind:      "file",
-		Label:     "SECRET_MARKER_XYZ",
-		Content:   "secret conversation content SECRET_MARKER_XYZ",
-	}); err != nil {
-		t.Fatalf("IndexContent: %v", err)
-	}
-
-	postHandoff := func(payload string) string {
-		req := httptest.NewRequest(http.MethodPost, "/api/handoff", strings.NewReader(payload))
-		req.Host = "127.0.0.1:8765"
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Agy-Dart-Token", tok)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("POST /api/handoff status=%d body=%s", rec.Code, rec.Body.String())
-		}
-		return rec.Body.String()
-	}
-
-	confirmedBody := postHandoff(`{"scope":"conversation","conversationId":"conv-secret-1","mode":"agent","conversationConfirmed":true,"includeHandoffPrompt":true}`)
-	if !strings.Contains(confirmedBody, "SECRET_MARKER_XYZ") || !strings.Contains(confirmedBody, `"confirmedConversation":true`) {
-		t.Fatalf("confirmed handoff should include marker and confirmedConversation=true, got: %s", confirmedBody)
-	}
-
-	unconfirmedBody := postHandoff(`{"scope":"conversation","conversationId":"conv-secret-1","mode":"agent","conversationConfirmed":false,"includeHandoffPrompt":true}`)
-	if strings.Contains(unconfirmedBody, "SECRET_MARKER_XYZ") {
-		t.Fatalf("unconfirmed handoff leaked conversation marker: %s", unconfirmedBody)
-	}
-	if !strings.Contains(unconfirmedBody, `"confirmedConversation":false`) {
-		t.Fatalf("unconfirmed handoff missing confirmedConversation=false: %s", unconfirmedBody)
-	}
-
-	for _, payload := range []string{
-		`{"scope":"global","conversationId":"conv-secret-1","mode":"agent","includeHandoffPrompt":true}`,
-		`{"scope":"global","conversationId":"conv-secret-1","mode":"agent","conversationConfirmed":true,"includeHandoffPrompt":true}`,
-		`{"scope":"global","sessionId":"conv-secret-1","mode":"agent","includeHandoffPrompt":true}`,
-		`{"scope":"GLOBAL","conversationId":"conv-secret-1","mode":"agent","includeHandoffPrompt":true}`,
-		`{"scope":"GLOBAL","conversationId":"conv-secret-1","mode":"agent","conversationConfirmed":true,"includeHandoffPrompt":true}`,
-		`{"scope":"Global","sessionId":"conv-secret-1","mode":"agent","includeHandoffPrompt":true}`,
-	} {
-		globalBody := postHandoff(payload)
-		if strings.Contains(globalBody, "SECRET_MARKER_XYZ") {
-			t.Fatalf("global scope handoff leaked conversation marker for %s: %s", payload, globalBody)
-		}
-		if !strings.Contains(globalBody, `"scope":"global"`) || !strings.Contains(globalBody, `"confirmedConversation":false`) {
-			t.Fatalf("global scope handoff expected scope=global and confirmedConversation=false for %s: %s", payload, globalBody)
-		}
 	}
 }

@@ -81,6 +81,18 @@ function StatsView({ data, canRefresh, isRefreshing, onRefresh }: StatsViewProps
   const bd = asRecord(s.breakdown);
   const ghost = asRecord(data.ghost);
   const roi = asRecord(data.featureRoi);
+  const netRoi = asRecord(data.netRoi);
+  const netTracked = Number(netRoi.trackedSessions || 0);
+  const netZeroTrigger = Number(netRoi.zeroTriggerSessions || 0);
+  const netZeroPct = Number(netRoi.zeroTriggerPct || 0);
+  const netCurrentMode = String(netRoi.currentToolLoading || 'fast-eager');
+  const netRecMode = String(netRoi.recommendedToolLoading || '');
+  const netStandingTax = Number(netRoi.totalStandingTaxTokens || 0);
+  const netStandingPerSess = Number(netRoi.standingTaxTokensPerSession || 0);
+  const netHonestSaved = Number(netRoi.honestTokensSaved || 0);
+  const netSingleTurn = Number(netRoi.netTokensSingleTurn || 0);
+  const netShowLazyCallout =
+    netRecMode === 'lazy' && netCurrentMode !== 'lazy' && Boolean(netRoi.recommendation);
 
   const savingsPct = Number(s.savingsPercent || 0);
   const totalRawBytes = Number(s.totalRawBytes || 0);
@@ -89,19 +101,19 @@ function StatsView({ data, canRefresh, isRefreshing, onRefresh }: StatsViewProps
 
   const kpis: Array<{ label: string; val: string; sub: string }> = [
     {
-      label: 'Tokens Kept Out',
+      label: 'Rough Equivalent',
       val: `~${fmtNum(s.tokensKeptOut)}`,
-      sub: `${fmtBytes(s.keptOutBytes)} saved`,
+      sub: `${fmtBytes(s.keptOutBytes)} net (${Number(s.netBytes || 0)} B)`,
     },
     {
       label: 'Operations',
       val: fmtNum(s.calls),
-      sub: `exec:${bd.executions || 0} idx:${bd.indexes || 0} fast:${bd.fastTools || 0} cli:${bd.cliFilters || 0} dedup:${bd.dedups || 0} guard:${bd.interceptions || 0}`,
+      sub: `exec:${bd.executions || 0} idx:${bd.indexes || 0} fast:${bd.fastTools || 0} cli:${bd.cliFilters || 0} dedup:${bd.dedups || 0} guard:${bd.interceptions || 0}${Number(bd.legacyCalls || 0) > 0 ? ` legacy:${bd.legacyCalls}` : ''}`,
     },
     {
-      label: 'Raw Handled',
+      label: 'Comparable Output',
       val: fmtBytes(totalRawBytes),
-      sub: `Fed to LLM: ${fmtBytes(totalReturnedBytes)}`,
+      sub: `Tool replies: ${fmtBytes(totalReturnedBytes)}`,
     },
   ];
 
@@ -117,13 +129,13 @@ function StatsView({ data, canRefresh, isRefreshing, onRefresh }: StatsViewProps
 
   const footprintRows = [
     {
-      label: 'Without agy-dart',
+      label: 'Baseline output',
       pct: totalRawBytes > 0 ? 100 : 0,
       cls: 'muted',
       val: fmtBytes(totalRawBytes),
     },
     {
-      label: 'With agy-dart',
+      label: 'Tool replies',
       pct: Math.round(ratio * 100),
       cls: 'ok',
       val: fmtBytes(totalReturnedBytes),
@@ -177,6 +189,40 @@ function StatsView({ data, canRefresh, isRefreshing, onRefresh }: StatsViewProps
 
       {ghost.recommendation ? <div class="callout">{String(ghost.recommendation)}</div> : null}
 
+      {netTracked > 0 ? (
+        <div class="panel">
+          <div class="hdr">
+            <div class="sec-title">Net ROI</div>
+            <div class="hdr-left">
+              <span class={`badge ${netCurrentMode === 'lazy' ? 'ok' : 'info'} mono`}>
+                {netCurrentMode}
+              </span>
+              <span class="badge">
+                {`${fmtNum(netZeroTrigger)}/${fmtNum(netTracked)} zero-trigger (${netZeroPct}%)`}
+              </span>
+            </div>
+          </div>
+          <div class="grid">
+            <div class="kpi">
+              <div class="kpi-label">Standing Tax</div>
+              <div class="kpi-val">{`${fmtNum(netStandingTax)} tok`}</div>
+              <div class="kpi-sub">{`${fmtNum(netStandingPerSess)} tok/window`}</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Honest Saved</div>
+              <div class="kpi-val">{`${fmtNum(netHonestSaved)} tok`}</div>
+              <div class="kpi-sub">{`${fmtNum(netRoi.activeSessions || 0)} active sessions`}</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Net (1-turn)</div>
+              <div class="kpi-val">{`${netSingleTurn >= 0 ? '+' : ''}${fmtNum(netSingleTurn)} tok`}</div>
+              <div class="kpi-sub">{`rec: ${netRecMode || netCurrentMode}`}</div>
+            </div>
+          </div>
+          {netShowLazyCallout ? <div class="callout">{String(netRoi.recommendation)}</div> : null}
+        </div>
+      ) : null}
+
       {roiEntries.length > 0 ? (
         <div class="panel">
           <div class="sec-title">Feature ROI Breakdown</div>
@@ -222,27 +268,26 @@ interface DoctorViewProps {
 
 function DoctorView({ data, canRefresh, isRefreshing, onRefresh }: DoctorViewProps) {
   const doc = asRecord(data.doctor);
+  const dh = asRecord(doc.health);
   const feat = asRecord(data.features);
   const rg = asRecord(data.readGuard);
   const rd = asRecord(data.readDedup);
   const sm = asRecord(data.safetyMonitor);
   const cfg = asRecord(data.config);
   const pf = asRecord(data.projectFilters);
+  const gf = asRecord(data.globalFilters);
   const rt = asRecord(data.runtimes);
 
-  const dh = asRecord(doc.health);
   const isHealthy = Boolean(
     doc.allOk === true || doc.ok === true || String(doc.status || '').toUpperCase() === 'HEALTHY'
   );
   const runtimeLabel = [rt.node || rt.go, rt.platform, rt.arch].filter(Boolean).join(' · ');
-  const rawSchema = doc.schemaVersion ? String(doc.schemaVersion) : '?';
-  const schemaLabel = rawSchema.startsWith('v') ? rawSchema : `v${rawSchema}`;
 
   const cards = [
     {
       label: 'SQLite Store',
       val: fmtBytes(doc.dbSizeBytes ?? dh.dbSizeBytes ?? 0),
-      sub: `${doc.sqliteVersion ? `SQLite ${doc.sqliteVersion}` : `integrity ${doc.integrity || '?'}`} · WAL ${fmtBytes(doc.walSizeBytes ?? dh.walSizeBytes ?? 0)} · schema ${schemaLabel}`,
+      sub: `${doc.sqliteVersion ? `SQLite ${doc.sqliteVersion}` : `integrity ${doc.integrity || '?'}`} · WAL ${fmtBytes(doc.walSizeBytes ?? dh.walSizeBytes ?? 0)} · schema v${doc.schemaVersion || '?'}`,
     },
     {
       label: 'Read Guard',
@@ -293,6 +338,11 @@ function DoctorView({ data, canRefresh, isRefreshing, onRefresh }: DoctorViewPro
   const pfLine = pf.error
     ? `Project filters error: ${pf.error}`
     : `Project filters: ${pf.exists ? `${pf.loadedCount || 0} loaded, ${pf.rejectedCount || 0} rejected` : 'none (.agy-dart/filters.json not present)'}`;
+
+  const showGf = Boolean(gf.error || gf.exists);
+  const gfLine = gf.error
+    ? `Global filters error: ${gf.error}`
+    : `Global filters: ${gf.loadedCount || 0} loaded, ${gf.rejectedCount || 0} rejected${gf.sameAsProject ? ' (same as project)' : ''}`;
 
   const tokPart =
     Number(rd.maxDeltaTokens || 0) > 0 ? ` / ${fmtNum(rd.maxDeltaTokens)} tok` : ' / tok off';
@@ -346,6 +396,7 @@ function DoctorView({ data, canRefresh, isRefreshing, onRefresh }: DoctorViewPro
         <div class="sec-title">Config &amp; Project Filters</div>
         <div class="kpi-sub">{cfgLine}</div>
         <div class="kpi-sub">{pfLine}</div>
+        {showGf ? <div class="kpi-sub">{gfLine}</div> : null}
       </div>
     </>
   );

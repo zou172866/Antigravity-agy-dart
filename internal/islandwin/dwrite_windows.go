@@ -274,6 +274,9 @@ func (l IDWriteTextLayout) Draw(renderer uintptr, x, y float32) uint32 {
 }
 
 func (l IDWriteTextLayout) GetLineMetrics(out []DWriteLineMetrics) (uint32, uint32) {
+	if len(out) == 0 {
+		return 0, 0
+	}
 	var count uint32
 	hr := comCallABI(uintptr(l), 59, uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)), uintptr(unsafe.Pointer(&count)))
 	return count, uint32(hr)
@@ -424,10 +427,13 @@ func (c *glyphOutlineCollector) drawGlyphRun(ox, oy float32, runPtr uintptr) uin
 		return c.fail(hr)
 	}
 	hr = face.GetGlyphRunOutline(run, run.BidiLevel%2 != 0, sink)
-	sink.Close()
+	closeHR := sink.Close()
 	sink.Release()
 	if failed(uintptr(hr)) {
 		return c.fail(hr)
+	}
+	if failed(uintptr(closeHR)) {
+		return c.fail(closeHR)
 	}
 	c.tx = translationMatrix(ox, oy)
 	txGeo, thr := c.factory.CreateTransformedGeometry(uintptr(path), &c.tx)

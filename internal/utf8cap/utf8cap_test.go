@@ -71,6 +71,84 @@ func TestTruncate(t *testing.T) {
 	}
 }
 
+func TestTruncateTail(t *testing.T) {
+	if got := TruncateTail("hello", 0); got != "" {
+		t.Fatalf("TruncateTail(hello, 0) = %q", got)
+	}
+	if got := TruncateTail("hello", -3); got != "" {
+		t.Fatalf("TruncateTail(hello, -3) = %q", got)
+	}
+	if got := TruncateTail("hello", 10); got != "hello" {
+		t.Fatalf("TruncateTail(hello, 10) = %q", got)
+	}
+	if got := TruncateTail("a😀b", 4); got != "b" {
+		t.Fatalf("TruncateTail(a😀b, 4) = %q, want %q", got, "b")
+	}
+	if got := TruncateTail("a😀b", 5); got != "😀b" {
+		t.Fatalf("TruncateTail(a😀b, 5) = %q, want %q", got, "😀b")
+	}
+	if got := TruncateTail("中文", 5); got != "文" {
+		t.Fatalf("TruncateTail(中文, 5) = %q, want %q", got, "文")
+	}
+	if got := TruncateTail("a\xffb", 10); !utf8.ValidString(got) || got != "a\uFFFDb" {
+		t.Fatalf("TruncateTail invalid = %q", got)
+	}
+}
+
+func TestCheckCommandPreview(t *testing.T) {
+	if got := CheckCommandPreview("go test ./...", 64, "k"); got != "go test ./..." {
+		t.Fatalf("short command mutated: %q", got)
+	}
+	if got := CheckCommandPreview("", 64, "k"); got != "" {
+		t.Fatalf("empty command = %q", got)
+	}
+	if got := CheckCommandPreview("go test ./...", 0, "k"); got != "" {
+		t.Fatalf("zero budget = %q", got)
+	}
+
+	prefix := "npx vitest run tests/feature/" + strings.Repeat("segment/", 10)
+	suffix := "/suite.test.ts --reporter=verbose"
+	cmdA := prefix + "alpha_case" + suffix
+	cmdB := prefix + "beta__case" + suffix
+
+	prevA := CheckCommandPreview(cmdA, 80, "")
+	prevB := CheckCommandPreview(cmdB, 80, "")
+	if len(prevA) > 80 || len(prevB) > 80 {
+		t.Fatalf("preview exceeded 80B budget: lenA=%d lenB=%d", len(prevA), len(prevB))
+	}
+	if !utf8.ValidString(prevA) || !utf8.ValidString(prevB) {
+		t.Fatalf("invalid UTF-8 preview: %q / %q", prevA, prevB)
+	}
+	if prevA == prevB {
+		t.Fatalf("same prefix/suffix commands collapsed: %q", prevA)
+	}
+	if !strings.HasPrefix(prevA, "npx vitest run ") || !strings.HasSuffix(prevA, "--reporter=verbose") {
+		t.Fatalf("preview lost head or tail: %q", prevA)
+	}
+
+	// Explicit key overrides command hash so identical preview strings with distinct checkKeys stay distinct.
+	keyA := CheckCommandPreview(cmdA, 64, "test:vitest:cwd:selection:aaa")
+	keyB := CheckCommandPreview(cmdA, 64, "test:vitest:cwd:selection:bbb")
+	if keyA == keyB {
+		t.Fatalf("distinct checkKeys collapsed: %q", keyA)
+	}
+	if len(keyA) > 64 || len(keyB) > 64 {
+		t.Fatalf("keyed preview exceeded 64B: %d / %d", len(keyA), len(keyB))
+	}
+
+	// Multibyte CJK + emoji command respects exact UTF-8 byte budget.
+	uniCmd := "npx vitest run -t \"" + strings.Repeat("測試用例😀", 20) + "\" tests/i18n.test.ts"
+	uniPrev := CheckCommandPreview(uniCmd, 80, "test:vitest:uni")
+	if len(uniPrev) > 80 || !utf8.ValidString(uniPrev) {
+		t.Fatalf("unicode preview invalid or over budget (len=%d): %q", len(uniPrev), uniPrev)
+	}
+	// Tiny budget below 14-byte gap stays within budget.
+	tiny := CheckCommandPreview(cmdA, 8, "k")
+	if len(tiny) > 8 || !utf8.ValidString(tiny) {
+		t.Fatalf("tiny budget preview invalid (len=%d): %q", len(tiny), tiny)
+	}
+}
+
 func TestTruncateEscapedProperty(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
 	alphabet := []string{

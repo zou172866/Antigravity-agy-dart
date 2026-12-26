@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"agy-dart/internal/lazyre"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -8,7 +9,6 @@ import (
 	"strings"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 )
 
 const (
@@ -68,8 +68,7 @@ func (p *Phase) UnmarshalJSON(data []byte) error {
 	}
 	parsed, ok := ParsePhase(s)
 	if !ok {
-		*p = Idle
-		return nil
+		return fmt.Errorf("lease: invalid phase %q", s)
 	}
 	*p = parsed
 	return nil

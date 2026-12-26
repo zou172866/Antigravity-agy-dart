@@ -3,12 +3,12 @@ package sidecar
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -331,7 +331,7 @@ func (m *PopoutManager) Close() {
 	srv := m.companionSv
 	m.companionSv = nil
 	m.companionLn = nil
-	if srv != nil {
+	if m.mode == ModeSidecarApp {
 		m.baseURL = ""
 		m.token = ""
 	}
@@ -346,13 +346,16 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 	if action == "" {
 		action = "status"
 	}
-	switch action {
-	case "status", "pin":
+	applyAlwaysOnTop := func() {
 		if req.AlwaysOnTop != nil {
 			m.mu.Lock()
 			m.alwaysOnTop = *req.AlwaysOnTop
 			m.mu.Unlock()
 		}
+	}
+	switch action {
+	case "status", "pin":
+		applyAlwaysOnTop()
 		return m.Status()
 	case "setalwaysontop":
 		if req.Enabled == nil {
@@ -445,25 +448,7 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 		m.Close()
 		return m.Status()
 	case "open":
-		if req.AlwaysOnTop != nil || req.FocusOnly != nil || req.ShowQuota != nil || req.AutoLaunch != nil {
-			m.mu.Lock()
-			if req.AlwaysOnTop != nil {
-				m.alwaysOnTop = *req.AlwaysOnTop
-			}
-			if req.FocusOnly != nil {
-				v := *req.FocusOnly
-				m.hostOnly = &v
-			}
-			if req.ShowQuota != nil {
-				v := *req.ShowQuota
-				m.showQuota = &v
-			}
-			if req.AutoLaunch != nil {
-				v := *req.AutoLaunch
-				m.autoLaunch = &v
-			}
-			m.mu.Unlock()
-		}
+		applyAlwaysOnTop()
 		baseURL, token, err := m.EnsureCompanion()
 		if err != nil {
 			return PopoutStatus{OK: false, Error: err.Error()}
@@ -570,7 +555,10 @@ func buildWindowsIslandEnv(baseURL, token string, st PopoutStatus, req PopoutReq
 
 // buildMacOSIslandEnv produces the exact environment contract read by sidecars/dashboard/popout-island-mac.js.
 // Target URL and preferences are passed strictly via process environment, never CLI argv.
-func buildMacOSIslandEnv(baseURL, _ string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
+// The standalone CSRF token is intentionally omitted: StandaloneFront's PageRenderer injects
+// <meta name="agy-dart-token"> into HTML, and ?token= would make api-client.ts misclassify
+// the island as sidecar-app (skipping SSE and sending dual auth headers).
+func buildMacOSIslandEnv(baseURL string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
 	theme := st.Theme
 	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
 		theme = t
@@ -617,6 +605,26 @@ func buildMacOSIslandEnv(baseURL, _ string, st PopoutStatus, req PopoutRequest, 
 	return env
 }
 
+// writeTempMacOSIslandScript creates a 0600, O_EXCL temp file with an unpredictable name.
+func writeTempMacOSIslandScript(script []byte) (string, func(), error) {
+	f, err := os.CreateTemp("", "agy-dart-island-*.js")
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	cleanup := func() { _ = os.Remove(path) }
+	if _, err := f.Write(script); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return path, cleanup, nil
+}
+
 // nativeWindowsIslandSupported mirrors the build constraint of
 // internal/islandwin/run_windows.go: elsewhere "agy-dart island" only prints
 // an unsupported-platform error, so the launcher must use a browser instead.
@@ -624,27 +632,29 @@ func nativeWindowsIslandSupported(goos, goarch string) bool {
 	return goos == "windows" && (goarch == "amd64" || goarch == "arm64")
 }
 
-var strippedInheritedIslandEnvKeys = map[string]bool{
+var ambientIslandEnvStripKeys = map[string]bool{
 	"AGY_DART_ISLAND_DEMO":          true,
 	"AGY_DART_ISLAND_DEMO_DUMP_DIR": true,
 	"AGY_DART_ISLAND_SMOKE_EXIT_MS": true,
 	"AGY_DART_ISLAND_CONV_ID":       true,
 }
 
-func filterIslandParentEnv(parentEnv, islandEnv []string) []string {
-	overrideKeys := make(map[string]bool, len(islandEnv))
+func mergeWindowsIslandEnv(baseEnv, islandEnv []string) []string {
+	overrides := make(map[string]bool, len(islandEnv))
 	for _, kv := range islandEnv {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			overrideKeys[strings.ToUpper(k)] = true
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+			overrides[strings.ToUpper(k)] = true
 		}
 	}
-	out := make([]string, 0, len(parentEnv)+len(islandEnv))
-	for _, kv := range parentEnv {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			upper := strings.ToUpper(k)
-			if strippedInheritedIslandEnvKeys[upper] || overrideKeys[upper] {
-				continue
-			}
+	out := make([]string, 0, len(baseEnv)+len(islandEnv))
+	for _, kv := range baseEnv {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if ambientIslandEnvStripKeys[upper] || overrides[upper] {
+			continue
 		}
 		out = append(out, kv)
 	}
@@ -656,9 +666,52 @@ func filterIslandParentEnv(parentEnv, islandEnv []string) []string {
 // other processes.
 func windowsIslandCommand(exe string, islandEnv []string) *exec.Cmd {
 	cmd := exec.Command(exe, "island")
-	cmd.Env = filterIslandParentEnv(os.Environ(), islandEnv)
+	cmd.Env = mergeWindowsIslandEnv(os.Environ(), islandEnv)
 	hideConsoleWindow(cmd)
 	return cmd
+}
+
+const maxIslandStderrBytes = 4096
+
+type boundedStderrBuffer struct {
+	mu        sync.Mutex
+	limit     int
+	buf       []byte
+	truncated bool
+}
+
+func (b *boundedStderrBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		b.truncated = b.truncated || len(p) > 0
+		return len(p), nil
+	}
+	rem := b.limit - len(b.buf)
+	if rem > 0 {
+		if len(p) <= rem {
+			b.buf = append(b.buf, p...)
+		} else {
+			b.buf = append(b.buf, p[:rem]...)
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedStderrBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := strings.TrimSpace(string(b.buf))
+	if out == "" {
+		return ""
+	}
+	if b.truncated {
+		return out + " (truncated)"
+	}
+	return out
 }
 
 func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, req PopoutRequest) (string, error) {
@@ -677,14 +730,25 @@ func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, re
 
 	if runtime.GOOS == "darwin" && strings.ToLower(req.Browser) != "browser" {
 		if script := agydart.PopoutIslandMacScript(); len(script) > 0 {
-			tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("agy-dart-island-%d.js", parentPID))
-			if err := os.WriteFile(tmpScript, script, 0o600); err == nil {
-				// Never pass target URL or token via CLI argv; popout-island-mac.js reads AGY_DART_ISLAND_URL env var.
+			if tmpScript, cleanup, err := writeTempMacOSIslandScript(script); err == nil {
 				cmd := exec.Command("osascript", "-l", "JavaScript", tmpScript)
-				cmd.Env = append(os.Environ(), buildMacOSIslandEnv(baseURL, token, st, req, parentPID)...)
+				cmd.Env = append(os.Environ(), buildMacOSIslandEnv(baseURL, st, req, parentPID)...)
+				stderrBuf := &boundedStderrBuffer{limit: maxIslandStderrBytes}
+				cmd.Stderr = stderrBuf
 				if err := cmd.Start(); err == nil {
+					go func() {
+						if wErr := cmd.Wait(); wErr != nil {
+							detail := ""
+							if msg := stderrBuf.String(); msg != "" {
+								detail = ": " + msg
+							}
+							log.Printf("agy-dart popout: macOS island exited with error: %v%s", wErr, detail)
+						}
+						cleanup()
+					}()
 					return "macos-wkwebview", nil
 				}
+				cleanup()
 			}
 		}
 	}

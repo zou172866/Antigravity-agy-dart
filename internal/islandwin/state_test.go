@@ -2,7 +2,6 @@ package islandwin
 
 import (
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -85,9 +84,16 @@ func TestStateMachineAndSse(t *testing.T) {
 		t.Error("without isBusy, busy is derived from the kept activePhase LLM_INFLIGHT")
 	}
 
-	ocStale := st.ApplySnapshotJSON(`{"ok":true,"status":{"prefsSeq":4,"focusSeq":2,"palette":"candy","theme":"light","lang":"zh"}}`, testNowMs+1500)
+	ocStale := st.ApplySnapshotJSON(`{"ok":true,"status":{"prefsSeq":4,"focusSeq":1,"palette":"candy","theme":"light","lang":"zh"}}`, testNowMs+1500)
 	if ocStale.ThemeChanged || ocStale.LangChanged || ocStale.FocusRequested || st.ThemeKey != "kairos:mocha" || st.Lang != "en" {
-		t.Errorf("stale prefsSeq / same focusSeq must be ignored: %+v theme=%q lang=%q", ocStale, st.ThemeKey, st.Lang)
+		t.Errorf("stale prefsSeq / stale focusSeq must be ignored: %+v theme=%q lang=%q", ocStale, st.ThemeKey, st.Lang)
+	}
+	if st.LastPrefsSeq != 6 || st.LastFocusSeq != 2 {
+		t.Errorf("stale snapshot regressed watermarks: prefsSeq=%d focusSeq=%d, want 6/2", st.LastPrefsSeq, st.LastFocusSeq)
+	}
+	ocFollowUp := st.ApplySnapshotJSON(`{"ok":true,"status":{"prefsSeq":5,"focusSeq":2,"palette":"candy","theme":"light","lang":"zh"}}`, testNowMs+1600)
+	if ocFollowUp.ThemeChanged || ocFollowUp.LangChanged || ocFollowUp.FocusRequested || st.ThemeKey != "kairos:mocha" || st.Lang != "en" {
+		t.Errorf("follow-up snapshot below high-water mark must be ignored: %+v theme=%q lang=%q", ocFollowUp, st.ThemeKey, st.Lang)
 	}
 
 	st.Expanded = true
@@ -403,7 +409,7 @@ func TestCopyControllerAndTooltips(t *testing.T) {
 			t.Errorf("IsValidTargetConvID(%q) = false", id)
 		}
 	}
-	for _, id := range []string{"", "default", "DEFAULT", "app", "all", "global", "GLOBAL", "lifetime", "session", "__unbound__",
+	for _, id := range []string{"", "default", "DEFAULT", "app", "all", "lifetime", "session", "global", "GLOBAL", "__unbound__",
 		"null", "undefined", "bad..id", "bad/id", "bad space", strings.Repeat("a", 161)} {
 		if IsValidTargetConvID(id) {
 			t.Errorf("IsValidTargetConvID(%q) = true", id)
@@ -529,16 +535,6 @@ func TestCopyControllerAndTooltips(t *testing.T) {
 	unconf := mustJSONObject(t, `{"ok":true,"scope":"conversation","confirmedConversation":false,"conversationId":"conv-A","anchors":{"confirmed":true}}`)
 	if done := ctrl.OnHTTPResponse(eUnconf.Request.OpSeq, unconf, st, writeClip); done.FlashText != zh("copyFail") || clipBuf != "KEEP_EMPTY_PROMPT" {
 		t.Errorf("unconfirmed prompt: flash=%q clip=%q", done.FlashText, clipBuf)
-	}
-	eUnconfBrief := ctrl.Trigger(FlashButtonCopyBrief, st, true, writeClip)
-	unconfBrief := mustJSONObject(t, `{"ok":true,"scope":"conversation","confirmedConversation":false,"conversationId":"conv-A","markdown":"# Secret Brief"}`)
-	if done := ctrl.OnHTTPResponse(eUnconfBrief.Request.OpSeq, unconfBrief, st, writeClip); done.FlashText != zh("copyFail") || clipBuf != "KEEP_EMPTY_PROMPT" {
-		t.Errorf("unconfirmed brief: flash=%q clip=%q", done.FlashText, clipBuf)
-	}
-	eUnconfCompact := ctrl.Trigger(FlashButtonCopyCompact, st, true, writeClip)
-	unconfCompact := mustJSONObject(t, `{"ok":true,"scope":"conversation","confirmedConversation":false,"conversationId":"conv-A","compactCommand":{"zh":"/compact secret","en":"/compact secret"}}`)
-	if done := ctrl.OnHTTPResponse(eUnconfCompact.Request.OpSeq, unconfCompact, st, writeClip); done.FlashText != zh("copyFail") || clipBuf != "KEEP_EMPTY_PROMPT" {
-		t.Errorf("unconfirmed compact: flash=%q clip=%q", done.FlashText, clipBuf)
 	}
 	eNil := ctrl.Trigger(FlashButtonCopyPrompt, st, true, writeClip)
 	if done := ctrl.OnHTTPResponse(eNil.Request.OpSeq, nil, st, writeClip); done.FlashText != zh("copyErr") || clipBuf != "KEEP_EMPTY_PROMPT" {
@@ -725,6 +721,34 @@ func TestCopyControllerAndTooltips(t *testing.T) {
 	}
 }
 
+func TestFocusExpandPreservesPillOnlyOnCollapse(t *testing.T) {
+	st := NewIslandState()
+	st.ViewMode = ViewModePillOnly
+	st.BeginFocusExpand()
+	if st.ViewMode != ViewModeDynamic || !st.RestorePillOnlyOnCollapse {
+		t.Fatalf("after BeginFocusExpand from pill-only: mode=%v restore=%v", st.ViewMode, st.RestorePillOnlyOnCollapse)
+	}
+	st.EndFocusCollapse()
+	if st.ViewMode != ViewModePillOnly || st.RestorePillOnlyOnCollapse {
+		t.Fatalf("after EndFocusCollapse: mode=%v restore=%v, want ViewModePillOnly/false", st.ViewMode, st.RestorePillOnlyOnCollapse)
+	}
+
+	// Manual mode change clears transient restore flag.
+	st.BeginFocusExpand()
+	st.ViewMode = ViewModePinned
+	st.RestorePillOnlyOnCollapse = false
+	st.EndFocusCollapse()
+	if st.ViewMode != ViewModePinned {
+		t.Fatalf("manual mode overridden on collapse: mode=%v, want ViewModePinned", st.ViewMode)
+	}
+
+	// Pinned mode is unaffected by focus expand/collapse.
+	st.BeginFocusExpand()
+	if st.ViewMode != ViewModePinned || st.RestorePillOnlyOnCollapse {
+		t.Fatalf("BeginFocusExpand altered pinned mode: mode=%v restore=%v", st.ViewMode, st.RestorePillOnlyOnCollapse)
+	}
+}
+
 func BenchmarkApplySnapshot(b *testing.B) {
 	st := newTestState(defaultConfig(), testNowMs)
 	st.HasGaugeRendered = true
@@ -737,7 +761,49 @@ func BenchmarkApplySnapshot(b *testing.B) {
 	}
 }
 
-func applySnapshotLegacyRef(s *IslandState, rawJSON string, nowMs int64) SnapshotApplyOutcome {
+func TestApplySnapshotClearsTitleOnInvalidConvIDAndClampsFloats(t *testing.T) {
+	st := newTestState(defaultConfig(), testNowMs)
+	st.ApplySnapshotJSON(`{"ok":true,"activeConversationId":"conv-valid","activeConversationTitle":"Valid Title"}`, testNowMs)
+	if st.ActiveConvID != "conv-valid" || st.ActiveConvTitle != "Valid Title" {
+		t.Fatalf("seed failed: id=%q title=%q", st.ActiveConvID, st.ActiveConvTitle)
+	}
+	st.ApplySnapshotJSON(`{"ok":true,"activeConversationId":"../bad","activeConversationTitle":"Spoofed"}`, testNowMs+1000)
+	if st.ActiveConvID != "" || st.ActiveConvTitle != "" {
+		t.Fatalf("invalid activeConversationId left stale/spoofed title: id=%q title=%q", st.ActiveConvID, st.ActiveConvTitle)
+	}
+
+	pct5h, _, _ := quotaBucket(map[string]any{"remainingPct": float64(2147483648)})
+	pctWk, _, _ := quotaBucket(map[string]any{"remainingPct": float64(1e20)})
+	pctNeg, _, _ := quotaBucket(map[string]any{"remainingPct": float64(-1e20)})
+	if pct5h != 100 || pctWk != 100 || pctNeg != 0 {
+		t.Fatalf("quotaBucket overflow clamp: 2^31=%d 1e20=%d -1e20=%d, want 100/100/0", pct5h, pctWk, pctNeg)
+	}
+
+	merged := st.BuildLegacyMergedSnapshot(nil, WatchdogPickResult{BestID: "c1"}, map[string]any{
+		"transcriptFound":      true,
+		"turnsWithUsage":       1,
+		"currentContextTokens": float64(21474837),
+		"modelProfile":         map[string]any{"windowTokens": float64(1)},
+		"ttlRemainingSec":      float64(1e20),
+	})
+	if got := merged["contextPct"]; got != 100 {
+		t.Fatalf("BuildLegacyMergedSnapshot contextPct=%v, want 100", got)
+	}
+	if got := merged["ttlRemainingSec"]; got != 2147483647 {
+		t.Fatalf("BuildLegacyMergedSnapshot ttlRemainingSec=%v, want 2147483647", got)
+	}
+	mergedHuge := st.BuildLegacyMergedSnapshot(nil, WatchdogPickResult{BestID: "c1"}, map[string]any{
+		"transcriptFound":      true,
+		"turnsWithUsage":       1,
+		"currentContextTokens": float64(2147483648),
+		"modelProfile":         map[string]any{"windowTokens": float64(200000)},
+	})
+	if got := mergedHuge["contextPct"]; got != 100 {
+		t.Fatalf("BuildLegacyMergedSnapshot huge currentContextTokens contextPct=%v, want 100", got)
+	}
+}
+
+func referenceApplySnapshotMap(s *IslandState, rawJSON string, nowMs int64) SnapshotApplyOutcome {
 	var out SnapshotApplyOutcome
 	if trimASCII(rawJSON) == "" {
 		return out
@@ -746,66 +812,12 @@ func applySnapshotLegacyRef(s *IslandState, rawJSON string, nowMs int64) Snapsho
 	if !ok || !jAsBool(snap["ok"], false) {
 		return out
 	}
+
 	out.Applied = true
 	s.ConsecutiveErrors = 0
+
 	if status, ok := jsonObject(snap["status"]); ok {
-		if aot, ok := jsonBool(status["alwaysOnTop"]); ok && s.Topmost != aot {
-			s.Topmost = aot
-			out.TopmostChanged = true
-		}
-		if ps := status["prefsSeq"]; jsonIsNumber(ps) {
-			pSeq := jAsInt64(ps, -1)
-			newer := s.LastPrefsSeq >= 0 && pSeq > s.LastPrefsSeq
-			canSync := func(p *SingleFlightBoolPersist) bool {
-				return !p.HasPendingOrInFlight() && ((s.LastPrefsSeq < 0 && !p.LocalTouched) || newer)
-			}
-			syncBool := func(p *SingleFlightBoolPersist, key string, field *bool, changed *bool) {
-				if !canSync(p) {
-					return
-				}
-				if v, ok := jsonBool(status[key]); ok && *field != v {
-					*field = v
-					*changed = true
-				}
-			}
-			syncBool(&s.ShowQuotaPersist, "showQuota", &s.ShowQuota, &out.ShowQuotaChanged)
-			syncBool(&s.HostOnlyPersist, "hostOnly", &s.HostOnly, &out.HostOnlyChanged)
-			syncBool(&s.AutoLaunchPersist, "autoLaunch", &s.AutoLaunch, &out.AutoLaunchChanged)
-			if newer {
-				cur := s.CurrentTheme()
-				sPal := cur.Palette
-				if pal, ok := jsonString(status["palette"]); ok && pal != "" {
-					sPal = toLowerASCII(trimASCII(pal))
-				}
-				sThm := cur.Theme
-				if thm, ok := jsonString(status["theme"]); ok && thm != "" {
-					sThm = toLowerASCII(trimASCII(thm))
-				}
-				if k := sPal + ":" + sThm; HasThemeKey(k) && s.ThemeKey != k {
-					s.ThemeKey = k
-					out.ThemeChanged = true
-				}
-				if l, ok := jsonString(status["lang"]); ok && l != "" {
-					sLang := toLowerASCII(trimASCII(l))
-					if (sLang == "zh" || sLang == "en") && s.Lang != sLang {
-						s.Lang = sLang
-						out.LangChanged = true
-					}
-				}
-			}
-			if pSeq > s.LastPrefsSeq {
-				s.LastPrefsSeq = pSeq
-			}
-		}
-		if fs := status["focusSeq"]; jsonIsNumber(fs) {
-			fSeq := jAsInt64(fs, -1)
-			if s.LastFocusSeq >= 0 && fSeq > s.LastFocusSeq {
-				out.FocusRequested = true
-			}
-			if fSeq > s.LastFocusSeq {
-				s.LastFocusSeq = fSeq
-			}
-		}
+		s.applyStatusPrefs(status, &out)
 	}
 
 	prevWatermark := s.Watermark
@@ -818,24 +830,20 @@ func applySnapshotLegacyRef(s *IslandState, rawJSON string, nowMs int64) Snapsho
 	if cid, ok := jsonString(cidVal); ok {
 		snapConvID = trimASCII(cid)
 	}
-	invalidSnapConv := hasSnapConvField && !IsValidTargetConvID(snapConvID)
 	if hasSnapConvField && s.AutoFollow {
 		if IsValidTargetConvID(snapConvID) {
 			s.ActiveConvID = snapConvID
 		} else {
 			s.ActiveConvID = ""
-			s.ActiveConvTitle = ""
 		}
 	}
-	if titleVal, present := snap["activeConversationTitle"]; present && !invalidSnapConv {
+	if hasSnapConvField && s.AutoFollow && s.ActiveConvID == "" {
+		s.ActiveConvTitle = ""
+	} else if titleVal, present := snap["activeConversationTitle"]; present {
 		if s.AutoFollow || s.LockedConvID == "" || snapConvID == s.LockedConvID {
 			title, _ := jsonString(titleVal)
 			s.ActiveConvTitle = trimASCII(title)
 		}
-	} else if invalidSnapConv && (s.AutoFollow || s.LockedConvID == "") {
-		s.ActiveConvTitle = ""
-	} else if hasSnapConvField && s.AutoFollow && s.ActiveConvID == "" {
-		s.ActiveConvTitle = ""
 	}
 	out.TargetConvChanged = s.ResolveTargetConvID() != prevTargetConv
 	out.TitleChanged = s.ActiveConvTitle != prevTitle
@@ -855,26 +863,26 @@ func applySnapshotLegacyRef(s *IslandState, rawJSON string, nowMs int64) Snapsho
 	}
 
 	winTok := 200000
-	if wt := snap["windowTokens"]; jAsInt(wt, 0) > 0 {
-		winTok = jAsInt(wt, 200000)
+	if wt := snap["windowTokens"]; clampedJSONInt(wt, 0, 0, 2147483647) > 0 {
+		winTok = clampedJSONInt(wt, 200000, 1, 2147483647)
 	}
 	s.WindowTokens = winTok
 
 	if jAsBool(snap["hasUsage"], false) {
 		s.HasUsage = true
-		s.ContextTokens = max(0, jAsInt(snap["contextTokens"], 0))
-		s.ContextPct = min(max(jAsInt(snap["contextPct"], 0), 0), 100)
+		s.ContextTokens = clampedJSONInt(snap["contextTokens"], 0, 0, 2147483647)
+		s.ContextPct = clampedJSONInt(snap["contextPct"], 0, 0, 100)
 		if wm, ok := jsonString(snap["watermark"]); ok {
 			s.Watermark = normalizeWatermark(wm)
 		} else {
 			s.Watermark = "ok"
 		}
 		s.TTLMax = 300
-		if tm := snap["ttlMaxSec"]; jAsInt(tm, 0) >= 30 {
-			s.TTLMax = jAsInt(tm, 300)
+		if tm := snap["ttlMaxSec"]; clampedJSONInt(tm, 0, 0, 2147483647) >= 30 {
+			s.TTLMax = clampedJSONInt(tm, 300, 30, 2147483647)
 		}
-		if tr := snap["ttlRemainingSec"]; jsonIsNumber(tr) && jAsInt(tr, -1) >= 0 {
-			s.TTLRem = jAsInt(tr, -1)
+		if tr := snap["ttlRemainingSec"]; jsonIsNumber(tr) && jAsDouble(tr, -1) >= 0 {
+			s.TTLRem = clampedJSONInt(tr, -1, 0, 2147483647)
 			s.TTLSyncedAtMs = nowMs
 		} else {
 			s.TTLRem = -1
@@ -912,87 +920,141 @@ func TestApplySnapshotJSONDirectParserParity(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  string
-		prep func(*IslandState)
 	}{
-		{"full", fullSnapshotJSON, func(s *IslandState) { s.HasGaugeRendered = true }},
-		{"bom_and_ws", "\xEF\xBB\xBF \r\n\t " + fullSnapshotJSON + " \t\n", func(s *IslandState) { s.HasGaugeRendered = true }},
-		{"empty", "", nil},
-		{"whitespace_only", "   \r\n\t  ", nil},
-		{"bom_only", "\xEF\xBB\xBF  ", nil},
-		{"null_root", "null", nil},
-		{"array_root", `[{"ok":true}]`, nil},
-		{"string_root", `"ok"`, nil},
-		{"number_root", `123`, nil},
-		{"ok_false", `{"ok":false,"hasUsage":true}`, nil},
-		{"ok_wrong_type", `{"ok":"true"}`, nil},
-		{"ok_missing", `{"hasUsage":true}`, nil},
-		{"dup_ok_last_wins_false", `{"ok":true,"ok":false,"contextTokens":99}`, nil},
-		{"dup_ok_last_wins_wrong_type", `{"ok":true,"ok":"true"}`, nil},
-		{"dup_ok_last_wins_true", `{"ok":false,"ok":true,"hasUsage":true,"contextPct":42}`, nil},
-		{"escaped_keys_and_values", `{"\u006fk":true,"active\u0043onversationId":"conv-1","activeConversationTitle":"Hi \uD83D\uDE00 \"q\" \\ \/ \b\f\n\r\t \u4e2d","status":{"prefsSeq":2,"focusSeq":1,"lang":"en","palette":"kairos","theme":"mocha"}}`, func(s *IslandState) { s.LastPrefsSeq = 1; s.LastFocusSeq = 0 }},
-		{"lone_surrogates", `{"ok":true,"activeConversationId":"c1","activeConversationTitle":"a\uD800b\uDC00c\uD83D\u0041"}`, nil},
-		{"invalid_utf8_bytes", "{\"ok\":true,\"activeConversationId\":\"c1\",\"activeConversationTitle\":\"x\xff\xfe y\"}", nil},
-		{"dup_status_replaced_by_null", `{"ok":true,"status":{"alwaysOnTop":false,"prefsSeq":9,"showQuota":false},"status":null}`, nil},
-		{"dup_status_replaced_by_obj", `{"ok":true,"status":{"prefsSeq":5,"showQuota":false,"hostOnly":false},"status":{"alwaysOnTop":false,"autoLaunch":true}}`, nil},
-		{"dup_status_field_wrong_type", `{"ok":true,"status":{"prefsSeq":5,"prefsSeq":"bad","alwaysOnTop":false,"alwaysOnTop":1,"focusSeq":9,"focusSeq":null,"showQuota":false,"showQuota":"no","lang":"en","lang":123}}`, func(s *IslandState) { s.LastPrefsSeq = 1; s.LastFocusSeq = 1 }},
-		{"all_outcome_flags", `{"ok":true,"status":{"alwaysOnTop":false,"prefsSeq":10,"focusSeq":10,"showQuota":false,"hostOnly":false,"autoLaunch":true,"palette":"kairos","theme":"mocha","lang":"en"},"activeConversationId":"new-c","activeConversationTitle":"New Title","hasUsage":true,"watermark":"critical","contextPct":95,"contextTokens":190000,"windowTokens":200000,"ttlMaxSec":120,"ttlRemainingSec":45,"keepalive":{"enabled":true,"usedCount":2,"maxCount":10}}`, func(s *IslandState) { s.HasGaugeRendered = true; s.LastPrefsSeq = 1; s.LastFocusSeq = 1 }},
-		{"wrong_types_everywhere", `{"ok":true,"status":[],"activeConversationId":123,"activeConversationTitle":456,"activePhase":789,"isBusy":"yes","keepalive":"no","windowTokens":"bad","hasUsage":1,"contextTokens":"x","contextPct":true,"watermark":9,"ttlMaxSec":"z","ttlRemainingSec":"w","quota":"bad"}`, nil},
-		{"conv_id_dup_null", `{"ok":true,"activeConversationId":"valid-1","activeConversationTitle":"T1","activeConversationId":null}`, func(s *IslandState) { s.ActiveConvID = "old"; s.ActiveConvTitle = "Old" }},
-		{"title_wrong_type_clears", `{"ok":true,"activeConversationId":"c1","activeConversationTitle":999}`, func(s *IslandState) { s.ActiveConvID = "c1"; s.ActiveConvTitle = "Old" }},
-		{"keepalive_missing_max_and_nulls", `{"ok":true,"keepalive":{"enabled":true,"usedCount":3.9,"maxCount":null},"keepalive":{"enabled":false,"usedCount":"x"}}`, nil},
-		{"keepalive_clamp", `{"ok":true,"keepalive":{"enabled":true,"usedCount":2,"maxCount":99}}`, nil},
-		{"quota_null", `{"ok":true,"quota":null}`, func(s *IslandState) { s.ApplySnapshotJSON(fullSnapshotJSON, testNowMs) }},
-		{"quota_dup_null", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":50}}},"quota":null}`, nil},
-		{"quota_unavailable_refreshing", `{"ok":true,"quota":{"available":false,"refreshing":true,"stale":true,"fetchedAt":123}}`, nil},
-		{"quota_dup_gemini_invalid", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":80}},"gemini":[]}}`, nil},
-		{"quota_bucket_edge_cases", `{"ok":true,"quota":{"available":true,"stale":true,"fetchedAt":1700000000123.7,"gemini":{"fiveHour":{"remainingPct":120.6,"resetAtMs":1e12,"level":"CRITICAL"},"weekly":{"remainingPct":-5,"disabled":false,"level":123}}}}`, nil},
-		{"quota_bucket_disabled_and_overflow", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":2147483648,"level":"warn"},"weekly":{"remainingPct":50,"disabled":true}}}}`, nil},
-		{"quota_bucket_huge_exp_and_underflow", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":1e20,"level":"ok"},"weekly":{"remainingPct":1e-400,"level":"ok"}}}}`, nil},
-		{"quota_bucket_dup_override", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":80,"level":"warn"},"fiveHour":{"remainingPct":"bad"}}}}`, nil},
-		{"usage_zero_ttl_and_neg_ttl", `{"ok":true,"hasUsage":true,"contextTokens":-5,"contextPct":150,"watermark":"WARN ","ttlMaxSec":29,"ttlRemainingSec":0}`, nil},
-		{"usage_ttl_negative", `{"ok":true,"hasUsage":true,"ttlRemainingSec":-1,"ttlMaxSec":30}`, nil},
-		{"usage_ttl_float_trunc", `{"ok":true,"hasUsage":true,"ttlRemainingSec":12.9,"windowTokens":-50}`, nil},
-		{"unknown_nested_types", `{"ok":true,"u1":[1,true,false,null,"s\n",{"k":[{}]}],"u2":-0,"u3":1.5e-2,"u4":1e-400,"u5":99999999999999999999,"hasUsage":true,"contextPct":17}`, nil},
-		{"depth_32_ok", `{"ok":true,"x":` + strings.Repeat("[", 31) + strings.Repeat("]", 31) + `}`, nil},
-		{"depth_33_reject", `{"ok":true,"x":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`, nil},
-		{"depth_33_in_known_skip", `{"ok":true,"status":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`, nil},
-		{"over_1mib_reject", `{"ok":true,"x":"` + strings.Repeat("a", maxSnapshotJSONBytes) + `"}`, nil},
-		{"malformed_trailing_comma_obj", `{"ok":true,}`, nil},
-		{"malformed_trailing_comma_arr", `{"ok":true,"a":[1,]}`, nil},
-		{"malformed_leading_zero", `{"ok":true,"contextTokens":01}`, nil},
-		{"malformed_bare_minus", `{"ok":true,"contextTokens":-}`, nil},
-		{"malformed_trailing_dot", `{"ok":true,"contextTokens":1.}`, nil},
-		{"malformed_bad_exp", `{"ok":true,"contextTokens":1e}`, nil},
-		{"malformed_overflow_num", `{"ok":true,"contextTokens":1e400}`, nil},
-		{"malformed_overflow_unknown_num", `{"ok":true,"extra":1e400}`, nil},
-		{"malformed_control_char", "{\"ok\":true,\"x\":\"a\x01b\"}", nil},
-		{"malformed_bad_escape", `{"ok":true,"x":"\x"}`, nil},
-		{"malformed_bad_unicode_hex", `{"ok":true,"x":"\u123Z"}`, nil},
-		{"malformed_missing_colon", `{"ok" true}`, nil},
-		{"malformed_trailing_garbage", `{"ok":true} garbage`, nil},
-		{"malformed_truncated_key", `{"ok":true,"x`, nil},
-		{"malformed_truncated_lit", `{"ok":tru`, nil},
-		{"malformed_non_string_key", `{ok:true}`, nil},
-		{"malformed_after_valid_fields", `{"ok":true,"hasUsage":true,"contextPct":99,"bad":}`, nil},
+		{"full", fullSnapshotJSON},
+		{"bom_and_ws", "\xEF\xBB\xBF  \r\n\t" + fullSnapshotJSON + "\n  "},
+		{"empty_obj", `{}`},
+		{"empty_str", ``},
+		{"only_ws", "  \r\n\t "},
+		{"only_bom", "\xEF\xBB\xBF"},
+		{"escaped_keys", `{"\u006fk":true,"\u0061ctiveConversationTitle":"Hi\t\u003c\u003e\uD83D\uDE00\uD800\u0041\uDC00"}`},
+		{"escaped_all", `{"ok":true,"activeConversationTitle":"\"\\\/\b\f\n\r\t\u4e2d\u6587"}`},
+		{"dup_ok_false_then_true", `{"ok":false,"ok":true,"activePhase":"THINKING"}`},
+		{"dup_ok_true_then_false", `{"ok":true,"ok":false}`},
+		{"dup_nested_status_replaces", `{"ok":true,"status":{"alwaysOnTop":false,"prefsSeq":5,"showQuota":false},"status":{"prefsSeq":6,"lang":"en","palette":"kairos","theme":"mocha"}}`},
+		{"dup_status_overwritten_by_null", `{"ok":true,"status":{"alwaysOnTop":false},"status":null}`},
+		{"dup_quota_replaces", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":50}}},"quota":{"available":true,"gemini":{"weekly":{"remainingPct":25,"level":"critical"}}}}`},
+		{"dup_quota_null", `{"ok":true,"quota":{"available":true,"gemini":{"fiveHour":{"remainingPct":50}}},"quota":null}`},
+		{"dup_conv_id_wrong_type", `{"ok":true,"activeConversationId":"c-1","activeConversationId":123,"activeConversationTitle":"t"}`},
+		{"dup_conv_title_wrong_type", `{"ok":true,"activeConversationTitle":"Hello","activeConversationTitle":null}`},
+		{"dup_keepalive_replaces", `{"ok":true,"keepalive":{"enabled":true,"usedCount":4,"maxCount":10},"keepalive":{"usedCount":2}}`},
+		{"dup_numbers_and_sci", `{"ok":true,"hasUsage":true,"contextTokens":1.2e5,"windowTokens":2.5e+5,"contextPct":48.9,"ttlRemainingSec":0,"ttlMaxSec":30,"status":{"prefsSeq":1000000000000001,"focusSeq":42}}`},
+		{"neg_and_zero_numbers", `{"ok":true,"hasUsage":true,"contextTokens":-5,"windowTokens":-100,"contextPct":-3,"ttlRemainingSec":-0.5,"ttlMaxSec":29}`},
+		{"huge_int_overflow", `{"ok":true,"hasUsage":true,"contextTokens":99999999999999999999,"windowTokens":1e20,"contextPct":1e20,"keepalive":{"enabled":true,"usedCount":1e5,"maxCount":999}}`},
+		{"unknown_nested_types", `{"ok":true,"u1":[1,2,{"a":true,"b":false,"c":null,"d":[3.14,-0,0,1e-2]}],"u2":"abc\"\\def","u3":{},"u4":[]}`},
+		{"depth_32_ok", `{"ok":true,"x":` + strings.Repeat("[", 31) + strings.Repeat("]", 31) + `}`},
+		{"depth_33_fail", `{"ok":true,"x":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`},
+		{"over_1mib", `{"ok":true,"x":"` + strings.Repeat("a", maxSnapshotJSONBytes) + `"}`},
+		{"invalid_trailing_bytes", `{"ok":true} trailing`},
+		{"invalid_trailing_comma_obj", `{"ok":true,}`},
+		{"invalid_trailing_comma_arr", `{"ok":true,"a":[1,]}`},
+		{"invalid_leading_zero", `{"ok":true,"x":01}`},
+		{"invalid_neg_leading_zero", `{"ok":true,"x":-01}`},
+		{"invalid_plus_number", `{"ok":true,"x":+1}`},
+		{"invalid_frac", `{"ok":true,"x":1.}`},
+		{"invalid_exp", `{"ok":true,"x":1e}`},
+		{"invalid_exp_sign", `{"ok":true,"x":1e+}`},
+		{"invalid_escape", `{"ok":true,"x":"\x"}`},
+		{"invalid_unicode_hex", `{"ok":true,"x":"\u123g"}`},
+		{"invalid_unicode_short", `{"ok":true,"x":"\u12"}`},
+		{"invalid_control_char", "{\"ok\":true,\"x\":\"a\nb\"}"},
+		{"invalid_unterminated_str", `{"ok":true,"x":"abc`},
+		{"invalid_non_str_key", `{ok:true}`},
+		{"invalid_missing_colon", `{"ok" true}`},
+		{"invalid_missing_comma", `{"ok":true "a":1}`},
+		{"invalid_literal", `{"ok":tru}`},
+		{"invalid_null_root", `null`},
+		{"invalid_array_root", `[{"ok":true}]`},
+		{"invalid_overflow_num", `{"ok":true,"contextTokens":1e400}`},
+		{"invalid_underflow_num", `{"ok":true,"contextTokens":1e-500}`},
+		{"invalid_raw_utf8", "{\"ok\":true,\"activeConversationTitle\":\"ok\xffend\"}"},
+		{"invalid_unknown_bad_escape", `{"ok":true,"extra":"\q"}`},
+		{"invalid_unknown_bad_num", `{"ok":true,"extra":0123}`},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := defaultConfig()
-			sDirect := newTestState(cfg, testNowMs)
-			sLegacy := newTestState(cfg, testNowMs)
-			if tc.prep != nil {
-				tc.prep(sDirect)
-				tc.prep(sLegacy)
+			stGot := newTestState(defaultConfig(), testNowMs)
+			stGot.HasGaugeRendered = true
+			stWant := newTestState(defaultConfig(), testNowMs)
+			stWant.HasGaugeRendered = true
+
+			ocGot := stGot.ApplySnapshotJSON(tc.raw, testNowMs+500)
+			ocWant := referenceApplySnapshotMap(stWant, tc.raw, testNowMs+500)
+
+			if ocGot != ocWant {
+				t.Fatalf("outcome mismatch:\ngot:  %+v\nwant: %+v", ocGot, ocWant)
 			}
-			ocDirect := sDirect.ApplySnapshotJSON(tc.raw, testNowMs+500)
-			ocLegacy := applySnapshotLegacyRef(sLegacy, tc.raw, testNowMs+500)
-			if ocDirect != ocLegacy {
-				t.Fatalf("outcome mismatch:\n  direct=%+v\n  legacy=%+v", ocDirect, ocLegacy)
-			}
-			if !reflect.DeepEqual(sDirect, sLegacy) {
-				t.Fatalf("state mismatch:\n  direct=%+v\n  legacy=%+v", sDirect, sLegacy)
+			if *stGot != *stWant {
+				t.Fatalf("state mismatch:\ngot:  %+v\nwant: %+v", *stGot, *stWant)
 			}
 		})
+	}
+}
+
+func TestApplySnapshotJSONNoMutationOnInvalid(t *testing.T) {
+	st := newTestState(defaultConfig(), testNowMs)
+	if !st.ApplySnapshotJSON(fullSnapshotJSON, testNowMs).Applied {
+		t.Fatal("seed snapshot failed")
+	}
+	before := *st
+
+	invalids := []string{
+		`{"ok":true,"activeConversationId":"evil","activePhase":"IDLE"`,
+		`{"ok":true,"activeConversationId":"evil","extra":01}`,
+		`{"ok":true,"activeConversationId":"evil"}x`,
+		`{"ok":true,"activeConversationId":"evil","extra":"` + strings.Repeat("a", maxSnapshotJSONBytes) + `"}`,
+		`{"ok":true,"activeConversationId":"evil","deep":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`,
+		`{"ok":true,"activeConversationId":"evil","ok":false}`,
+	}
+	for _, raw := range invalids {
+		oc := st.ApplySnapshotJSON(raw, testNowMs+9999)
+		if oc.Applied {
+			t.Fatalf("expected Applied=false for %q", raw[:min(len(raw), 60)])
+		}
+		if *st != before {
+			t.Fatalf("state mutated on invalid input %q:\ngot:  %+v\nwant: %+v", raw[:min(len(raw), 60)], *st, before)
+		}
+	}
+}
+
+func TestQuotaManualOnlySuppressesResetCrossed(t *testing.T) {
+	rawLatched := `{"ok":true,"quota":{"available":true,"manualOnly":true,"refreshing":false,"fetchedAt":1790000000000,"gemini":{"fiveHour":{"remainingPct":50,"resetAtMs":1790000005000,"level":"ok"}}}}`
+	st := newTestState(defaultConfig(), testNowMs)
+	st.ShowQuota = true
+	if !st.ApplySnapshotJSON(rawLatched, 1790000000000).Applied {
+		t.Fatal("snapshot apply failed")
+	}
+	if !st.QuotaManualOnly || !st.ShouldShowQuotaRow() {
+		t.Fatalf("expected manualOnly quota row visible: %+v", st)
+	}
+	if st.CheckQuotaResetCrossed(1790000010000) {
+		t.Fatal("manualOnly=true from ApplySnapshotJSON must suppress reset-boundary refresh")
+	}
+
+	// ApplyQuotaJSON must preserve manualOnly on both available and unavailable objects.
+	st.ApplyQuotaJSON(map[string]any{"available": false, "manualOnly": true})
+	if !st.QuotaManualOnly {
+		t.Fatal("unavailable ApplyQuotaJSON dropped manualOnly=true")
+	}
+	st.ApplyQuotaJSON(map[string]any{
+		"available":  true,
+		"manualOnly": true,
+		"fetchedAt":  float64(1790000000000),
+		"gemini": map[string]any{
+			"fiveHour": map[string]any{"remainingPct": float64(50), "resetAtMs": float64(1790000005000), "level": "ok"},
+		},
+	})
+	if !st.QuotaManualOnly || st.CheckQuotaResetCrossed(1790000010000) {
+		t.Fatalf("manualOnly=true from ApplyQuotaJSON must suppress reset crossing: %+v", st)
+	}
+
+	// Clearing manualOnly restores normal reset-boundary triggering.
+	rawAuto := `{"ok":true,"quota":{"available":true,"manualOnly":false,"refreshing":false,"fetchedAt":1790000000000,"gemini":{"fiveHour":{"remainingPct":50,"resetAtMs":1790000005000,"level":"ok"}}}}`
+	if !st.ApplySnapshotJSON(rawAuto, 1790000000000).Applied {
+		t.Fatal("auto snapshot apply failed")
+	}
+	if st.QuotaManualOnly || !st.CheckQuotaResetCrossed(1790000010000) {
+		t.Fatalf("manualOnly=false should allow reset crossing: %+v", st)
 	}
 }

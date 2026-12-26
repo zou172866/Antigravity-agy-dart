@@ -23,6 +23,12 @@ func TestSilentStderrContract(t *testing.T) {
 		RoleAudit,
 		RoleBenchmark,
 		RoleIsland,
+		RoleSearch,
+		RoleSlice,
+		RoleEdit,
+		RoleCheck,
+		RoleSwarmBrief,
+		RoleMCPConfig,
 		RoleUnknown,
 	}
 	for _, r := range loud {
@@ -223,6 +229,114 @@ func TestParseRolesAndFlags(t *testing.T) {
 		{
 			name:    "unknown command",
 			args:    []string{"nope"},
+			wantErr: true,
+		},
+		{
+			name: "search inline",
+			args: []string{"search", "foo", "--type", "regex", "--path", "internal", "--glob", "*.go"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleSearch || len(c.Positionals) != 1 || c.Positionals[0] != "foo" || c.SearchType != "regex" || c.SearchPath != "internal" || c.SearchGlob != "*.go" {
+					t.Fatalf("unexpected search cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "edit inline",
+			args: []string{"edit", "--path", "a.go", "--old", "v1", "--new", "", "--replace-all", "--start-line", "2", "--end-line", "9", "--diff", "--dry-run", "--verify", "go test ./..."},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleEdit || len(c.EditSpecs) != 1 || c.EditSpecs[0].Path != "a.go" || len(c.EditSpecs[0].Hunks) != 1 {
+					t.Fatalf("unexpected edit cmd: %+v", c)
+				}
+				h := c.EditSpecs[0].Hunks[0]
+				if h.Target != "v1" || h.Replacement != "" || !h.HasRepl || !h.ReplaceAll || h.StartLine != 2 || h.EndLine != 9 {
+					t.Fatalf("unexpected edit hunk: %+v", h)
+				}
+				if !c.EditDiff || !c.EditDryRun || c.EditVerify != "go test ./..." {
+					t.Fatalf("unexpected edit flags: %+v", c)
+				}
+			},
+		},
+		{
+			name:    "edit rejects mixing --path/--old with --json",
+			args:    []string{"edit", "--json", `{"edits":[]}`, "--path", "a.go", "--old", "a", "--new", "b"},
+			wantErr: true,
+		},
+		{
+			name: "mcp filtering and schema compat",
+			args: []string{"mcp", "unified", "--profile", "readonly", "--tools", "batch_search,ctx_search", "--schema-compat", "minimal"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleMCP || c.MCPServer != "unified" || c.Profile != "readonly" || c.ToolsRaw != "batch_search,ctx_search" || c.SchemaCompat != "minimal" {
+					t.Fatalf("unexpected mcp cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "mcp-config defaults and flags",
+			args: []string{"mcp-config", "--host", "claude", "--server", "fast", "--profile", "minimal", "--schema-compat", "minimal", "--rules"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleMCPConfig || c.Host != "claude" || c.MCPConfigServer != "fast" || c.Profile != "minimal" || c.SchemaCompat != "minimal" || !c.Rules {
+					t.Fatalf("unexpected mcp-config cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "install bin-shim flags",
+			args: []string{"install", "--bin-shim", "--bin-shim-dir", "/tmp/bin"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleInstall || !c.BinShim || c.BinShimDir != "/tmp/bin" {
+					t.Fatalf("unexpected install bin-shim cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "audit cache v1.21.17 flags",
+			args: []string{"audit", "cache", "--config-dir", "/tmp/cfg", "--workspace-only", "--skills-only", "--json"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleAudit || c.AuditTarget != "cache" || c.ConfigDir != "/tmp/cfg" || !c.WorkspaceOnly || !c.SkillsOnly || !c.JSON {
+					t.Fatalf("unexpected audit cache cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "audit harness with flags",
+			args: []string{"audit", "harness", "--workspace", "/tmp/ws", "--config-dir", "/tmp/cfg", "--workspace-only", "--max-bytes", "4096", "--json"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleAudit || c.AuditTarget != "harness" || c.Workspace != "/tmp/ws" || c.ConfigDir != "/tmp/cfg" || !c.WorkspaceOnly || c.MaxBytes != 4096 || !c.JSON {
+					t.Fatalf("unexpected audit harness cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "audit prompt alias maps to harness",
+			args: []string{"audit", "prompt", "--help"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleAudit || c.AuditTarget != "harness" || !c.Help {
+					t.Fatalf("unexpected audit prompt cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:    "audit harness rejects small --max-bytes",
+			args:    []string{"audit", "harness", "--max-bytes", "100"},
+			wantErr: true,
+		},
+		{
+			name: "audit retro with all flags",
+			args: []string{"audit", "retro", "--days", "7", "--recent", "15", "-w", "/tmp/ws", "--format", "json", "--html", "/tmp/retro.html", "--brain-root", "/tmp/b1", "--brain-root", "/tmp/b2", "--memory-dir", "/tmp/mem", "--safety-state", "/tmp/safety.json"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleAudit || c.AuditTarget != "retro" || c.Days != 7 || c.Recent != 15 || c.Workspace != "/tmp/ws" || c.Format != "json" || !c.JSON || c.HTMLPath != "/tmp/retro.html" || len(c.BrainRoots) != 2 || c.BrainRoots[0] != "/tmp/b1" || c.BrainRoots[1] != "/tmp/b2" || c.MemoryDir != "/tmp/mem" || c.SafetyState != "/tmp/safety.json" {
+					t.Fatalf("unexpected audit retro cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:    "audit retro rejects bad --format",
+			args:    []string{"audit", "retro", "--format", "yaml"},
+			wantErr: true,
+		},
+		{
+			name:    "audit retro rejects bad --days",
+			args:    []string{"audit", "retro", "--days", "0"},
 			wantErr: true,
 		},
 	}

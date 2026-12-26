@@ -1,4 +1,5 @@
 import type { JSX } from 'preact';
+import type { CacheDiagResponse, IslandSnapshotResponse } from '../../generated/api-contract';
 import { t } from '../../shared/i18n';
 import { fmtSec } from '../format';
 import type { DashboardState, DashboardStore } from '../store';
@@ -8,6 +9,67 @@ interface FramelessIslandProps {
   store: DashboardStore;
 }
 
+export function parseStrictNum(v: unknown): number {
+  if (v === null || v === undefined || typeof v === 'boolean') return NaN;
+  if (typeof v === 'string' && v.trim() === '') return NaN;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+export interface IslandCapsuleMetrics {
+  hasPct: boolean;
+  clampedPct: number;
+  displayPct: number;
+  level: 'ok' | 'warn' | 'critical';
+  busy: boolean;
+  ttlLabel: string;
+}
+
+export function computeIslandCapsuleMetrics(
+  island: IslandSnapshotResponse | null,
+  cacheDiag: CacheDiagResponse | null,
+  locale: DashboardState['locale']
+): IslandCapsuleMetrics {
+  const hasUsage = Boolean(island?.hasUsage);
+  const explicitPct = parseStrictNum(island?.contextPct);
+  const curTok = parseStrictNum(island?.contextTokens);
+  const rawWinTok = parseStrictNum(island?.windowTokens);
+  const diagWinTok = parseStrictNum(cacheDiag?.modelProfile?.windowTokens);
+  const winTok =
+    Number.isFinite(rawWinTok) && rawWinTok > 0
+      ? rawWinTok
+      : Number.isFinite(diagWinTok) && diagWinTok > 0
+        ? diagWinTok
+        : 200_000;
+  const derivedPct =
+    Number.isFinite(curTok) && curTok >= 0 && winTok > 0 ? (curTok / winTok) * 100 : NaN;
+  const rawPct = Number.isFinite(explicitPct) ? explicitPct : derivedPct;
+  const hasPct = Boolean(hasUsage && Number.isFinite(rawPct));
+  const clampedPct = hasPct ? Math.max(0, Math.min(100, rawPct)) : 0;
+  const displayPct = Math.round(clampedPct);
+
+  const wm = (island?.watermark ?? 'ok').toLowerCase();
+  const level: 'ok' | 'warn' | 'critical' =
+    wm === 'critical' || clampedPct >= 85
+      ? 'critical'
+      : wm === 'warn' || wm === 'high' || clampedPct >= 65
+        ? 'warn'
+        : 'ok';
+
+  const busy = Boolean(island?.isBusy);
+  const ttlActive = hasUsage && (!Number.isFinite(curTok) || curTok >= 4000);
+  const rawTtl = ttlActive ? parseStrictNum(island?.ttlRemainingSec) : NaN;
+  const ttlLabel = busy
+    ? t(locale, 'islandCapsuleBusy')
+    : Number.isFinite(rawTtl) && rawTtl === 0
+      ? t(locale, 'islandCapsuleExpired')
+      : Number.isFinite(rawTtl) && rawTtl > 0
+        ? fmtSec(rawTtl)
+        : t(locale, 'islandCapsuleReady');
+
+  return { hasPct, clampedPct, displayPct, level, busy, ttlLabel };
+}
+
 export function FramelessIsland({ state, store }: FramelessIslandProps): JSX.Element | null {
   if (!state.isFramelessIsland) {
     return null;
@@ -15,20 +77,11 @@ export function FramelessIsland({ state, store }: FramelessIslandProps): JSX.Ele
 
   const { locale } = state;
   const island = state.island;
-  const hasUsage = Boolean(island?.hasUsage);
-  const pct = hasUsage ? Math.max(0, Math.min(100, Math.round(island?.contextPct ?? 0))) : 0;
-  const wm = (island?.watermark ?? 'ok').toLowerCase();
-  const level =
-    wm === 'critical' || pct >= 85 ? 'critical' : wm === 'warn' || wm === 'high' || pct >= 65 ? 'warn' : 'ok';
-  const busy = Boolean(island?.isBusy);
-  const ttlRem = island?.ttlRemainingSec ?? -1;
-  const ttlLabel = busy
-    ? t(locale, 'islandCapsuleBusy')
-    : ttlRem === 0
-      ? t(locale, 'islandCapsuleExpired')
-      : ttlRem > 0
-        ? fmtSec(ttlRem)
-        : t(locale, 'islandCapsuleReady');
+  const { hasPct, clampedPct, displayPct, level, busy, ttlLabel } = computeIslandCapsuleMetrics(
+    island,
+    state.cacheDiag,
+    locale
+  );
   const title = island?.activeConversationTitle?.trim() || 'agy-dart';
 
   return (
@@ -60,14 +113,14 @@ export function FramelessIsland({ state, store }: FramelessIslandProps): JSX.Ele
           aria-hidden="true"
         />
         <span id="island-capsule-pct" class="island-capsule-pct mono">
-          {hasUsage ? `${pct}%` : '--%'}
+          {hasPct ? `${displayPct}%` : '--%'}
         </span>
         <span class="island-capsule-track" aria-hidden="true">
           <span
             id="island-capsule-fill"
             class="island-capsule-fill"
             data-level={level}
-            style={{ width: `${pct.toFixed(1)}%` }}
+            style={{ width: `${clampedPct.toFixed(1)}%` }}
           />
         </span>
         <span id="island-capsule-ttl" class="island-capsule-ttl mono">

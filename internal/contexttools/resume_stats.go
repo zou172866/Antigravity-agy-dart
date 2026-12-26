@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"agy-dart/internal/coexist"
+	"agy-dart/internal/config"
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/mcp"
@@ -27,6 +30,18 @@ type statsArgs struct {
 	Cwd       string `json:"cwd"`
 	Reset     bool   `json:"reset"`
 	SessionID string `json:"sessionId"`
+}
+
+type resumeActiveSkill struct {
+	Path         string `json:"path"`
+	LastReadStep int    `json:"lastReadStep"`
+}
+
+type resumeHotFile struct {
+	Path       string `json:"path"`
+	Role       string `json:"role"`
+	LineRange  string `json:"lineRange,omitempty"`
+	DiskStatus string `json:"diskStatus,omitempty"`
 }
 
 func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
@@ -58,10 +73,18 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 		})
 	}
 
+	var snapshotHashes map[string]string
 	_ = db.Update(ctx, func(tx *store.Tx) error {
-		_ = tx.InvalidateReads(sessionID, nil)
+		if h, hErr := tx.SnapshotHashes(sessionID); hErr == nil && len(h) > 0 {
+			snapshotHashes = h
+		}
+		if err := tx.ClearSessionReads(sessionID); err != nil {
+			return err
+		}
 		if directConvID != "" && identity.SessionID(directConvID) != sessionID {
-			_ = tx.InvalidateReads(identity.SessionID(directConvID), nil)
+			if err := tx.ClearSessionReads(identity.SessionID(directConvID)); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -88,13 +111,6 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 			tPath = located
 		}
 	}
-	brief := handoff.BuildBrief(ctx, db.Q, handoff.BriefOptions{
-		SessionID:          sessionID,
-		Workspace:          string(cr.Logical()),
-		TranscriptPath:     tPath,
-		MaxBytes:           4096,
-		RecentSourcesLimit: 5,
-	})
 	rec := handoff.RecoverSession(handoff.RecoverSessionOptions{
 		ConvID:              directConvID,
 		Store:               db.Q,
@@ -105,10 +121,6 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 		IncludeDefaultRoots: includeDefault,
 		ConstraintDetail:    true,
 	})
-	fullRules := rec.FullUserConstraints
-	if len(fullRules) == 0 && directConvID == "" {
-		fullRules = brief.UserConstraints
-	}
 	var rhHint string
 	if directConvID != "" && cr.Logical() != "" {
 		rhAvail, rhIncomplete := indexReadHistory(db, directConvID, string(cr.Logical()), d.BrainRoots, includeDefault, len(rec.FullUserConstraints) > 0)
@@ -123,10 +135,65 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 			rhHint = strings.Join(parts, " ")
 		}
 	}
+
+	var activeSkills []resumeActiveSkill
+	var hotFiles []resumeHotFile
+	var openTasks []string
+	var openTasksOmitted bool
+	if tPath != "" {
+		wsRoot := string(cr.Logical())
+		if rep, sErr := transcript.ScanActiveSegment(tPath, transcript.SegmentScanOptions{
+			WorkspaceRoot:   wsRoot,
+			Cwd:             wsRoot,
+			MaxActiveSkills: 12,
+			MaxHotFiles:     24,
+		}); sErr == nil {
+			openTasks = rep.OpenTasks
+			openTasksOmitted = rep.OpenTasksOmitted
+			probedSkills := transcript.ProbeActiveSkillsOnDisk(rep.ActiveSkills, wsRoot)
+			for i, sk := range probedSkills {
+				if i >= 4 {
+					break
+				}
+				activeSkills = append(activeSkills, resumeActiveSkill{
+					Path:         sk.Path,
+					LastReadStep: sk.LastReadStep,
+				})
+			}
+			probedHot := transcript.ProbeHotFilesOnDisk(rep.HotFiles, wsRoot, snapshotHashes)
+			for i, hf := range probedHot {
+				if i >= 6 {
+					break
+				}
+				hotFiles = append(hotFiles, resumeHotFile{
+					Path:       hf.Path,
+					Role:       hf.Role,
+					LineRange:  hf.LineRange(),
+					DiskStatus: string(hf.DiskStatus),
+				})
+			}
+		}
+	}
+
+	brief := handoff.BuildBrief(ctx, db.Q, handoff.BriefOptions{
+		SessionID:          sessionID,
+		Workspace:          string(cr.Logical()),
+		TranscriptPath:     tPath,
+		OpenTasks:          openTasks,
+		MaxBytes:           4096,
+		RecentSourcesLimit: 5,
+	})
+
+	cp = store.RedactSessionCheckpoint(rec.Checkpoint)
+	if db != nil {
+		ensureUnresolvedFailuresSourceID(ctx, db, sessionID, string(cr.Logical()), &cp)
+	}
+	fullRules := rec.FullUserConstraints
 	effOpenTasks := rec.OpenTasks
 	effOpenTasksOmitted := rec.OpenTasksOmitted
 	if !rec.OpenTasksResolved && len(effOpenTasks) == 0 && !effOpenTasksOmitted && len(brief.OpenTasks) > 0 {
 		effOpenTasks = brief.OpenTasks
+		effOpenTasksOmitted = openTasksOmitted
 	}
 
 	statsSummary := map[string]any{
@@ -173,6 +240,12 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 		}
 		fields = append(fields, stablejson.Field{Key: "userConstraintLookup", Value: lookup})
 	}
+	if len(activeSkills) > 0 {
+		fields = append(fields, stablejson.Field{Key: "activeSkills", Value: activeSkills})
+	}
+	if len(hotFiles) > 0 {
+		fields = append(fields, stablejson.Field{Key: "hotFiles", Value: hotFiles})
+	}
 	if len(effOpenTasks) > 0 {
 		fields = append(fields, stablejson.Field{Key: "openTasks", Value: effOpenTasks})
 	}
@@ -194,15 +267,33 @@ func (d Deps) callStats(ctx context.Context, c mcp.Call) mcp.Reply {
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_stats): %v", err)
 	}
-	cr, _, err := d.resolveCwd(ctx, c, args.Cwd, false)
+	rawSess := strings.ToLower(strings.TrimSpace(args.SessionID))
+	isAggregate := rawSess == "all" || rawSess == "lifetime" || rawSess == "app"
+	if isAggregate && args.Reset {
+		return mcp.Errorf("Tool error (ctx_stats): cannot reset aggregate sessionId %q; use ctx_purge(scope: \"all\") instead", rawSess)
+	}
+	cr, confirmed, err := d.resolveCwd(ctx, c, args.Cwd, false)
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_stats): %v", err)
 	}
-	sessionID, _ := d.resolveSession(c, cr, false, args.SessionID, "")
-
+	snap := d.snapshot()
+	if confirmed {
+		snap = d.snapshotFor(string(cr.Logical()))
+	}
 	db, err := d.openStore()
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_stats): %v", err)
+	}
+
+	var sessionID identity.SessionID
+	var sinceTs int64
+	if isAggregate {
+		sessionID = identity.SessionID(rawSess)
+		if rawSess == "app" {
+			sinceTs = d.appStartTs(db)
+		}
+	} else {
+		sessionID, _ = d.resolveSession(c, cr, false, args.SessionID, "")
 	}
 
 	if args.Reset {
@@ -217,14 +308,45 @@ func (d Deps) callStats(ctx context.Context, c mcp.Call) mcp.Reply {
 		}
 	}
 
-	s, err := db.Stats(sessionID, 0)
+	s, err := db.Stats(sessionID, sinceTs)
 	if err != nil {
 		return mcp.Errorf("Tool error (ctx_stats): %v", err)
 	}
-	ghost, _ := db.GhostStats(sessionID, 0)
-	featureROI, _ := db.FeatureROI(sessionID, 0)
+	ghost, _ := db.GhostStats(sessionID, sinceTs)
+	featureROI, _ := db.FeatureROI(sessionID, sinceTs)
+	toolLoading := "fast-eager"
+	if snap.SourceOf("toolLoading") != config.SourceDefault && strings.TrimSpace(snap.ToolLoading) != "" {
+		toolLoading = snap.ToolLoading
+	} else {
+		env := d.env()
+		wsDir := strings.TrimSpace(string(cr.Logical()))
+		cfgDir := ""
+		explicitCfg := false
+		if v, ok := env.Lookup("ANTIGRAVITY_CONFIG_DIR"); ok && strings.TrimSpace(v) != "" {
+			cfgDir = strings.TrimSpace(v)
+			explicitCfg = true
+		} else if v, ok := env.Lookup("GEMINI_CONFIG_DIR"); ok && strings.TrimSpace(v) != "" {
+			cfgDir = strings.TrimSpace(v)
+			explicitCfg = true
+		}
+		var pluginDirs []string
+		if explicitCfg {
+			pluginDirs = append(pluginDirs, filepath.Join(cfgDir, "plugins"))
+			if wsDir != "" {
+				pluginDirs = append(pluginDirs, filepath.Join(wsDir, ".agents", "plugins"))
+			}
+		} else {
+			pluginDirs = coexist.DiscoverPluginDirs(discoverOptionsFromDeps(d, wsDir))
+		}
+		if detected, ok := coexist.DetectToolLoadingFromMCPConfigs(pluginDirs); ok {
+			toolLoading = detected
+		}
+	}
+	netROI, _ := db.NetROIWithOptions(sessionID, sinceTs, store.NetROIOptions{
+		CurrentToolLoading: toolLoading,
+	})
 
-	report := buildStatsReport(sessionID, s, ghost)
+	report := buildStatsReport(sessionID, s, ghost, netROI)
 
 	if uiSupported(c) {
 		summary := stablejson.Ordered{
@@ -235,6 +357,8 @@ func (d Deps) callStats(ctx context.Context, c mcp.Call) mcp.Reply {
 			{Key: "keptOutBytes", Value: s.KeptOutBytes},
 			{Key: "tokensKeptOut", Value: s.TokensKeptOut},
 			{Key: "savingsPercent", Value: s.SavingsPercent},
+			{Key: "netBytes", Value: s.NetBytes},
+			{Key: "tokenEstimate", Value: s.TokenEstimate},
 			{Key: "uiRendered", Value: true},
 		}
 		if ghost.TotalBlocked > 0 {
@@ -248,11 +372,23 @@ func (d Deps) callStats(ctx context.Context, c mcp.Call) mcp.Reply {
 			}
 			summary = append(summary, stablejson.Field{Key: "ghost", Value: gMap})
 		}
+		netMap := map[string]any{
+			"currentToolLoading":     netROI.CurrentToolLoading,
+			"trackedSessions":        netROI.TrackedSessions,
+			"zeroTriggerPct":         netROI.ZeroTriggerPct,
+			"netTokensSingleTurn":    netROI.NetTokensSingleTurn,
+			"recommendedToolLoading": netROI.RecommendedToolLoading,
+		}
+		if netROI.Recommendation != "" {
+			netMap["recommendation"] = netROI.Recommendation
+		}
+		summary = append(summary, stablejson.Field{Key: "netRoi", Value: netMap})
 		structured, _ := json.Marshal(map[string]any{
 			"kind":       "ctx_stats",
 			"stats":      s,
 			"ghost":      ghost,
 			"featureRoi": featureROI,
+			"netRoi":     netROI,
 		})
 		sr := newShedReply(summary)
 		sr.structured = structured
@@ -264,11 +400,12 @@ func (d Deps) callStats(ctx context.Context, c mcp.Call) mcp.Reply {
 		{Key: "stats", Value: s},
 		{Key: "ghost", Value: ghost},
 		{Key: "featureRoi", Value: featureROI},
+		{Key: "netRoi", Value: netROI},
 		{Key: "report", Value: report},
 	})
 }
 
-func buildStatsReport(sessionID identity.SessionID, s store.DBStats, ghost store.GhostStatsResult) string {
+func buildStatsReport(sessionID identity.SessionID, s store.DBStats, ghost store.GhostStatsResult, netROI store.NetROIReport) string {
 	bd := s.Breakdown
 	lines := []string{
 		strings.Repeat("─", 80),
@@ -276,14 +413,22 @@ func buildStatsReport(sessionID identity.SessionID, s store.DBStats, ghost store
 		strings.Repeat("─", 80),
 		fmt.Sprintf("  Total Operations:      %d (exec:%d, idx:%d, fast:%d, cli-filter:%d, dedup:%d, blocked:%d)",
 			s.Calls, bd.Executions, bd.Indexes, bd.FastTools, bd.CLIFilters, bd.Dedups, bd.Interceptions),
-		fmt.Sprintf("  Raw Data Handled:      %s", formatBytes(s.TotalRawBytes)),
-		fmt.Sprintf("  Data Fed into LLM:     %s", formatBytes(s.TotalReturnedBytes)),
-		fmt.Sprintf("  Tokens Kept Out:       ~%d tokens (%s)", s.TokensKeptOut, formatBytes(s.KeptOutBytes)),
-		fmt.Sprintf("  Reduction Rate:        %g%% saved", s.SavingsPercent),
+		fmt.Sprintf("  Comparable output:     %s", formatBytes(s.TotalRawBytes)),
+		fmt.Sprintf("  Tool replies:          %s (retrieved %s)", formatBytes(s.TotalReturnedBytes), formatBytes(bd.RetrievedBytes)),
+		fmt.Sprintf("  Output balance:        %d B (%g%% reduction)", s.NetBytes, s.SavingsPercent),
+		fmt.Sprintf("  Rough equivalent:      ~%d tokens (%s)", s.TokensKeptOut, s.TokenEstimate),
+		fmt.Sprintf("  Excluded:              %d legacy calls, %s of guard hints", bd.LegacyCalls, formatBytes(bd.HintBytes)),
 	}
 	if ghost.TotalBlocked > 0 {
 		lines = append(lines, fmt.Sprintf("  Ghost Efficiency:      %d%% (ghost recalls: %d/%d)",
 			int(math.Round(ghost.EvictionEfficiency*100)), ghost.GhostRecalls, ghost.TotalBlocked))
+	}
+	if netROI.TrackedSessions > 0 {
+		lines = append(lines, fmt.Sprintf("  Net ROI (%d sess):      %.1f%% zero-trigger, net %+d tok (1-turn), rec: %s",
+			netROI.TrackedSessions, netROI.ZeroTriggerPct, netROI.NetTokensSingleTurn, netROI.RecommendedToolLoading))
+		if netROI.RecommendedToolLoading == "lazy" && netROI.CurrentToolLoading != "lazy" && netROI.Recommendation != "" {
+			lines = append(lines, fmt.Sprintf("  Recommendation:        %s", netROI.Recommendation))
+		}
 	}
 	ratio := 0.0
 	if s.TotalRawBytes > 0 {
@@ -310,4 +455,44 @@ func renderBar(ratio float64, width int) string {
 		filled = width
 	}
 	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
+}
+
+func ensureUnresolvedFailuresSourceID(ctx context.Context, db *store.DB, sessionID identity.SessionID, worktree string, cp *store.SessionCheckpoint) {
+	if db == nil || cp == nil {
+		return
+	}
+	for _, pair := range []struct {
+		label string
+		slot  *store.VerificationSlot
+	}{
+		{label: "lastTest:unresolvedFailures", slot: cp.LastTest},
+		{label: "lastBuild:unresolvedFailures", slot: cp.LastBuild},
+	} {
+		slot := pair.slot
+		if slot == nil || len(slot.UnresolvedFailures) == 0 {
+			continue
+		}
+		raw, err := json.Marshal(slot.UnresolvedFailures)
+		if err != nil {
+			continue
+		}
+		if !slot.OK && len(slot.UnresolvedFailures) <= 5 && len(raw) <= 1500 {
+			continue
+		}
+		_ = db.Update(ctx, func(tx *store.Tx) error {
+			ref, iErr := tx.IndexContent(store.IndexInput{
+				SessionID: sessionID,
+				Worktree:  worktree,
+				Agent:     "antigravity",
+				Kind:      "checkpoint",
+				Label:     pair.label,
+				Content:   string(raw),
+				Dedup:     true,
+			})
+			if iErr == nil && ref.SourceID != "" {
+				slot.SourceID = ref.SourceID
+			}
+			return iErr
+		})
+	}
 }

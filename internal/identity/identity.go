@@ -1,13 +1,12 @@
 package identity
 
 import (
+	"agy-dart/internal/lazyre"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
 	"strconv"
 	"strings"
-
-	"agy-dart/internal/lazyre"
 )
 
 type ConvID string
@@ -95,7 +94,7 @@ func SanitizeConvID(raw string) ConvID {
 		return ""
 	}
 	switch strings.ToLower(trimmed) {
-	case "default", "all", "lifetime", "app":
+	case "default", "all", "lifetime", "app", "__unbound__":
 		return ""
 	}
 	return ConvID(trimmed)
@@ -202,10 +201,8 @@ func Classify(b Bag) Identity {
 	}
 
 	root := rawRoot
-	if root == "" || role == BattleBranch {
-		if role != BattleBranch {
-			root = direct
-		}
+	if root == "" && role != BattleBranch {
+		root = direct
 	}
 	if role == Subagent && root == "" && parent != "" {
 		root = parent
@@ -214,11 +211,11 @@ func Classify(b Bag) Identity {
 	var sess SessionID
 	var anon bool
 	trimmedSess := strings.TrimSpace(b.SessionID)
-	if strings.HasPrefix(strings.ToLower(trimmedSess), "workspace:") {
+	if direct != "" {
+		sess = SessionID(direct)
+	} else if strings.HasPrefix(strings.ToLower(trimmedSess), "workspace:") {
 		sess = SessionID(trimmedSess)
 		anon = true
-	} else if direct != "" {
-		sess = SessionID(direct)
 	} else {
 		sess = "default"
 	}

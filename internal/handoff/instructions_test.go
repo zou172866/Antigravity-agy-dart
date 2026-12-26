@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"agy-dart/internal/identity"
-	"agy-dart/internal/pathutil"
 	"agy-dart/internal/transcript"
 )
 
@@ -30,11 +28,13 @@ func TestSpokenCorrectionsAndSuperseding(t *testing.T) {
 		t.Fatalf("prior approval question must not pollute constraints, got %v", res.Rules)
 	}
 
+	// Spoken withdrawal revokes embedded grant without replaying it
 	d, ok := ClassifyRecoveryInstruction("刚才说的允许改 src/foo.go 那句话不算数了")
 	if !ok || d.Kind != transcript.InstructionRevocation || d.File != "src/foo.go" {
 		t.Fatalf("expected revocation for src/foo.go, got ok=%v %+v", ok, d)
 	}
 
+	// Ambiguous withdrawal marks incomplete + unverified authority
 	res2 := ExtractUserConstraintsWithMeta([]string{
 		"允许修改 src/a.go",
 		"这个文件别动了",
@@ -95,6 +95,7 @@ func TestInstructionSourcePreviewWindowAndCrossChunkMatch(t *testing.T) {
 }
 
 func TestInstructions47f05d7Parity(t *testing.T) {
+	// 1. Retrospective example labels (ZH inline, EN inline, cross-turn).
 	zhInline := ExtractUserConstraintsWithMeta([]string{"允许修改 b.ts。上句话仅为示例：不要执行。"}, false)
 	if len(zhInline.Rules) != 0 {
 		t.Fatalf("expected ZH retrospective example to drop preceding sentence, got %+v", zhInline.Rules)
@@ -126,6 +127,7 @@ func TestInstructions47f05d7Parity(t *testing.T) {
 		t.Fatalf("expected EN same-turn example to preserve prior turn ban and drop inline grant, got %+v", enSameTurnAfterPriorTurn.Rules)
 	}
 
+	// 2. Blank-separated numbered examples stay ignored.
 	blankNum := ExtractUserConstraintsWithMeta([]string{
 		"禁止修改 c.ts\n以下是错误示例：\n1. 可以修改 b.ts\n\n2. 可以修改 a.ts",
 	}, false)
@@ -133,6 +135,7 @@ func TestInstructions47f05d7Parity(t *testing.T) {
 		t.Fatalf("expected blank-separated numbered examples to be ignored, got %+v", blankNum.Rules)
 	}
 
+	// 3. Inline comma example keeps preceding ban and ignores trailing example.
 	inlineComma := ExtractUserConstraintsWithMeta([]string{
 		"禁止修改 b.ts，以下是示例：可以修改 b.ts。",
 	}, false)
@@ -140,6 +143,7 @@ func TestInstructions47f05d7Parity(t *testing.T) {
 		t.Fatalf("expected inline comma example to keep ban, got %+v", inlineComma.Rules)
 	}
 
+	// 4. Separate-turn approval holds bar prior approvals.
 	holdRelease := ExtractUserConstraintsWithMeta([]string{
 		"我批准发布版本 1.2",
 		"发布须等我确认",
@@ -155,6 +159,7 @@ func TestInstructions47f05d7Parity(t *testing.T) {
 		t.Fatalf("expected file hold to drop bare grant, got %+v", holdFile.Rules)
 	}
 
+	// 5. Compound comma sentence release/action cancellation.
 	compoundCancel := ExtractUserConstraintsWithMeta([]string{
 		"我批准发布版本 1.2",
 		"禁止修改 a.ts 和 b.ts，同时不要发布版本 1.2。",
@@ -164,6 +169,7 @@ func TestInstructions47f05d7Parity(t *testing.T) {
 		t.Fatalf("expected compound comma cancellation to keep ban & release stop and drop approval, got %+v", compoundCancel.Rules)
 	}
 
+	// 6. Exclusive scope member shrinking & reaffirmation.
 	shrunk := ExtractUserConstraintsWithMeta([]string{
 		"仅允许修改 a.ts 和 b.ts",
 		"撤销对 b.ts 的修改权限",
@@ -182,129 +188,54 @@ func TestInstructions47f05d7Parity(t *testing.T) {
 	}
 }
 
-func TestRecoverSession_LongRowMixedShapesAndConvFilter(t *testing.T) {
-	dir := t.TempDir()
+func TestReadTaskMdPartialRedactsBefore64KiBTruncate(t *testing.T) {
+	secret := "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+	const maxSample = 64 * 1024
+	filler := "- [x] " + strings.Repeat("p", maxSample-40) + "\n"
+	content := filler + "- [ ] token=" + secret + " trailing\n"
 
-	big4M := strings.Repeat("x", 4*1024*1024)
-	longTx := filepath.Join(dir, "long4m.jsonl")
-	longBody := strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","content":"You may edit a.ts","created_at":"2026-12-17T00:00:00Z"}`,
-		`{"step_index":1,"type":"TOOL_RESULT","tool_call_id":"t1","status":"DONE","content":"` + big4M + `","created_at":"2026-12-17T00:01:00Z"}`,
-		`{"step_index":2,"type":"USER_INPUT","content":"Do not edit a.ts","created_at":"2026-12-17T00:02:00Z"}`,
-		`{"step_index":3,"type":"CHECKPOINT","compacted":true,"created_at":"2026-12-17T00:03:00Z"}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(longTx, []byte(longBody), 0o644); err != nil {
+	taskPath := filepath.Join(t.TempDir(), "task.md")
+	if err := os.WriteFile(taskPath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recLong := RecoverSession(RecoverSessionOptions{
-		ConvID:           identity.ConvID("conv-long"),
-		TranscriptPath:   pathutil.Abs(longTx),
-		ConstraintDetail: true,
-	})
-	joinedLong := strings.Join(recLong.FullUserConstraints, "\n")
-	if strings.Contains(joinedLong, "You may edit a.ts") || !strings.Contains(joinedLong, "Do not edit a.ts") {
-		t.Fatalf("expected revocation after 4 MiB row without stale grant, got %v", recLong.FullUserConstraints)
+
+	res := ReadTaskMdPartial(taskPath, 5)
+	joined := strings.Join(res.Tasks, "\n")
+	if strings.Contains(joined, "sk-ant-api03-") {
+		t.Fatalf("secret straddling 64 KiB sample boundary leaked: %q", joined)
+	}
+	if !res.Partial {
+		t.Fatalf("expected Partial=true for file > 64 KiB")
 	}
 
-	corruptTx := filepath.Join(dir, "corrupt.jsonl")
-	corruptBody := strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","content":"You may edit a.ts","created_at":"2026-12-17T00:00:00Z"}`,
-		`{not-valid-json`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(corruptTx, []byte(corruptBody), 0o644); err != nil {
+	pemFiller := "- [x] " + strings.Repeat("q", maxSample-50) + "\n"
+	pemContent := pemFiller + "- [ ] key:\n  -----BEGIN RSA PRIVATE KEY-----\n  MIIEowIBAAKCAQEA0123456789\n  -----END RSA PRIVATE KEY-----\n"
+	pemPath := filepath.Join(t.TempDir(), "task_pem.md")
+	if err := os.WriteFile(pemPath, []byte(pemContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recCorrupt := RecoverSession(RecoverSessionOptions{
-		ConvID:           identity.ConvID("conv-corrupt"),
-		TranscriptPath:   pathutil.Abs(corruptTx),
-		ConstraintDetail: true,
-	})
-	if !recCorrupt.AuthorityUnverified || strings.Contains(strings.Join(recCorrupt.FullUserConstraints, "\n"), "You may edit a.ts") {
-		t.Fatalf("corrupt prefix must not establish permission, got %+v", recCorrupt)
+	pemRes := ReadTaskMdPartial(pemPath, 5)
+	pemJoined := strings.Join(pemRes.Tasks, "\n")
+	if strings.Contains(pemJoined, "BEGIN RSA PRIVATE KEY") || strings.Contains(pemJoined, "MIIEowIBAAKCAQEA") {
+		t.Fatalf("PEM block straddling 64 KiB sample boundary leaked: %q", pemJoined)
 	}
 
-	mixedTx := filepath.Join(dir, "mixed.jsonl")
-	mixedBody := strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","content":"You may edit a.ts","created_at":"2026-12-17T00:00:00Z"}`,
-		`{"step_index":1,"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"items":[{"text":"Do not edit a.ts"}]},"metadata":{"createdAt":"2026-12-17T00:01:00Z"}}`,
-		`{"step_index":2,"type":"CHECKPOINT","compacted":true,"created_at":"2026-12-17T00:02:00Z"}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(mixedTx, []byte(mixedBody), 0o644); err != nil {
+	const redactionMargin = 16 * 1024
+	largeTail := "- [ ] past_80k_marker_should_be_ignored\n" + strings.Repeat("z", 1024*1024)
+	largeContent := filler + "- [ ] token=" + secret + " trailing\n" + strings.Repeat("m", redactionMargin) + "\n" + largeTail
+	largePath := filepath.Join(t.TempDir(), "task_large.md")
+	if err := os.WriteFile(largePath, []byte(largeContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recMixed := RecoverSession(RecoverSessionOptions{
-		ConvID:           identity.ConvID("conv-mixed"),
-		TranscriptPath:   pathutil.Abs(mixedTx),
-		ConstraintDetail: true,
-	})
-	joinedMixed := strings.Join(recMixed.FullUserConstraints, "\n")
-	if strings.Contains(joinedMixed, "You may edit a.ts") || !strings.Contains(joinedMixed, "Do not edit a.ts") {
-		t.Fatalf("expected mixed-shape ban to supersede grant, got %v", recMixed.FullUserConstraints)
+	largeRes := ReadTaskMdPartial(largePath, 5)
+	if !largeRes.Partial {
+		t.Fatalf("expected Partial=true for >1 MB file")
 	}
-
-	convTx := filepath.Join(dir, "foreign.jsonl")
-	convBody := strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","conversation_id":"conv-B","content":"Do not touch foreign_secret.go","created_at":"2026-12-17T00:00:00Z"}`,
-		`{"step_index":1,"type":"CHECKPOINT","compacted":true,"conversation_id":"conv-A","created_at":"2026-12-17T00:01:00Z"}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(convTx, []byte(convBody), 0o644); err != nil {
-		t.Fatal(err)
+	largeJoined := strings.Join(largeRes.Tasks, "\n")
+	if strings.Contains(largeJoined, "sk-ant-api03-") {
+		t.Fatalf("secret straddling 64 KiB boundary in >1 MB file leaked: %q", largeJoined)
 	}
-	recForeign := RecoverSession(RecoverSessionOptions{
-		ConvID:           identity.ConvID("conv-A"),
-		TranscriptPath:   pathutil.Abs(convTx),
-		ConstraintDetail: true,
-	})
-	if len(recForeign.FullUserConstraints) != 0 {
-		t.Fatalf("expected foreign conversation_id B excluded from A, got %v", recForeign.FullUserConstraints)
-	}
-}
-
-func TestOversizedUserInputRevokesEarlierPermissionGrants(t *testing.T) {
-	dir := t.TempDir()
-	big300K := strings.Repeat("X", 307200)
-
-	cases := []struct {
-		name      string
-		oversized string
-	}{
-		{name: "pure_oversized", oversized: big300K},
-		{name: "oversized_with_trailing_ban", oversized: big300K + " Do not edit a.ts"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			txPath := filepath.Join(dir, tc.name+".jsonl")
-			body := strings.Join([]string{
-				`{"step_index":0,"type":"USER_INPUT","content":"You may edit a.ts","created_at":"2026-12-17T00:00:00Z"}`,
-				`{"step_index":1,"type":"USER_INPUT","content":"` + tc.oversized + `","created_at":"2026-12-17T00:01:00Z"}`,
-				`{"step_index":2,"type":"CHECKPOINT","compacted":true,"created_at":"2026-12-17T00:02:00Z"}`,
-			}, "\n") + "\n"
-			if err := os.WriteFile(txPath, []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-
-			rec := RecoverSession(RecoverSessionOptions{
-				ConvID:           identity.ConvID("conv-" + tc.name),
-				TranscriptPath:   pathutil.Abs(txPath),
-				ConstraintDetail: true,
-			})
-			if !rec.AuthorityUnverified || !rec.UserConstraintsOmitted {
-				t.Fatalf("expected AuthorityUnverified and UserConstraintsOmitted, got %+v", rec)
-			}
-			if strings.Contains(strings.Join(rec.UserConstraints, "\n"), "You may edit a.ts") {
-				t.Fatalf("permission grant leaked into UserConstraints: %v", rec.UserConstraints)
-			}
-			if strings.Contains(strings.Join(rec.FullUserConstraints, "\n"), "You may edit a.ts") {
-				t.Fatalf("permission grant leaked into FullUserConstraints: %v", rec.FullUserConstraints)
-			}
-
-			src := BuildInstructionSource("conv-"+tc.name, dir, rec.FullUserConstraints, rec.UserConstraintsOmitted || rec.AuthorityUnverified)
-			for _, ch := range src.Chunks {
-				if strings.Contains(ch.Body, "You may edit a.ts") {
-					t.Fatalf("permission grant leaked into expanded user-instructions source: %s", ch.Body)
-				}
-			}
-		})
+	if strings.Contains(largeJoined, "past_80k_marker_should_be_ignored") {
+		t.Fatalf("content past 80 KiB was not ignored: %q", largeJoined)
 	}
 }

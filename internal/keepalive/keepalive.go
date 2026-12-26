@@ -1,10 +1,10 @@
 package keepalive
 
 import (
+	"agy-dart/internal/lazyre"
 	"math"
 	"strings"
 
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/lease"
 )
 
@@ -67,8 +67,8 @@ func Resolve(s Sources) Policy {
 	switch {
 	case s.ConvEnabled != nil:
 		explicit = *s.ConvEnabled
-	case s.ConvMax != nil && *s.ConvMax >= 1:
-		explicit = true
+	case s.ConvMax != nil && *s.ConvMax >= 0:
+		explicit = *s.ConvMax >= 1
 	case s.EnvMaxCount != nil:
 		explicit = *s.EnvMaxCount >= 1
 	case s.EnvEnabled != nil:
@@ -313,10 +313,6 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 		}
 	}
 
-	if in.ShortCliffBlocked {
-		return Decision{Kind: PauseShortCliff, Reason: "short_cliff_churn", Timing: timing}
-	}
-
 	cooldownMs := AutoCooldownMs
 	if in.Manual {
 		cooldownMs = ManualCooldownMs
@@ -327,6 +323,10 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 	}
 	if lastCooldownTs > 0 && nowMs-lastCooldownTs < cooldownMs {
 		return Decision{Kind: Skip, Reason: "cooldown", Timing: timing}
+	}
+
+	if in.ShortCliffBlocked {
+		return Decision{Kind: PauseShortCliff, Reason: "short_cliff_churn", Timing: timing}
 	}
 
 	if !isFixed {

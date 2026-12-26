@@ -1,10 +1,10 @@
 package security
 
 import (
+	"agy-dart/internal/lazyre"
 	"path"
 	"strings"
 
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 )
 

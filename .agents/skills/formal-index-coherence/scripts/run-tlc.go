@@ -11,6 +11,17 @@ import (
 )
 
 var guards = map[string]string{
+	"RequireCT01":            "SnapshotCoherence",
+	"CompareChangeTime":      "SnapshotCoherence",
+	"RejectTrailing":         "SnapshotCoherence",
+	"RefreshMatcher":         "SnapshotCoherence",
+	"FullDominates":          "FullRebuildDominatesPaths",
+	"KeepBuilding":           "TimedOutWaiterDoesNotCancelBuild",
+	"KeepMetadata":           "DecodedSnapshotEquivalent",
+	"CheckParent":            "InvalidParentNeverServed",
+	"InvalidateMigration":    "MaintenanceMirrorFresh",
+	"PreserveNull":           "NoLegacySavingsFabrication",
+	"ParseOffset":            "NoFreshEventPurged",
 	"StatSweep":              "NoStaleReadAfterBarrier",
 	"SyncInvalidate":         "NoStaleReadAfterBarrier",
 	"GenGuard":               "NoStaleReadAfterBarrier",
@@ -24,12 +35,23 @@ var guards = map[string]string{
 	"PreReadStat":            "SearchCacheCoherence",
 	"CacheEpochGuard":        "SearchCacheCoherence",
 	"RejectClosed":           "NoPublishAfterClose",
-	"DrainInvalidates":       "SnapshotCoherence",
+	"DrainInvalidates":       "PublishedFlightIsDrained",
 	"SweepSnapshot":          "SnapshotCoherence",
 	"ValidateSnapshot":       "SnapshotCoherence",
 }
 
 var guardOrder = []string{
+	"RequireCT01",
+	"CompareChangeTime",
+	"RejectTrailing",
+	"RefreshMatcher",
+	"FullDominates",
+	"KeepBuilding",
+	"KeepMetadata",
+	"CheckParent",
+	"InvalidateMigration",
+	"PreserveNull",
+	"ParseOffset",
 	"StatSweep",
 	"SyncInvalidate",
 	"GenGuard",
@@ -49,6 +71,17 @@ var guardOrder = []string{
 }
 
 var guardCfg = map[string]string{
+	"RequireCT01":            "SnapshotPool.cfg",
+	"CompareChangeTime":      "SnapshotPool.cfg",
+	"RejectTrailing":         "SnapshotPool.cfg",
+	"RefreshMatcher":         "SnapshotPool.cfg",
+	"FullDominates":          "SnapshotPool.cfg",
+	"KeepBuilding":           "SnapshotPool.cfg",
+	"KeepMetadata":           "SnapshotPool.cfg",
+	"CheckParent":            "SnapshotPool.cfg",
+	"InvalidateMigration":    "SnapshotPool.cfg",
+	"PreserveNull":           "SnapshotPool.cfg",
+	"ParseOffset":            "SnapshotPool.cfg",
 	"StatSweep":              "IndexCoherence.cfg",
 	"SyncInvalidate":         "IndexCoherence.cfg",
 	"GenGuard":               "IndexCoherence.cfg",
@@ -111,6 +144,7 @@ func runTLC(workDir, jarPath, cfgName, workers string) tlcResult {
 	metaDir := filepath.Join(workDir, "states-"+cfgName)
 	args := []string{
 		"-XX:+UseParallelGC",
+		"-Djava.io.tmpdir=" + workDir,
 		"-cp", jarPath,
 		"tlc2.TLC",
 		"-workers", workers,
@@ -131,6 +165,9 @@ func runTLC(workDir, jarPath, cfgName, workers string) tlcResult {
 		die(fmt.Sprintf("java did not start (%v); TLC needs Java 11 or newer on PATH", err))
 	}
 	out := string(outBytes)
+	if strings.Contains(out, "Warning:") || strings.Contains(out, "Warnings:") {
+		return tlcResult{out: out}
+	}
 	violated := ""
 	if m := violatedRe.FindStringSubmatch(out); len(m) >= 2 {
 		violated = m[1]
@@ -183,7 +220,11 @@ func run() int {
 	flag.BoolVar(&mutants, "mutants", false, "check every broken variant; each must violate its property")
 	flag.StringVar(&breakGuard, "break", "", "check one broken variant (Guard = FALSE) and print its trace")
 	flag.StringVar(&specDir, "spec-dir", filepath.Join(".agents", "skills", "formal-index-coherence", "spec"), "directory containing IndexCoherence.tla and .cfg files")
+	current := flag.Bool("current", false, "check the current product with all reference guards enabled")
 	flag.Parse()
+	if (*current && (mutants || breakGuard != "")) || (mutants && breakGuard != "") {
+		die("choose only one of --current, --mutants, --break")
+	}
 
 	if strings.TrimSpace(jarPath) == "" {
 		die("give the TLC jar with --jar <path to tla2tools.jar>, TLA2TOOLS_JAR, or TLA2TOOLS")
@@ -223,6 +264,9 @@ func run() int {
 	}
 
 	code := 0
+	if *current {
+		fmt.Println("Current product uses the reference configurations")
+	}
 	switch {
 	case breakGuard != "":
 		fmt.Printf("=== broken variant: %s = FALSE (must violate %s)\n", breakGuard, guards[breakGuard])

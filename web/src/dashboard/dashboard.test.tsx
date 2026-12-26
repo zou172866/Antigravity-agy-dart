@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { IslandSnapshotResponse } from '../generated/api-contract';
 import type { FetchLike } from '../shared/api-client';
 import { ApiClient } from '../shared/api-client';
-import { LANG_STORAGE_KEY } from '../shared/i18n';
+import { LANG_STORAGE_KEY, t } from '../shared/i18n';
 import { PALETTE_STORAGE_KEY, THEME_STORAGE_KEY } from '../shared/theme';
 import { App } from './components/App';
-import { HANDOFF_GREETING_STORAGE_KEY } from './handoff-prompt';
+import { buildSemanticHandoffPrompt, HANDOFF_GREETING_STORAGE_KEY } from './handoff-prompt';
 import { mountDashboard } from './main';
 import { createDashboardStore, type DashboardStore } from './store';
 
@@ -249,7 +250,7 @@ function createMockBackend(recorded: CallRecord[]): FetchLike {
         if (init?.method === 'POST') {
           return jsonResp({
             ok: true,
-            status: 'update',
+            status: 'update_available',
             currentVersion: '2.5.0',
             latestVersion: '2.6.0',
             releaseUrl: 'https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.6.0',
@@ -661,12 +662,9 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     const { calls } = setupHarness();
     await flushUi();
 
-    // Star banner action
-    expect(document.getElementById('star-milestone-banner')).not.toBeNull();
-    (document.getElementById('star-banner-dismiss-btn') as HTMLButtonElement).click();
-    await flushUi();
-    expect(calls.some((c) => c.path === '/api/star-prompt')).toBe(true);
+    // Dead StarBanner is removed; topbar GitHub Star link remains intact.
     expect(document.getElementById('star-milestone-banner')).toBeNull();
+    expect(document.getElementById('github-star-link')).not.toBeNull();
 
     // Version check & Update Now + Auto-Update
     (document.getElementById('version-check-btn') as HTMLButtonElement).click();
@@ -807,43 +805,31 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     expect(store.getState().globalKeepaliveMax).toBe(10);
   });
 
-  it('handles Go watermark/safety statuses, validates releaseUrl/status, and rolls back Global Warm HTTP 500', async () => {
+  it('renders Net ROI section and lazy recommendation in SavingsBand when trackedSessions > 0', async () => {
     const calls: CallRecord[] = [];
     const baseFetch = createMockBackend(calls);
     const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const path = new URL(url, 'http://127.0.0.1').pathname;
-      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
-      if (path === '/api/island-state') {
-        return jsonResp({
-          ok: true,
-          status: { ok: true, alwaysOnTop: false, alwaysOnTopSupported: false, popoutUrl: '', windowTitle: 'x', showQuota: true, hostOnly: true, autoLaunch: false, prefsSeq: 0, focusSeq: 0 },
-          autoFollow: true, activeConversationId: 'c1', activeConversationTitle: 'c1', activePhase: 'IDLE', isBusy: false,
-          hasUsage: true, contextTokens: 140000, windowTokens: 200000, contextPct: 70, watermark: 'warn',
-          ttlRemainingSec: 120, ttlMaxSec: 300, keepalive: { enabled: false, usedCount: 0, maxCount: 1 }, quota: {}, sessions: [],
-        });
-      }
-      if (path === '/api/safety-audit') {
-        return jsonResp({
-          ok: true,
-          status: '429_avalanche',
-          audit: { status: '429_avalanche', parseStatus: 'recognized', recognizedLines: 10, oversizedLinesSkipped: 0, bytesScanned: 1024, truncatedRestart: false, stage1Total: 5, precheckCalls: 4, heavyCalls: 3, heavyCharsTotal: 9000, rateLimit429Count: 2, fallbackEscalationCount: 1, nextCursor: { offset: 1024, size: 1024, modTimeUnix: 1 } },
-        });
-      }
-      if (path === '/api/watchdog') {
-        return jsonResp({ ok: true, enabled: true, sessions: [] });
-      }
-      if (path === '/api/version') {
-        return jsonResp({
-          ok: true,
-          status: 'current',
-          currentVersion: '2.0.0',
-          latestVersion: '1.22.2',
-          releaseUrl: 'javascript:alert(1)',
-        });
-      }
-      if (path === '/api/watchdog/action' && body?.action === 'setGlobalKeepalive') {
-        return new Response(JSON.stringify({ ok: false, error: 'boom' }), { status: 500 });
+      if (url.includes('/api/stats')) {
+        const res = await baseFetch(input, init);
+        const body = (await res.json()) as Record<string, unknown>;
+        body.netRoi = {
+          sessionId: 'app',
+          currentToolLoading: 'fast-eager',
+          trackedSessions: 6,
+          activeSessions: 1,
+          zeroTriggerSessions: 5,
+          zeroTriggerPct: 83.3,
+          breakEvenSessions: 0,
+          standingTaxTokensPerSession: 1127,
+          lazyStandingTaxTokensPerSession: 421,
+          totalStandingTaxTokens: 6762,
+          honestTokensSaved: 1000,
+          netTokensSingleTurn: -5762,
+          recommendedToolLoading: 'lazy',
+          recommendation: 'run agy-dart tool-loading lazy to save ~706 tokens/window',
+        };
+        return jsonResp(body);
       }
       return baseFetch(input, init);
     };
@@ -859,38 +845,376 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     store.start();
     await flushUi();
 
-    expect(document.getElementById('kv-watermark-badge')?.className).toContain('is-warn');
-    expect(document.getElementById('safety-status-badge')?.className).toContain('is-danger');
-    expect(document.getElementById('github-star-link')?.getAttribute('href')).toBe(
-      'https://github.com/zou172866/Antigravity-agy-dart'
-    );
-    expect(document.getElementById('version-update')).toBeNull();
-    expect(document.querySelector('#version-update-banner a')).toBeNull();
-    expect(store.getState().globalKeepaliveHydrated).toBe(false);
-    expect((document.getElementById('kv-global-keepalive-select') as HTMLSelectElement).disabled).toBe(true);
-
-    // Hydrate with a real number, then verify HTTP 500 rolls back optimistic update.
-    const api500 = new ApiClient({
-      fetchImpl: async (input, init) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const path = new URL(url, 'http://127.0.0.1').pathname;
-        if (path === '/api/watchdog') {
-          return jsonResp({ ok: true, enabled: true, globalTtlKeepaliveMaxCount: 3, sessions: [] });
-        }
-        return wrappedFetch(input, init);
-      },
-      doc: document,
-    });
-    const store2 = createDashboardStore({ api: api500, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
-    await store2.refreshAll(false);
-    expect(store2.getState().globalKeepaliveHydrated).toBe(true);
-    expect(store2.getState().globalKeepaliveMax).toBe(3);
-    await store2.setGlobalKeepalive(7);
-    expect(store2.getState().globalKeepaliveMax).toBe(3);
-    store2.stop();
+    expect(document.getElementById('net-roi-section')).not.toBeNull();
+    expect(document.getElementById('net-roi-mode-badge')?.textContent).toBe('fast-eager');
+    expect(document.getElementById('net-roi-zero-trigger')?.textContent).toBe('83.3%');
+    expect(document.getElementById('net-roi-recommendation')?.textContent).toContain('tool-loading lazy');
   });
 
-  it('invalidates cached handoff brief on manual switch, auto-follow switch, and delayed A responses', async () => {
+  it('surfaces partial refresh error when /api/stats returns 500 while /api/version succeeds', async () => {
+    const calls: CallRecord[] = [];
+    const baseFetch = createMockBackend(calls);
+    let failStats = true;
+    const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (failStats && url.includes('/api/stats')) {
+        return jsonResp({ ok: false, error: 'stats boom' }, 500);
+      }
+      return baseFetch(input, init);
+    };
+
+    const client = new ApiClient({ fetchImpl: wrappedFetch, doc: document });
+    const store = createDashboardStore({ api: client, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    expect(store.getState().disconnected).toBe(false);
+    expect(store.getState().lastError).toContain('stats');
+    const errEl = document.getElementById('refresh-error-text');
+    expect(errEl?.className).toBe('refresh-error-text');
+    expect(errEl?.textContent).toContain('stats');
+
+    await store.setLocale('en');
+    await flushUi();
+    expect(store.getState().lastError).toContain('Partial refresh failed (stats)');
+    expect(document.getElementById('refresh-error-text')?.textContent).toContain('Partial refresh failed (stats)');
+
+    await store.setLocale('zh');
+    await flushUi();
+    expect(store.getState().lastError).toContain('部分数据刷新失败（stats）');
+    expect(document.getElementById('refresh-error-text')?.textContent).toContain('部分数据刷新失败（stats）');
+
+    failStats = false;
+    await store.refreshAll(true);
+    await flushUi();
+    expect(store.getState().lastError).toBe('');
+    expect(document.getElementById('refresh-error-text')).toBeNull();
+  });
+
+  it('retranslates disconnected fallback lastError when switching locale', async () => {
+    const failFetch: FetchLike = vi.fn(async () => {
+      throw new Error('');
+    });
+    const client = new ApiClient({ fetchImpl: failFetch, doc: document });
+    const store = createDashboardStore({ api: client, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
+    activeStore = store;
+
+    await store.setLocale('en');
+    await store.refreshAll(false);
+    expect(store.getState().disconnected).toBe(true);
+    expect(store.getState().lastError).toBe(t('en', 'disconnected'));
+
+    await store.setLocale('zh');
+    expect(store.getState().lastError).toBe(t('zh', 'disconnected'));
+
+    await store.setLocale('en');
+    expect(store.getState().lastError).toBe(t('en', 'disconnected'));
+  });
+
+  it('clears stale disconnect errors when an SSE snapshot reconnects without touching partial refresh errors', async () => {
+    const encoder = new TextEncoder();
+    const calls: CallRecord[] = [];
+    const baseFetch = createMockBackend(calls);
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let mode: 'empty-disconnect' | 'msg-disconnect' | 'partial-stats-fail' = 'empty-disconnect';
+
+    const pushSnapshot = (): void => {
+      const snap: IslandSnapshotResponse = {
+        ok: true,
+        status: {
+          ok: true,
+          alwaysOnTop: false,
+          alwaysOnTopSupported: false,
+          popoutUrl: '',
+          windowTitle: 'agy-dart Dynamic Island',
+          showQuota: true,
+          hostOnly: true,
+          autoLaunch: false,
+          prefsSeq: 1,
+          focusSeq: 0,
+        },
+        autoFollow: true,
+        activeConversationId: 'sess-p2-1',
+        activeConversationTitle: 'Recovered SSE Chat',
+        activePhase: 'IDLE',
+        isBusy: false,
+        hasUsage: false,
+        contextTokens: 0,
+        windowTokens: 200_000,
+        contextPct: 0,
+        watermark: 'normal',
+        ttlRemainingSec: 0,
+        ttlMaxSec: 300,
+        keepalive: { enabled: false, usedCount: 0, maxCount: 3 },
+        quota: { available: false, status: 'unavailable', manualOnly: false, refreshing: false, fetchedAt: 0, stale: false },
+        sessions: [],
+      };
+      streamController?.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
+    };
+
+    const wrappedFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://127.0.0.1').pathname;
+      if (path === '/api/island-stream') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+          },
+          cancel() {
+            streamController = null;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (mode === 'empty-disconnect') {
+        throw new Error('');
+      }
+      if (mode === 'msg-disconnect') {
+        throw new Error('Failed to fetch');
+      }
+      if (mode === 'partial-stats-fail' && path === '/api/stats') {
+        return jsonResp({ ok: false, error: 'stats boom' }, 500);
+      }
+      return baseFetch(input, init);
+    };
+
+    const client = new ApiClient({ fetchImpl: wrappedFetch, doc: document });
+    const store = createDashboardStore({ api: client, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    await store.setLocale('en');
+    store.start();
+    await flushUi();
+
+    expect(streamController).not.toBeNull();
+    expect(store.getState().disconnected).toBe(true);
+    expect(store.getState().lastError).toBe(t('en', 'disconnected'));
+
+    pushSnapshot();
+    await flushUi();
+    expect(store.getState().disconnected).toBe(false);
+    expect(store.getState().lastError).toBe('');
+    expect(document.getElementById('refresh-error-text')).toBeNull();
+
+    await store.setLocale('zh');
+    await flushUi();
+    expect(store.getState().lastError).toBe('');
+    expect(document.getElementById('refresh-error-text')).toBeNull();
+
+    await store.setLocale('en');
+    expect(store.getState().lastError).toBe('');
+
+    mode = 'msg-disconnect';
+    await store.refreshAll(false);
+    expect(store.getState().disconnected).toBe(true);
+    expect(store.getState().lastError).toBe('Failed to fetch');
+
+    pushSnapshot();
+    await flushUi();
+    expect(store.getState().disconnected).toBe(false);
+    expect(store.getState().lastError).toBe('');
+    expect(document.getElementById('refresh-error-text')).toBeNull();
+
+    await store.setLocale('zh');
+    await flushUi();
+    expect(store.getState().lastError).toBe('');
+
+    await store.setLocale('en');
+    mode = 'partial-stats-fail';
+    await store.refreshAll(false);
+    expect(store.getState().disconnected).toBe(false);
+    const partialMsgEn = t('en', 'partialRefreshError', { endpoints: 'stats', err: 'stats boom' });
+    expect(store.getState().lastError).toBe(partialMsgEn);
+
+    pushSnapshot();
+    await flushUi();
+    expect(store.getState().disconnected).toBe(false);
+    expect(store.getState().lastError).toBe(partialMsgEn);
+    expect(document.getElementById('refresh-error-text')?.textContent).toBe(partialMsgEn);
+
+    await store.setLocale('zh');
+    await flushUi();
+    expect(store.getState().lastError).toBe(
+      t('zh', 'partialRefreshError', { endpoints: 'stats', err: 'stats boom' })
+    );
+  });
+
+  it('maps Go backend watermark, safety statuses, update availability, keepalive hydration/rollback, and cross-window resume', async () => {
+    const calls: CallRecord[] = [];
+    let omitGlobalMax = true;
+    let failSetGlobal = false;
+    const baseFetch = createMockBackend(calls);
+    const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/watchdog/action') && failSetGlobal) {
+        return jsonResp({ ok: false, error: 'boom' }, 500);
+      }
+      if (url.includes('/api/watchdog') && !url.includes('/action')) {
+        const res = await baseFetch(input, init);
+        const body = (await res.json()) as Record<string, unknown>;
+        if (omitGlobalMax) {
+          delete body.globalTtlKeepaliveMaxCount;
+        } else {
+          body.globalTtlKeepaliveMaxCount = 5;
+        }
+        return jsonResp(body);
+      }
+      if (url.includes('/api/version')) {
+        return jsonResp({
+          ok: true,
+          status: 'current',
+          currentVersion: '2.6.0',
+          latestVersion: '2.5.0',
+        });
+      }
+      if (url.includes('/api/safety-audit')) {
+        return jsonResp({
+          ok: true,
+          status: '429_avalanche',
+          audit: { status: '429_avalanche', precheckCalls: 10, heavyCalls: 3, rateLimit429Count: 2, fallbackEscalationCount: 1 },
+        });
+      }
+      if (url.includes('/api/cache-diag')) {
+        const res = await baseFetch(input, init);
+        const body = (await res.json()) as Record<string, unknown>;
+        body.watermark = 'warn';
+        return jsonResp(body);
+      }
+      if (url.includes('/api/island-state')) {
+        const res = await baseFetch(input, init);
+        const body = (await res.json()) as Record<string, unknown>;
+        body.watermark = 'warn';
+        return jsonResp(body);
+      }
+      return baseFetch(input, init);
+    };
+
+    const api = new ApiClient({
+      locationSearch: '',
+      doc: document,
+      fetchImpl: wrappedFetch,
+    });
+    const store = createDashboardStore({ api, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    // globalKeepaliveHydrated stays false when field omitted.
+    expect(store.getState().globalKeepaliveHydrated).toBe(false);
+    omitGlobalMax = false;
+    await store.refreshAll(false);
+    await flushUi();
+    expect(store.getState().globalKeepaliveHydrated).toBe(true);
+    expect(store.getState().globalKeepaliveMax).toBe(5);
+
+    // HTTP 500 rolls back optimistic globalKeepaliveMax.
+    failSetGlobal = true;
+    await store.setGlobalKeepalive(10);
+    expect(store.getState().globalKeepaliveMax).toBe(5);
+
+    // Watermark 'warn' renders warning state, not OK.
+    expect(document.getElementById('kv-cache-card')?.className).toContain('is-warn');
+    expect(document.getElementById('kv-watermark-badge')?.className).toContain('is-warn');
+
+    // Safety audit '429_avalanche' renders danger badge.
+    expect(document.getElementById('safety-status-badge')?.className).toContain('is-danger');
+
+    // status === 'current' never offers a downgrade banner.
+    expect(document.querySelector('.update-banner')).toBeNull();
+
+    // buildSemanticHandoffPrompt uses ctx_resume, never nonexistent agy-dart resume.
+    const prompt = buildSemanticHandoffPrompt(
+      {
+        sessionId: 'sess-123',
+        workspace: '/ws',
+        branch: 'main',
+        gitDiffStat: '',
+        stallContext: null,
+        checkpoint: {
+          worktree: '/ws',
+          modifiedFiles: [],
+          modifiedFileCount: 0,
+          lastTest: null,
+          lastBuild: null,
+          updatedAt: '',
+        },
+        recentSources: [],
+        userConstraints: [],
+        openTasks: [],
+        summary: 's',
+        markdown: 'm',
+        redactedSecrets: 0,
+        truncated: false,
+      },
+      'en',
+      { mode: 'none', custom: '' }
+    );
+    expect(prompt).not.toContain('agy-dart resume');
+    expect(prompt).toContain('ctx_resume({"sessionId":"sess-123"})');
+  });
+
+  it('shows manual refresh button when quota is manualOnly and skips background refreshAll quota poke', async () => {
+    let quotaCalls = 0;
+    const baseFetch = createMockBackend([]);
+    const wrappedFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://127.0.0.1').pathname;
+      if (path === '/api/quota') {
+        quotaCalls += 1;
+        return jsonResp({
+          ok: true,
+          enabled: true,
+          quota: {
+            available: false,
+            status: 'unavailable',
+            manualOnly: true,
+            refreshing: false,
+            fetchedAt: 0,
+            stale: false,
+          },
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const api = new ApiClient({ locationSearch: '', doc: document, fetchImpl: wrappedFetch });
+    const store = createDashboardStore({ api, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    expect(document.getElementById('quota-manual-refresh')).not.toBeNull();
+    expect(document.getElementById('quota-header-card')).toBeNull();
+    const callsAfterStart = quotaCalls;
+    await store.refreshAll(true);
+    await flushUi();
+    expect(quotaCalls).toBe(callsAfterStart);
+  });
+
+  it('scopes cached handoff brief to active session across switches, delayed A->B->A, mismatched responses, and microtask races', async () => {
     const copied: string[] = [];
     const origClipboard = navigator.clipboard;
     Object.defineProperty(navigator, 'clipboard', {
@@ -910,6 +1234,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
       const handoffRequestedSessions: string[] = [];
       let delayHandoffA: (() => void) | null = null;
       let holdNextA = false;
+      let nextBriefOverride: { sid: string; marker: string } | null = null;
       const sseControl: { push: (() => void) | null } = { push: null };
 
       const makeIslandSnap = () => ({
@@ -1034,11 +1359,17 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
         if (u.pathname === '/api/handoff') {
           const sid = String(bodyObj.sessionId || '');
           handoffRequestedSessions.push(sid);
+          if (nextBriefOverride) {
+            const ov = nextBriefOverride;
+            nextBriefOverride = null;
+            return jsonResp(makeBrief(ov.sid, ov.marker));
+          }
           if (sid === 'conv-A' && holdNextA) {
             holdNextA = false;
             await new Promise<void>((resolve) => {
               delayHandoffA = resolve;
             });
+            return jsonResp(makeBrief('conv-A', 'STALE-BRIEF-A'));
           }
           const marker =
             sid === 'conv-A' ? 'BRIEF-A' : sid === 'conv-B' ? 'BRIEF-B' : `BRIEF-${sid}`;
@@ -1083,7 +1414,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
       expect(copied[2]).toContain('ctx_resume(conv-B)');
       expect(copied[2]).not.toContain('conv-A');
 
-      // 2. Auto-follow switch B -> C via live SSE island snapshot: popout quick copy and rescue brief must fetch C, never copy B.
+      // 2. Auto-follow switch B -> C via live SSE island snapshot: popout quick copy and rescue brief must fetch C.
       store.closeHandoffDrawer();
       autoFollow = true;
       await store.toggleAutoFollow();
@@ -1106,7 +1437,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
       expect(copied[2]).toContain('ctx_resume(conv-C)');
       expect(copied[3]).toContain('BRIEF-conv-C');
 
-      // 3. Delayed response from A arriving after switching to B must be discarded.
+      // 3. Delayed A response arriving after A -> B must be discarded.
       activeConv = 'conv-A';
       autoFollow = false;
       await store.selectWatchdogSession('conv-A');
@@ -1117,8 +1448,8 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
 
       activeConv = 'conv-B';
       await store.selectWatchdogSession('conv-B');
-      // Resolve delayed A response AFTER switching to B.
       delayHandoffA!();
+      delayHandoffA = null;
       await pendingA;
       await flushUi(1);
 
@@ -1129,13 +1460,40 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
       await store.copyCompactCommand();
       expect(copied).toHaveLength(3);
       expect(copied[0]).toContain('BRIEF-B');
-      expect(copied[0]).not.toContain('BRIEF-A');
+      expect(copied[0]).not.toContain('STALE-BRIEF-A');
       expect(copied[1]).toContain("ctx_resume(sessionId='conv-B')");
       expect(copied[2]).toContain('ctx_resume(conv-B)');
+
+      // 4. Stale A -> B -> A response must still be discarded by handoffRequestSeq.
+      activeConv = 'conv-A';
+      await store.selectWatchdogSession('conv-A');
+      holdNextA = true;
+      const staleABA = store.loadHandoffBrief();
+      await flushUi(1);
+      expect(delayHandoffA).not.toBeNull();
+
+      activeConv = 'conv-B';
+      await store.selectWatchdogSession('conv-B');
+      activeConv = 'conv-A';
+      await store.selectWatchdogSession('conv-A');
+      delayHandoffA!();
+      delayHandoffA = null;
+      await staleABA;
+      await flushUi(1);
+      expect(store.getState().handoffBrief).toBeNull();
+
+      // 5. Mismatched brief.sessionId from backend must be rejected and never copied.
+      nextBriefOverride = { sid: 'conv-WRONG', marker: 'WRONG-MARKER' };
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      expect(store.getState().handoffBrief).toBeNull();
+      expect(copied).toEqual([]);
+      expect(store.getState().handoffCopyStatus).toBe('error');
+
       expect(handoffRequestedSessions).toContain('conv-B');
       expect(handoffRequestedSessions).toContain('conv-C');
 
-      // 4. Switching B -> C in the microtask between /api/handoff resolving and clipboard dispatch must abort copy.
+      // 6. Switching B -> C in the microtask between /api/handoff resolving and clipboard dispatch must abort copy.
       let resolveB: (() => void) | null = null;
       const raceStore = createDashboardStore({
         api: {
@@ -1178,6 +1536,416 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
       await copyInFlight;
       expect(copied).toEqual([]);
       raceStore.stop();
+      store.stop();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: origClipboard,
+      });
+    }
+  });
+
+  it('refreshes same-session live handoff on every copy and drawer reopen, preserves pinned rescue snapshots, and never writes stale text on failure or switch', async () => {
+    const copied: string[] = [];
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied.push(text);
+        },
+      },
+    });
+
+    try {
+      const baseFetch = createMockBackend([]);
+      let activeConv = 'conv-A';
+      let failNextHandoff: 'none' | 'http503' | 'network' | 'empty' | 'mismatch' = 'none';
+      let holdNextHandoff = false;
+      let releaseHeldHandoff: (() => void) | null = null;
+      const handoffCalls: Array<{ sessionId?: string; mode?: string; forCopy?: boolean }> = [];
+
+      interface RevisionFixture {
+        label: string;
+        testCmd: string;
+        testOk: boolean;
+        exitCode: number;
+        excerpt: string;
+      }
+
+      let currentRev: RevisionFixture = {
+        label: 'PASS_0',
+        testCmd: 'node ok.cjs',
+        testOk: true,
+        exitCode: 0,
+        excerpt: '',
+      };
+
+      const makeHandoffResp = (sid: string, rev: RevisionFixture) => ({
+        ok: true,
+        sessionId: sid,
+        mode: 'brief',
+        brief: {
+          sessionId: sid,
+          workspace: `D:/work/${sid}`,
+          branch: 'feat/live-refresh',
+          markdown: `# Handoff ${sid} (${rev.label})\n- Test: \`${rev.testCmd}\` (${rev.testOk ? 'PASS' : `FAIL exit ${rev.exitCode}`})`,
+          summary: `${rev.label}: ${rev.testCmd}`,
+          truncated: false,
+          openTasks: [`Task ${rev.label}`],
+          recentSources: [],
+          checkpoint: {
+            worktree: `D:/work/${sid}`,
+            modifiedFiles: ['src/app.ts'],
+            modifiedFileCount: 1,
+            lastTest: {
+              command: rev.testCmd,
+              ok: rev.testOk,
+              outcome: rev.testOk ? 'pass' : 'fail',
+              exitCode: rev.exitCode,
+              summary: rev.testOk ? 'passed' : `failed (exit ${rev.exitCode})`,
+              failureExcerpt: rev.excerpt,
+              at: '2026-12-26T10:00:00Z',
+            },
+            lastBuild: null,
+            updatedAt: '2026-12-26T10:00:00Z',
+          },
+        },
+      });
+
+      const customFetch: FetchLike = async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const u = new URL(url, 'http://127.0.0.1');
+        let bodyObj: Record<string, unknown> = {};
+        if (init?.body && typeof init.body === 'string') {
+          try {
+            bodyObj = JSON.parse(init.body) as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        }
+        if (u.pathname === '/api/stats') {
+          return jsonResp({ ok: true, sessionId: activeConv, stats: {} });
+        }
+        if (u.pathname === '/api/cache-diag') {
+          return jsonResp({ ok: true, sessionId: activeConv, cacheTtlSec: 300, estimatedTtlSec: 200, watermark: 'ok', modelProfile: { windowTokens: 200_000 } });
+        }
+        if (u.pathname === '/api/island-state' || u.pathname === '/api/island-stream') {
+          const snap = {
+            ok: true,
+            status: { enabled: true, hostOnly: false, alwaysOnTop: false, theme: 'auto', palette: 'macaron', lang: 'en', showQuota: true, autoLaunch: false },
+            autoFollow: true,
+            activeConversationId: activeConv,
+            activePhase: 'IDLE',
+            isBusy: false,
+            hasUsage: true,
+            contextTokens: 40_000,
+            windowTokens: 200_000,
+            contextPct: 20,
+            watermark: 'ok',
+            ttlRemainingSec: 240,
+            ttlMaxSec: 300,
+            keepalive: { enabled: false, usedCount: 0, maxCount: 0 },
+            sessions: [],
+          };
+          if (u.pathname === '/api/island-stream') {
+            return new Response(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            });
+          }
+          return jsonResp(snap);
+        }
+        if (u.pathname === '/api/handoff') {
+          handoffCalls.push({
+            sessionId: typeof bodyObj.sessionId === 'string' ? bodyObj.sessionId : undefined,
+            mode: typeof bodyObj.mode === 'string' ? bodyObj.mode : undefined,
+            forCopy: typeof bodyObj.forCopy === 'boolean' ? bodyObj.forCopy : undefined,
+          });
+          if (holdNextHandoff) {
+            holdNextHandoff = false;
+            await new Promise<void>((resolve) => {
+              releaseHeldHandoff = resolve;
+            });
+          }
+          const mode = failNextHandoff;
+          failNextHandoff = 'none';
+          if (mode === 'http503') {
+            return new Response(JSON.stringify({ ok: false, error: 'service unavailable' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (mode === 'network') {
+            throw new Error('network down');
+          }
+          if (mode === 'empty') {
+            return jsonResp({ ok: true, sessionId: activeConv, mode: 'brief', brief: null });
+          }
+          if (mode === 'mismatch') {
+            return jsonResp(makeHandoffResp('conv-OTHER', currentRev));
+          }
+          return jsonResp(makeHandoffResp(activeConv, currentRev));
+        }
+        return baseFetch(input, init);
+      };
+
+      const client = new ApiClient({ fetchImpl: customFetch, doc: document });
+      const store = createDashboardStore({
+        api: client,
+        doc: document,
+        storage: localStorage,
+        pollIntervalMs: 60_000,
+      });
+      activeStore = store;
+      await store.refreshAll(false);
+
+      // 1. Open A's handoff drawer with passing check and copy brief.
+      await store.toggleHandoffDrawer();
+      expect(store.getState().handoffBrief?.markdown).toContain('PASS_0');
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain('PASS_0');
+      expect(handoffCalls[handoffCalls.length - 1]?.forCopy).toBe(true);
+
+      // 2. Keep A selected; next /api/handoff reports a new failure (node bad.cjs, exit 7).
+      currentRev = {
+        label: 'FAIL_1',
+        testCmd: 'node bad.cjs',
+        testOk: false,
+        exitCode: 7,
+        excerpt: 'ReferenceError: boom (exit 7)',
+      };
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      await store.copyHandoffPrompt();
+      await store.copyCompactCommand();
+      expect(copied).toHaveLength(3);
+      expect(copied[0]).toContain('FAIL_1');
+      expect(copied[0]).toContain('node bad.cjs');
+      expect(copied[1]).toContain('node bad.cjs');
+      expect(copied[1]).toContain('ReferenceError: boom (exit 7)');
+      expect(copied[2]).toContain('node bad.cjs');
+
+      // 3. Subsequent successful retry on same session A refreshes all 3 drawer copy actions.
+      currentRev = {
+        label: 'RETRY_PASS_2',
+        testCmd: 'node bad.cjs',
+        testOk: true,
+        exitCode: 0,
+        excerpt: '',
+      };
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      await store.copyHandoffPrompt();
+      await store.copyCompactCommand();
+      expect(copied).toHaveLength(3);
+      expect(copied[0]).toContain('RETRY_PASS_2');
+      expect(copied[0]).toContain('PASS');
+      expect(copied[1]).toContain('Task RETRY_PASS_2');
+      expect(copied[1]).not.toContain('ReferenceError: boom');
+      expect(copied[2]).not.toContain('node bad.cjs');
+
+      // 4. Close and reopen the drawer on same session A -> refreshes live state (does not reuse stale snapshot).
+      await store.toggleHandoffDrawer();
+      expect(store.getState().handoffOpen).toBe(false);
+      currentRev = {
+        label: 'REOPEN_FAIL_3',
+        testCmd: 'node bad.cjs',
+        testOk: false,
+        exitCode: 7,
+        excerpt: 'reopen failure exit 7',
+      };
+      await store.toggleHandoffDrawer();
+      expect(store.getState().handoffOpen).toBe(true);
+      expect(store.getState().handoffBrief?.markdown).toContain('REOPEN_FAIL_3');
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      await store.copyHandoffPrompt();
+      await store.copyCompactCommand();
+      expect(copied).toHaveLength(3);
+      expect(copied[0]).toContain('REOPEN_FAIL_3');
+      expect(copied[1]).toContain('reopen failure exit 7');
+      expect(copied[2]).toContain('node bad.cjs');
+
+      // 5. Popout quick-copy refreshes every time across transitions.
+      for (const [kind, rev] of [
+        ['brief', { label: 'POP_FAIL', testCmd: 'node bad.cjs', testOk: false, exitCode: 7, excerpt: 'popout fail' }],
+        ['prompt', { label: 'POP_RETRY', testCmd: 'node good.cjs', testOk: true, exitCode: 0, excerpt: '' }],
+        ['compact', { label: 'POP_FAIL2', testCmd: 'node bad.cjs', testOk: false, exitCode: 7, excerpt: 'popout fail 2' }],
+      ] as const) {
+        currentRev = rev;
+        copied.length = 0;
+        await store.quickCopyPopoutHandoff(kind);
+        expect(copied).toHaveLength(1);
+        expect(store.getState().popoutQuickCopyStatus).toBe(kind);
+        if (kind === 'brief') expect(copied[0]).toContain('POP_FAIL');
+        if (kind === 'prompt') expect(copied[0]).toContain('Task POP_RETRY');
+        if (kind === 'compact') expect(copied[0]).toContain('node bad.cjs');
+      }
+
+      // 6. Refresh failures (HTTP 503 / network / empty / mismatch) leave clipboard untouched and set error badge.
+      for (const failMode of ['http503', 'network', 'empty', 'mismatch'] as const) {
+        currentRev = { label: 'CACHED_BEFORE_ERR', testCmd: 'node ok.cjs', testOk: true, exitCode: 0, excerpt: '' };
+        await store.loadHandoffBrief();
+        expect(store.getState().handoffBrief?.markdown).toContain('CACHED_BEFORE_ERR');
+
+        copied.length = 0;
+        failNextHandoff = failMode;
+        await store.copyHandoffBrief();
+        expect(copied).toEqual([]);
+        expect(store.getState().handoffCopyStatus).toBe('error');
+        expect(store.getState().handoffBrief).toBeNull();
+      }
+      // Also verify popout quick-copy leaves clipboard untouched on refresh failure.
+      currentRev = { label: 'CACHED_POP', testCmd: 'node ok.cjs', testOk: true, exitCode: 0, excerpt: '' };
+      await store.loadHandoffBrief();
+      copied.length = 0;
+      failNextHandoff = 'http503';
+      await store.quickCopyPopoutHandoff('prompt');
+      expect(copied).toEqual([]);
+      expect(store.getState().popoutQuickCopyStatus).toBe('error');
+
+      // 7. Mid-flight target session change aborts copy with zero clipboard write.
+      currentRev = { label: 'MIDFLIGHT_A', testCmd: 'node ok.cjs', testOk: true, exitCode: 0, excerpt: '' };
+      holdNextHandoff = true;
+      copied.length = 0;
+      const pendingCopy = store.copyHandoffBrief();
+      await flushUi(1);
+      expect(releaseHeldHandoff).not.toBeNull();
+      activeConv = 'conv-B';
+      await store.selectWatchdogSession('conv-B');
+      releaseHeldHandoff!();
+      releaseHeldHandoff = null;
+      await pendingCopy;
+      expect(copied).toEqual([]);
+      expect(store.getState().handoffCopyStatus).toBe('error');
+
+      // 8. Pinned rescue snapshot stays tied to original incident across drawer copies,
+      //    and clears on manual loadHandoffBrief(), normal drawer reopen, or session switch.
+      activeConv = 'conv-A';
+      await store.selectWatchdogSession('conv-A');
+      currentRev = {
+        label: 'RESCUE_INCIDENT_1',
+        testCmd: 'node stalled.cjs',
+        testOk: false,
+        exitCode: 7,
+        excerpt: 'stalled rescue evidence',
+      };
+      await store.openWatchdogRescueDrawer();
+      expect(store.getState().handoffOpen).toBe(true);
+      expect(store.getState().handoffBrief?.markdown).toContain('RESCUE_INCIDENT_1');
+
+      const callsAfterRescueOpen = handoffCalls.length;
+      currentRev = {
+        label: 'UNRELATED_LATER_LIVE',
+        testCmd: 'node later.cjs',
+        testOk: true,
+        exitCode: 0,
+        excerpt: '',
+      };
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      await store.copyHandoffPrompt();
+      await store.copyCompactCommand();
+      expect(handoffCalls.length).toBe(callsAfterRescueOpen);
+      expect(copied).toHaveLength(3);
+      expect(copied[0]).toContain('RESCUE_INCIDENT_1');
+      expect(copied[0]).not.toContain('UNRELATED_LATER_LIVE');
+      expect(copied[1]).toContain('stalled rescue evidence');
+      expect(copied[2]).toContain('node stalled.cjs');
+
+      // Manual loadHandoffBrief() clears rescue pin and resumes live refreshes.
+      await store.loadHandoffBrief();
+      expect(store.getState().handoffBrief?.markdown).toContain('UNRELATED_LATER_LIVE');
+      currentRev = { label: 'LIVE_AFTER_UNPIN', testCmd: 'node bad.cjs', testOk: false, exitCode: 7, excerpt: 'live after unpin' };
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain('LIVE_AFTER_UNPIN');
+
+      // copyWatchdogRescueBrief() pins rescue snapshot; closing and reopening normal drawer clears pin.
+      currentRev = { label: 'RESCUE_INCIDENT_2', testCmd: 'node rescue2.cjs', testOk: false, exitCode: 7, excerpt: 'rescue 2 err' };
+      copied.length = 0;
+      await store.copyWatchdogRescueBrief();
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain('RESCUE_INCIDENT_2');
+      currentRev = { label: 'LIVE_AFTER_RESCUE_2', testCmd: 'node ok2.cjs', testOk: true, exitCode: 0, excerpt: '' };
+      copied.length = 0;
+      await store.copyHandoffBrief();
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain('RESCUE_INCIDENT_2');
+      // Close and reopen normal drawer -> clears pin and loads live state.
+      store.closeHandoffDrawer();
+      await store.toggleHandoffDrawer();
+      expect(store.getState().handoffBrief?.markdown).toContain('LIVE_AFTER_RESCUE_2');
+
+      // Popout quick-copy always refreshes live state even after rescue pin.
+      currentRev = { label: 'RESCUE_INCIDENT_3', testCmd: 'node rescue3.cjs', testOk: false, exitCode: 7, excerpt: 'rescue 3 err' };
+      await store.openWatchdogRescueDrawer();
+      currentRev = { label: 'LIVE_POPOUT_FRESH', testCmd: 'node fresh.cjs', testOk: true, exitCode: 0, excerpt: '' };
+      copied.length = 0;
+      await store.quickCopyPopoutHandoff('brief');
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain('LIVE_POPOUT_FRESH');
+
+      // 9. Concurrent refreshAll() on same session does not clobber live copy.
+      currentRev = { label: 'CONCURRENT_COPY_OK', testCmd: 'node bad.cjs', testOk: false, exitCode: 7, excerpt: 'concurrent err' };
+      copied.length = 0;
+      const [copyRes] = await Promise.all([store.copyHandoffBrief(), store.refreshAll(false)]);
+      void copyRes;
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain('CONCURRENT_COPY_OK');
+
+      // 10. Missing or non-specific brief.sessionId ('', 'app', 'default', 'all') returned for a specific session must be rejected with zero writes.
+      for (const badSessionId of ['', 'app', 'default', 'all']) {
+        const badFetch: FetchLike = async (input, init) => {
+          const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const u = new URL(raw, 'http://127.0.0.1');
+          if (u.pathname === '/api/handoff') {
+            return jsonResp({
+              ok: true,
+              sessionId: badSessionId,
+              mode: 'brief',
+              brief: {
+                sessionId: badSessionId,
+                workspace: '/repo',
+                branch: 'main',
+                markdown: `# Wrong ${badSessionId}`,
+                summary: badSessionId,
+                truncated: false,
+                openTasks: [],
+                recentSources: [],
+              },
+            });
+          }
+          return customFetch(input, init);
+        };
+        const badStore = createDashboardStore({
+          api: new ApiClient({ fetchImpl: badFetch, doc: document }),
+          doc: document,
+          storage: localStorage,
+          pollIntervalMs: 60_000,
+        });
+        await badStore.refreshAll(false);
+        copied.length = 0;
+        await badStore.copyHandoffBrief();
+        await badStore.copyHandoffPrompt();
+        await badStore.copyCompactCommand();
+        await badStore.quickCopyPopoutHandoff('brief');
+        await badStore.quickCopyPopoutHandoff('prompt');
+        await badStore.quickCopyPopoutHandoff('compact');
+        expect(copied).toEqual([]);
+        expect(badStore.getState().handoffBrief).toBeNull();
+        badStore.stop();
+      }
+
       store.stop();
     } finally {
       Object.defineProperty(navigator, 'clipboard', {

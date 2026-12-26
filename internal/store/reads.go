@@ -401,6 +401,34 @@ func (q Q) ClearSessionReads(sess identity.SessionID) error {
 	return err
 }
 
+// SnapshotHashes returns full-file SHA-256 baseline hashes keyed by normalized file path
+// for sess, so compaction recovery can distinguish UNCHANGED vs MODIFIED_EXTERNALLY files.
+func (q Q) SnapshotHashes(sess identity.SessionID) (map[string]string, error) {
+	sid := normSessionID(sess)
+	rows, err := q.qe.Query(`
+		SELECT file_path, sha256
+		FROM file_snapshots
+		WHERE session_id = ? AND start_line = 1 AND end_line = -1 AND sha256 != ''
+		ORDER BY updated_ts ASC
+	`, sid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var fp, sha string
+		if err := rows.Scan(&fp, &sha); err != nil {
+			return nil, err
+		}
+		if fp != "" && sha != "" {
+			out[fp] = sha
+		}
+	}
+	return out, rows.Err()
+}
+
 func (q Q) PutSnapshot(s FileSnapshot) (SnapshotResult, error) {
 	sid := normSessionID(s.SessionID)
 	norm := normalizeTrackPath(string(s.FilePath))

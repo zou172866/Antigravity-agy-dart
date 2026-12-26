@@ -31,8 +31,23 @@ func Helper(x int) int {
 	if syms[0].Name != "Server" || syms[0].Kind != "struct" {
 		t.Fatalf("unexpected first go symbol: %+v", syms[0])
 	}
-	if syms[1].Kind != "method" || !strings.Contains(syms[1].Signature, "Start(addr string) error") {
-		t.Fatalf("unexpected go method signature: %+v", syms[1])
+	if syms[1].Kind != "method" || syms[1].Name != "Server.Start" || !strings.Contains(syms[1].Signature, "Start(addr string) error") {
+		t.Fatalf("unexpected go method symbol: %+v", syms[1])
+	}
+
+	twoGoSrc := `package demo
+
+type A struct{}
+type B struct{}
+type Box[T any] struct{ v T }
+
+func (a *A) Run() int { return 1 }
+func (b B) Run() int { return 2 }
+func (x *Box[T]) Run() {}
+`
+	twoSyms := Symbols("two.go", []byte(twoGoSrc), 0)
+	if len(twoSyms) != 6 || twoSyms[3].Name != "A.Run" || twoSyms[4].Name != "B.Run" || twoSyms[5].Name != "Box.Run" {
+		t.Fatalf("unexpected qualified Go receiver methods: %+v", twoSyms)
 	}
 
 	tsSrc := `export class Widget {
@@ -78,6 +93,25 @@ impl Store {
 	rsSyms := Symbols("store.rs", []byte(rsSrc), 0)
 	if len(rsSyms) != 2 || rsSyms[1].Kind != "impl" || len(rsSyms[1].Children) != 1 {
 		t.Fatalf("rs symbols = %+v", rsSyms)
+	}
+
+	rsUnitAndGeneric := `pub struct A;
+impl A {
+    pub fn run(&self) -> i32 {
+        1
+    }
+}
+pub struct B<T>(T);
+impl<T: Clone> Display for mod_x::B<T> {
+    fn run(&self) -> i32 {
+        2
+    }
+}
+`
+	rsUG := Symbols("r.rs", []byte(rsUnitAndGeneric), 0)
+	if len(rsUG) != 4 || rsUG[1].Kind != "impl" || rsUG[1].Name != "A" || len(rsUG[1].Children) != 1 || rsUG[1].Children[0].Name != "run" ||
+		rsUG[3].Kind != "impl" || rsUG[3].Name != "B" || len(rsUG[3].Children) != 1 || rsUG[3].Children[0].Name != "run" {
+		t.Fatalf("unexpected Rust unit/generic impl symbols: %+v", rsUG)
 	}
 }
 

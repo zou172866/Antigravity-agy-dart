@@ -2,18 +2,84 @@
  * agy-dart native DeepSeek Harness (DSH) Cordis plugin.
  * Zero external dependencies — loaded directly from cordis.patch.yml by absolute path.
  * Bridges DSH native `tools/pre-execute`, `tools/execute`, `tools/result`, and
- * `ctx.systemPrompt` directly to agy-dart's in-process read guard, CLI filter,
- * and file_reads cache invalidation with zero child-process spawn overhead.
+ * `ctx.systemPrompt` to the installed pure-Go `agy-dart hook` binary over stdin/stdout JSON.
+ * Fails open on any missing binary, timeout, or parse error.
  */
-import {
-  bumpSessionTurnSeq,
-  evaluatePreToolPayload,
-  invalidateSessionReadCache
-} from "../hooks/pre-tool-use.mjs";
-import { processPostToolPayload } from "../hooks/post-tool-use.mjs";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const name = "agy-dart";
 export const inject = ["tools"];
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const HOOK_TIMEOUT_MS = 5000;
+const MAX_HOOK_STDOUT_BYTES = 1024 * 1024;
+
+function resolveBinaryPath(config = {}) {
+  if (typeof config?.binaryPath === "string" && config.binaryPath.trim()) {
+    return config.binaryPath.trim();
+  }
+  const envBin = process.env.AGY_DART_BIN;
+  if (typeof envBin === "string" && envBin.trim()) {
+    return envBin.trim();
+  }
+  const exeName = process.platform === "win32" ? "agy-dart.exe" : "agy-dart";
+  const bundledBin = path.resolve(MODULE_DIR, "..", "bin", exeName);
+  if (existsSync(bundledBin)) {
+    return bundledBin;
+  }
+  return exeName;
+}
+
+function invokeGoHook(bin, event, payload, timeoutMs = HOOK_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    let child;
+    try {
+      child = execFile(
+        bin,
+        ["hook", event],
+        {
+          timeout: timeoutMs,
+          maxBuffer: MAX_HOOK_STDOUT_BYTES,
+          windowsHide: true
+        },
+        (err, stdout) => {
+          if (err || typeof stdout !== "string") {
+            finish(null);
+            return;
+          }
+          const trimmed = stdout.trim();
+          if (!trimmed) {
+            finish({});
+            return;
+          }
+          try {
+            const parsed = JSON.parse(trimmed);
+            finish(parsed && typeof parsed === "object" ? parsed : null);
+          } catch {
+            finish(null);
+          }
+        }
+      );
+      child.on("error", () => finish(null));
+      if (child.stdin) {
+        child.stdin.on("error", () => {});
+        child.stdin.end(JSON.stringify(payload));
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
 
 export const DSH_ROUTING_PROMPT = [
   "# agy-dart tool routing",
@@ -25,7 +91,6 @@ export const DSH_ROUTING_PROMPT = [
 const PRE_GUARD_TOOLS = new Set(["read", "bash", "pwsh"]);
 const POST_TRACK_RE =
   /^(?:edit|write|apply_patch|str_replace_editor|bash|pwsh|mcp_+agy[-_]dart_(?:fast|context)_+(?:apply_edits|run_checks|read_slices|batch_search|ctx_resume|ctx_execute|ctx_index|ctx_batch))$/i;
-const MAX_SESSION_WATERMARKS = 256;
 const SURFACE_PROBE_LIMIT = 4;
 const COMPACT_KIND_RE = /compact[-_]?checkpoint/i;
 const COMPACT_MARKER_RE = /<compacted-by-mbsf>|<compacted-summary>/i;
@@ -191,19 +256,6 @@ export function detectSurfaceCompaction(session, prevWatermark = null) {
   }
 }
 
-function getOrCreateSessionState(cache, sessionId) {
-  let state = cache.get(sessionId);
-  if (!state) {
-    if (cache.size >= MAX_SESSION_WATERMARKS) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey !== undefined) cache.delete(oldestKey);
-    }
-    state = { watermark: null, lastTurn: null, lastStep: null };
-    cache.set(sessionId, state);
-  }
-  return state;
-}
-
 function resolveCwd(ctx, exec) {
   const session = exec?.agent?.session;
   try {
@@ -232,49 +284,11 @@ function extractResultText(result) {
 
 export function apply(ctx, config = {}) {
   const pendingCommandRewrites = new WeakMap();
-  const sessionStates = new Map();
-
-  function checkAndHandleCompaction(sessionId, session) {
-    try {
-      if (!sessionId || !session) return false;
-      const state = getOrCreateSessionState(sessionStates, sessionId);
-      const { compacted, watermark } = detectSurfaceCompaction(session, state.watermark);
-      const generation = session.surface?.replaceGeneration;
-      const replaced = Number.isSafeInteger(generation) && generation !== state.generation;
-      const invalidate = compacted || (replaced && state.generation != null);
-      if (watermark) {
-        state.watermark = watermark;
-        const start = session.inheritedEventCount ?? 0;
-        let seq = watermark.lastCheckpointSeq;
-        // A partial replacement can leave the whole inherited head intact.
-        // Inspect later visible nodes only on load or a host replacement.
-        if (replaced && generation > 0 && typeof session.eventAt === "function") {
-          const nodes = session.surface.nodes;
-          const floor = Math.max(SURFACE_PROBE_LIMIT, nodes.length - 8192);
-          for (let i = nodes.length - 1; i >= floor; i--) {
-            const candidate = nodes[i];
-            if (!Number.isSafeInteger(candidate) || candidate < start || candidate <= (seq ?? -1)) continue;
-            const event = session.eventAt(candidate);
-            if (event?.type === "user/message" && event.data?.source?.kind === "compact-checkpoint") seq = candidate;
-          }
-        }
-        if (replaced) {
-          state.generation = generation;
-          state.pending = null;
-        }
-        if (seq !== null && seq >= start && seq > (state.delivered ?? -1) && seq > (state.pending ?? -1)) {
-          state.pending = seq;
-        }
-      }
-      if (invalidate) {
-        invalidateSessionReadCache(sessionId);
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }
+  const binPath = resolveBinaryPath(config);
+  const hookTimeoutMs =
+    typeof config?.hookTimeoutMs === "number" && config.hookTimeoutMs > 0
+      ? Math.floor(config.hookTimeoutMs)
+      : HOOK_TIMEOUT_MS;
 
   if (config?.injectRoutingPrompt !== false && typeof ctx.inject === "function") {
     ctx.inject(["systemPrompt"], (inner) => {
@@ -288,53 +302,6 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  ctx.on("agent/pre-step", async (stepCtx, next) => {
-    try {
-      const session = stepCtx?.agent?.session || stepCtx?.session || null;
-      const sessionId = resolveSessionId(stepCtx);
-      const state = getOrCreateSessionState(sessionStates, sessionId);
-      const step = parseOptionalInt(stepCtx?.step ?? stepCtx?.stepIndex ?? stepCtx?.stepNumber);
-      const turn = parseOptionalInt(
-        stepCtx?.turn ?? stepCtx?.turnIndex ?? stepCtx?.turnNumber ?? stepCtx?.agent?.turn
-      );
-      const shouldBumpTurn =
-        (step === 1 && (turn === null || state.lastTurn === null || turn > state.lastTurn)) ||
-        (turn !== null && (state.lastTurn === null || turn > state.lastTurn));
-
-      checkAndHandleCompaction(sessionId, session);
-
-      if (shouldBumpTurn) {
-        bumpSessionTurnSeq(sessionId, { requireExistingDb: true });
-      }
-      if (turn !== null) state.lastTurn = turn;
-      if (step !== null) state.lastStep = step;
-    } catch {
-      // Fail-open: never interfere with DSH step execution
-    }
-    const decision = typeof next === "function" ? await next() : undefined;
-    if (decision?.kind !== "enter" || !Array.isArray(decision.messages) || stepCtx?.signal?.aborted ||
-        (stepCtx?.step === 1 && decision.messages.length === 0)) return decision;
-    try {
-      // Another middleware may have compacted during next(). Observe the
-      // final surface without changing systemPrompt or the live inbox.
-      const session = stepCtx?.agent?.session || stepCtx?.session;
-      const id = resolveSessionId(stepCtx);
-      const state = sessionStates.get(id);
-      if (!session?.id || !state) return decision;
-      checkAndHandleCompaction(id, session);
-      const seq = state.pending;
-      if (seq == null || seq === state.delivered) return decision;
-      const { withRecoveryMessage } = await import("./recovery.mjs");
-      if (stepCtx?.signal?.aborted || state.pending !== seq) return decision;
-      const updated = withRecoveryMessage(session, decision, seq);
-      state.delivered = seq;
-      state.pending = null;
-      return updated;
-    } catch {
-      return decision;
-    }
-  });
-
   let pendingPostWork = Promise.resolve();
 
   ctx.on("tools/pre-execute", async (exec, next) => {
@@ -347,22 +314,28 @@ export function apply(ctx, config = {}) {
     }
     try {
       const sessionId = resolveSessionId(exec);
-      checkAndHandleCompaction(sessionId, exec?.agent?.session || exec?.session || null);
-      const { verdict } = await evaluatePreToolPayload({
-        hook_event_name: "PreToolUse",
-        session_id: sessionId,
-        cwd: resolveCwd(ctx, exec),
-        tool_name: toolName,
-        tool_input: exec.arguments || {}
-      });
-      if (verdict?.decision === "deny") {
+      const out = await invokeGoHook(
+        binPath,
+        "pre-tool-use",
+        {
+          hook_event_name: "PreToolUse",
+          session_id: sessionId,
+          cwd: resolveCwd(ctx, exec),
+          tool_name: toolName,
+          tool_input: exec.arguments || {}
+        },
+        hookTimeoutMs
+      );
+      const hso = out?.hookSpecificOutput;
+      if (hso?.permissionDecision === "deny" || out?.decision === "deny") {
         return {
           kind: "deny",
-          reason: verdict.reason || "[agy-dart] tool call denied"
+          reason: hso?.permissionDecisionReason || out?.reason || "[agy-dart] tool call denied"
         };
       }
-      if (verdict?.overwrite && typeof verdict.overwrite.command === "string") {
-        pendingCommandRewrites.set(exec, verdict.overwrite.command);
+      const updatedCommand = hso?.updatedInput?.command ?? out?.overwrite?.command;
+      if (typeof updatedCommand === "string" && updatedCommand !== exec?.arguments?.command) {
+        pendingCommandRewrites.set(exec, updatedCommand);
       }
     } catch {
       // Fail-open: never block DSH tools on internal guard error
@@ -376,7 +349,6 @@ export function apply(ctx, config = {}) {
     if (rewrittenCommand === undefined && !contextTool) return next();
     pendingCommandRewrites.delete(exec);
     const originalArgs = exec.arguments;
-    let recovery;
     const session = exec.agent?.session || exec.session;
     if (contextTool && !session?.id) return next();
     try {
@@ -386,14 +358,8 @@ export function apply(ctx, config = {}) {
         if (!args.cwd) args.cwd = resolveCwd(ctx, exec);
         // The bundled MCP client forwards only name and arguments, without
         // session metadata. Bind reads and writes to the same ID as tools/result.
-        // Keep explicit query/purge targets. Only execution and indexing
-        // always belong to the caller, as in context/server.js.
         if (!args.sessionId || ["ctx_execute", "ctx_index", "ctx_batch"].includes(contextTool)) {
           args.sessionId = session.id;
-        }
-        if (contextTool === "ctx_resume" || (contextTool === "ctx_search" &&
-            String(args.sourceId).trim().startsWith("user-instructions:dsh-"))) {
-          recovery = await import("./recovery.mjs");
         }
         exec.arguments = Object.freeze(args);
       } else {
@@ -403,11 +369,7 @@ export function apply(ctx, config = {}) {
       return next();
     }
     try {
-      if (!recovery) return await next();
-      const cwd = resolveCwd(ctx, exec);
-      if (contextTool === "ctx_search") return recovery.instructionPage(session, exec.arguments, cwd);
-      const result = await next();
-      return recovery.withResumeInstructions(session, exec.arguments, cwd, result);
+      return await next();
     } finally {
       exec.arguments = originalArgs;
     }
@@ -424,20 +386,30 @@ export function apply(ctx, config = {}) {
     const snapshotArgs =
       exec?.arguments && typeof exec.arguments === "object" ? { ...exec.arguments } : {};
     const toolOutput = extractResultText(result);
-    const isError = Boolean(result?.isError);
-    const cancelled = Boolean(result?.cancelled || result?.aborted);
+    const isError = Boolean(result?.isError || result?.cancelled || result?.aborted);
+    const exitCode = parseOptionalInt(result?.exitCode ?? result?.exit_code);
+    const toolResponse = {
+      output: toolOutput,
+      is_error: isError
+    };
+    if (exitCode !== null) {
+      toolResponse.exit_code = exitCode;
+    }
     pendingPostWork = pendingPostWork
       .then(() =>
-        processPostToolPayload({
-          hook_event_name: "PostToolUse",
-          session_id: sessionId,
-          cwd,
-          tool_name: toolName,
-          tool_input: snapshotArgs,
-          tool_output: toolOutput,
-          is_error: isError,
-          cancelled
-        })
+        invokeGoHook(
+          binPath,
+          "post-tool-use",
+          {
+            hook_event_name: "PostToolUse",
+            session_id: sessionId,
+            cwd,
+            tool_name: toolName,
+            tool_input: snapshotArgs,
+            tool_response: toolResponse
+          },
+          hookTimeoutMs
+        )
       )
       .catch(() => {});
   });

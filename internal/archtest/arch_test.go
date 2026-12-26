@@ -22,12 +22,15 @@ var pkgLayer = map[string]int{
 	"agy-dart":                       0,
 	"agy-dart/internal/buildinfo":    0,
 	"agy-dart/internal/diag":         0,
+	"agy-dart/internal/lazyre":       0,
 	"agy-dart/internal/utf8cap":      0,
 	"agy-dart/internal/stablejson":   0,
 	"agy-dart/internal/pathutil":     0,
 	"agy-dart/internal/identity":     0,
 	"agy-dart/internal/textdiff":     0,
 	"agy-dart/internal/cli":          0,
+	"agy-dart/internal/checkid":      0,
+	"agy-dart/internal/coexist":      0,
 	"agy-dart/internal/lease":        1,
 	"agy-dart/internal/keepalive":    1,
 	"agy-dart/internal/sqlite":       2,
@@ -75,6 +78,15 @@ var sameRowAllow = map[string]map[string]bool{
 	},
 	"agy-dart/internal/slice": {
 		"agy-dart/internal/index": true,
+	},
+	"agy-dart/internal/checkid": {
+		"agy-dart/internal/lazyre": true,
+	},
+	"agy-dart/internal/identity": {
+		"agy-dart/internal/lazyre": true,
+	},
+	"agy-dart/internal/pathutil": {
+		"agy-dart/internal/lazyre": true,
 	},
 }
 

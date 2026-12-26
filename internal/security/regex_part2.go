@@ -345,29 +345,50 @@ func IsSafeRegexWithFlags(pattern, flags string) (bool, string) {
 					}
 					i = i + 3 + closeAngle
 				} else {
-					m := modGroupRE.FindStringSubmatch(pattern[i+2:])
-					if m == nil {
+					if m := modGroupRE.FindStringSubmatch(pattern[i+2:]); m != nil {
+						if strings.ContainsRune(m[1], 'i') {
+							childI = true
+						}
+						if strings.ContainsRune(m[2], 'i') {
+							childI = false
+						}
+						if strings.ContainsRune(m[1], 'm') {
+							childM = true
+						}
+						if strings.ContainsRune(m[2], 'm') {
+							childM = false
+						}
+						if strings.ContainsRune(m[1], 's') {
+							childS = true
+						}
+						if strings.ContainsRune(m[2], 's') {
+							childS = false
+						}
+						i += 1 + len(m[0])
+					} else if dm := modDirectiveRE.FindStringSubmatch(pattern[i+2:]); dm != nil && (dm[1] != "" || dm[2] != "") {
+						if strings.ContainsRune(dm[1], 'i') {
+							top.inIgnoreCase = true
+						}
+						if strings.ContainsRune(dm[2], 'i') {
+							top.inIgnoreCase = false
+						}
+						if strings.ContainsRune(dm[1], 'm') {
+							top.inMultiline = true
+						}
+						if strings.ContainsRune(dm[2], 'm') {
+							top.inMultiline = false
+						}
+						if strings.ContainsRune(dm[1], 's') {
+							top.inDotAll = true
+						}
+						if strings.ContainsRune(dm[2], 's') {
+							top.inDotAll = false
+						}
+						i += 1 + len(dm[0])
+						continue
+					} else {
 						return false, "Unsafe regex: unsupported group syntax"
 					}
-					if strings.ContainsRune(m[1], 'i') {
-						childI = true
-					}
-					if strings.ContainsRune(m[2], 'i') {
-						childI = false
-					}
-					if strings.ContainsRune(m[1], 'm') {
-						childM = true
-					}
-					if strings.ContainsRune(m[2], 'm') {
-						childM = false
-					}
-					if strings.ContainsRune(m[1], 's') {
-						childS = true
-					}
-					if strings.ContainsRune(m[2], 's') {
-						childS = false
-					}
-					i += 1 + len(m[0])
 				}
 			}
 			if isLook && anyLookaround() {

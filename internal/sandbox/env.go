@@ -1,12 +1,11 @@
 package sandbox
 
 import (
+	"agy-dart/internal/lazyre"
 	"net/url"
 	"os"
 	"runtime"
 	"strings"
-
-	"agy-dart/internal/lazyre"
 )
 
 var safeChildEnvAllowlist = map[string]bool{
@@ -202,4 +201,27 @@ func BuildSafeChildEnv(baseEnv []string, allowlist []string, extraEnv map[string
 		out = append(out, entries[nk])
 	}
 	return out
+}
+
+// BuildNonInteractiveCheckEnv constructs the sanitized child environment for
+// run_checks and apply_edits(verify), defaulting CI=1 only when CI is not
+// already present in the inherited environment (preserving CI="" / CI=0).
+func BuildNonInteractiveCheckEnv(baseEnv []string) []string {
+	out := BuildSafeChildEnv(baseEnv, nil, nil)
+	isWin := runtime.GOOS == "windows"
+	for _, kv := range out {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := kv[:eq]
+		if isWin {
+			if strings.EqualFold(k, "CI") {
+				return out
+			}
+		} else if k == "CI" {
+			return out
+		}
+	}
+	return append(out, "CI=1")
 }

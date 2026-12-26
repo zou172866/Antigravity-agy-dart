@@ -1,6 +1,7 @@
 package memorybank
 
 import (
+	"agy-dart/internal/lazyre"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -19,7 +20,6 @@ import (
 	"time"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/proc"
 	"agy-dart/internal/security"
@@ -95,17 +95,18 @@ func WithWorkspace(slug, hash12 string) Option {
 }
 
 type Bank struct {
-	root          pathutil.Abs
-	lockTimeout   time.Duration
-	staleLockAge  time.Duration
-	stalePIDGrace time.Duration
-	nowFn         func() time.Time
-	aliveFn       func(int) bool
-	maxIndexLines int
-	maxIndexBytes int
-	maxTopicBytes int
-	workspaceSlug string
-	workspaceHash string
+	root           pathutil.Abs
+	lockTimeout    time.Duration
+	staleLockAge   time.Duration
+	stalePIDGrace  time.Duration
+	nowFn          func() time.Time
+	aliveFn        func(int) bool
+	maxIndexLines  int
+	maxIndexBytes  int
+	maxTopicBytes  int
+	workspaceSlug  string
+	workspaceHash  string
+	evalSymlinksFn func(string) (string, error)
 
 	syncMu     sync.Mutex
 	syncedHash map[string]string
@@ -297,10 +298,59 @@ func (b *Bank) resolveSafeChild(rel string) (pathutil.Abs, string, error) {
 	if !pathutil.Contains(b.root, target) || target == b.root {
 		return "", "", ErrUnsafePath
 	}
+	if !b.ensureSafeChildInRoot(string(b.root), string(target)) {
+		return "", "", ErrUnsafePath
+	}
 	if security.IsSensitivePath(cleanRel) {
 		return "", "", ErrSensitivePath
 	}
 	return target, cleanRel, nil
+}
+
+func (b *Bank) resolveDeepestExistingCanonical(targetPath string) (string, bool) {
+	eval := b.evalSymlinksFn
+	if eval == nil {
+		eval = filepath.EvalSymlinks
+	}
+	cursor := filepath.Clean(targetPath)
+	var tail []string
+	for {
+		realBase, err := eval(cursor)
+		if err == nil {
+			if runtime.GOOS == "windows" && strings.HasPrefix(realBase, `\\?\`) && len(realBase) >= 7 && realBase[5] == ':' && realBase[6] == '\\' {
+				realBase = realBase[4:]
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				realBase = filepath.Join(realBase, tail[i])
+			}
+			return filepath.Clean(realBase), true
+		}
+		if errors.Is(err, os.ErrNotExist) || isTransientWinLockErr(err) {
+			if st, lerr := os.Lstat(cursor); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+				return "", false
+			}
+			parent := filepath.Dir(cursor)
+			if parent == cursor {
+				return "", false
+			}
+			tail = append(tail, filepath.Base(cursor))
+			cursor = parent
+			continue
+		}
+		return "", false
+	}
+}
+
+func (b *Bank) ensureSafeChildInRoot(memoryRoot, targetPath string) bool {
+	realRoot, ok := b.resolveDeepestExistingCanonical(memoryRoot)
+	if !ok {
+		return false
+	}
+	realTarget, ok := b.resolveDeepestExistingCanonical(targetPath)
+	if !ok {
+		return false
+	}
+	return pathutil.Contains(pathutil.Abs(realRoot), pathutil.Abs(realTarget))
 }
 
 func (b *Bank) ReadState(rel string) (FileState, error) {
@@ -450,6 +500,9 @@ func (b *Bank) acquireLock() (func(), error) {
 	}
 	lockPath := filepath.Join(string(b.root), LockFilename)
 	reclaimGuardPath := filepath.Join(string(b.root), reclaimLockFile)
+	if !b.ensureSafeChildInRoot(string(b.root), lockPath) {
+		return nil, ErrUnsafePath
+	}
 
 	token := randomHex(12)
 	deadline := b.nowFn().Add(b.lockTimeout)
@@ -523,6 +576,7 @@ func (b *Bank) acquireLock() (func(), error) {
 
 type lockSnapshot struct {
 	isSymlink bool
+	info      os.FileInfo
 	modTime   time.Time
 	payload   lockPayload
 }
@@ -533,7 +587,7 @@ func readLockSnapshot(lockPath string) (lockSnapshot, error) {
 		return lockSnapshot{}, err
 	}
 	if st.Mode()&os.ModeSymlink != 0 {
-		return lockSnapshot{isSymlink: true}, nil
+		return lockSnapshot{isSymlink: true, info: st}, nil
 	}
 	raw, err := os.ReadFile(lockPath)
 	if err != nil {
@@ -544,7 +598,7 @@ func readLockSnapshot(lockPath string) (lockSnapshot, error) {
 	if p.AcquiredAt == 0 {
 		p.AcquiredAt = st.ModTime().UnixMilli()
 	}
-	return lockSnapshot{modTime: st.ModTime(), payload: p}, nil
+	return lockSnapshot{info: st, modTime: st.ModTime(), payload: p}, nil
 }
 
 func (b *Bank) isLockStale(snap lockSnapshot, now time.Time, selfPID int) bool {
@@ -559,28 +613,55 @@ func (b *Bank) isLockStale(snap lockSnapshot, now time.Time, selfPID int) bool {
 	return owner > 0 && owner != selfPID && age >= b.stalePIDGrace && !b.aliveFn(owner)
 }
 
-func (b *Bank) tryReclaimStaleLock(lockPath, guardPath string, snap lockSnapshot, token string) bool {
-	if !tryAcquireReclaimGuard(guardPath, b.nowFn(), token) {
+func sameLockIdentity(want, got lockSnapshot, err error) bool {
+	if err != nil || got.isSymlink {
 		return false
 	}
-	defer removeWithWinRetry(guardPath, 3)
+	if want.payload.Token != "" {
+		return got.payload.Token == want.payload.Token
+	}
+	return got.payload.Token == "" && got.modTime.Equal(want.modTime)
+}
+
+func guardOwned(guardPath string, guardInfo os.FileInfo, token string) bool {
+	cur, err := readLockSnapshot(guardPath)
+	if err != nil || cur.isSymlink || cur.payload.Token != token {
+		return false
+	}
+	return guardInfo == nil || (cur.info != nil && os.SameFile(guardInfo, cur.info))
+}
+
+func (b *Bank) tryReclaimStaleLock(lockPath, guardPath string, snap lockSnapshot, token string) bool {
+	guardInfo, ok := tryAcquireReclaimGuardWithInfo(guardPath, b.nowFn(), token)
+	if !ok {
+		return false
+	}
+	defer func() {
+		if guardOwned(guardPath, guardInfo, token) {
+			removeWithWinRetry(guardPath, 3)
+		}
+	}()
 
 	cur, err := readLockSnapshot(lockPath)
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
-	if cur.isSymlink {
+	if !sameLockIdentity(snap, cur, nil) || !b.isLockStale(cur, b.nowFn(), os.Getpid()) {
 		return false
 	}
-	sameIdentity := snap.payload.Token != "" && cur.payload.Token == snap.payload.Token
-	if snap.payload.Token == "" {
-		sameIdentity = cur.payload.Token == "" && cur.modTime.Equal(snap.modTime)
-	}
-	if !sameIdentity || !b.isLockStale(cur, b.nowFn(), os.Getpid()) {
+	if !guardOwned(guardPath, guardInfo, token) {
 		return false
 	}
 	reclaimPath := lockPath + ".reclaim." + token
 	if err := os.Rename(lockPath, reclaimPath); err != nil {
+		return false
+	}
+	moved, merr := readLockSnapshot(reclaimPath)
+	if !sameLockIdentity(snap, moved, merr) {
+		if merr == nil && !moved.isSymlink {
+			_ = os.Link(reclaimPath, lockPath)
+		}
+		removeWithWinRetry(reclaimPath, 3)
 		return false
 	}
 	removeWithWinRetry(reclaimPath, 3)
@@ -588,34 +669,54 @@ func (b *Bank) tryReclaimStaleLock(lockPath, guardPath string, snap lockSnapshot
 }
 
 func tryAcquireReclaimGuard(guardPath string, now time.Time, token string) bool {
+	_, ok := tryAcquireReclaimGuardWithInfo(guardPath, now, token)
+	return ok
+}
+
+func tryAcquireReclaimGuardWithInfo(guardPath string, now time.Time, token string) (os.FileInfo, bool) {
 	for i := 0; i < 2; i++ {
 		f, err := os.OpenFile(guardPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			payload, _ := json.Marshal(lockPayload{PID: os.Getpid(), Token: token, AcquiredAt: now.UnixMilli()})
 			_, _ = f.Write(payload)
+			info, _ := f.Stat()
 			_ = f.Close()
-			return true
+			return info, true
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return false
+			return nil, false
 		}
-		st, serr := os.Lstat(guardPath)
+		snap, serr := readLockSnapshot(guardPath)
 		if serr != nil {
 			if errors.Is(serr, os.ErrNotExist) {
 				continue
 			}
-			return false
+			return nil, false
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return false
+		if snap.isSymlink {
+			return nil, false
 		}
-		if now.Sub(st.ModTime()) >= DefaultReclaimLockAge {
-			_ = os.Remove(guardPath)
-			continue
+		if now.Sub(time.UnixMilli(snap.payload.AcquiredAt)) < DefaultReclaimLockAge {
+			return nil, false
 		}
-		return false
+		reclaimPath := guardPath + ".stale." + token + "." + randomHex(4)
+		if err := os.Rename(guardPath, reclaimPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, false
+		}
+		moved, merr := readLockSnapshot(reclaimPath)
+		if !sameLockIdentity(snap, moved, merr) {
+			if merr == nil && !moved.isSymlink {
+				_ = os.Link(reclaimPath, guardPath)
+			}
+			removeWithWinRetry(reclaimPath, 3)
+			return nil, false
+		}
+		removeWithWinRetry(reclaimPath, 3)
 	}
-	return false
+	return nil, false
 }
 
 type SyncResult struct {
@@ -928,18 +1029,45 @@ func deduplicateEntryBlocks(body string) (string, int) {
 	var out []string
 	seen := make(map[string]bool)
 	removed := 0
+	var fence *fenceState
 
 	i := 0
 	for i < len(lines) {
-		m := entryMetaRE.FindStringSubmatch(lines[i])
+		if fence != nil {
+			out = append(out, lines[i])
+			fence = updateFenceState(lines[i], fence)
+			i++
+			continue
+		}
+		var m []string
+		end := i + 1
+		if strings.HasPrefix(lines[i], "### ") && i+1 < len(lines) {
+			if hm := entryMetaRE.FindStringSubmatch(lines[i+1]); hm != nil {
+				m = hm
+				end = i + 2
+			}
+		}
+		if m == nil {
+			m = entryMetaRE.FindStringSubmatch(lines[i])
+		}
 		if m == nil {
 			out = append(out, lines[i])
+			fence = updateFenceState(lines[i], fence)
 			i++
 			continue
 		}
 		fp := m[1]
-		end := i + 1
-		for end < len(lines) && !entryMetaRE.MatchString(lines[end]) && !strings.HasPrefix(lines[end], "## ") {
+		var bodyFence *fenceState
+		for end < len(lines) {
+			if bodyFence == nil {
+				if strings.HasPrefix(lines[end], "# ") || strings.HasPrefix(lines[end], "## ") || strings.HasPrefix(lines[end], "### ") {
+					break
+				}
+				if entryMetaRE.MatchString(lines[end]) {
+					break
+				}
+			}
+			bodyFence = updateFenceState(lines[end], bodyFence)
 			end++
 		}
 		if seen[fp] {
@@ -949,6 +1077,7 @@ func deduplicateEntryBlocks(body string) (string, int) {
 		}
 		seen[fp] = true
 		out = append(out, lines[i:end]...)
+		fence = bodyFence
 		i = end
 	}
 	joined := strings.TrimRight(strings.Join(out, "\n"), "\n")
@@ -1021,8 +1150,10 @@ func isTransientWinLockErr(err error) bool {
 	if errors.As(err, &pathErr) {
 		msg := strings.ToLower(pathErr.Err.Error())
 		return strings.Contains(msg, "access is denied") ||
+			strings.Contains(msg, "permission denied") ||
 			strings.Contains(msg, "being used by another process") ||
-			strings.Contains(msg, "sharing violation")
+			strings.Contains(msg, "sharing violation") ||
+			strings.Contains(msg, "locked a portion")
 	}
 	return errors.Is(err, fs.ErrPermission)
 }

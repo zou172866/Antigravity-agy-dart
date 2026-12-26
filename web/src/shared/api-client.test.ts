@@ -41,7 +41,7 @@ function makeIslandSnapshot(overrides: Partial<IslandSnapshotResponse> = {}): Is
     ttlRemainingSec: 240,
     ttlMaxSec: 300,
     keepalive: { enabled: false, usedCount: 0, maxCount: 3 },
-    quota: { available: false, status: 'unavailable', refreshing: false, fetchedAt: 0, stale: false },
+    quota: { available: false, status: 'unavailable', manualOnly: false, refreshing: false, fetchedAt: 0, stale: false },
     sessions: [],
     ...overrides,
   };

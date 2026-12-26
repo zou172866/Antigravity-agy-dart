@@ -2,6 +2,8 @@ package utf8cap
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"unicode/utf8"
@@ -85,6 +87,50 @@ func Truncate(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// TruncateTail returns strictly the last <= maxBytes UTF-8 bytes of s without
+// splitting a leading multi-byte rune.
+func TruncateTail(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	s = WellFormed(s)
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+// CheckCommandPreview returns a display-only UTF-8 bounded preview of command.
+// When command exceeds budget bytes, it keeps both head and tail separated by a
+// short SHA-256 discriminator derived from key (or command when key is empty)
+// so commands differing only in the middle stay distinguishable.
+func CheckCommandPreview(command string, budget int, key string) string {
+	if budget <= 0 || command == "" {
+		return ""
+	}
+	s := WellFormed(command)
+	if len(s) <= budget {
+		return s
+	}
+	hashInput := key
+	if hashInput == "" {
+		hashInput = command
+	}
+	sum := sha256.Sum256([]byte(hashInput))
+	gap := "…" + hex.EncodeToString(sum[:4]) + "…"
+	available := budget - len(gap)
+	if available <= 0 {
+		return Truncate(gap, budget)
+	}
+	head := available / 2
+	tail := available - head
+	return Truncate(s, head) + gap + TruncateTail(s, tail)
 }
 
 func TruncateEscaped(s string, b Budget) string {

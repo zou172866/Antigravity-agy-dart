@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"agy-dart/internal/lazyre"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/security"
 	"agy-dart/internal/sqlite"
 )
@@ -23,7 +23,8 @@ const (
 
 var (
 	blankAssignmentLineRE = lazyre.New(`^[\s"'=:]+$`)
-	secretPrefixLineRE    = lazyre.New(`(?i)(?:authorization|bearer|api_?key|secret_?key|access_?key|auth_?token|private_?key|client_?secret|db_?password|api_?secret|signing_?secret|access_?token|refresh_?token)[\s"'=:]*$`)
+	secretPrefixLineRE    = lazyre.New(`(?i)(?:authorization|bearer|(?:api|secret|access|auth|private|encryption|master)[_-]?key|(?:auth|access|refresh|session|bearer|api|secret)[_-]?token|(?:client|api|signing|jwt|webhook|session|cookie|app|token)[_-]?secret|(?:db|database|redis|mysql|postgres(?:ql)?|mongo(?:db)?|smtp|admin|root|auth|app|master)[_-]?pass(?:word|wd)?)[\s"'=:]*$`)
+	nonSpaceWordRE        = lazyre.New(`\S+`)
 )
 
 func SafeLineBreak(text string) int {
@@ -58,6 +59,46 @@ func SafeArchiveTail(text string) string {
 		start = end
 	}
 	return ""
+}
+
+// RetainedOutputEdges preserves safe line-bounded or word-bounded edges when a
+// giant single-line record has no newline to cut on, never emitting a raw
+// fragment of a credential token spanning the omitted gap.
+func RetainedOutputEdges(head, tail, gap string) string {
+	first := head[:SafeLineBreak(head)]
+	last := SafeArchiveTail(tail)
+	if first == "" && !strings.Contains(head, "\n") {
+		sample := head
+		if len(sample) > 32768 {
+			sample = sample[:32768]
+		}
+		endSpace := strings.LastIndexByte(sample, ' ')
+		endTab := strings.LastIndexByte(sample, '\t')
+		end := endSpace
+		if endTab > end {
+			end = endTab
+		}
+		if end > 0 {
+			redacted, _ := security.Redact(sample[:end])
+			first = redacted
+		}
+	}
+	if last == "" && !strings.Contains(strings.TrimRight(tail, " \t\r\n"), "\n") {
+		for _, loc := range nonSpaceWordRE.FindAllStringIndex(tail, -1) {
+			word := tail[loc[0]:loc[1]]
+			if loc[0] == 0 && len(word) < 128 {
+				continue
+			}
+			if SafeLineBreak(word+"\n") == 0 {
+				continue
+			}
+			rest := strings.TrimLeft(tail[loc[1]:], " \t\r\n")
+			redacted, _ := security.Redact(rest)
+			last = redacted
+			break
+		}
+	}
+	return first + gap + last
 }
 
 type LargeOutputArchive struct {

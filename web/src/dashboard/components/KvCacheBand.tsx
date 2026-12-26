@@ -1,7 +1,7 @@
 import type { JSX } from 'preact';
-import type { VerificationSlot } from '../../generated/api-contract';
 import { t } from '../../shared/i18n';
 import { fmtSec, formatBytes, formatQuotaCountdownShort, formatTokensCompact } from '../format';
+import { isConfirmedConversation, resolvePanelGuidanceState } from '../guidance';
 import type { HandoffGreetingMode } from '../handoff-prompt';
 import type { DashboardState, DashboardStore } from '../store';
 import { CloseIcon, RefreshIcon, SparkleIcon } from './Icons';
@@ -153,35 +153,32 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
           rate: `${savingsPct}%`,
         });
 
-  const latestCheck =
-    state.resume?.sessionCheckpoint?.lastTest ?? state.resume?.sessionCheckpoint?.lastBuild ?? null;
-  const inspectedError: VerificationSlot | null =
-    latestCheck && (!latestCheck.ok || latestCheck.outcome === 'fail' || latestCheck.outcome === 'timeout')
-      ? latestCheck
+  const guidance = resolvePanelGuidanceState({
+    kv: diag,
+    resume: state.resume,
+    scope: state.scope,
+    isConfirmed: isConfirmedConversation(state),
+    locale,
+  });
+  const inspectedError = guidance.errorDetail;
+  const inspectedErrorExitCode =
+    inspectedError &&
+    typeof inspectedError.exitCode === 'number' &&
+    Number.isFinite(inspectedError.exitCode)
+      ? inspectedError.exitCode
       : null;
-
-  let guidanceTone = '';
-  let guidanceText = t(locale, 'guidanceNoCheck');
-  if (wmIsCritical) {
-    guidanceTone = 'is-danger';
-    guidanceText = t(locale, 'guidanceCritical');
-  } else if (latestCheck) {
-    const checkName = latestCheck.checkKey || latestCheck.ruleId || latestCheck.command || 'check';
-    if (latestCheck.outcome === 'pass' || latestCheck.ok) {
-      guidanceTone = 'is-ok';
-      guidanceText = checkName
-        ? t(locale, 'guidancePassNamed', { name: checkName })
-        : t(locale, 'guidancePass');
-    } else if (latestCheck.outcome === 'timeout') {
-      guidanceTone = 'is-warn';
-      guidanceText = t(locale, 'guidanceTimeout');
-    } else {
-      guidanceTone = 'is-danger';
-      guidanceText = t(locale, 'guidanceFailSingleCheck', {
-        name: checkName,
-      });
-    }
-  }
+  const inspectedErrorBody = inspectedError
+    ? inspectedError.errorExcerpt.trim() ||
+      inspectedError.firstErrorLine.trim() ||
+      (!inspectedError.missingDetails ? inspectedError.summaryHeader.trim() : '') ||
+      (inspectedError.missingDetails
+        ? t(locale, 'errorViewerMissingDetails', {
+            n: Math.max(1, inspectedError.missingFailureCount || 1),
+          })
+        : inspectedErrorExitCode !== null
+          ? t(locale, 'errorViewerNoExcerpt', { code: inspectedErrorExitCode })
+          : t(locale, 'errorViewerNoExcerptNoCode'))
+    : '';
 
   const turns: TurnCacheEntry[] = diagExtra?.recentTurns ?? [];
   const compBreakdown: Record<string, number> = diagExtra?.compositionBreakdown ?? {};
@@ -335,8 +332,8 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
       </div>
 
       {/* Guidance Bar */}
-      <div id="kv-guidance-bar" class={`kv-guidance-bar ${guidanceTone}`} data-popout-hide="true">
-        <span>{guidanceText}</span>
+      <div id="kv-guidance-bar" class={`kv-guidance-bar ${guidance.tone}`} data-popout-hide="true">
+        <span>{guidance.text}</span>
         <div class="card-actions">
           {inspectedError && (
             <button
@@ -348,7 +345,7 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
               {t(locale, state.errorViewerOpen ? 'guidanceHideErrorBtn' : 'guidanceViewErrorBtn')}
             </button>
           )}
-          {wmIsCritical && (
+          {(guidance.showHandoffBtn || wmIsCritical) && (
             <button
               type="button"
               class="btn btn-sm btn-warn"
@@ -365,13 +362,36 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
         <div id="kv-error-viewer" class="kv-error-viewer">
           <div class="kv-handoff-header">
             <div class="kv-badges-row">
-              <span class="badge is-danger">{t(locale, 'errorBadgeLatest')}</span>
-              {(inspectedError.checkKey || inspectedError.command) && (
-                <span class="badge">{inspectedError.checkKey || inspectedError.command}</span>
+              <span class={`badge ${guidance.errorIsPrevious ? 'is-warn' : 'is-danger'}`}>
+                {t(locale, guidance.errorIsPrevious ? 'errorBadgePrevious' : 'errorBadgeLatest')}
+              </span>
+              {(inspectedError.checkKey ||
+                inspectedError.name ||
+                inspectedError.command ||
+                inspectedError.summaryHeader) && (
+                <span
+                  class="badge"
+                  title={
+                    inspectedError.command ||
+                    inspectedError.summaryHeader ||
+                    inspectedError.name ||
+                    ''
+                  }
+                >
+                  {inspectedError.checkKey ||
+                    inspectedError.name ||
+                    inspectedError.command ||
+                    inspectedError.summaryHeader}
+                </span>
               )}
-              {typeof inspectedError.exitCode === 'number' && (
+              {inspectedErrorExitCode !== null && (
                 <span class="badge tabular">
-                  {t(locale, 'errorMetaExit', { code: inspectedError.exitCode })}
+                  {t(locale, 'errorMetaExit', { code: inspectedErrorExitCode })}
+                </span>
+              )}
+              {inspectedError.files.length > 0 && (
+                <span class="badge">
+                  {t(locale, 'errorMetaFile', { file: inspectedError.files.join(', ') })}
                 </span>
               )}
             </div>
@@ -385,13 +405,7 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
               <CloseIcon />
             </button>
           </div>
-          <pre class="kv-error-excerpt">
-            {inspectedError.failureExcerpt?.trim() ||
-              inspectedError.summary?.trim() ||
-              (typeof inspectedError.exitCode === 'number'
-                ? t(locale, 'errorViewerNoExcerpt', { code: inspectedError.exitCode })
-                : t(locale, 'errorViewerNoExcerptNoCode'))}
-          </pre>
+          <pre class="kv-error-excerpt">{inspectedErrorBody}</pre>
         </div>
       )}
 

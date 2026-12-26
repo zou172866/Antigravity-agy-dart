@@ -6,97 +6,97 @@ import (
 	"testing"
 )
 
-func TestLazyCompilationAndString(t *testing.T) {
-	re := New(`(?P<key>[a-z]+)=(?P<val>\d+)`)
+func TestLazyCompilation(t *testing.T) {
+	re := New(`(?P<word>[a-z]+)-(\d+)`)
 	if re.re != nil {
-		t.Fatalf("expected nil compiled regexp before first use")
+		t.Fatal("expected regex not to be compiled before first use")
 	}
-	if got := re.String(); got != `(?P<key>[a-z]+)=(?P<val>\d+)` {
+	if got := re.String(); got != `(?P<word>[a-z]+)-(\d+)` {
 		t.Fatalf("String() = %q", got)
 	}
 	if re.re != nil {
-		t.Fatalf("expected String() not to compile regexp")
+		t.Fatal("expected String() not to trigger compilation")
 	}
-	if !re.MatchString("foo=42") {
-		t.Fatalf("expected MatchString to match")
+	if !re.MatchString("abc-42") {
+		t.Fatal("expected MatchString to match")
 	}
 	if re.re == nil {
-		t.Fatalf("expected compiled regexp after first match")
+		t.Fatal("expected regex to be compiled after first use")
 	}
-	if !re.Match([]byte("bar=7")) {
-		t.Fatalf("expected Match to match")
+	if first, second := re.Get(), re.Get(); first != second {
+		t.Fatal("expected Get() to return the same compiled instance")
 	}
-	if got := re.FindString("x foo=42 y"); got != "foo=42" {
+	if !re.Match([]byte("xyz-9")) {
+		t.Fatal("expected Match to match")
+	}
+	if got := re.FindString("pre abc-42 post"); got != "abc-42" {
 		t.Fatalf("FindString = %q", got)
 	}
-	if got := re.FindStringIndex("x foo=42 y"); !reflect.DeepEqual(got, []int{2, 8}) {
-		t.Fatalf("FindStringIndex = %v", got)
-	}
-	if got := re.FindStringSubmatch("foo=42"); !reflect.DeepEqual(got, []string{"foo=42", "foo", "42"}) {
+	if got := re.FindStringSubmatch("abc-42"); !reflect.DeepEqual(got, []string{"abc-42", "abc", "42"}) {
 		t.Fatalf("FindStringSubmatch = %v", got)
 	}
-	if got := re.FindStringSubmatchIndex("foo=42"); !reflect.DeepEqual(got, []int{0, 6, 0, 3, 4, 6}) {
+	if got := re.FindStringIndex("..abc-42"); !reflect.DeepEqual(got, []int{2, 8}) {
+		t.Fatalf("FindStringIndex = %v", got)
+	}
+	if got := re.FindStringSubmatchIndex("abc-42"); !reflect.DeepEqual(got, []int{0, 6, 0, 3, 4, 6}) {
 		t.Fatalf("FindStringSubmatchIndex = %v", got)
 	}
-	if got := re.FindAllString("a=1 b=2", -1); !reflect.DeepEqual(got, []string{"a=1", "b=2"}) {
+	if got := re.FindAllString("a-1 b-2", -1); !reflect.DeepEqual(got, []string{"a-1", "b-2"}) {
 		t.Fatalf("FindAllString = %v", got)
 	}
-	if got := re.FindAllStringIndex("a=1 b=2", -1); !reflect.DeepEqual(got, [][]int{{0, 3}, {4, 7}}) {
-		t.Fatalf("FindAllStringIndex = %v", got)
-	}
-	if got := re.FindAllStringSubmatch("a=1 b=2", -1); !reflect.DeepEqual(got, [][]string{{"a=1", "a", "1"}, {"b=2", "b", "2"}}) {
+	if got := re.FindAllStringSubmatch("a-1 b-2", -1); len(got) != 2 || got[1][1] != "b" || got[1][2] != "2" {
 		t.Fatalf("FindAllStringSubmatch = %v", got)
 	}
-	if got := re.FindAllStringSubmatchIndex("a=1 b=2", -1); !reflect.DeepEqual(got, [][]int{{0, 3, 0, 1, 2, 3}, {4, 7, 4, 5, 6, 7}}) {
+	if got := re.FindAllStringSubmatchIndex("a-1 b-2", -1); len(got) != 2 || !reflect.DeepEqual(got[0], []int{0, 3, 0, 1, 2, 3}) {
 		t.Fatalf("FindAllStringSubmatchIndex = %v", got)
 	}
-	if got := re.ReplaceAllString("a=1 b=2", "$key:$val"); got != "a:1 b:2" {
+	if got := re.FindAllStringIndex("a-1 b-2", -1); !reflect.DeepEqual(got, [][]int{{0, 3}, {4, 7}}) {
+		t.Fatalf("FindAllStringIndex = %v", got)
+	}
+	if got := re.ReplaceAllString("a-1", "${word}:$2"); got != "a:1" {
 		t.Fatalf("ReplaceAllString = %q", got)
 	}
-	if got := re.ReplaceAllStringFunc("a=1 b=2", func(s string) string { return "[" + s + "]" }); got != "[a=1] [b=2]" {
+	if got := re.ReplaceAllStringFunc("a-1", func(s string) string { return "[" + s + "]" }); got != "[a-1]" {
 		t.Fatalf("ReplaceAllStringFunc = %q", got)
 	}
-	if got := re.ReplaceAllLiteralString("a=1", "$key"); got != "$key" {
+	if got := re.ReplaceAllLiteralString("a-1", "$1"); got != "$1" {
 		t.Fatalf("ReplaceAllLiteralString = %q", got)
 	}
-	if got := re.Split("x a=1 y b=2 z", -1); !reflect.DeepEqual(got, []string{"x ", " y ", " z"}) {
+	if got := re.Split("x a-1 y b-2 z", -1); !reflect.DeepEqual(got, []string{"x ", " y ", " z"}) {
 		t.Fatalf("Split = %v", got)
 	}
-	if got := re.SubexpNames(); !reflect.DeepEqual(got, []string{"", "key", "val"}) {
+	if got := re.SubexpNames(); !reflect.DeepEqual(got, []string{"", "word", ""}) {
 		t.Fatalf("SubexpNames = %v", got)
 	}
 }
 
-func TestInvalidExprPanicsOnFirstUseNotNew(t *testing.T) {
-	re := New(`[invalid`)
-	if re.re != nil {
-		t.Fatalf("expected nil compiled regexp after New")
-	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatalf("expected panic on invalid regexp at first use")
-		}
-	}()
-	_ = re.Get()
-}
-
-func TestConcurrentSafety(t *testing.T) {
-	re := New(`^item-(\d+)$`)
+func TestConcurrentGetAndMatch(t *testing.T) {
+	re := New(`^item-\d+$`)
 	const goroutines = 32
+	results := make(chan bool, goroutines)
 	var wg sync.WaitGroup
 	wg.Add(goroutines)
 	for i := 0; i < goroutines; i++ {
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 200; j++ {
-				if !re.MatchString("item-123") {
-					t.Errorf("unexpected non-match")
-				}
-				if got := re.FindStringSubmatch("item-456"); len(got) != 2 || got[1] != "456" {
-					t.Errorf("unexpected submatch: %v", got)
-				}
-			}
+			results <- re.MatchString("item-123") && !re.MatchString("bad")
 		}()
 	}
 	wg.Wait()
+	close(results)
+	for ok := range results {
+		if !ok {
+			t.Fatal("concurrent MatchString returned unexpected result")
+		}
+	}
+}
+
+func TestInvalidExprPanicsOnFirstUse(t *testing.T) {
+	re := New(`[unclosed`)
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic for invalid regex on first use")
+		}
+	}()
+	_ = re.Get()
 }

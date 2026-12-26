@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main, next/go-v2]
+    branches: [main, next/go-v2, 'go-v2/**']
   pull_request:
-    branches: [main, next/go-v2]
+    branches: [main, next/go-v2, 'go-v2/**']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,17 +21,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
       - name: Check gofmt
         shell: bash
         run: |
-          unformatted=$(gofmt -l cmd internal embed.go embed_test.go)
+          unformatted=$(gofmt -l cmd internal embed.go embed_test.go .agents/skills)
           if [ -n "$unformatted" ]; then
             echo "Unformatted Go files:" >&2
             echo "$unformatted" >&2
@@ -39,7 +40,10 @@ jobs:
 
       - name: Run go vet
         shell: bash
-        run: CGO_ENABLED=0 go vet ./...
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go vet ./.agents/skills/verify-agy-dart/scripts/desktope2e/...
+          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go vet ./...
 
       - name: Run Go tests with race detector (Linux/macOS)
         if: runner.os != 'Windows'
@@ -53,6 +57,12 @@ jobs:
           $env:CGO_ENABLED = '0'
           go test -count=1 ./...
 
+      - name: Run verify-agy-dart desktope2e checks
+        shell: bash
+        run: |
+          CGO_ENABLED=0 go test -count=1 ./.agents/skills/verify-agy-dart/scripts/desktope2e/...
+          go run ./.agents/skills/verify-agy-dart/scripts/desktope2e --check-features
+
       - name: Build agy-dart binary
         shell: bash
         run: |
@@ -63,7 +73,12 @@ jobs:
             CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/agy-dart ./cmd/agy-dart
           fi
 
-      - name: Audit Turn-0 prefix budget & cache config (isolated HOME)
+      - name: Build agy-dart-hook.exe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File native/hook-fast-win/build.ps1 -OutPath dist/agy-dart-hook.exe
+      - name: Audit Turn-0 prefix budget, cache config, and harness (isolated HOME)
         shell: bash
         run: |
           tmp_home=$(mktemp -d)
@@ -72,11 +87,27 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             bin="./dist/agy-dart.exe"
           fi
-          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit prefix-budget --json >/dev/null
-          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit cache --workspace . --no-live --json >/dev/null
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit prefix-budget --json > "$tmp_home/prefix-budget.json"
+          cat "$tmp_home/prefix-budget.json"
+          if ! grep -Eq '"withinBudget"[[:space:]]*:[[:space:]]*true' "$tmp_home/prefix-budget.json"; then
+            echo "prefix-budget audit reported withinBudget != true" >&2
+            exit 1
+          fi
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit cache --workspace . --no-live --json > "$tmp_home/cache.json"
+          if ! grep -Eq '"embeddedBundleOk"[[:space:]]*:[[:space:]]*true' "$tmp_home/cache.json"; then
+            echo "cache audit reported embeddedBundleOk != true" >&2
+            cat "$tmp_home/cache.json" >&2
+            exit 1
+          fi
+          HOME="$tmp_home" USERPROFILE="$tmp_home" "$bin" audit harness --workspace . --json > "$tmp_home/harness.json"
+          if ! grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' "$tmp_home/harness.json"; then
+            echo "harness audit reported ok != true" >&2
+            cat "$tmp_home/harness.json" >&2
+            exit 1
+          fi
 
       - name: Upload agy-dart binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: agy-dart-${{ runner.os }}
           path: dist/agy-dart*
@@ -88,10 +119,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
@@ -238,7 +269,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run deterministic macOS osascript Dynamic Island smoke tests
         shell: bash
@@ -323,15 +354,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
 
@@ -348,4 +379,10 @@ jobs:
 
       - name: Enforce zero drift on generated and embedded UI outputs
         shell: bash
-        run: git diff --exit-code -- web/src/generated/api-contract.d.ts sidecars/dashboard/index.html sidecars/dashboard/ui context/ui/diagnostics.html
+        run: |
+          status=$(git status --porcelain -- web/src/generated/api-contract.d.ts sidecars/dashboard/index.html sidecars/dashboard/ui context/ui/diagnostics.html)
+          if [ -n "$status" ]; then
+            echo "Generated or embedded UI outputs are out of date or contain untracked files:" >&2
+            echo "$status" >&2
+            exit 1
+          fi

@@ -11,17 +11,20 @@ import (
 )
 
 var guards = map[string]string{
-	"ArmDeadline":       "Completion",
-	"CheckConfirmation": "NoUnconfirmedClipboardLeak",
-	"CheckScope":        "NoUnconfirmedClipboardLeak",
-	"CheckOwner":        "NoUnconfirmedClipboardLeak",
-	"CheckAnchors":      "NoUnconfirmedClipboardLeak",
-	"CheckSequence":     "NoStaleEpochOrOpSeqWrite",
-	"CheckEpoch":        "NoStaleEpochOrOpSeqWrite",
-	"FoldGlobal":        "NoGlobalScopeEscalation",
-	"ClearDeadline":     "NoDeadlock",
+	"ArmDeadline":          "Completion",
+	"CheckConfirmation":    "NoUnconfirmedClipboardLeak",
+	"CheckScope":           "NoUnconfirmedClipboardLeak",
+	"CheckOwner":           "NoUnconfirmedClipboardLeak",
+	"CheckAnchors":         "NoUnconfirmedClipboardLeak",
+	"CheckSequence":        "NoStaleEpochOrOpSeqWrite",
+	"CheckEpoch":           "NoStaleEpochOrOpSeqWrite",
+	"IsolateAppCheckpoint": "AppScopeIsAggregate",
+	"BindApp":              "AppScopeIsAggregate",
+	"IsolateBrief":         "UnconfirmedBriefIsIsolated",
+	"RejectGlobal":         "NoGlobalScopeEscalation",
+	"ClearDeadline":        "NoDeadlock",
 }
-var guardOrder = []string{"CheckConfirmation", "CheckScope", "CheckOwner", "CheckAnchors", "CheckSequence", "CheckEpoch", "FoldGlobal", "ClearDeadline", "ArmDeadline"}
+var guardOrder = []string{"CheckConfirmation", "CheckScope", "CheckOwner", "CheckAnchors", "CheckSequence", "CheckEpoch", "BindApp", "IsolateAppCheckpoint", "IsolateBrief", "RejectGlobal", "ClearDeadline", "ArmDeadline"}
 
 func die(msg string) {
 	fmt.Printf("run-tlc could not run: %s\n", msg)
@@ -67,6 +70,7 @@ func runTLC(workDir, jarPath, cfgName, workers string) tlcResult {
 	metaDir := filepath.Join(workDir, "states-"+cfgName)
 	args := []string{
 		"-XX:+UseParallelGC",
+		"-Djava.io.tmpdir=" + workDir,
 		"-cp", jarPath,
 		"tlc2.TLC",
 		"-workers", workers,
@@ -83,6 +87,9 @@ func runTLC(workDir, jarPath, cfgName, workers string) tlcResult {
 		die(fmt.Sprintf("java did not start (%v); TLC needs Java 11 or newer on PATH", err))
 	}
 	out := string(outBytes)
+	if strings.Contains(out, "Warning:") || strings.Contains(out, "Warnings:") {
+		return tlcResult{out: out}
+	}
 	violated := ""
 	if m := violatedRe.FindStringSubmatch(out); len(m) >= 2 {
 		violated = m[1]
@@ -135,7 +142,11 @@ func run() int {
 	flag.BoolVar(&mutants, "mutants", false, "check every broken variant; each must violate its property")
 	flag.StringVar(&breakGuard, "break", "", "check one broken variant (Guard = FALSE) and print its trace")
 	flag.StringVar(&specDir, "spec-dir", filepath.Join(".agents", "skills", "formal-handoff-island"), "directory containing HandoffIsland.tla and .cfg files")
+	current := flag.Bool("current", false, "check the current product with all reference guards enabled")
 	flag.Parse()
+	if (*current && (mutants || breakGuard != "")) || (mutants && breakGuard != "") {
+		die("choose only one of --current, --mutants, --break")
+	}
 
 	if strings.TrimSpace(jarPath) == "" {
 		die("give the TLC jar with --jar <path to tla2tools.jar>, TLA2TOOLS_JAR, or TLA2TOOLS")
@@ -175,6 +186,9 @@ func run() int {
 	}
 
 	code := 0
+	if *current {
+		fmt.Println("Current product uses the reference configurations")
+	}
 	switch {
 	case breakGuard != "":
 		fmt.Printf("=== broken variant: %s = FALSE (must violate %s)\n", breakGuard, guards[breakGuard])

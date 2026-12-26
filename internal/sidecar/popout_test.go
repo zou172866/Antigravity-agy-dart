@@ -5,6 +5,8 @@ import (
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -261,7 +263,7 @@ func TestBuildMacOSIslandEnv_MatchesJXAContract(t *testing.T) {
 		Lang:        "en",
 		HostOnly:    false,
 	}
-	env := buildMacOSIslandEnv("http://127.0.0.1:54321/", "tok-mac-999", st, PopoutRequest{}, 7777)
+	env := buildMacOSIslandEnv("http://127.0.0.1:54321/", st, PopoutRequest{}, 7777)
 	emitted := envSliceToMap(env)
 
 	for k := range emitted {
@@ -269,15 +271,73 @@ func TestBuildMacOSIslandEnv_MatchesJXAContract(t *testing.T) {
 			t.Errorf("buildMacOSIslandEnv emitted key %q not read by sidecars/dashboard/popout-island-mac.js", k)
 		}
 	}
+	if _, hasTok := emitted["AGY_DART_ISLAND_TOKEN"]; hasTok {
+		t.Errorf("buildMacOSIslandEnv must not emit unused AGY_DART_ISLAND_TOKEN")
+	}
 	u := emitted["AGY_DART_ISLAND_URL"]
 	if !strings.HasPrefix(u, "http://127.0.0.1:54321/?") || !strings.Contains(u, "frameless=1") || !strings.Contains(u, "popout=1") {
 		t.Errorf("unexpected macOS AGY_DART_ISLAND_URL = %q", u)
+	}
+	if strings.Contains(u, "token=") {
+		t.Errorf("AGY_DART_ISLAND_URL must not embed ?token= (causes api-client sidecar-app misclassification): %q", u)
 	}
 	if emitted["AGY_DART_ISLAND_HOST_ONLY"] != "0" {
 		t.Errorf("AGY_DART_ISLAND_HOST_ONLY = %q, want 0", emitted["AGY_DART_ISLAND_HOST_ONLY"])
 	}
 	if emitted["AGY_DART_ISLAND_PARENT_PID"] != "7777" {
 		t.Errorf("AGY_DART_ISLAND_PARENT_PID = %q, want 7777", emitted["AGY_DART_ISLAND_PARENT_PID"])
+	}
+}
+
+func TestWriteTempMacOSIslandScript_ExclusivePrivateAndCleanup(t *testing.T) {
+	payload := []byte("// test-island-script\n")
+	p1, c1, err := writeTempMacOSIslandScript(payload)
+	if err != nil {
+		t.Fatalf("first writeTempMacOSIslandScript: %v", err)
+	}
+	defer c1()
+	p2, c2, err := writeTempMacOSIslandScript(payload)
+	if err != nil {
+		t.Fatalf("second writeTempMacOSIslandScript: %v", err)
+	}
+	defer c2()
+	if p1 == p2 {
+		t.Fatalf("expected distinct unpredictable script paths, both were %q", p1)
+	}
+	predictable := filepath.Join(os.TempDir(), "agy-dart-island-"+strconv.Itoa(os.Getpid())+".js")
+	if p1 == predictable || p2 == predictable {
+		t.Fatalf("temp script path must not match predictable pid path %q", predictable)
+	}
+	info, err := os.Stat(p1)
+	if err != nil {
+		t.Fatalf("stat %s: %v", p1, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("temp script mode = %o, want 0600", info.Mode().Perm())
+	}
+	got, err := os.ReadFile(p1)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("temp script content = %q (err=%v), want %q", got, err, payload)
+	}
+	c1()
+	if _, err := os.Stat(p1); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup to remove %s, stat err=%v", p1, err)
+	}
+}
+
+func TestPageAndAssetResponsesSetReferrerPolicyNoReferrer(t *testing.T) {
+	h, _, _, _ := newTestSetup(t, ModeStandalone, "tok-ref-policy-test")
+	for _, path := range []string{"/", "/preload.js", "/ui/favicon.svg"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "127.0.0.1:8765"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d, want 200", path, rec.Code)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("GET %s: Referrer-Policy=%q, want no-referrer", path, got)
+		}
 	}
 }
 
@@ -301,5 +361,106 @@ func TestReportIslandLaunchEmptyPathDoesNotWriteTmp(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("reportIslandLaunch(\"\") created stray files: %v", entries)
+	}
+}
+
+func TestBoundedStderrBuffer(t *testing.T) {
+	b := &boundedStderrBuffer{limit: 16}
+	n, err := b.Write([]byte("  hello world  "))
+	if err != nil || n != 15 {
+		t.Fatalf("Write() = (%d, %v), want (15, nil)", n, err)
+	}
+	if got := b.String(); got != "hello world" {
+		t.Fatalf("String() = %q, want %q", got, "hello world")
+	}
+
+	n, err = b.Write([]byte("0123456789"))
+	if err != nil || n != 10 {
+		t.Fatalf("second Write() = (%d, %v), want (10, nil)", n, err)
+	}
+	if got := b.String(); !strings.HasSuffix(got, "(truncated)") || len(b.buf) != 16 {
+		t.Fatalf("expected truncated buffer of len 16, got len=%d str=%q", len(b.buf), got)
+	}
+
+	// Subsequent writes continue reporting full byte count without overflowing.
+	n, err = b.Write([]byte("more"))
+	if err != nil || n != 4 || len(b.buf) != 16 {
+		t.Fatalf("third Write() = (%d, %v) len=%d, want (4, nil) len=16", n, err, len(b.buf))
+	}
+
+	zero := &boundedStderrBuffer{limit: 0}
+	if n, err := zero.Write([]byte("ignored")); err != nil || n != 7 || zero.String() != "" {
+		t.Fatalf("zero-limit Write() = (%d, %v) str=%q", n, err, zero.String())
+	}
+}
+
+func TestMergeWindowsIslandEnvStripsDemoAndDeduplicates(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"AGY_DART_ISLAND_DEMO=1",
+		"agy_dart_island_demo_dump_dir=/tmp/dump",
+		"AGY_DART_ISLAND_SMOKE_EXIT_MS=200",
+		"AGY_DART_ISLAND_CONV_ID=stale-conv",
+		"agy_dart_island_token=old-token",
+		"AGY_DART_ISLAND_MUTEX_SUFFIX=-e2e-123",
+		"AGY_DART_ISLAND_LOG_PATH=/tmp/island.log",
+	}
+	override := []string{
+		"AGY_DART_ISLAND_API_BASE=http://127.0.0.1:1234",
+		"AGY_DART_ISLAND_TOKEN=new-token",
+	}
+	got := mergeWindowsIslandEnv(base, override)
+	m := envSliceToMap(got)
+	for _, stripped := range []string{
+		"AGY_DART_ISLAND_DEMO",
+		"agy_dart_island_demo_dump_dir",
+		"AGY_DART_ISLAND_SMOKE_EXIT_MS",
+		"AGY_DART_ISLAND_CONV_ID",
+		"agy_dart_island_token",
+	} {
+		if _, exists := m[stripped]; exists {
+			t.Fatalf("expected %q to be stripped/replaced, got env=%v", stripped, got)
+		}
+	}
+	if m["AGY_DART_ISLAND_TOKEN"] != "new-token" || m["AGY_DART_ISLAND_API_BASE"] != "http://127.0.0.1:1234" {
+		t.Fatalf("override missing: %v", m)
+	}
+	if m["AGY_DART_ISLAND_MUTEX_SUFFIX"] != "-e2e-123" || m["AGY_DART_ISLAND_LOG_PATH"] != "/tmp/island.log" {
+		t.Fatalf("E2E isolation vars must be preserved: %v", m)
+	}
+	tokenCount := 0
+	for _, kv := range got {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "AGY_DART_ISLAND_TOKEN") {
+			tokenCount++
+		}
+	}
+	if tokenCount != 1 {
+		t.Fatalf("expected 1 AGY_DART_ISLAND_TOKEN entry, got %d in %v", tokenCount, got)
+	}
+}
+
+func TestPopoutCloseClearsSidecarAppStateAndUnknownActionNoMutation(t *testing.T) {
+	pm := NewPopoutManager(config.MapEnv{Vars: map[string]string{"AGY_DART_DISABLE_POPOUT_SPAWN": "1"}}, ModeSidecarApp, "", "", func(tok string) http.Handler {
+		return http.NewServeMux()
+	})
+	st1 := pm.Handle(t.Context(), PopoutRequest{Action: "open"})
+	if !st1.OK || st1.PopoutURL == "" {
+		t.Fatalf("first open failed: %+v", st1)
+	}
+	pm.Close()
+	stClosed := pm.Status()
+	if stClosed.PopoutURL != "" {
+		t.Fatalf("Close() in sidecar-app mode left stale PopoutURL=%q", stClosed.PopoutURL)
+	}
+	st2 := pm.Handle(t.Context(), PopoutRequest{Action: "open"})
+	if !st2.OK || st2.PopoutURL == "" {
+		t.Fatalf("reopen after Close() failed: %+v", st2)
+	}
+	pm.Close()
+
+	tru := true
+	bad := pm.Handle(t.Context(), PopoutRequest{Action: "bogus", AlwaysOnTop: &tru})
+	if bad.OK || pm.Status().AlwaysOnTop {
+		t.Fatalf("unknown action must fail without mutating AlwaysOnTop: bad=%+v status=%+v", bad, pm.Status())
 	}
 }

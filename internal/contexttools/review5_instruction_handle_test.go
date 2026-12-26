@@ -14,9 +14,17 @@ import (
 )
 
 func TestReview5InstructionHandleNodeParityAndStaleReject(t *testing.T) {
-	convID := "conv-r5-f4"
-	_, brain, ws, db, makeDeps := setupReview4ContextDeps(t, convID)
-	tx := filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	brain := filepath.Join(base, "brain")
+	convID := "conv-r5-f4-b4"
+	logDir := filepath.Join(brain, convID, ".system_generated", "logs")
+	for _, p := range []string{ws, logDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx := filepath.Join(logDir, "transcript.jsonl")
 	initial := strings.Join([]string{
 		`{"step_index":0,"type":"USER_INPUT","content":"Do not edit PLUM746.ts"}`,
 		`{"step_index":1,"type":"CHECKPOINT","compacted":true}`,
@@ -26,7 +34,7 @@ func TestReview5InstructionHandleNodeParityAndStaleReject(t *testing.T) {
 	}
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", convID)
 	t.Setenv("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS", "1")
-	d := makeDeps()
+	d, db := newReview4Deps(t, base, ws, brain)
 
 	resArgs, _ := json.Marshal(map[string]any{"sessionId": convID, "cwd": ws})
 	resumeRep := d.callResume(context.Background(), mcp.Call{Args: resArgs, Meta: mcp.Meta{ConversationID: convID}}).Fit(utf8cap.Budget(8800))

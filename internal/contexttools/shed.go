@@ -1,10 +1,12 @@
 package contexttools
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"agy-dart/internal/mcp"
@@ -23,6 +25,14 @@ type shedReply struct {
 
 func newShedReply(fields stablejson.Ordered) *shedReply {
 	return &shedReply{fields: fields}
+}
+
+func marshalNoEscape(v any) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 func (r *shedReply) Fit(b utf8cap.Budget) mcp.Payload {
@@ -444,7 +454,15 @@ func popFieldSlice(fields *stablejson.Ordered, key string) bool {
 }
 
 func longestSliceField(fields stablejson.Ordered) string {
+	// Shed lower-priority slices first, preserving high-priority recovery slices
+	// (userConstraints > activeSkills > hotFiles) as long as possible.
+	protectedRank := map[string]int{
+		"hotFiles":        1,
+		"activeSkills":    2,
+		"userConstraints": 3,
+	}
 	bestKey := ""
+	bestRank := 999
 	bestBytes := 0
 	for _, f := range fields {
 		if f.Value == nil {
@@ -458,7 +476,9 @@ func longestSliceField(fields stablejson.Ordered) string {
 		if err != nil {
 			continue
 		}
-		if len(b) > bestBytes {
+		rank := protectedRank[f.Key]
+		if rank < bestRank || (rank == bestRank && len(b) > bestBytes) {
+			bestRank = rank
 			bestBytes = len(b)
 			bestKey = f.Key
 		}
@@ -483,45 +503,6 @@ func getFieldCheckpoint(fields stablejson.Ordered) *store.SessionCheckpoint {
 
 const maxUnresolvedPreview = 5
 
-func cloneVerificationSlot(slot *store.VerificationSlot) *store.VerificationSlot {
-	if slot == nil {
-		return nil
-	}
-	s := *slot
-	if slot.ExitCode != nil {
-		v := *slot.ExitCode
-		s.ExitCode = &v
-	}
-	if slot.BatchCommands != nil {
-		s.BatchCommands = append([]store.BatchCheckItem(nil), slot.BatchCommands...)
-	}
-	if slot.UnresolvedFailures != nil {
-		s.UnresolvedFailures = make([]store.UnresolvedFailure, len(slot.UnresolvedFailures))
-		for i, f := range slot.UnresolvedFailures {
-			fc := f
-			if f.ExitCode != nil {
-				ev := *f.ExitCode
-				fc.ExitCode = &ev
-			}
-			s.UnresolvedFailures[i] = fc
-		}
-	}
-	return &s
-}
-
-func cloneCheckpoint(cp *store.SessionCheckpoint) *store.SessionCheckpoint {
-	if cp == nil {
-		return nil
-	}
-	out := *cp
-	if cp.ModifiedFiles != nil {
-		out.ModifiedFiles = append([]string(nil), cp.ModifiedFiles...)
-	}
-	out.LastTest = cloneVerificationSlot(cp.LastTest)
-	out.LastBuild = cloneVerificationSlot(cp.LastBuild)
-	return &out
-}
-
 func capUnresolvedPreview(cp *store.SessionCheckpoint, limit int) bool {
 	if cp == nil || limit < 0 {
 		return false
@@ -542,13 +523,77 @@ func capUnresolvedPreview(cp *store.SessionCheckpoint, limit int) bool {
 			if limit == 0 {
 				slot.UnresolvedFailures = nil
 			} else {
-				slot.UnresolvedFailures = slot.UnresolvedFailures[:limit]
+				preview := append([]store.UnresolvedFailure(nil), slot.UnresolvedFailures[:limit]...)
+				unknownIdx := -1
+				for i, f := range slot.UnresolvedFailures {
+					if f.MissingDetails {
+						unknownIdx = i
+						break
+					}
+				}
+				if unknownIdx >= limit {
+					unknown := slot.UnresolvedFailures[unknownIdx]
+					preview = append([]store.UnresolvedFailure{unknown}, preview[:limit-1]...)
+				}
+				slot.UnresolvedFailures = preview
 			}
 			slot.UnresolvedFailuresOmitted = total - len(slot.UnresolvedFailures)
 			changed = true
 		}
 	}
 	return changed
+}
+
+func cloneVerificationSlot(slot *store.VerificationSlot) *store.VerificationSlot {
+	if slot == nil {
+		return nil
+	}
+	s := *slot
+	if slot.ExitCode != nil {
+		v := *slot.ExitCode
+		s.ExitCode = &v
+	}
+	if slot.BatchKeys != nil {
+		s.BatchKeys = append([]string(nil), slot.BatchKeys...)
+	}
+	if slot.BatchCommands != nil {
+		s.BatchCommands = append([]store.BatchCheckItem(nil), slot.BatchCommands...)
+	}
+	if slot.UnresolvedFailures != nil {
+		s.UnresolvedFailures = make([]store.UnresolvedFailure, len(slot.UnresolvedFailures))
+		for i, f := range slot.UnresolvedFailures {
+			fc := f
+			if f.ExitCode != nil {
+				ev := *f.ExitCode
+				fc.ExitCode = &ev
+			}
+			if f.BatchKeys != nil {
+				fc.BatchKeys = append([]string(nil), f.BatchKeys...)
+			}
+			if f.BatchCommands != nil {
+				fc.BatchCommands = append([]store.BatchCheckItem(nil), f.BatchCommands...)
+			}
+			s.UnresolvedFailures[i] = fc
+		}
+	}
+	if slot.PreviousFailure != nil {
+		pf := *slot.PreviousFailure
+		s.PreviousFailure = &pf
+	}
+	return &s
+}
+
+func cloneCheckpoint(cp *store.SessionCheckpoint) *store.SessionCheckpoint {
+	if cp == nil {
+		return nil
+	}
+	out := *cp
+	if cp.ModifiedFiles != nil {
+		out.ModifiedFiles = append([]string(nil), cp.ModifiedFiles...)
+	}
+	out.LastTest = cloneVerificationSlot(cp.LastTest)
+	out.LastBuild = cloneVerificationSlot(cp.LastBuild)
+	return &out
 }
 
 func buildCompactCheckpointSummary(cp *store.SessionCheckpoint, maxFiles, maxPathBytes int, minimalSlots bool) *store.SessionCheckpoint {
@@ -561,7 +606,7 @@ func buildCompactCheckpointSummary(cp *store.SessionCheckpoint, maxFiles, maxPat
 		UpdatedAt:         cp.UpdatedAt,
 	}
 	if maxFiles > 0 && len(cp.ModifiedFiles) > 0 {
-		n := minInt(maxFiles, len(cp.ModifiedFiles))
+		n := min(maxFiles, len(cp.ModifiedFiles))
 		out.ModifiedFiles = make([]string, n)
 		for i := 0; i < n; i++ {
 			out.ModifiedFiles[i] = shortenTailPath(cp.ModifiedFiles[i], maxPathBytes)
@@ -591,10 +636,12 @@ func compactSlot(slot *store.VerificationSlot, minimal bool) *store.Verification
 		s.UnresolvedCount = total
 	}
 	s.BatchCommands = nil
+	s.BatchKeys = nil
+	s.PreviousFailure = nil
 	if minimal {
 		s.FailureExcerpt = ""
 		s.Summary = ""
-		s.Command = utf8cap.Truncate(s.Command, 64)
+		s.Command = utf8cap.CheckCommandPreview(s.Command, 64, s.CheckKey)
 		if len(s.UnresolvedFailures) > 0 {
 			s.UnresolvedFailures = nil
 		}
@@ -604,16 +651,13 @@ func compactSlot(slot *store.VerificationSlot, minimal bool) *store.Verification
 	} else {
 		s.FailureExcerpt = utf8cap.Truncate(s.FailureExcerpt, 160)
 		s.Summary = utf8cap.Truncate(s.Summary, 160)
-		if len(s.UnresolvedFailures) > maxUnresolvedPreview {
-			s.UnresolvedFailures = s.UnresolvedFailures[:maxUnresolvedPreview]
+		if len(s.UnresolvedFailures) > 5 {
+			s.UnresolvedFailures = s.UnresolvedFailures[:5]
 		}
 		for i := range s.UnresolvedFailures {
-			s.UnresolvedFailures[i].CheckKey = ""
-			s.UnresolvedFailures[i].SourceID = ""
-			s.UnresolvedFailures[i].At = ""
+			s.UnresolvedFailures[i].BatchCommands = nil
+			s.UnresolvedFailures[i].BatchKeys = nil
 			s.UnresolvedFailures[i].FailureExcerpt = utf8cap.Truncate(s.UnresolvedFailures[i].FailureExcerpt, 80)
-			s.UnresolvedFailures[i].Summary = utf8cap.Truncate(s.UnresolvedFailures[i].Summary, 80)
-			s.UnresolvedFailures[i].Command = utf8cap.Truncate(s.UnresolvedFailures[i].Command, 64)
 		}
 		if total > len(s.UnresolvedFailures) {
 			s.UnresolvedFailuresOmitted = total - len(s.UnresolvedFailures)
@@ -636,16 +680,17 @@ func compactCheckpointForBudget(cp *store.SessionCheckpoint, isOver func() bool)
 			continue
 		}
 		slot.BatchCommands = nil
+		slot.BatchKeys = nil
+		slot.PreviousFailure = nil
 		for i := range slot.UnresolvedFailures {
-			slot.UnresolvedFailures[i].CheckKey = ""
-			slot.UnresolvedFailures[i].SourceID = ""
-			slot.UnresolvedFailures[i].At = ""
+			slot.UnresolvedFailures[i].BatchCommands = nil
+			slot.UnresolvedFailures[i].BatchKeys = nil
 		}
 		if !isOver() {
 			return
 		}
 	}
-	for _, capBytes := range []int{180, 80, 0} {
+	for _, capBytes := range []int{200, 80, 0} {
 		for _, slot := range slots {
 			if slot == nil {
 				continue
@@ -679,16 +724,18 @@ func compactCheckpointForBudget(cp *store.SessionCheckpoint, isOver func() bool)
 			}
 		}
 	}
-	for _, capBytes := range []int{96, 48, 0} {
+	for _, capBytes := range []int{96, 48} {
 		for _, slot := range slots {
 			if slot == nil {
 				continue
 			}
 			for i := range slot.UnresolvedFailures {
-				if capBytes == 0 {
-					slot.UnresolvedFailures[i].Command = ""
-				} else {
-					slot.UnresolvedFailures[i].Command = utf8cap.Truncate(slot.UnresolvedFailures[i].Command, capBytes)
+				if slot.UnresolvedFailures[i].Command != "" {
+					slot.UnresolvedFailures[i].Command = utf8cap.CheckCommandPreview(
+						slot.UnresolvedFailures[i].Command,
+						capBytes,
+						slot.UnresolvedFailures[i].CheckKey,
+					)
 				}
 			}
 			if !isOver() {
@@ -710,10 +757,21 @@ func compactCheckpointForBudget(cp *store.SessionCheckpoint, isOver func() bool)
 			if slot == nil || slot.Command == "" {
 				continue
 			}
-			slot.Command = utf8cap.Truncate(slot.Command, capBytes)
+			slot.Command = utf8cap.CheckCommandPreview(slot.Command, capBytes, slot.CheckKey)
 			if !isOver() {
 				return
 			}
+		}
+	}
+	for _, slot := range slots {
+		if slot == nil {
+			continue
+		}
+		for i := range slot.UnresolvedFailures {
+			slot.UnresolvedFailures[i].Command = ""
+		}
+		if !isOver() {
+			return
 		}
 	}
 	for isOver() {

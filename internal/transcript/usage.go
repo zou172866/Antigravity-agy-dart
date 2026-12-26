@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"agy-dart/internal/lazyre"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,8 +9,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-
-	"agy-dart/internal/lazyre"
 )
 
 type StepUsage struct {
@@ -25,10 +24,13 @@ type StepUsage struct {
 }
 
 var (
-	reNonOpenAIModel = lazyre.New(`(?i)\b(?:claude|anthropic|sonnet|opus|haiku|fable|gemini|neon|carbon|argon|hydrogen|helix)\b|claude[-_/\s]|gemini[-_/\s]`)
+	reNonOpenAIModel  = lazyre.New(`(?i)(?:^|[-_/\s.(])(?:claude|anthropic|sonnet|opus|haiku|fable|gemini|neon|carbon|argon|hydrogen|helium|helix)(?:$|[-_/\s.\d[()])|claude[-_/\s]|gemini[-_/\s]`)
+	reSwarmWorkerRole = lazyre.New(`(?i)^(?:swarm[-_ ]?)?worker$`)
 
 	reSystemMsgPreamble = lazyre.New(`(?i)The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*`)
 	reSystemMsgBlock    = lazyre.New(`(?is)<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>`)
+	reT3InstrBlock      = lazyre.New(`(?is)<t3_code_instructions>.*?</t3_code_instructions>`)
+	reT3InstrTrunc      = lazyre.New(`(?is)<t3_code_instructions>[\s\S]*$`)
 	reUserReqBlock      = lazyre.New(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`)
 	reSlashCompact      = lazyre.New(`(?i)^\s*/compact(?:\s|$)`)
 	reExplicitCompact   = lazyre.New(`(?i)(?:COMPACT|TRUNCAT|CHECKPOINT|CONTEXT_SUMMARY|CONVERSATION_SUMMARY|CONTEXT_RESET)`)
@@ -107,6 +109,15 @@ func ExtractStepUsage(raw json.RawMessage, modelHint ...string) StepUsage {
 	if len(raw) == 0 || json.Unmarshal(raw, &step) != nil || step == nil {
 		return StepUsage{}
 	}
+	hint := ""
+	if len(modelHint) > 0 {
+		hint = modelHint[0]
+	}
+	return extractStepUsageMap(step, hint)
+}
+
+// ExtractStepUsageMap extracts normalized token usage from a parsed transcript step map.
+func ExtractStepUsageMap(step map[string]any, modelHint ...string) StepUsage {
 	hint := ""
 	if len(modelHint) > 0 {
 		hint = modelHint[0]
@@ -308,33 +319,42 @@ const (
 )
 
 type CompactionSignal struct {
-	Kind                 CompactionKind
-	StepIndex            int
-	HasExplicitStepIndex bool
-	At                   string
-	PrevCtxTokens        int
-	CurrCtxTokens        int
-	Stamp                string
+	Kind                           CompactionKind
+	StepIndex                      int
+	HasExplicitStepIndex           bool
+	At                             string
+	PrevCtxTokens                  int
+	CurrCtxTokens                  int
+	Stamp                          string
+	CompactionEpisodeStale         bool
+	CtxResumeDeliveredAfterCompact bool
 }
 
 func UnwrapUserRequestText(text string) string {
 	if text == "" {
 		return ""
 	}
-	if !strings.Contains(strings.ToLower(text), "<user_request>") {
-		return text
+	cleaned := reT3InstrBlock.ReplaceAllString(text, "")
+	cleaned = reT3InstrTrunc.ReplaceAllString(cleaned, "")
+	if !strings.Contains(strings.ToLower(cleaned), "<user_request>") {
+		return strings.TrimSpace(cleaned)
 	}
-	withoutSystem := reSystemMsgPreamble.ReplaceAllString(text, "")
+	withoutSystem := reSystemMsgPreamble.ReplaceAllString(cleaned, "")
 	withoutSystem = reSystemMsgBlock.ReplaceAllString(withoutSystem, "")
 	matches := reUserReqBlock.FindAllStringSubmatch(withoutSystem, -1)
 	if len(matches) == 0 {
-		return withoutSystem
+		stripped := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(withoutSystem, "<USER_REQUEST>", ""), "</USER_REQUEST>", ""))
+		return stripped
 	}
 	parts := make([]string, 0, len(matches))
 	for _, m := range matches {
 		if len(m) > 1 {
-			if t := strings.TrimSpace(m[1]); t != "" {
-				parts = append(parts, t)
+			inner := strings.TrimSpace(m[1])
+			if strings.Contains(strings.ToLower(inner), "<user_request>") {
+				inner = UnwrapUserRequestText(inner)
+			}
+			if inner != "" {
+				parts = append(parts, inner)
 			}
 		}
 	}
@@ -387,8 +407,24 @@ func extractStepText(val any) string {
 	return ""
 }
 
+func isBrowserSessionCheckpoint(step map[string]any) bool {
+	if step == nil {
+		return false
+	}
+	txt := firstNonEmptyStr(extractStepText(step["content"]), extractStepText(step["text"]))
+	if txt == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(txt)
+	return strings.HasPrefix(trimmed, "# Browser Session Checkpoint") ||
+		strings.Contains(trimmed, "\n# Browser Session Checkpoint")
+}
+
 func detectExplicitCompactionStep(step map[string]any) bool {
 	if step == nil {
+		return false
+	}
+	if isBrowserSessionCheckpoint(step) {
 		return false
 	}
 	typeStr := strField(step, "type")
@@ -419,6 +455,30 @@ func detectExplicitCompactionStep(step map[string]any) bool {
 	return false
 }
 
+const (
+	MildPruneMinPrevTokens = 12000
+	MildPruneKeepRatio     = 0.85
+	MildPruneMinDropTokens = 8000
+)
+
+// DetectContextShrink reports whether context tokens dropped sharply enough to indicate
+// automatic compaction (severe) or mild pruning (shrunk without severe).
+func DetectContextShrink(prevTokens, currTokens int) (shrunk bool, severe bool) {
+	if prevTokens <= 0 || currTokens <= 0 {
+		return false, false
+	}
+	severe = prevTokens >= MinCacheableContextTokens && float64(currTokens) < float64(prevTokens)*BustDropRatio
+	mild := prevTokens >= MildPruneMinPrevTokens &&
+		float64(currTokens) < float64(prevTokens)*MildPruneKeepRatio &&
+		(prevTokens-currTokens) >= MildPruneMinDropTokens
+	return severe || mild, severe
+}
+
+// ParseExplicitStepIndex extracts a non-negative explicit step index from a parsed step map.
+func ParseExplicitStepIndex(step map[string]any) (int, bool) {
+	return parseExplicitStepIndex(step)
+}
+
 func parseExplicitStepIndex(step map[string]any) (int, bool) {
 	if step == nil {
 		return 0, false
@@ -433,16 +493,26 @@ func parseExplicitStepIndex(step map[string]any) (int, bool) {
 	return 0, false
 }
 
+func extractStepCreatedAt(step map[string]any) string {
+	if step == nil {
+		return ""
+	}
+	if at := firstNonEmptyStr(strField(step, "created_at"), strField(step, "createdAt"), strField(step, "timestamp")); at != "" {
+		return at
+	}
+	if meta := mapField(step, "metadata"); meta != nil {
+		return firstNonEmptyStr(strField(meta, "createdAt"), strField(meta, "created_at"), strField(meta, "timestamp"))
+	}
+	return ""
+}
+
 func buildCompactionSignal(kind CompactionKind, step map[string]any, idx int, prevCtx, currCtx int, detail string) CompactionSignal {
 	explicitIdx, hasExplicit := parseExplicitStepIndex(step)
 	stepIdx := idx
 	if hasExplicit {
 		stepIdx = explicitIdx
 	}
-	at := strField(step, "created_at")
-	if at == "" {
-		at = strField(step, "timestamp")
-	}
+	at := extractStepCreatedAt(step)
 	typeStr := strField(step, "type")
 	d := strings.TrimSpace(detail)
 	if len(d) > 160 {
@@ -472,7 +542,7 @@ func buildCompactionSignal(kind CompactionKind, step map[string]any, idx int, pr
 		case hasExplicit:
 			stamp = fmt.Sprintf("%s:step:%d:%s", tag, stepIdx, detailHash)
 		default:
-			stamp = fmt.Sprintf("%s:sig:%d:%s", tag, prevCtx, detailHash)
+			stamp = fmt.Sprintf("%s:sig:%d:%s", tag, currCtx, detailHash)
 		}
 	}
 
@@ -487,17 +557,8 @@ func buildCompactionSignal(kind CompactionKind, step map[string]any, idx int, pr
 	}
 }
 
-func extractStepCreatedAt(step map[string]any) string {
-	if step == nil {
-		return ""
-	}
-	if at := firstNonEmptyStr(strField(step, "created_at"), strField(step, "createdAt"), strField(step, "timestamp")); at != "" {
-		return at
-	}
-	if meta := mapField(step, "metadata"); meta != nil {
-		return firstNonEmptyStr(strField(meta, "createdAt"), strField(meta, "created_at"), strField(meta, "timestamp"))
-	}
-	return ""
+func normalizeStepType(raw string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(raw)), "CORTEX_STEP_TYPE_")
 }
 
 func ExtractCompactionSignal(steps []json.RawMessage) (CompactionSignal, bool) {
@@ -513,7 +574,10 @@ func ExtractCompactionSignal(steps []json.RawMessage) (CompactionSignal, bool) {
 		if json.Unmarshal(raw, &step) != nil || step == nil {
 			continue
 		}
-		typeUpper := strings.ToUpper(strField(step, "type"))
+		if IsContextWorker(step) {
+			continue
+		}
+		typeUpper := normalizeStepType(strField(step, "type"))
 		if typeUpper == "USER_INPUT" || strField(step, "role") == "user" {
 			txt := extractStepText(step["content"])
 			if txt == "" {
@@ -541,39 +605,159 @@ func ExtractCompactionSignal(steps []json.RawMessage) (CompactionSignal, bool) {
 			}
 			continue
 		}
+		if found && isCtxResumeSuccessStep(step) {
+			latest.CtxResumeDeliveredAfterCompact = true
+		}
 		if isPrimaryTurnStep(step) {
 			u := extractStepUsageMap(step, "")
+			triggeredNow := false
 			if u.ContextTokens > 0 {
 				if prevCtx > 0 {
-					severe := prevCtx >= MinCacheableContextTokens && float64(u.ContextTokens) < float64(prevCtx)*BustDropRatio
-					mild := prevCtx >= 12000 && float64(u.ContextTokens) < float64(prevCtx)*0.85 && (prevCtx-u.ContextTokens) >= 8000
+					shrunk, severe := DetectContextShrink(prevCtx, u.ContextTokens)
 					if severe {
 						latest = buildCompactionSignal(CompactionBust, step, i, prevCtx, u.ContextTokens, "")
 						found = true
-					} else if mild {
+						triggeredNow = true
+					} else if shrunk {
 						latest = buildCompactionSignal(CompactionShrink, step, i, prevCtx, u.ContextTokens, "")
 						found = true
+						triggeredNow = true
 					}
 				}
 				prevCtx = u.ContextTokens
+			}
+			if found && !triggeredNow && !isAbortedStepMap(step) && !stepHasToolCalls(step) {
+				latest.CompactionEpisodeStale = true
 			}
 		}
 	}
 	return latest, found
 }
 
-func isPrimaryTurnStep(step map[string]any) bool {
-	if isSubagentStepMap(step) {
+func isAbortedStepMap(step map[string]any) bool {
+	if step == nil {
 		return false
 	}
-	t := strings.ToUpper(strField(step, "type"))
+	if b, _ := step["aborted"].(bool); b {
+		return true
+	}
+	status := strings.ToUpper(strField(step, "status"))
+	return status == "ABORTED" || status == "CANCELLED" || status == "CANCELED" || status == "ERROR"
+}
+
+func stepHasToolCalls(step map[string]any) bool {
+	if step == nil {
+		return false
+	}
+	for _, k := range []string{"tool_calls", "toolCalls"} {
+		if arr, ok := step[k].([]any); ok && len(arr) > 0 {
+			return true
+		}
+	}
+	if pr := mapField(step, "plannerResponse"); pr != nil {
+		for _, k := range []string{"toolCalls", "tool_calls"} {
+			if arr, ok := pr[k].([]any); ok && len(arr) > 0 {
+				return true
+			}
+		}
+	}
+	if msg := mapField(step, "message"); msg != nil {
+		if arr, ok := msg["tool_calls"].([]any); ok && len(arr) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isCtxResumeSuccessStep(step map[string]any) bool {
+	if step == nil || isSubagentStepMap(step) || isAbortedStepMap(step) {
+		return false
+	}
+	if b, _ := step["is_error"].(bool); b {
+		return false
+	}
+	if b, _ := step["isError"].(bool); b {
+		return false
+	}
+	t := normalizeStepType(strField(step, "type"))
+	if t != "TOOL_RESULT" && t != "GENERIC" && !strings.Contains(t, "TOOL_RESULT") {
+		return false
+	}
+	name := strings.ToLower(firstNonEmptyStr(
+		strField(step, "tool_name"),
+		strField(step, "toolName"),
+		strField(step, "name"),
+	))
+	if strings.Contains(name, "ctx_resume") {
+		return true
+	}
+	if tr := mapField(step, "tool_result"); tr != nil {
+		if strings.Contains(strings.ToLower(firstNonEmptyStr(strField(tr, "tool_name"), strField(tr, "name"))), "ctx_resume") {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrimaryTurnStep(step map[string]any) bool {
+	if IsContextWorker(step) {
+		return false
+	}
+	t := normalizeStepType(strField(step, "type"))
 	if t == "PLANNER_RESPONSE" {
 		return true
 	}
-	if strings.EqualFold(strField(step, "role"), "assistant") || strings.EqualFold(t, "ASSISTANT") {
+	if strings.EqualFold(strField(step, "role"), "assistant") || t == "ASSISTANT" {
 		return true
 	}
 	return false
+}
+
+// IsSubagentStepMap reports whether a parsed transcript step belongs to a subagent.
+func IsSubagentStepMap(step map[string]any) bool {
+	return isSubagentStepMap(step)
+}
+
+func hasSwarmWorkerMarker(bag map[string]any) bool {
+	if bag == nil {
+		return false
+	}
+	for _, k := range []string{"isSwarmWorker", "is_swarm_worker", "swarmWorker"} {
+		if b, _ := bag[k].(bool); b {
+			return true
+		}
+	}
+	swarm := mapField(bag, "swarm")
+	if swarm != nil {
+		for _, k := range []string{"isWorker", "is_worker"} {
+			if b, _ := swarm[k].(bool); b {
+				return true
+			}
+		}
+	}
+	for _, val := range []string{
+		strField(swarm, "role"),
+		strField(bag, "swarmRole"),
+		strField(bag, "swarm_role"),
+		strField(bag, "role"),
+		strField(bag, "agentName"),
+	} {
+		if val != "" && reSwarmWorkerRole.MatchString(val) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsContextWorker separates Swarm worker and subagent usage/step numbers from primary
+// context state without relying on process env, model names, or message content.
+func IsContextWorker(step map[string]any) bool {
+	if isSubagentStepMap(step) {
+		return true
+	}
+	return hasSwarmWorkerMarker(step) ||
+		hasSwarmWorkerMarker(mapField(step, "common")) ||
+		hasSwarmWorkerMarker(mapField(step, "metadata"))
 }
 
 func isSubagentStepMap(step map[string]any) bool {
@@ -600,11 +784,52 @@ func isSubagentStepMap(step map[string]any) bool {
 	if src == "SUBAGENT" || src == "SUB_AGENT" || role == "subagent" || role == "sub_agent" {
 		return true
 	}
+	planner := normalizeStepType(strField(step, "type")) == "PLANNER_RESPONSE"
 	for _, k := range []string{"agent_name", "agent"} {
 		name := strings.ToLower(strField(step, k))
-		if name != "" && name != "primary" && name != "main" && name != "antigravity" && name != "default" {
+		if name != "" && name != "primary" && name != "main" && name != "antigravity" && name != "default" && !(planner && name == "orchestrator") {
 			return true
 		}
 	}
 	return false
+}
+
+func parsePositiveTokenLimit(v any) int {
+	n, ok := toNonNegInt(v)
+	if !ok || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func extractStepTokenLimit(step map[string]any, keys []string) int {
+	if step == nil {
+		return 0
+	}
+	sources := []map[string]any{
+		step,
+		mapField(step, "model_config"),
+		mapField(step, "modelConfig"),
+		mapField(step, "config"),
+		mapField(step, "metadata"),
+	}
+	for _, src := range sources {
+		if src == nil {
+			continue
+		}
+		for _, k := range keys {
+			if n := parsePositiveTokenLimit(src[k]); n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func ExtractStepMaxTokenLimit(step map[string]any) int {
+	return extractStepTokenLimit(step, []string{"max_token_limit", "maxTokenLimit"})
+}
+
+func ExtractStepMaxOutputTokens(step map[string]any) int {
+	return extractStepTokenLimit(step, []string{"max_output_tokens", "maxOutputTokens", "defaultMaxTokens", "default_max_tokens"})
 }

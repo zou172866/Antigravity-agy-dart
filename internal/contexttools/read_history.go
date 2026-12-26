@@ -5,12 +5,14 @@ import (
 	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/security"
+	"agy-dart/internal/transcript"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,24 +28,25 @@ const (
 )
 
 var (
-	reNativeReadHeader  = lazyre.New(`^Created At: ([^\r\n]+)\r?\nCompleted At: ([^\r\n]+)\r?\n(?:Showing lines (\d+)-(\d+) of (\d+)|Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes [^\r\n]*)\r?\n\s*(\d+): `)
-	reTruncatedGap      = lazyre.New(`\r?\n<truncated ([1-9]\d*) bytes>\r?\n`)
-	reRHDeliveryHeader  = lazyre.New(`^\[Message\][ \t]+timestamp=(\S+)[ \t]+sender=([A-Za-z0-9._-]+)[ \t]+(?:priority=\S+[ \t]+)?content=([\s\S]+)$`)
-	reCompactionStep    = lazyre.New(`^(?:CHECKPOINT|CONTEXT_(?:COMPACTION|RESET|SUMMARY)|CONVERSATION_SUMMARY)$`)
-	reRHFailedStatus    = lazyre.New(`(?i)^(?:error|failed|failure|cancelled|canceled|aborted|denied|rejected|interrupted)$`)
-	reRHFailedNative    = lazyre.New(`(?i)^\s*(?:error(?:\s+in\b|:)|ENOENT\b|EACCES\b|permission denied\b|(?:tool|read|operation)\s+(?:was\s+)?(?:failed|cancelled|canceled|denied)\b)`)
-	reRHSliceSection    = lazyre.New(`(?m)^## (?:Slice|Outline): ([^\r\n]+?) \(\d+ lines\)(?: \[encoding: (?:utf-16le|utf-16be|gb18030), read-only\])?\r?$`)
-	reRHSliceLineHead   = lazyre.New(`^## (Slice|Outline): (.+?) \((\d+) lines\)(?: \[encoding: (?:utf-16le|utf-16be|gb18030), read-only\])?$`)
-	reRHErrorLineHead   = lazyre.New(`^## (Slice|Outline): (.+)$`)
-	reRHRangeHeader     = lazyre.New(`^--- L(\d+)-L(\d+) \(of (\d+)\) ---$`)
-	reRHNumberedFirst   = lazyre.New(`^\s*(\d+): `)
-	reRHLineRange       = lazyre.New(`^(.*):\s*[Ll]?\d+(?:\s*[-,]\s*[Ll]?\d+)*\s*$`)
-	reRHSliceError      = lazyre.New(`(?im)^## (?:Slice|Outline): [^\n]+\r?\nERROR:`)
-	reRHSliceNumbered   = lazyre.New(`(?m)^--- L(\d+)-L\d+ \(of \d+\) ---\r?\n[ \t]*\d+: `)
-	reRHDotSecretDir    = lazyre.New(`(?i)(?:^|/)\.(?:git|gemini|ssh|gnupg|aws)(?:/|$)`)
-	reRHSubagentChildID = lazyre.New(`^[A-Za-z0-9._-]+$`)
-	reRHReservedChildID = lazyre.New(`(?i)^(?:system|user|default|all|none|null|unknown|__unbound__)$`)
-	reRHCatEnvelope     = lazyre.New(`\n[ \t]*\[Message\][ \t]+timestamp=`)
+	reNativeReadHeader      = lazyre.New(`^Created At: ([^\r\n]+)\r?\nCompleted At: ([^\r\n]+)\r?\n(?:Showing lines (\d+)-(\d+) of (\d+)|Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes [^\r\n]*)\r?\n\s*(\d+): `)
+	reTruncatedGap          = lazyre.New(`\r?\n<truncated ([1-9]\d*) bytes>\r?\n`)
+	reRHDeliveryHeader      = lazyre.New(`^\[Message\][ \t]+timestamp=(\S+)[ \t]+sender=([A-Za-z0-9._-]+)[ \t]+(?:priority=\S+[ \t]+)?content=([\s\S]+)$`)
+	reCompactionStep        = lazyre.New(`^(?:CHECKPOINT|CONTEXT_(?:COMPACTION|RESET|SUMMARY)|CONVERSATION_SUMMARY)$`)
+	reRHFailedStatus        = lazyre.New(`(?i)^(?:error|failed|failure|cancelled|canceled|aborted|denied|rejected|interrupted)$`)
+	reRHFailedNative        = lazyre.New(`(?i)^\s*(?:error(?:\s+in\b|:)|ENOENT\b|EACCES\b|permission denied\b|(?:tool|read|operation)\s+(?:was\s+)?(?:failed|cancelled|canceled|denied)\b)`)
+	reRHUnconfirmedNotFound = lazyre.New(`(?i)^\s*(?:no such file:|file not found:|open\s+[^:\r\n]+:\s*(?:no such file|permission denied)\b)`)
+	reRHSliceSection        = lazyre.New(`^## (?:Slice|Outline): ([^\r\n]+?) \(\d+ lines\)( \[encoding: (?:utf-16le|utf-16be|gb18030), read-only\])?(?:\r?\n|$)`)
+	reRHSliceLineHead       = lazyre.New(`^## (Slice|Outline): ([^\r\n]+?) \((\d+) lines\)( \[encoding: (?:utf-16le|utf-16be|gb18030), read-only\])?\r?$`)
+	reRHErrorLineHead       = lazyre.New(`^## (Slice|Outline): (.+)$`)
+	reRHRangeHeader         = lazyre.New(`^--- L(\d+)-L(\d+) \(of (\d+)\) ---$`)
+	reRHNumberedFirst       = lazyre.New(`^\s*(\d+): `)
+	reRHLineRange           = lazyre.New(`^(.*):\s*[Ll]?\d+(?:\s*[-,]\s*[Ll]?\d+)*\s*$`)
+	reRHSliceError          = lazyre.New(`(?im)^## (?:Slice|Outline): [^\n]+\r?\nERROR:`)
+	reRHSliceRangeStart     = lazyre.New(`(?m)^--- L(\d+)-L\d+ \(of \d+\) ---\r?\n`)
+	reRHDotSecretDir        = lazyre.New(`(?i)(?:^|/)\.(?:git|gemini|ssh|gnupg|aws)(?:/|$)`)
+	reRHSubagentChildID     = lazyre.New(`^[A-Za-z0-9._-]+$`)
+	reRHReservedChildID     = lazyre.New(`(?i)^(?:system|user|default|all|none|null|unknown|__unbound__)$`)
+	reRHCatEnvelope         = lazyre.New(`\n[ \t]*\[Message\][ \t]+timestamp=`)
 )
 
 type readHistoryMeta struct {
@@ -113,14 +116,60 @@ type readHistoryLogMeta struct {
 	Occurrences []string   `json:"occurrences,omitempty"`
 }
 
+func rhInoMatches(stored, actual uint64) bool {
+	if stored == actual {
+		return true
+	}
+	const maxSafeJSInt = uint64(1)<<53 - 1
+	return actual > maxSafeJSInt && float64(stored) == float64(actual)
+}
+
+func matchesRHSnapshot(lm readHistoryLogMeta, st rhFileIdentity, hasFileIdentity bool) bool {
+	if lm.Dev != nil && *lm.Dev != st.Dev {
+		return false
+	}
+	if lm.Ino != nil && !rhInoMatches(*lm.Ino, st.Ino) {
+		return false
+	}
+	if lm.BirthtimeMs > 0 && st.BirthtimeMs > 0 && math.Abs(st.BirthtimeMs-lm.BirthtimeMs) > 1.0 {
+		return false
+	}
+	if hasFileIdentity && lm.Dev == nil && lm.Ino == nil {
+		return false
+	}
+	return st.Size > lm.Size || (st.Size == lm.Size && math.Abs(st.MtimeMs-lm.MtimeMs) <= 1.0)
+}
+
+func matchesRHOpenedLog(meta readHistoryMeta, lm readHistoryLogMeta, fstat rhFileIdentity, pathStat rhFileIdentity, hasPathStat bool) bool {
+	hasFileIdentity := meta.FileIdentity != ""
+	if matchesRHSnapshot(lm, fstat, hasFileIdentity) {
+		return true
+	}
+	// Legacy Windows markers recorded dev=0 from path stat while fstat reports the volume serial.
+	if runtime.GOOS == "windows" && !hasFileIdentity && lm.Dev != nil && *lm.Dev == 0 && hasPathStat && pathStat.Dev == 0 {
+		if lm.Ino != nil && !rhInoMatches(*lm.Ino, fstat.Ino) {
+			return false
+		}
+		if lm.BirthtimeMs > 0 && fstat.BirthtimeMs > 0 && math.Abs(fstat.BirthtimeMs-lm.BirthtimeMs) > 1.0 {
+			return false
+		}
+		if !(fstat.Size > lm.Size || (fstat.Size == lm.Size && math.Abs(fstat.MtimeMs-lm.MtimeMs) <= 1.0)) {
+			return false
+		}
+		return fstat.Size == pathStat.Size && math.Abs(fstat.MtimeMs-pathStat.MtimeMs) <= 1.0
+	}
+	return false
+}
+
 type rhTarget struct {
-	name     string
-	paths    []string
-	identity []string
-	relative bool
-	grouped  bool
-	child    string
-	call     string
+	name          string
+	paths         []string
+	identity      []string
+	relative      bool
+	grouped       bool
+	child         string
+	call          string
+	mixedEncoding bool
 }
 
 type rhReadAnchor struct {
@@ -130,16 +179,17 @@ type rhReadAnchor struct {
 }
 
 type rhReceipt struct {
-	body  string
-	paths []string
-	base  string
-	time  *int64
-	step  *int
-	read  *rhReadAnchor
-	name  string
-	child string
-	rel   bool
-	group bool
+	body          string
+	paths         []string
+	base          string
+	time          *int64
+	step          *int
+	read          *rhReadAnchor
+	name          string
+	child         string
+	rel           bool
+	group         bool
+	mixedEncoding bool
 }
 
 type rhPair struct {
@@ -303,34 +353,13 @@ func rhFastPath(raw string) (string, bool) {
 	}
 	p := u.Path
 	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' &&
-		((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+		((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && p[2] == ':' {
 		p = p[1:]
 	}
 	if p == "" || strings.ContainsRune(p, 0) {
 		return "", false
 	}
 	return filepath.FromSlash(p), true
-}
-
-func rhSliceArg(v any) []any {
-	if v == nil {
-		return nil
-	}
-	if arr, ok := v.([]any); ok {
-		return arr
-	}
-	if s, ok := v.(string); ok {
-		trimmed := strings.TrimSpace(s)
-		if strings.HasPrefix(trimmed, "[") {
-			var arr []any
-			if json.Unmarshal([]byte(trimmed), &arr) == nil {
-				return arr
-			}
-			return nil
-		}
-		return []any{s}
-	}
-	return []any{v}
 }
 
 func rhDeclaredTargets(call map[string]any) *rhDeclaredTarget {
@@ -390,11 +419,7 @@ func rhDeclaredTargets(call map[string]any) *rhDeclaredTarget {
 	for _, it := range rhSliceArg(args["lineRanges"]) {
 		if s, ok := it.(string); ok {
 			if m := reRHLineRange.FindStringSubmatch(s); len(m) == 2 {
-				if fp, fpOk := rhFastPath(m[1]); fpOk {
-					paths = append(paths, fp)
-				} else {
-					paths = append(paths, "")
-				}
+				paths = append(paths, strings.TrimSpace(m[1]))
 			} else {
 				paths = append(paths, "")
 			}
@@ -404,23 +429,14 @@ func rhDeclaredTargets(call map[string]any) *rhDeclaredTarget {
 	}
 	for _, it := range rhSliceArg(args["outlines"]) {
 		if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
-			if fp, fpOk := rhFastPath(s); fpOk {
-				paths = append(paths, fp)
-			} else {
-				paths = append(paths, "")
-			}
+			paths = append(paths, strings.TrimSpace(s))
 		} else {
 			paths = append(paths, "")
 		}
 	}
 	for _, it := range rhSliceArg(args["slices"]) {
 		if sm, ok := it.(map[string]any); ok {
-			rawP := strMapStr(sm, "path")
-			if fp, fpOk := rhFastPath(rawP); fpOk {
-				paths = append(paths, fp)
-			} else {
-				paths = append(paths, "")
-			}
+			paths = append(paths, strMapStr(sm, "path"))
 		} else {
 			paths = append(paths, "")
 		}
@@ -429,19 +445,45 @@ func rhDeclaredTargets(call map[string]any) *rhDeclaredTarget {
 		return nil
 	}
 	rawCwd := strMapStr(args, "cwd")
-	cwd := rawCwd
-	if rawCwd != "" {
-		var ok bool
-		cwd, ok = rhFastPath(rawCwd)
-		if !ok || cwd == "" {
-			return nil
+	cwd, cwdOK := rhFastPath(rawCwd)
+	if rawCwd != "" && (!cwdOK || cwd == "") {
+		return nil
+	}
+	normPaths := make([]string, len(paths))
+	for i, p := range paths {
+		np, ok := rhFastPath(p)
+		if !ok {
+			normPaths[i] = ""
+			continue
 		}
+		normPaths[i] = np
 	}
 	return &rhDeclaredTarget{
 		name:  "read_slices",
 		cwd:   cwd,
-		paths: paths,
+		paths: normPaths,
 	}
+}
+
+func rhSliceArg(v any) []any {
+	if v == nil {
+		return nil
+	}
+	if arr, ok := v.([]any); ok {
+		return arr
+	}
+	if s, ok := v.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []any
+			if json.Unmarshal([]byte(trimmed), &arr) == nil {
+				return arr
+			}
+			return nil
+		}
+		return []any{s}
+	}
+	return []any{v}
 }
 
 func firstNonEmptyRH(vals ...string) string {
@@ -538,25 +580,11 @@ func rhStepTimeMs(step map[string]any) (int64, bool) {
 }
 
 func rhOwnedStep(step map[string]any, convID string) bool {
-	if step == nil {
+	if step == nil || transcript.IsSubagentStepMap(step) {
 		return false
 	}
 	for _, k := range []string{"subagent", "is_subagent", "isSubagent", "isSidechain"} {
 		if b, ok := step[k].(bool); ok && b {
-			return false
-		}
-	}
-	if strMapStr(step, "subagent_id") != "" || strMapStr(step, "subagentId") != "" {
-		return false
-	}
-	src := strings.ToUpper(strMapStr(step, "source"))
-	role := strings.ToLower(strMapStr(step, "role"))
-	if src == "SUBAGENT" || src == "SUB_AGENT" || role == "subagent" || role == "sub_agent" {
-		return false
-	}
-	for _, k := range []string{"agent_name", "agent"} {
-		name := strings.ToLower(strMapStr(step, k))
-		if name != "" && name != "primary" && name != "main" && name != "antigravity" && name != "default" {
 			return false
 		}
 	}
@@ -665,26 +693,15 @@ func rhHasUnsafeRawPath(raw string) bool {
 	return false
 }
 
-func rhIsSymlinkOrJunction(p string) bool {
-	fi, err := os.Lstat(p)
-	if err == nil {
-		return fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || rhIsReparsePoint(p)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	return rhIsReparsePoint(p)
-}
-
-func rhHasSymlinkAncestor(root pathutil.Abs, abs pathutil.Abs) bool {
+func rhHasSymlinkAncestor(cwd string, abs pathutil.Abs) bool {
 	cur := string(abs)
-	cleanRoot := filepath.Clean(string(root))
+	cleanCwd := filepath.Clean(cwd)
 	for {
-		rel, err := filepath.Rel(cleanRoot, cur)
+		rel, err := filepath.Rel(cleanCwd, cur)
 		if err != nil || rel == "." || rel == "" {
 			break
 		}
-		if rhIsSymlinkOrJunction(cur) {
+		if fi, err := os.Lstat(cur); err == nil && (fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || isReparsePointInfo(fi)) {
 			return true
 		}
 		parent := filepath.Dir(cur)
@@ -702,9 +719,12 @@ func rhVisibleTargets(paths []string, cwd string, ig *ignore.Matcher) []string {
 	}
 	logicalRoot, err := pathutil.Resolve("", cwd)
 	if err != nil {
-		return nil
+		logicalRoot = pathutil.Abs(filepath.Clean(cwd))
 	}
-	realRoot, realRootErr := pathutil.Real(logicalRoot)
+	realRoot, err := pathutil.Real(logicalRoot)
+	if err != nil {
+		realRoot = logicalRoot
+	}
 	seen := make(map[string]bool, len(paths))
 	var out []string
 	for _, raw := range paths {
@@ -715,29 +735,32 @@ func rhVisibleTargets(paths []string, cwd string, ig *ignore.Matcher) []string {
 		if sens, _ := security.DetectSensitiveFile(tr); sens {
 			return nil
 		}
-		abs, err := pathutil.Resolve(string(logicalRoot), tr)
+		abs, err := pathutil.Resolve(cwd, tr)
 		if err != nil {
 			return nil
 		}
-		if !pathutil.Contains(logicalRoot, abs) {
-			return nil
-		}
-		if rhHasSymlinkAncestor(logicalRoot, abs) {
+		inLogical := pathutil.Contains(logicalRoot, abs)
+		inReal := pathutil.Contains(realRoot, abs)
+		if !inLogical && !inReal {
 			return nil
 		}
 		if realP, err := pathutil.Real(abs); err == nil {
-			if realRootErr != nil || !pathutil.Contains(realRoot, realP) {
+			if !pathutil.Contains(realRoot, realP) {
 				return nil
 			}
-		} else if realRootErr == nil && !rhIsSymlinkOrJunction(string(logicalRoot)) {
-			if !errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			if _, lerr := os.Lstat(string(abs)); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
-				return nil
-			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if _, lstatErr := os.Lstat(string(abs)); lstatErr == nil {
+			return nil
 		}
-		rel, err := filepath.Rel(string(logicalRoot), string(abs))
+		baseRoot := logicalRoot
+		if !inLogical && inReal {
+			baseRoot = realRoot
+		}
+		if rhHasSymlinkAncestor(string(baseRoot), abs) {
+			return nil
+		}
+		rel, err := filepath.Rel(string(baseRoot), string(abs))
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "../") {
 			return nil
 		}
@@ -774,7 +797,12 @@ func rhSameCwd(cwd, candidate string) bool {
 	if err != nil {
 		return false
 	}
-	return pathutil.Key(absCand) == pathutil.Key(absCwd)
+	if pathutil.Key(absCand) == pathutil.Key(absCwd) {
+		return true
+	}
+	realCand, e1 := pathutil.Real(absCand)
+	realCwd, e2 := pathutil.Real(absCwd)
+	return e1 == nil && e2 == nil && pathutil.Key(realCand) == pathutil.Key(realCwd)
 }
 
 func rhResultEnvelope(step map[string]any) map[string]any {
@@ -1015,7 +1043,22 @@ func rhSplitSliceSections(text string) []string {
 	return sections
 }
 
-func rhDeliveredBody(step map[string]any, target *rhTarget, cwd string) string {
+func rhSliceHasNumberedRange(sec string) bool {
+	matches := reRHSliceRangeStart.FindAllStringSubmatchIndex(sec, -1)
+	for _, m := range matches {
+		if len(m) < 4 {
+			continue
+		}
+		startLine := sec[m[2]:m[3]]
+		rest := strings.TrimLeft(sec[m[1]:], " \t")
+		if strings.HasPrefix(rest, startLine+": ") {
+			return true
+		}
+	}
+	return false
+}
+
+func rhDeliveredBody(step map[string]any, target *rhTarget, cwd string, plainOnly bool) string {
 	if rhFailedDelivery(step) {
 		return ""
 	}
@@ -1052,12 +1095,13 @@ func rhDeliveredBody(step map[string]any, target *rhTarget, cwd string) string {
 			var successful []string
 			var okPaths []string
 			seenPath := make(map[string]bool)
+			tagged := 0
 			for _, sec := range sections {
 				head := reRHSliceSection.FindStringSubmatch(sec)
-				if len(head) < 2 {
+				if len(head) < 3 || (plainOnly && head[2] != "") {
 					continue
 				}
-				if reRHSliceError.MatchString(sec) && !reRHSliceNumbered.MatchString(sec) {
+				if reRHSliceError.MatchString(sec) && !rhSliceHasNumberedRange(sec) {
 					continue
 				}
 				shownAbs, err := pathutil.Resolve(cwd, head[1])
@@ -1074,6 +1118,9 @@ func rhDeliveredBody(step map[string]any, target *rhTarget, cwd string) string {
 				if matchedExp == "" {
 					return ""
 				}
+				if head[2] != "" {
+					tagged++
+				}
 				if !seenPath[matchedExp] {
 					seenPath[matchedExp] = true
 					okPaths = append(okPaths, matchedExp)
@@ -1083,12 +1130,14 @@ func rhDeliveredBody(step map[string]any, target *rhTarget, cwd string) string {
 			if len(successful) == 0 {
 				return ""
 			}
+			target.mixedEncoding = tagged > 0 && tagged < len(successful)
 			target.paths = okPaths
 			if len(successful) != len(sections) {
 				txt = strings.Join(successful, "\n\n")
 			}
 		} else {
-			if reRHFailedNative.MatchString(txt) {
+			explicitSuccess, _ := step["success"].(bool)
+			if reRHFailedNative.MatchString(txt) || (!explicitSuccess && reRHUnconfirmedNotFound.MatchString(txt)) {
 				return ""
 			}
 		}
@@ -1100,16 +1149,18 @@ func rhDeliveredBody(step map[string]any, target *rhTarget, cwd string) string {
 }
 
 type rhBatch struct {
-	plannerOffset int64
-	plannerLen    int
-	plannerRaw    []byte
-	planner       map[string]any
-	calls         []map[string]any
-	pending       map[int]bool
-	grouped       bool
-	requireID     bool
-	receipts      []*rhPair
-	stepsSeen     map[int]bool
+	plannerOffset     int64
+	plannerLen        int
+	plannerRaw        []byte
+	planner           map[string]any
+	calls             []map[string]any
+	pending           map[int]bool
+	grouped           bool
+	requireID         bool
+	receipts          []*rhPair
+	groupReplies      int
+	countedUnfinished bool
+	stepsSeen         map[int]bool
 }
 
 func newRHBatch(offset int64, raw []byte, planner map[string]any) *rhBatch {
@@ -1141,15 +1192,6 @@ func newRHBatch(offset int64, raw []byte, planner map[string]any) *rhBatch {
 		grouped:       allUnidentifiedNative,
 		stepsSeen:     make(map[int]bool),
 	}
-}
-
-func rhHasControlOrBackslash(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == '\\' {
-			return true
-		}
-	}
-	return false
 }
 
 func rhAnonymousFastCall(step map[string]any, calls []map[string]any, cwd string) int {
@@ -1192,7 +1234,8 @@ func rhAnonymousFastCall(step map[string]any, calls []map[string]any, cwd string
 		if rhHasControlOrBackslash(shown) || filepath.IsAbs(shown) || (len(shown) >= 2 && shown[1] == ':') {
 			return -1
 		}
-		for _, part := range strings.Split(shown, "/") {
+		parts := strings.Split(shown, "/")
+		for _, part := range parts {
 			if part == "" || part == "." || part == ".." {
 				return -1
 			}
@@ -1256,27 +1299,44 @@ func rhAnonymousFastCall(step map[string]any, calls []map[string]any, cwd string
 	return match
 }
 
-func rhUniqueCallIndex(calls []map[string]any, id string) (idx int, unique bool, exists bool) {
-	first := -1
+func rhHasControlOrBackslash(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+type rhCallMatch int
+
+const (
+	rhCallNotFound rhCallMatch = iota
+	rhCallUnique
+	rhCallAmbiguous
+)
+
+// rhUniqueCallIndex checks all original declarations in planner.tool_calls so
+// consuming one call anonymously never makes a reused ID unique.
+func rhUniqueCallIndex(calls []map[string]any, id string) (int, rhCallMatch) {
+	found := -1
 	for i, c := range calls {
-		if c == nil {
-			continue
-		}
 		if cid, ok := rhCallID(c); ok && cid == id {
-			if first >= 0 {
-				return 0, false, true
+			if found >= 0 {
+				return -1, rhCallAmbiguous
 			}
-			first = i
+			found = i
 		}
 	}
-	if first < 0 {
-		return 0, false, false
+	if found < 0 {
+		return -1, rhCallNotFound
 	}
-	return first, true, true
+	return found, rhCallUnique
 }
 
 func rhMatchReply(b *rhBatch, step map[string]any, cwd string) (idx int, matched bool, clearBatch bool) {
 	rid, hasID := rhResultID(step)
+	// Only a unique call ID can span an intervening verified child notification.
 	if b.requireID && !hasID {
 		return 0, false, false
 	}
@@ -1290,14 +1350,18 @@ func rhMatchReply(b *rhBatch, step map[string]any, cwd string) (idx int, matched
 		return groupBatchIndex, true, false
 	}
 	if hasID {
-		i, unique, exists := rhUniqueCallIndex(b.calls, rid)
-		if !exists {
+		i, state := rhUniqueCallIndex(b.calls, rid)
+		switch state {
+		case rhCallNotFound:
 			return 0, false, true
-		}
-		if !unique || !b.pending[i] {
+		case rhCallAmbiguous:
 			return 0, false, false
+		default:
+			if !b.pending[i] {
+				return 0, false, false
+			}
+			return i, true, false
 		}
-		return i, true, false
 	}
 	if len(b.calls) > 1 {
 		if i := rhAnonymousFastCall(step, b.calls, cwd); i >= 0 && b.pending[i] {
@@ -1313,7 +1377,7 @@ func rhMatchReply(b *rhBatch, step map[string]any, cwd string) (idx int, matched
 	return 0, false, true
 }
 
-func buildReadReceipt(planner map[string]any, callIdx int, result map[string]any, convID, wsKey, cwd string, ig *ignore.Matcher, message map[string]any) *rhReceipt {
+func buildReadReceipt(planner map[string]any, callIdx int, result map[string]any, convID, wsKey, cwd string, ig *ignore.Matcher, message map[string]any, plainOnly bool) *rhReceipt {
 	var target *rhTarget
 	var reportSummary string
 	if callIdx == groupBatchIndex {
@@ -1338,7 +1402,7 @@ func buildReadReceipt(planner map[string]any, callIdx int, result map[string]any
 			return nil
 		}
 	} else {
-		body = rhDeliveredBody(result, target, cwd)
+		body = rhDeliveredBody(result, target, cwd, plainOnly)
 		if body == "" {
 			return nil
 		}
@@ -1406,87 +1470,16 @@ func buildReadReceipt(planner map[string]any, callIdx int, result map[string]any
 		}
 	}
 	return &rhReceipt{
-		body:  body,
-		paths: target.paths,
-		base:  base,
-		time:  timePtr,
-		step:  stepPtr,
-		read:  read,
-		name:  target.name,
-		child: target.child,
-		rel:   target.relative,
-		group: target.grouped,
-	}
-}
-
-func registerRHMirror(mirrors map[string]*rhMirrorEntry, location int, pair *rhPair, rec *rhReceipt, result map[string]any, isCompact bool) {
-	if !pair.hasTime || (!rec.group && !rhIsNativeReadName(rec.name)) {
-		return
-	}
-	if pair.step == nil && !rhIsNativeReadReply(result) {
-		return
-	}
-	content, ok := result["content"].(string)
-	if !ok {
-		return
-	}
-	var ridVal any
-	if rid, ok := rhResultID(result); ok {
-		ridVal = rid
-	}
-	var stepVal any
-	if pair.step != nil {
-		stepVal = *pair.step
-	}
-	key := rhDigestJSON([]any{location / 2, pair.timeMs, stepVal, rec.name, rec.paths, ridVal})
-	if isCompact {
-		gapMatch := reTruncatedGap.FindStringSubmatchIndex(content)
-		if pair.step == nil && gapMatch != nil {
-			return
-		}
-		if gapMatch == nil && len(rec.paths) == 0 {
-			return
-		}
-		head := content
-		tail := ""
-		gapBytes := 0
-		if gapMatch != nil {
-			head = content[:gapMatch[0]]
-			tail = content[gapMatch[1]:]
-			gapBytes, _ = strconv.Atoi(content[gapMatch[2]:gapMatch[3]])
-		}
-		if head == "" || (gapMatch != nil && tail == "") {
-			return
-		}
-		if _, exists := mirrors[key]; exists {
-			mirrors[key] = nil
-			return
-		}
-		mirrors[key] = &rhMirrorEntry{
-			pair:  pair,
-			head:  len(head),
-			tail:  len(tail),
-			gap:   gapBytes,
-			proof: rhSha256Hex([]byte(head), []byte(tail)),
-		}
-		return
-	}
-
-	compact := mirrors[key]
-	if compact == nil {
-		return
-	}
-	rawBytes := []byte(content)
-	if len(rawBytes) != compact.head+compact.gap+compact.tail {
-		return
-	}
-	if rhSha256Hex(rawBytes[:compact.head], rawBytes[len(rawBytes)-compact.tail:]) != compact.proof {
-		return
-	}
-	if compact.pair.preferred != nil {
-		compact.pair.preferred = nil
-		mirrors[key] = nil
-	} else {
-		compact.pair.preferred = pair
+		body:          body,
+		paths:         target.paths,
+		base:          base,
+		time:          timePtr,
+		step:          stepPtr,
+		read:          read,
+		name:          target.name,
+		child:         target.child,
+		rel:           target.relative,
+		group:         target.grouped,
+		mixedEncoding: target.mixedEncoding,
 	}
 }

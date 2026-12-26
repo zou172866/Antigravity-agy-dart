@@ -18,6 +18,7 @@ import (
 
 	"agy-dart/internal/proc"
 	"agy-dart/internal/stablejson"
+	"agy-dart/internal/utf8cap"
 )
 
 const (
@@ -75,11 +76,19 @@ type Resource struct {
 	UIOnly      bool
 }
 
+type SchemaCompat uint8
+
+const (
+	SchemaCompatStandard SchemaCompat = iota
+	SchemaCompatMinimal
+)
+
 type Options struct {
 	Name         string
 	Version      string
 	Instructions string
 	Profile      Profile
+	SchemaCompat SchemaCompat
 	Tools        []Tool
 	Resources    []Resource
 	WireCap      int
@@ -109,7 +118,29 @@ type Session struct {
 	stdinEnded     bool
 	nextReqSeq     uint64
 	pendingRoots   map[string]*pendingRootsReq
+	resumeBarrier  chan struct{}
 	sendFn         func(outboundMsg) bool
+}
+
+func (s *Session) swapResumeBarrier(next chan struct{}) chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	prev := s.resumeBarrier
+	s.resumeBarrier = next
+	s.mu.Unlock()
+	return prev
+}
+
+func (s *Session) currentResumeBarrier() chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	cur := s.resumeBarrier
+	s.mu.Unlock()
+	return cur
 }
 
 func newSession(sendFn func(outboundMsg) bool) *Session {
@@ -120,28 +151,61 @@ func newSession(sendFn func(outboundMsg) bool) *Session {
 }
 
 func (s *Session) SupportsUI() bool {
+	if s == nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.supportsUI
 }
 
 func (s *Session) SupportsRoots() bool {
+	if s == nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.supportsRoots
 }
 
 func (s *Session) InitRoots() []string {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.initRoots...)
 }
 
+func (s *Session) handleRootsListChanged() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	ended := s.stdinEnded
+	if !ended {
+		s.supportsRoots = true
+		s.initRoots = nil
+	}
+	s.mu.Unlock()
+	if ended {
+		return
+	}
+	atomic.AddUint64(&s.rootsEpoch, 1)
+	s.cancelPendingRoots(errors.New("roots_changed"))
+}
+
 func (s *Session) RootsEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
 	return atomic.LoadUint64(&s.rootsEpoch)
 }
 
 func (s *Session) ListRoots(ctx context.Context) ([]string, error) {
+	if s == nil {
+		return nil, errors.New("mcp session closed")
+	}
 	s.mu.Lock()
 	if s.stdinEnded || s.sendFn == nil {
 		s.mu.Unlock()
@@ -225,23 +289,6 @@ func (s *Session) resolvePending(idKey string, rawMsg map[string]json.RawMessage
 	return true
 }
 
-func (s *Session) handleRootsListChanged() {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	ended := s.stdinEnded
-	if !ended {
-		s.supportsRoots = true
-	}
-	s.mu.Unlock()
-	if ended {
-		return
-	}
-	atomic.AddUint64(&s.rootsEpoch, 1)
-	s.cancelPendingRoots(errors.New("roots_changed"))
-}
-
 func (s *Session) cancelPendingRoots(err error) {
 	s.mu.Lock()
 	for k, p := range s.pendingRoots {
@@ -318,8 +365,12 @@ func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) i
 		if sendClosed {
 			return false
 		}
-		outCh <- msg
-		return true
+		select {
+		case outCh <- msg:
+			return true
+		case <-ctx.Done():
+			return false
+		}
 	}
 
 	sess := newSession(send)
@@ -331,11 +382,18 @@ func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) i
 		err   error
 	}
 	readCh := make(chan readItem, 16)
+	readDone := make(chan struct{})
+	defer close(readDone)
+	// Caller owns in; closing readDone unblocks sends if Serve exits on ctx cancel while stdin remains open.
 	go func() {
 		defer close(readCh)
 		for {
 			m, useCL, err := fr.Next()
-			readCh <- readItem{msg: m, useCL: useCL, err: err}
+			select {
+			case readCh <- readItem{msg: m, useCL: useCL, err: err}:
+			case <-readDone:
+				return
+			}
 			if err != nil && err != io.EOF {
 				if fe, ok := err.(*framingErr); ok && !fe.fatal {
 					continue
@@ -410,17 +468,31 @@ func tryDeliverPendingResponse(sess *Session, obj map[string]json.RawMessage) bo
 	return true
 }
 
-func extractMethod(obj map[string]json.RawMessage) (method string, hasID bool, validMethod bool) {
+func extractMethod(obj map[string]json.RawMessage) (method string, hasID bool) {
 	idRaw, ok := obj["id"]
 	hasID = ok && len(bytes.TrimSpace(idRaw)) > 0
 	methodRaw, hasMethod := obj["method"]
 	if !hasMethod {
-		return "", hasID, false
+		return "", hasID
 	}
-	if err := json.Unmarshal(methodRaw, &method); err != nil || method == "" {
-		return "", hasID, false
+	if err := json.Unmarshal(methodRaw, &method); err != nil {
+		return "", hasID
 	}
-	return method, hasID, true
+	return method, hasID
+}
+
+func extractToolCallName(obj map[string]json.RawMessage) string {
+	paramsRaw, ok := obj["params"]
+	if !ok {
+		return ""
+	}
+	var params struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(paramsRaw, &params) != nil {
+		return ""
+	}
+	return params.Name
 }
 
 func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, useCL bool, send func(outboundMsg) bool, inFlight *sync.WaitGroup, sem chan struct{}) {
@@ -438,11 +510,9 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 		if tryDeliverPendingResponse(sess, obj) {
 			return
 		}
-		method, hasID, validMethod := extractMethod(obj)
-		if !hasID && validMethod {
-			if method == "notifications/roots/list_changed" {
-				sess.handleRootsListChanged()
-			}
+		method, hasID := extractMethod(obj)
+		if !hasID && method == "notifications/roots/list_changed" {
+			sess.handleRootsListChanged()
 			return
 		}
 		if hasID && method == "initialize" {
@@ -452,17 +522,41 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 			return
 		}
 
+		var waitBarrier, deferBarrier chan struct{}
+		if hasID && method == "tools/call" {
+			switch extractToolCallName(obj) {
+			case "ctx_resume":
+				deferBarrier = make(chan struct{})
+				waitBarrier = sess.swapResumeBarrier(deferBarrier)
+			case "ctx_search", "ctx_batch", "ctx_stats":
+				waitBarrier = sess.currentResumeBarrier()
+			}
+		}
+
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			if deferBarrier != nil {
+				close(deferBarrier)
+			}
 			return
 		}
 		inFlight.Add(1)
 		go func() {
 			defer func() {
+				if deferBarrier != nil {
+					close(deferBarrier)
+				}
 				<-sem
 				inFlight.Done()
 			}()
+			if waitBarrier != nil {
+				select {
+				case <-waitBarrier:
+				case <-ctx.Done():
+					return
+				}
+			}
 			if resp := s.handleMessage(ctx, sess, trimmed); resp != nil {
 				send(outboundMsg{payload: resp, useContentLength: useCL})
 			}
@@ -480,6 +574,8 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 			send(outboundMsg{payload: s.makeErrorFrame(json.RawMessage("null"), -32600, "Invalid Request: empty batch"), useContentLength: useCL})
 			return
 		}
+		// Run control items (pending responses, notifications/roots/list_changed, initialize)
+		// synchronously on the read loop before returning so subsequent frames cannot outrun them.
 		type batchSlot struct {
 			item json.RawMessage
 			done bool
@@ -487,6 +583,7 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 		}
 		slots := make([]batchSlot, len(batch))
 		hasAsync := false
+		var batchHasResume, batchNeedsBarrier bool
 		for i, item := range batch {
 			slots[i].item = item
 			itemTrim := bytes.TrimSpace(item)
@@ -497,11 +594,9 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 						slots[i].done = true
 						continue
 					}
-					method, hasID, validMethod := extractMethod(obj)
-					if !hasID && validMethod {
-						if method == "notifications/roots/list_changed" {
-							sess.handleRootsListChanged()
-						}
+					method, hasID := extractMethod(obj)
+					if !hasID && method == "notifications/roots/list_changed" {
+						sess.handleRootsListChanged()
 						slots[i].done = true
 						continue
 					}
@@ -509,6 +604,14 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 						slots[i].resp = s.handleMessage(ctx, sess, itemTrim)
 						slots[i].done = true
 						continue
+					}
+					if hasID && method == "tools/call" {
+						switch extractToolCallName(obj) {
+						case "ctx_resume":
+							batchHasResume = true
+						case "ctx_search", "ctx_batch", "ctx_stats":
+							batchNeedsBarrier = true
+						}
 					}
 				}
 			}
@@ -531,17 +634,37 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 			emitBatchResps()
 			return
 		}
+		var waitBarrier, deferBarrier chan struct{}
+		if batchHasResume {
+			deferBarrier = make(chan struct{})
+			waitBarrier = sess.swapResumeBarrier(deferBarrier)
+		} else if batchNeedsBarrier {
+			waitBarrier = sess.currentResumeBarrier()
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			if deferBarrier != nil {
+				close(deferBarrier)
+			}
 			return
 		}
 		inFlight.Add(1)
 		go func() {
 			defer func() {
+				if deferBarrier != nil {
+					close(deferBarrier)
+				}
 				<-sem
 				inFlight.Done()
 			}()
+			if waitBarrier != nil {
+				select {
+				case <-waitBarrier:
+				case <-ctx.Done():
+					return
+				}
+			}
 			for i := range slots {
 				if slots[i].done {
 					continue
@@ -553,6 +676,10 @@ func (s *Server) dispatchRaw(ctx context.Context, sess *Session, raw []byte, use
 		return
 	}
 
+	if !json.Valid(trimmed) {
+		send(outboundMsg{payload: s.makeErrorFrame(json.RawMessage("null"), -32700, "Parse error"), useContentLength: useCL})
+		return
+	}
 	send(outboundMsg{payload: s.makeErrorFrame(json.RawMessage("null"), -32600, "Invalid Request"), useContentLength: useCL})
 }
 
@@ -571,18 +698,14 @@ func (s *Server) handleMessage(ctx context.Context, sess *Session, raw []byte) f
 	}
 
 	hasID := len(bytes.TrimSpace(msg.ID)) > 0
-	if msg.Method == "" {
-		errID := msg.ID
-		if !hasID {
-			errID = json.RawMessage("null")
-		}
-		return s.makeErrorFrame(errID, -32600, "Invalid Request: missing method")
-	}
 	if !hasID {
 		if msg.Method == "notifications/roots/list_changed" {
 			sess.handleRootsListChanged()
 		}
 		return nil
+	}
+	if msg.Method == "" {
+		return s.makeErrorFrame(msg.ID, -32600, "Invalid Request: missing method")
 	}
 
 	switch msg.Method {
@@ -603,7 +726,7 @@ func (s *Server) handleMessage(ctx context.Context, sess *Session, raw []byte) f
 	case "tools/call":
 		return s.handleToolsCall(ctx, sess, msg.ID, msg.Params)
 	default:
-		return s.makeErrorFrame(msg.ID, -32601, "Method not found: "+msg.Method)
+		return s.makeErrorFrame(msg.ID, -32601, "Method not found: "+truncateReflected(msg.Method, 128))
 	}
 }
 
@@ -648,7 +771,8 @@ func (s *Server) handleInitialize(sess *Session, id json.RawMessage, paramsRaw j
 	}
 	if params.RootURI != "" {
 		initRoots = append(initRoots, params.RootURI)
-	} else if params.RootPath != "" {
+	}
+	if params.RootPath != "" {
 		initRoots = append(initRoots, params.RootPath)
 	}
 
@@ -700,6 +824,9 @@ func (s *Server) handleToolsList(sess *Session, id json.RawMessage) frame {
 		if schemaObj == nil {
 			schemaObj = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
+		if s.opts.SchemaCompat == SchemaCompatMinimal {
+			schemaObj = stripMinimalSchemaConstraints(schemaObj)
+		}
 		def := map[string]any{
 			"name":        t.Name,
 			"inputSchema": schemaObj,
@@ -721,6 +848,9 @@ func (s *Server) handleToolsList(sess *Session, id json.RawMessage) frame {
 		defs = append(defs, def)
 	}
 
+	if len(id) == 0 || len(id)+1 > s.wireCap() {
+		id = json.RawMessage("null")
+	}
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(id),
@@ -731,6 +861,48 @@ func (s *Server) handleToolsList(sess *Session, id json.RawMessage) frame {
 		return s.makeErrorFrame(id, -32603, err.Error())
 	}
 	return frame(b)
+}
+
+var minimalStripKeywords = map[string]bool{
+	"minimum":              true,
+	"maximum":              true,
+	"minItems":             true,
+	"maxItems":             true,
+	"minLength":            true,
+	"maxLength":            true,
+	"additionalProperties": true,
+}
+
+func stripMinimalSchemaConstraints(v any) any {
+	switch node := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(node))
+		for k, val := range node {
+			if minimalStripKeywords[k] {
+				continue
+			}
+			if k == "properties" {
+				if props, ok := val.(map[string]any); ok {
+					cleanProps := make(map[string]any, len(props))
+					for pk, pv := range props {
+						cleanProps[pk] = stripMinimalSchemaConstraints(pv)
+					}
+					out[k] = cleanProps
+					continue
+				}
+			}
+			out[k] = stripMinimalSchemaConstraints(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(node))
+		for i, item := range node {
+			out[i] = stripMinimalSchemaConstraints(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func (s *Server) handleResourcesList(sess *Session, id json.RawMessage) frame {
@@ -776,7 +948,7 @@ func (s *Server) handleResourcesRead(id json.RawMessage, paramsRaw json.RawMessa
 	}
 	r, ok := s.resources[uri]
 	if !ok || r.Read == nil {
-		return s.makeErrorFrame(id, -32002, "Resource not found: "+uri)
+		return s.makeErrorFrame(id, -32002, "Resource not found: "+truncateReflected(uri, 128))
 	}
 	data, err := r.Read()
 	if err != nil {
@@ -790,7 +962,8 @@ func (s *Server) handleResourcesRead(id json.RawMessage, paramsRaw json.RawMessa
 	if len(r.Meta) > 0 {
 		item["_meta"] = r.Meta
 	}
-	return s.makeResultFrame(id, map[string]any{"contents": []any{item}})
+	// UI resources are bounded by the caller (<=2 MiB) and must bypass the 8.8 KB tool wire cap.
+	return s.makeUncappedResultFrame(id, map[string]any{"contents": []any{item}})
 }
 
 func (s *Server) handleToolsCall(ctx context.Context, sess *Session, id json.RawMessage, paramsRaw json.RawMessage) frame {
@@ -812,7 +985,7 @@ func (s *Server) handleToolsCall(ctx context.Context, sess *Session, id json.Raw
 	}
 	tool, ok := s.tools[params.Name]
 	if !ok {
-		return s.makeErrorFrame(id, -32602, "Unknown tool: "+params.Name)
+		return s.makeErrorFrame(id, -32602, "Unknown tool: "+truncateReflected(params.Name, 128))
 	}
 
 	args, err := normalizeToolArgs(params.Arguments)
@@ -871,8 +1044,26 @@ func normalizeToolArgs(raw json.RawMessage) (json.RawMessage, error) {
 	return nil, errors.New("Invalid params: 'arguments' must be a JSON object")
 }
 
-func (s *Server) makeResultFrame(id json.RawMessage, result any) frame {
-	if len(id) == 0 {
+func (s *Server) wireCap() int {
+	if s != nil && s.opts.WireCap > 0 {
+		return s.opts.WireCap
+	}
+	return DefaultWireCap
+}
+
+func truncateReflected(s string, maxBytes int) string {
+	s = utf8cap.WellFormed(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return utf8cap.Truncate(s, maxBytes)
+	}
+	return utf8cap.Truncate(s, maxBytes-3) + "..."
+}
+
+func (s *Server) makeUncappedResultFrame(id json.RawMessage, result any) frame {
+	if len(id) == 0 || len(id)+1 > s.wireCap() {
 		id = json.RawMessage("null")
 	}
 	b, err := encodeControl(map[string]any{
@@ -886,17 +1077,71 @@ func (s *Server) makeResultFrame(id json.RawMessage, result any) frame {
 	return b
 }
 
+func (s *Server) makeResultFrame(id json.RawMessage, result any) frame {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	capBytes := s.wireCap()
+	b, err := encodeControl(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"result":  result,
+	})
+	if err != nil {
+		return s.makeErrorFrame(id, -32603, err.Error())
+	}
+	if len(b)+1 <= capBytes {
+		return b
+	}
+	b, err = encodeControl(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage("null"),
+		"result":  result,
+	})
+	if err == nil && len(b)+1 <= capBytes {
+		return b
+	}
+	return s.makeErrorFrame(json.RawMessage("null"), -32603, "response exceeds wire cap")
+}
+
 func (s *Server) makeErrorFrame(id json.RawMessage, code int, message string) frame {
 	if len(id) == 0 {
 		id = json.RawMessage("null")
 	}
-	b, _ := encodeControl(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      json.RawMessage(id),
-		"error": map[string]any{
-			"code":    code,
-			"message": message,
-		},
-	})
-	return b
+	capBytes := s.wireCap()
+	message = utf8cap.WellFormed(message)
+
+	marshalErr := func(useID json.RawMessage, msg string) (frame, error) {
+		return encodeControl(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(useID),
+			"error": map[string]any{
+				"code":    code,
+				"message": msg,
+			},
+		})
+	}
+
+	if b, err := marshalErr(id, message); err == nil && len(b)+1 <= capBytes {
+		return b
+	}
+
+	useID := json.RawMessage("null")
+	msgBudget := 0
+	if emptyWithID, err := marshalErr(id, ""); err == nil && len(emptyWithID)+1 <= capBytes {
+		useID = id
+		msgBudget = capBytes - len(emptyWithID) - 1
+	} else if emptyWithNull, err := marshalErr(useID, ""); err == nil && len(emptyWithNull)+1 <= capBytes {
+		msgBudget = capBytes - len(emptyWithNull) - 1
+	}
+	if msgBudget < 0 {
+		msgBudget = 0
+	}
+
+	truncated := utf8cap.TruncateEscaped(message, utf8cap.Budget(msgBudget))
+	if b, err := marshalErr(useID, truncated); err == nil && len(b)+1 <= capBytes {
+		return b
+	}
+	fallback, _ := marshalErr(json.RawMessage("null"), "")
+	return fallback
 }

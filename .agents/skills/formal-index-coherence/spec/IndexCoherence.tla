@@ -137,6 +137,10 @@ Init ==
 
 -----------------------------------------------------------------------------
 
+\* sig abstracts the signature visible to the particular reader. For indexed
+\* text, a new nonzero ChangeTime with unchanged size and mtime is visible.
+\* stealth here means no observable change even to that signature. Skipped
+\* binaries and cold stat keys still use size/mtime. See SnapshotPool for CT01.
 DiskWrite(f, stealth) ==
     /\ writes < MaxWrites
     /\ writes' = writes + 1

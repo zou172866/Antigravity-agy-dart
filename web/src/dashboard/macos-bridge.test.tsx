@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '../shared/api-client';
 import { ApiClient } from '../shared/api-client';
 import { App } from './components/App';
+import { computeIslandCapsuleMetrics } from './components/FramelessIsland';
 import {
   postFramelessIslandMessage,
   type MacIslandBridgeMessage,
@@ -281,7 +282,7 @@ describe('macOS WKWebView Dynamic Island Bridge & Popout Integration', () => {
 
     expect(postFramelessIslandMessage({ type: 'focus' }, window)).toBe(true);
     expect(
-      postFramelessIslandMessage({ type: 'openExternal', url: 'https://github.com/Oranpeel/agy-dart' }, window)
+      postFramelessIslandMessage({ type: 'openExternal', url: 'https://github.com/zou172866/Antigravity-agy-dart' }, window)
     ).toBe(true);
 
     (document.getElementById('island-collapse-btn') as HTMLButtonElement).click();
@@ -353,5 +354,158 @@ describe('macOS WKWebView Dynamic Island Bridge & Popout Integration', () => {
     expect(macHostSource).toContain('window.__agyIslandNativePointerEnter');
     expect(macHostSource).toContain('window.__agyIslandNativePointerLeave');
     expect(macHostSource).toContain('window.__agyIslandNativeHostHide');
+  });
+
+  it('computes collapsed capsule percentage fallback, strict nulls, and resets stale TTL on low-token or empty switches', () => {
+    const mkIsland = (over: Record<string, unknown>) =>
+      ({
+        ok: true,
+        status: {
+          enabled: true,
+          hostOnly: false,
+          alwaysOnTop: false,
+          theme: 'auto',
+          palette: 'macaron',
+          lang: 'zh',
+          showQuota: true,
+          autoLaunch: false,
+          prefsSeq: 1,
+          focusSeq: 1,
+          alwaysOnTopSupported: true,
+          popoutUrl: '',
+          windowTitle: '',
+        },
+        autoFollow: true,
+        activeConversationId: 'sess-1',
+        activeConversationTitle: 'Test',
+        activePhase: 'IDLE',
+        isBusy: false,
+        hasUsage: true,
+        contextTokens: 74_000,
+        windowTokens: 200_000,
+        contextPct: 37,
+        watermark: 'ok',
+        ttlRemainingSec: 270,
+        ttlMaxSec: 300,
+        keepalive: { enabled: false, usedCount: 0, maxCount: 1 },
+        quota: { available: false, status: 'idle', refreshing: false, fetchedAt: 0, stale: false },
+        sessions: [],
+        ...over,
+      }) as unknown as Parameters<typeof computeIslandCapsuleMetrics>[0];
+
+    // Derives percentage from contextTokens / windowTokens when contextPct is omitted, keeps active TTL
+    const m1 = computeIslandCapsuleMetrics(mkIsland({ contextPct: undefined }), null, 'zh');
+    expect(m1.hasPct).toBe(true);
+    expect(m1.displayPct).toBe(37);
+    expect(m1.clampedPct.toFixed(1)).toBe('37.0');
+    expect(m1.level).toBe('ok');
+    expect(m1.ttlLabel).not.toBe('就绪');
+
+    // Empty-string explicit contextPct must not coerce to 0% and shadow derived token percentage
+    const mEmpty = computeIslandCapsuleMetrics(mkIsland({ contextPct: '' }), null, 'zh');
+    expect(mEmpty.hasPct).toBe(true);
+    expect(mEmpty.displayPct).toBe(37);
+
+    // Null contextTokens without explicit pct falls back cleanly to --% and 0.0%
+    const mNullTok = computeIslandCapsuleMetrics(
+      mkIsland({ contextPct: undefined, contextTokens: null }),
+      null,
+      'zh'
+    );
+    expect(mNullTok.hasPct).toBe(false);
+    expect(mNullTok.clampedPct.toFixed(1)).toBe('0.0');
+
+    // Switching to low-token usage (<4000 tok) clears stale TTL countdown to 就绪
+    const mLowTok = computeIslandCapsuleMetrics(
+      mkIsland({ contextPct: undefined, contextTokens: 2000, ttlRemainingSec: 270 }),
+      null,
+      'zh'
+    );
+    expect(mLowTok.hasPct).toBe(true);
+    expect(mLowTok.displayPct).toBe(1);
+    expect(mLowTok.ttlLabel).toBe('就绪');
+
+    // Clamping > 100% + critical level + cacheDiag window fallback
+    const mCrit = computeIslandCapsuleMetrics(
+      mkIsland({
+        contextPct: undefined,
+        contextTokens: 1_200_000,
+        windowTokens: 0,
+        watermark: 'critical',
+      }),
+      {
+        ok: true,
+        sessionId: 'sess-1',
+        cacheTtlSec: 300,
+        estimatedTtlSec: 270,
+        watermark: 'critical',
+        modelProfile: { windowTokens: 1_000_000 },
+      },
+      'zh'
+    );
+    expect(mCrit.displayPct).toBe(100);
+    expect(mCrit.clampedPct.toFixed(1)).toBe('100.0');
+    expect(mCrit.level).toBe('critical');
+
+    // Empty conversation clears stale TTL countdown and pct
+    const mEmptyConv = computeIslandCapsuleMetrics(
+      mkIsland({ hasUsage: false, contextTokens: 0, contextPct: undefined, ttlRemainingSec: 270 }),
+      null,
+      'zh'
+    );
+    expect(mEmptyConv.hasPct).toBe(false);
+    expect(mEmptyConv.ttlLabel).toBe('就绪');
+  });
+
+  it('refreshAll(true) does not auto-retry /api/quota when quota is unavailable/error/idle/not_installed', async () => {
+    let quotaStatus = 'unavailable';
+    let quotaCalls = 0;
+    const baseFetch = createPopoutMockBackend();
+    const wrappedFetch: FetchLike = async (input, init) => {
+      const rawUrl = typeof input === 'string' ? input : input.toString();
+      const u = new URL(rawUrl, 'http://127.0.0.1:8765');
+      if (u.pathname === '/api/quota') {
+        quotaCalls++;
+        return jsonResp({
+          ok: true,
+          quota: {
+            available: quotaStatus === 'ok',
+            status: quotaStatus,
+            refreshing: false,
+            fetchedAt: 0,
+            stale: false,
+          },
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const api = new ApiClient({ fetchImpl: wrappedFetch, doc: document });
+    const store = createDashboardStore({
+      api,
+      doc: document,
+      storage: localStorage,
+      win: window,
+      pollIntervalMs: 60_000,
+    });
+    activeStore = store;
+    store.start();
+    await flushUi();
+    const callsAfterStart = quotaCalls;
+    expect(callsAfterStart).toBeGreaterThanOrEqual(1);
+
+    for (const st of ['unavailable', 'error', 'idle', 'not_installed']) {
+      quotaStatus = st;
+      await store.refreshAll(true);
+    }
+    expect(quotaCalls).toBe(callsAfterStart);
+
+    quotaStatus = 'ok';
+    await store.refreshQuota();
+    const curQuota = store.getState().quota;
+    expect(Boolean(curQuota && 'quota' in curQuota && curQuota.quota.available)).toBe(true);
+    const beforeAvailManual = quotaCalls;
+    await store.refreshAll(true);
+    expect(quotaCalls).toBe(beforeAvailManual + 1);
   });
 });

@@ -3,7 +3,9 @@ package agydart
 import (
 	"bytes"
 	"io/fs"
+	"os"
 	"os/exec"
+	"path"
 	"sort"
 	"strings"
 	"testing"
@@ -76,6 +78,7 @@ func TestDashboardAssets(t *testing.T) {
 	required := []string{
 		"index.html",
 		"ui/app.js",
+		"ui/styles.css",
 		"popout-island-mac.js",
 	}
 	for _, name := range required {
@@ -92,4 +95,79 @@ func TestDashboardAssets(t *testing.T) {
 	if len(macScript) == 0 {
 		t.Fatal("PopoutIslandMacScript is empty")
 	}
+}
+
+func TestDockerignoreAllowsEmbedPaths(t *testing.T) {
+	embedSrc, err := os.ReadFile("embed.go")
+	if err != nil {
+		t.Fatalf("read embed.go: %v", err)
+	}
+	var embedPaths []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(embedSrc), "\r\n", "\n"), "\n") {
+		tr := strings.TrimSpace(line)
+		if !strings.HasPrefix(tr, "//go:embed ") {
+			continue
+		}
+		for _, tok := range strings.Fields(strings.TrimPrefix(tr, "//go:embed ")) {
+			tok = strings.TrimPrefix(tok, "all:")
+			tok = strings.Trim(path.Clean(tok), "/")
+			if tok != "" && tok != "." {
+				embedPaths = append(embedPaths, tok)
+			}
+		}
+	}
+	if len(embedPaths) == 0 {
+		t.Fatal("expected at least one //go:embed path in embed.go")
+	}
+
+	ignoreRaw, err := os.ReadFile(".dockerignore")
+	if err != nil {
+		t.Fatalf("read .dockerignore: %v", err)
+	}
+	var patterns []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(ignoreRaw), "\r\n", "\n"), "\n") {
+		tr := strings.TrimSpace(line)
+		if tr == "" || strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, "!") {
+			continue
+		}
+		tr = strings.Trim(path.Clean(tr), "/")
+		if tr != "" && tr != "." {
+			patterns = append(patterns, tr)
+		}
+	}
+
+	for _, ep := range embedPaths {
+		if excludedByDockerignore(ep, patterns) {
+			t.Errorf(".dockerignore excludes embedded path %q", ep)
+		}
+	}
+}
+
+func excludedByDockerignore(rel string, patterns []string) bool {
+	parts := strings.Split(rel, "/")
+	for _, pat := range patterns {
+		if strings.HasPrefix(pat, "**/") {
+			sub := strings.TrimPrefix(pat, "**/")
+			for i := range parts {
+				suffix := strings.Join(parts[i:], "/")
+				if suffix == sub {
+					return true
+				}
+				if ok, _ := path.Match(sub, suffix); ok {
+					return true
+				}
+			}
+			continue
+		}
+		for i := range parts {
+			prefix := strings.Join(parts[:i+1], "/")
+			if prefix == pat {
+				return true
+			}
+			if ok, _ := path.Match(pat, prefix); ok {
+				return true
+			}
+		}
+	}
+	return false
 }

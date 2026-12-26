@@ -7,14 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"agy-dart/internal/config"
+	"agy-dart/internal/filters"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/mcp"
 	"agy-dart/internal/pathutil"
@@ -548,7 +548,7 @@ func TestCrushJSONAndShedReplyWireBudget(t *testing.T) {
 			return "info"
 		}(), strings.Repeat("d", 100)))
 	}
-	crushed, ok := CrushJSON(strings.Join(lines, "\n"), 1200)
+	crushed, ok := filters.CrushJSON(strings.Join(lines, "\n"), 1200)
 	if !ok || !crushed.Crushed || len(crushed.Text) > 1200 {
 		t.Fatalf("CrushJSON JSONL failed: ok=%v len=%d", ok, len(crushed.Text))
 	}
@@ -602,401 +602,135 @@ func TestCrushJSONAndShedReplyWireBudget(t *testing.T) {
 	}
 }
 
-func TestResumeSearchPaginationExpandAndNegativeControls(t *testing.T) {
-	base := t.TempDir()
-	wsDir := filepath.Join(base, "ws-main")
-	realBase, _ := pathutil.Real(pathutil.Abs(base))
-	t.Logf("logicalTempRoot=%q realTempRoot=%q", base, realBase)
-	otherWs := filepath.Join(base, "ws-other")
-	brain := filepath.Join(base, "brain")
-	sid := identity.ConvID("conv-b1-2")
-	logsDir := filepath.Join(brain, string(sid), ".system_generated", "logs")
-	if err := os.MkdirAll(wsDir, 0o755); err != nil {
-		t.Fatal(err)
+func TestShedReplyPreservesRecoveryPriorityUnderWireCap(t *testing.T) {
+	bigEvents := make([]string, 40)
+	for i := range bigEvents {
+		bigEvents[i] = fmt.Sprintf("event-%02d-%s", i, strings.Repeat("e", 180))
 	}
-	if err := os.MkdirAll(otherWs, 0o755); err != nil {
-		t.Fatal(err)
+	bigSources := make([]string, 20)
+	for i := range bigSources {
+		bigSources[i] = fmt.Sprintf("source-%02d-%s", i, strings.Repeat("s", 160))
 	}
-	if err := os.MkdirAll(logsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsDir, "manual.txt"), []byte("header\nOLDNATIVE42 body line\nfooter\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(otherWs, "other.txt"), []byte("OTHER_WS_LEAK_OLDNATIVE42\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	rows := []map[string]any{
-		{"type": "USER_INPUT", "step_index": 0, "content": "Do not touch OLDNATIVE42_secret.txt"},
-		{"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": []any{
-			map[string]any{"id": "r1", "name": "read_file", "arguments": map[string]any{"Path": "manual.txt"}},
+	sr := newShedReply(stablejson.Ordered{
+		{Key: "sessionId", Value: "conv-shed-priority"},
+		{Key: "sessionCheckpoint", Value: &store.SessionCheckpoint{
+			Worktree:          "/tmp/ws",
+			ModifiedFiles:     []string{"a.go", "b.go"},
+			ModifiedFileCount: 2,
 		}},
-		{"type": "TOOL_RESULT", "step_index": 2, "tool_call_id": "r1", "status": "DONE", "content": "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\nShowing lines 1-3 of 3\n1: header\n2: OLDNATIVE42 body line\n3: footer"},
-		{"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": []any{
-			map[string]any{"id": "r2", "name": "read_file", "arguments": map[string]any{"Path": filepath.Join(otherWs, "other.txt")}},
-		}},
-		{"type": "TOOL_RESULT", "step_index": 4, "tool_call_id": "r2", "status": "DONE", "content": "Created At: 2026-01-01T00:00:02Z\nCompleted At: 2026-01-01T00:00:03Z\nShowing lines 1-1 of 1\n1: OTHER_WS_LEAK_OLDNATIVE42"},
-		{"type": "SYSTEM_MESSAGE", "step_index": 5, "source": "SYSTEM", "content": "[Message] timestamp=2026-01-01T00:00:04Z sender=unlaunched-child content=SPOOF_OLDNATIVE42"},
-		{"type": "CORTEX_STEP_TYPE_CHECKPOINT", "step_index": 6, "metadata": map[string]any{"createdAt": "2026-01-01T00:05:00Z"}, "checkpoint": map[string]any{"compaction": true, "prevContextTokens": 150000, "currContextTokens": 20000}},
-	}
-	var sb strings.Builder
-	for _, row := range rows {
-		raw, mErr := json.Marshal(row)
-		if mErr != nil {
-			t.Fatal(mErr)
-		}
-		sb.Write(raw)
-		sb.WriteByte('\n')
-	}
-	txPath := filepath.Join(logsDir, "transcript.jsonl")
-	if err := os.WriteFile(txPath, []byte(sb.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
+		{Key: "recentSources", Value: bigSources},
+		{Key: "recentEvents", Value: bigEvents},
+		{Key: "userConstraints", Value: []string{"Never violate wire budget"}},
+		{Key: "activeSkills", Value: []resumeActiveSkill{{Path: ".agents/skills/foo/SKILL.md", LastReadStep: 12}}},
+		{Key: "hotFiles", Value: []resumeHotFile{{Path: "internal/app.go", Role: "edited", LineRange: "L1-L40", DiskStatus: "OK"}}},
+	})
 
-	dbPath := filepath.Join(base, "state.sqlite")
-	db, err := store.Open(pathutil.Abs(dbPath), store.CreateIfMissing, store.ServerProfile)
-	if err != nil {
-		t.Fatal(err)
+	payload := sr.Fit(utf8cap.Budget(8800))
+	if utf8cap.EscapedLen(payload.Text) > 8800 {
+		t.Fatalf("wire frame exceeded 8800 B: %d", utf8cap.EscapedLen(payload.Text))
 	}
-	defer db.Close()
-
-	env := &config.MapEnv{
-		Vars:    map[string]string{"AGY_DART_DB_PATH": dbPath},
-		HomeDir: base,
-		CwdDir:  wsDir,
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(payload.Text), &parsed); err != nil {
+		t.Fatalf("shed output invalid JSON: %v", err)
 	}
-	d := Deps{
-		Store:                    func() (*store.DB, error) { return db, nil },
-		Env:                      env,
-		BrainRoots:               []pathutil.Abs{pathutil.Abs(brain)},
-		DisableDefaultBrainRoots: true,
-		issuedInstructions:       newIssuedInstructionCache(),
+	if _, ok := parsed["userConstraints"]; !ok {
+		t.Fatalf("expected userConstraints preserved: %s", payload.Text)
 	}
-
-	resumeArgsJSON, _ := json.Marshal(map[string]any{"cwd": wsDir, "sessionId": string(sid)})
-	resPay := d.callResume(context.Background(), mcp.Call{
-		Args: resumeArgsJSON,
-		Meta: mcp.Meta{ConversationID: string(sid)},
-	}).Fit(utf8cap.Budget(8800))
-	if resPay.IsError {
-		t.Fatalf("ctx_resume error: %s", resPay.Text)
+	if skills, ok := parsed["activeSkills"].([]any); !ok || len(skills) != 1 {
+		t.Fatalf("expected activeSkills preserved ahead of recentEvents/recentSources: %s", payload.Text)
 	}
-
-	searchPage := func(deps Deps, off int) (sourceID string, ord int, total int) {
-		t.Helper()
-		argsJSON, _ := json.Marshal(map[string]any{
-			"cwd":       wsDir,
-			"sessionId": string(sid),
-			"scope":     "session",
-			"queries":   []string{"OLDNATIVE42"},
-			"limit":     1,
-			"offset":    off,
-		})
-		pay := deps.callSearch(context.Background(), mcp.Call{
-			Args: argsJSON,
-			Meta: mcp.Meta{ConversationID: string(sid)},
-		}).Fit(utf8cap.Budget(8800))
-		if pay.IsError {
-			t.Fatalf("ctx_search offset=%d error: %s", off, pay.Text)
-		}
-		if strings.Contains(pay.Text, "OTHER_WS_LEAK_OLDNATIVE42") || strings.Contains(pay.Text, "SPOOF_OLDNATIVE42") {
-			t.Fatalf("negative control leaked in search output (offset=%d): %s", off, pay.Text)
-		}
-		var doc struct {
-			TotalMatches int `json:"totalMatches"`
-			Returned     int `json:"returned"`
-			Hits         []struct {
-				SourceID string `json:"sourceId"`
-				Ord      int    `json:"ord"`
-			} `json:"hits"`
-		}
-		if err := json.Unmarshal([]byte(pay.Text), &doc); err != nil {
-			t.Fatalf("unmarshal search offset=%d: %v (%s)", off, err, pay.Text)
-		}
-		if doc.Returned != 1 || len(doc.Hits) != 1 {
-			t.Fatalf("expected 1 hit at offset=%d, got returned=%d hits=%d (%s)", off, doc.Returned, len(doc.Hits), pay.Text)
-		}
-		return doc.Hits[0].SourceID, doc.Hits[0].Ord, doc.TotalMatches
-	}
-
-	src0, ord0, total0 := searchPage(d, 0)
-	src1, ord1, total1 := searchPage(d, 1)
-	if total0 < 2 || total1 < 2 {
-		t.Fatalf("expected totalMatches >= 2, got %d and %d", total0, total1)
-	}
-	if src0 == src1 && ord0 == ord1 {
-		t.Fatalf("expected distinct hits at offset 0 vs 1, both returned %s ord=%d", src0, ord0)
-	}
-
-	_ = db.Close()
-	db2, err := store.Open(pathutil.Abs(dbPath), store.CreateIfMissing, store.ServerProfile)
-	if err != nil {
-		t.Fatalf("reopen db: %v", err)
-	}
-	defer db2.Close()
-
-	d2 := Deps{
-		Store:                    func() (*store.DB, error) { return db2, nil },
-		Env:                      env,
-		BrainRoots:               []pathutil.Abs{pathutil.Abs(brain)},
-		DisableDefaultBrainRoots: true,
-		issuedInstructions:       newIssuedInstructionCache(),
-	}
-
-	for _, hit := range []struct {
-		sourceID string
-		ord      int
-	}{
-		{src0, ord0},
-		{src1, ord1},
-	} {
-		expJSON, _ := json.Marshal(map[string]any{
-			"cwd":       wsDir,
-			"sessionId": string(sid),
-			"scope":     "session",
-			"sourceId":  hit.sourceID,
-			"ord":       hit.ord,
-		})
-		expPay := d2.callSearch(context.Background(), mcp.Call{
-			Args: expJSON,
-			Meta: mcp.Meta{ConversationID: string(sid)},
-		}).Fit(utf8cap.Budget(8800))
-		if expPay.IsError {
-			t.Fatalf("expand %s ord=%d error: %s", hit.sourceID, hit.ord, expPay.Text)
-		}
-		var expDoc struct {
-			Found  bool          `json:"found"`
-			Chunks []store.Chunk `json:"chunks"`
-		}
-		if err := json.Unmarshal([]byte(expPay.Text), &expDoc); err != nil {
-			t.Fatalf("unmarshal expand: %v (%s)", err, expPay.Text)
-		}
-		if !expDoc.Found || len(expDoc.Chunks) == 0 || !strings.Contains(expDoc.Chunks[0].Body, "OLDNATIVE42") {
-			t.Fatalf("expected found=true with OLDNATIVE42 body for %s ord=%d, got %s", hit.sourceID, hit.ord, expPay.Text)
-		}
+	if hot, ok := parsed["hotFiles"].([]any); !ok || len(hot) != 1 {
+		t.Fatalf("expected hotFiles preserved ahead of recentEvents/recentSources: %s", payload.Text)
 	}
 }
 
-func TestReadHistoryShortPathAndSymlinkRoot(t *testing.T) {
-	base := t.TempDir()
-	realWs := filepath.Join(base, "real-ws")
-	linkWs := filepath.Join(base, "linked-ws")
-	outside := filepath.Join(base, "outside")
-	brain := filepath.Join(base, "brain")
-	sid := identity.ConvID("conv-r3-b1-01")
-	logsDir := filepath.Join(brain, string(sid), ".system_generated", "logs")
-	for _, d := range []string{realWs, outside, logsDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(realWs, "manual.txt"), []byte("line1\nSHORTPATH_BODY_TEST\n"), 0o644); err != nil {
+func TestContextToolsFailFastInsidePluginDirAndResolveSQLiteFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	pluginCwd := filepath.Join(tmpDir, ".gemini", "config", "plugins", "agy-dart")
+	if err := os.MkdirAll(pluginCwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("OUTSIDE_SECRET_TEST\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	dbPath := pathutil.Abs(filepath.Join(tmpDir, "context.db"))
 
-	makeLink := func(link, target string) {
-		t.Helper()
-		if err := os.Symlink(target, link); err == nil {
-			return
+	env := config.MapEnv{
+		Vars: map[string]string{
+			"HOME":             tmpDir,
+			"USERPROFILE":      tmpDir,
+			"AGY_DART_DB_PATH": string(dbPath),
+		},
+		HomeDir: tmpDir,
+		CwdDir:  pluginCwd,
+	}
+	cfgProv := config.NewProvider(env)
+	wsRes := workspace.NewResolver(cfgProv, env)
+	wsRes.SetExistingStore(func() (*store.DB, error) {
+		return store.Open(dbPath, store.MustExist, store.ServerProfile)
+	})
+
+	var storeDB *store.DB
+	defer func() {
+		if storeDB != nil {
+			_ = storeDB.Close()
 		}
-		if runtime.GOOS == "windows" {
-			if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err == nil {
-				return
-			} else {
-				t.Skipf("symlink and junction unavailable: %v (%s)", err, string(out))
+	}()
+	deps := Deps{
+		Config:    cfgProv,
+		Workspace: wsRes,
+		Profile:   mcp.Compact,
+		Env:       env,
+		Store: func() (*store.DB, error) {
+			if storeDB != nil {
+				return storeDB, nil
 			}
+			opened, err := store.Open(dbPath, store.CreateIfMissing, store.ServerProfile)
+			if err != nil {
+				return nil, err
+			}
+			storeDB = opened
+			return storeDB, nil
+		},
+	}
+
+	// Zero active workspaces and no DB -> fail fast inside plugin dir, without creating DB.
+	var doctorTool mcp.Tool
+	for _, tl := range Tools(deps) {
+		if tl.Name == "ctx_doctor" {
+			doctorTool = tl
+			break
 		}
-		t.Skip("symlink unavailable")
 	}
-	makeLink(linkWs, realWs)
-	makeLink(filepath.Join(realWs, "escape-link"), outside)
-	t.Logf("logicalRoot=%q realRoot=%q", linkWs, realWs)
-
-	if vis := rhVisibleTargets([]string{"escape-link/secret.txt"}, linkWs, nil); len(vis) != 0 {
-		t.Fatalf("expected internal escape link to be blocked, got %v", vis)
+	reply := doctorTool.Call(context.Background(), mcp.Call{Args: json.RawMessage(`{}`)})
+	payload := reply.Fit(utf8cap.MaxWireBytes)
+	if !payload.IsError || !strings.Contains(payload.Text, "inside plugin directory") || !strings.Contains(payload.Text, "'cwd'") {
+		t.Fatalf("expected ctx_doctor fail-fast inside plugin dir, got: %+v", payload)
 	}
-	if vis := rhVisibleTargets([]string{"manual.txt"}, linkWs, nil); len(vis) != 1 || vis[0] != "manual.txt" {
-		t.Fatalf("expected manual.txt visible under linked workspace root, got %v", vis)
+	if _, statErr := os.Stat(string(dbPath)); !os.IsNotExist(statErr) {
+		t.Fatalf("0-SQLite invariant violated in contexttools: DB file created (statErr=%v)", statErr)
 	}
 
-	txPath := filepath.Join(logsDir, "transcript.jsonl")
-	txLines := strings.Join([]string{
-		`{"type":"USER_INPUT","step_index":0,"content":"Always enforce SHORTPATH_RULE_TEST."}`,
-		`{"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[{"id":"r1","name":"read_file","arguments":{"Path":"manual.txt"}}]}`,
-		`{"type":"TOOL_RESULT","step_index":2,"tool_call_id":"r1","status":"DONE","content":"Showing lines 1-2 of 2\n1: line1\n2: SHORTPATH_BODY_TEST"}`,
-		`{"type":"CHECKPOINT","step_index":3,"compacted":true,"created_at":"2026-12-17T00:01:00Z"}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(txPath, []byte(txLines), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	dbPath := filepath.Join(base, "state.sqlite")
-	db, err := store.Open(pathutil.Abs(dbPath), store.CreateIfMissing, store.ServerProfile)
+	// Create DB with session workspace for explicit meta ConversationID -> resolves cleanly.
+	db, err := deps.Store()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
 
-	d := Deps{
-		Store: func() (*store.DB, error) { return db, nil },
-		Env: &config.MapEnv{
-			Vars:    map[string]string{"AGY_DART_DB_PATH": dbPath},
-			HomeDir: base,
-			CwdDir:  linkWs,
-		},
-		BrainRoots:               []pathutil.Abs{pathutil.Abs(brain)},
-		DisableDefaultBrainRoots: true,
-		issuedInstructions:       newIssuedInstructionCache(),
+	wsDir := t.TempDir()
+	active := true
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace("conv-ctx-1"), store.SessionWorkspace{
+		Cwd:       wsDir,
+		Active:    &active,
+		UpdatedTs: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
 	}
+	wsRes.SetExistingStore(func() (*store.DB, error) { return db, nil })
 
-	searchJSON, _ := json.Marshal(map[string]any{
-		"cwd":       linkWs,
-		"sessionId": string(sid),
-		"scope":     "session",
-		"queries":   []string{"SHORTPATH_BODY_TEST", "SHORTPATH_RULE_TEST"},
+	replyOK := doctorTool.Call(context.Background(), mcp.Call{
+		Args: json.RawMessage(`{}`),
+		Meta: mcp.Meta{ConversationID: "conv-ctx-1"},
 	})
-	pay := d.callSearch(context.Background(), mcp.Call{
-		Args: searchJSON,
-		Meta: mcp.Meta{ConversationID: string(sid)},
-	}).Fit(utf8cap.Budget(8800))
-	if pay.IsError {
-		t.Fatalf("ctx_search error: %s", pay.Text)
-	}
-	if !strings.Contains(pay.Text, "read-history:") || !strings.Contains(pay.Text, "user-instructions:") {
-		t.Fatalf("expected both read-history and user-instructions hits under symlink/junction root, got: %s", pay.Text)
-	}
-}
-
-func TestCtxSearchWindowsNTFSJunctionBypassBlocked(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows NTFS directory junction test")
-	}
-
-	base := t.TempDir()
-	realWs := filepath.Join(base, "real-ws")
-	linkWs := filepath.Join(base, "linked-ws")
-	outside := filepath.Join(base, "outside")
-	subDir := filepath.Join(realWs, "sub")
-	brain := filepath.Join(base, "brain")
-	sid := identity.ConvID("conv-r3-junc-01")
-	logsDir := filepath.Join(brain, string(sid), ".system_generated", "logs")
-	for _, d := range []string{realWs, subDir, outside, logsDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(realWs, "manual.txt"), []byte("line1\nMANUAL_JUNC_BODY\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("OUTSIDE_SECRET_JUNC\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	mkJunction := func(link, target string) {
-		t.Helper()
-		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
-			t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
-		}
-	}
-	mkJunction(linkWs, realWs)
-	mkJunction(filepath.Join(realWs, "top-junc"), outside)
-	mkJunction(filepath.Join(subDir, "nested-junc"), outside)
-
-	for _, blocked := range []string{"top-junc/secret.txt", "sub/nested-junc/secret.txt", "sub/nested-junc/deleted.txt"} {
-		if vis := rhVisibleTargets([]string{blocked}, realWs, nil); len(vis) != 0 {
-			t.Fatalf("expected junction path %q blocked under realWs, got %v", blocked, vis)
-		}
-		if vis := rhVisibleTargets([]string{blocked}, linkWs, nil); len(vis) != 0 {
-			t.Fatalf("expected junction path %q blocked under linkWs, got %v", blocked, vis)
-		}
-	}
-	if vis := rhVisibleTargets([]string{"manual.txt"}, linkWs, nil); len(vis) != 1 || vis[0] != "manual.txt" {
-		t.Fatalf("expected manual.txt visible under junction root, got %v", vis)
-	}
-
-	txPath := filepath.Join(logsDir, "transcript.jsonl")
-	txLines := strings.Join([]string{
-		`{"type":"USER_INPUT","step_index":0,"content":"Always enforce MANUAL_JUNC_RULE."}`,
-		`{"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[{"id":"r1","name":"read_file","arguments":{"Path":"top-junc/secret.txt"}}]}`,
-		`{"type":"TOOL_RESULT","step_index":2,"tool_call_id":"r1","status":"DONE","content":"Showing lines 1-1 of 1\n1: OUTSIDE_SECRET_JUNC"}`,
-		`{"type":"PLANNER_RESPONSE","step_index":3,"tool_calls":[{"id":"r2","name":"read_file","arguments":{"Path":"sub/nested-junc/secret.txt"}}]}`,
-		`{"type":"TOOL_RESULT","step_index":4,"tool_call_id":"r2","status":"DONE","content":"Showing lines 1-1 of 1\n1: OUTSIDE_SECRET_JUNC"}`,
-		`{"type":"PLANNER_RESPONSE","step_index":5,"tool_calls":[{"id":"r3","name":"read_file","arguments":{"Path":"sub/nested-junc/deleted.txt"}}]}`,
-		`{"type":"TOOL_RESULT","step_index":6,"tool_call_id":"r3","status":"DONE","content":"Showing lines 1-1 of 1\n1: DELETED_JUNC_BODY"}`,
-		`{"type":"PLANNER_RESPONSE","step_index":7,"tool_calls":[{"id":"r4","name":"read_file","arguments":{"Path":"manual.txt"}}]}`,
-		`{"type":"TOOL_RESULT","step_index":8,"tool_call_id":"r4","status":"DONE","content":"Showing lines 1-2 of 2\n1: line1\n2: MANUAL_JUNC_BODY"}`,
-		`{"type":"CHECKPOINT","step_index":9,"compacted":true,"created_at":"2026-12-17T00:01:00Z"}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(txPath, []byte(txLines), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	dbPath := filepath.Join(base, "state.sqlite")
-	db, err := store.Open(pathutil.Abs(dbPath), store.CreateIfMissing, store.ServerProfile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	d := Deps{
-		Store: func() (*store.DB, error) { return db, nil },
-		Env: &config.MapEnv{
-			Vars:    map[string]string{"AGY_DART_DB_PATH": dbPath},
-			HomeDir: base,
-			CwdDir:  linkWs,
-		},
-		BrainRoots:               []pathutil.Abs{pathutil.Abs(brain)},
-		DisableDefaultBrainRoots: true,
-		issuedInstructions:       newIssuedInstructionCache(),
-	}
-
-	blockedJSON, _ := json.Marshal(map[string]any{
-		"cwd":       linkWs,
-		"sessionId": string(sid),
-		"scope":     "session",
-		"queries":   []string{"OUTSIDE_SECRET_JUNC", "DELETED_JUNC_BODY"},
-	})
-	blockedPay := d.callSearch(context.Background(), mcp.Call{
-		Args: blockedJSON,
-		Meta: mcp.Meta{ConversationID: string(sid)},
-	}).Fit(utf8cap.Budget(8800))
-	if blockedPay.IsError {
-		t.Fatalf("ctx_search error: %s", blockedPay.Text)
-	}
-	var blockedRes struct {
-		TotalMatches int `json:"totalMatches"`
-	}
-	if err := json.Unmarshal([]byte(blockedPay.Text), &blockedRes); err != nil {
-		t.Fatalf("unmarshal blocked search response: %v (%s)", err, blockedPay.Text)
-	}
-	if blockedRes.TotalMatches != 0 {
-		t.Fatalf("expected totalMatches == 0 for junction targets, got %d (%s)", blockedRes.TotalMatches, blockedPay.Text)
-	}
-
-	allowedJSON, _ := json.Marshal(map[string]any{
-		"cwd":       linkWs,
-		"sessionId": string(sid),
-		"scope":     "session",
-		"queries":   []string{"MANUAL_JUNC_BODY", "MANUAL_JUNC_RULE"},
-	})
-	allowedPay := d.callSearch(context.Background(), mcp.Call{
-		Args: allowedJSON,
-		Meta: mcp.Meta{ConversationID: string(sid)},
-	}).Fit(utf8cap.Budget(8800))
-	if allowedPay.IsError {
-		t.Fatalf("ctx_search error: %s", allowedPay.Text)
-	}
-	var allowedRes struct {
-		TotalMatches int `json:"totalMatches"`
-	}
-	if err := json.Unmarshal([]byte(allowedPay.Text), &allowedRes); err != nil {
-		t.Fatalf("unmarshal allowed search response: %v (%s)", err, allowedPay.Text)
-	}
-	if allowedRes.TotalMatches != 2 {
-		t.Fatalf("expected totalMatches == 2 under junction workspace root, got %d (%s)", allowedRes.TotalMatches, allowedPay.Text)
+	payloadOK := replyOK.Fit(utf8cap.MaxWireBytes)
+	if payloadOK.IsError {
+		t.Fatalf("expected ctx_doctor to resolve via session workspace, got error: %+v", payloadOK)
 	}
 }

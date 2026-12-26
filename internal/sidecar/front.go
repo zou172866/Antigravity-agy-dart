@@ -1,11 +1,11 @@
 package sidecar
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +15,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+
+	json "github.com/goccy/go-json"
 
 	"agy-dart/internal/config"
 	"agy-dart/internal/store"
@@ -101,6 +103,7 @@ type Front struct {
 	Guards           []Guard
 	PageCSP          string
 	ExtraPageHeaders map[string]string
+	AssetHeaders     func(routePath string) map[string]string
 	Preload          func() []byte
 	NotFoundBody     string
 }
@@ -152,13 +155,16 @@ func StandaloneFront(token string) Front {
 	}
 }
 
-func SidecarAppFront(uiToken string, preloadFn func() []byte) Front {
+func SidecarAppFront(uiToken string, preloadFn func() []byte) (Front, error) {
 	if preloadFn == nil {
 		preloadFn = func() []byte {
 			return []byte("/* sidecar preload fallback */\n")
 		}
 	}
-	csrfTok, _ := GenerateToken()
+	csrfTok, err := GenerateToken()
+	if err != nil {
+		return Front{}, fmt.Errorf("generate csrf token: %w", err)
+	}
 	return Front{
 		Name:      "sidecar-app",
 		Mode:      ModeSidecarApp,
@@ -189,7 +195,7 @@ func SidecarAppFront(uiToken string, preloadFn func() []byte) Front {
 			guardSidecarMethod,
 			guardBodyLength,
 		},
-	}
+	}, nil
 }
 
 func guardHost(r *http.Request, _ Route) *Refusal {
@@ -328,77 +334,110 @@ func guardSidecarMethod(r *http.Request, route Route) *Refusal {
 	return nil
 }
 
-func eqFoldASCII(s, lower string) bool {
-	if len(s) != len(lower) {
+func isValidPort(portStr string) bool {
+	if len(portStr) == 0 || len(portStr) > 5 {
 		return false
 	}
-	for i := 0; i < len(lower); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
+	p := 0
+	for i := 0; i < len(portStr); i++ {
+		c := portStr[i]
+		if c < '0' || c > '9' {
+			return false
 		}
-		if c != lower[i] {
+		p = p*10 + int(c-'0')
+	}
+	return p >= 1 && p <= 65535
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
 			return false
 		}
 	}
 	return true
 }
 
-func isRE2Space(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
-}
-
-func isLocalHost(s string) bool {
-	var rest string
+func matchLocalHostPort(s string) (host, port string, ok bool) {
 	switch {
 	case len(s) >= 9 && s[:9] == "127.0.0.1":
-		rest = s[9:]
-	case len(s) >= 9 && eqFoldASCII(s[:9], "localhost"):
-		rest = s[9:]
+		host = s[:9]
+		s = s[9:]
+	case len(s) >= 9 && asciiEqualFold(s[:9], "localhost"):
+		host = s[:9]
+		s = s[9:]
 	case len(s) >= 5 && s[:5] == "[::1]":
-		rest = s[5:]
+		host = s[:5]
+		s = s[5:]
 	default:
+		return "", "", false
+	}
+	if s == "" {
+		return host, "", true
+	}
+	if s[0] != ':' || !isValidPort(s[1:]) {
+		return "", "", false
+	}
+	return host, s[1:], true
+}
+
+func parseLocalHostPort(s string) (host, port string, ok bool) {
+	host, port, ok = matchLocalHostPort(s)
+	if !ok {
+		return "", "", false
+	}
+	if host == "[::1]" {
+		host = "::1"
+	}
+	return host, port, true
+}
+
+func isASCIIHTTPScheme(s string) (rest string, isHTTP bool, ok bool) {
+	if len(s) >= 7 && asciiEqualFold(s[:7], "http://") {
+		return s[7:], true, true
+	}
+	if len(s) >= 8 && asciiEqualFold(s[:8], "https://") {
+		return s[8:], false, true
+	}
+	return "", false, false
+}
+
+func isJSONContentTypePrefix(s string) bool {
+	const prefix = "application/json"
+	if len(s) < len(prefix) || !asciiEqualFold(s[:len(prefix)], prefix) {
 		return false
 	}
-	if len(rest) == 0 {
+	if len(s) == len(prefix) {
 		return true
 	}
-	if rest[0] != ':' || len(rest) < 2 || len(rest) > 6 {
-		return false
-	}
-	for i := 1; i < len(rest); i++ {
-		if rest[i] < '0' || rest[i] > '9' {
+	rest := s[len(prefix):]
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case ';':
+			return true
+		case ' ', '\t', '\n', '\f', '\r':
+			continue
+		default:
 			return false
 		}
 	}
-	return true
-}
-
-func isLocalOrigin(s string) bool {
-	switch {
-	case len(s) >= 7 && eqFoldASCII(s[:7], "http://"):
-		return isLocalHost(s[7:])
-	case len(s) >= 8 && eqFoldASCII(s[:8], "https://"):
-		return isLocalHost(s[8:])
-	default:
-		return false
-	}
-}
-
-func isJSONContentType(s string) bool {
-	const prefix = "application/json"
-	if len(s) < len(prefix) || !eqFoldASCII(s[:len(prefix)], prefix) {
-		return false
-	}
-	i := len(prefix)
-	for i < len(s) && isRE2Space(s[i]) {
-		i++
-	}
-	return i == len(s) || s[i] == ';'
+	return false
 }
 
 func IsAllowedHostHeader(hostHeader string) bool {
-	return isLocalHost(strings.TrimSpace(hostHeader))
+	trimmed := strings.TrimSpace(hostHeader)
+	_, _, ok := matchLocalHostPort(trimmed)
+	return ok
 }
 
 func IsAllowedOriginHeader(originHeader, hostHeader string) bool {
@@ -406,31 +445,35 @@ func IsAllowedOriginHeader(originHeader, hostHeader string) bool {
 	if trimmed == "" {
 		return true
 	}
-	if !isLocalOrigin(trimmed) {
+	rest, isHTTP, ok := isASCIIHTTPScheme(trimmed)
+	if !ok {
 		return false
 	}
-	originURL, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(originURL.Scheme, "http") {
+	originHost, originPort, ok := parseLocalHostPort(rest)
+	if !ok || !isHTTP {
 		return false
 	}
 	trimmedHost := strings.TrimSpace(hostHeader)
 	if trimmedHost != "" {
-		reqHostURL, err := url.Parse("http://" + trimmedHost)
-		if err != nil {
+		reqHost, reqPort, hostOK := parseLocalHostPort(trimmedHost)
+		if !hostOK {
+			reqHostURL, err := url.Parse("http://" + trimmedHost)
+			if err != nil {
+				return false
+			}
+			reqHost = reqHostURL.Hostname()
+			reqPort = reqHostURL.Port()
+		}
+		if !asciiEqualFold(originHost, reqHost) && !strings.EqualFold(originHost, reqHost) {
 			return false
 		}
-		if !strings.EqualFold(originURL.Hostname(), reqHostURL.Hostname()) {
-			return false
-		}
-		originPort := originURL.Port()
 		if originPort == "" {
 			originPort = "80"
 		}
-		hostPort := reqHostURL.Port()
-		if hostPort == "" {
-			hostPort = "80"
+		if reqPort == "" {
+			reqPort = "80"
 		}
-		if originPort != hostPort {
+		if originPort != reqPort {
 			return false
 		}
 	}
@@ -443,7 +486,7 @@ func IsAllowedRefererHeader(refererHeader, hostHeader string) bool {
 		return true
 	}
 	refURL, err := url.Parse(trimmed)
-	if err != nil || refURL.Scheme == "" || refURL.Host == "" {
+	if err != nil || refURL.Scheme == "" || refURL.Host == "" || refURL.User != nil {
 		return false
 	}
 	return IsAllowedOriginHeader(refURL.Scheme+"://"+refURL.Host, hostHeader)
@@ -461,7 +504,7 @@ func IsCrossSiteFetchHeader(secFetchSite string, allowSameSite bool) bool {
 }
 
 func IsJSONContentType(ct string) bool {
-	return isJSONContentType(strings.TrimSpace(ct))
+	return isJSONContentTypePrefix(strings.TrimSpace(ct))
 }
 
 func TimingSafeTokenMatch(provided, expected string) bool {
@@ -499,12 +542,12 @@ func ReadBoundedJSONBody(r *http.Request, maxBytes int64) (map[string]any, int, 
 	if int64(len(raw)) > maxBytes {
 		return nil, http.StatusRequestEntityTooLarge, ErrBodyTooLarge
 	}
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return map[string]any{}, 0, nil
 	}
 	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
 	obj, ok := parsed.(map[string]any)
@@ -527,11 +570,6 @@ func WriteJSON(w http.ResponseWriter, status int, payload any, extraHeaders ...m
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-type cachedAsset struct {
-	data        []byte
-	contentType string
-}
-
 func NewHandler(
 	routes []Route,
 	f Front,
@@ -544,18 +582,22 @@ func NewHandler(
 		routeMap[rt.Path] = rt
 	}
 
-	var uiAssets map[string]cachedAsset
+	type cachedAsset struct {
+		data        []byte
+		contentType string
+	}
+	var assetCache map[string]cachedAsset
 	if assets != nil {
-		uiAssets = make(map[string]cachedAsset)
+		assetCache = make(map[string]cachedAsset)
 		_ = fs.WalkDir(assets, "ui", func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
 			}
-			data, readErr := fs.ReadFile(assets, p)
-			if readErr != nil {
+			data, rErr := fs.ReadFile(assets, p)
+			if rErr != nil {
 				return nil
 			}
-			uiAssets[p] = cachedAsset{
+			assetCache[p] = cachedAsset{
 				data:        data,
 				contentType: assetContentType(p),
 			}
@@ -590,6 +632,7 @@ func NewHandler(
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
 			if f.PageCSP != "" {
 				w.Header().Set("Content-Security-Policy", f.PageCSP)
 			}
@@ -609,6 +652,7 @@ func NewHandler(
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.WriteHeader(http.StatusOK)
 			if f.Preload != nil {
 				_, _ = w.Write(f.Preload())
@@ -621,23 +665,38 @@ func NewHandler(
 			if !runGuards(w, r, rt) {
 				return
 			}
-			cleaned := path.Clean(reqPath)
-			if !strings.HasPrefix(cleaned, "/ui/") || strings.ContainsRune(reqPath, '\\') || assets == nil {
-				w.Header().Set("X-Content-Type-Options", "nosniff")
+			cleanRel := strings.TrimPrefix(path.Clean(reqPath), "/")
+			if !strings.HasPrefix(cleanRel, "ui/") || strings.Contains(cleanRel, "..") || assets == nil {
 				http.Error(w, f.NotFoundBody, http.StatusNotFound)
 				return
 			}
-			cleanRel := strings.TrimPrefix(cleaned, "/")
-			asset, ok := uiAssets[cleanRel]
-			if !ok {
-				http.Error(w, f.NotFoundBody, http.StatusNotFound)
-				return
+			var (
+				data        []byte
+				contentType string
+			)
+			if cached, ok := assetCache[cleanRel]; ok {
+				data = cached.data
+				contentType = cached.contentType
+			} else {
+				var err error
+				data, err = fs.ReadFile(assets, cleanRel)
+				if err != nil {
+					http.Error(w, f.NotFoundBody, http.StatusNotFound)
+					return
+				}
+				contentType = assetContentType(cleanRel)
 			}
-			w.Header().Set("Content-Type", asset.contentType)
+			w.Header().Set("Content-Type", contentType)
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			if f.AssetHeaders != nil {
+				for k, v := range f.AssetHeaders(reqPath) {
+					w.Header().Set(k, v)
+				}
+			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(asset.data)
+			_, _ = w.Write(data)
 			return
 		}
 

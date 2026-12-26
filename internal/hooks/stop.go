@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"agy-dart/internal/lazyre"
 	"bufio"
 	"context"
 	"crypto/sha256"
@@ -14,10 +15,10 @@ import (
 	"time"
 
 	"agy-dart/internal/config"
+	"agy-dart/internal/handoff"
 	"agy-dart/internal/hostapi"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/keepalive"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/lease"
 	"agy-dart/internal/memorybank"
 	"agy-dart/internal/notify"
@@ -71,8 +72,10 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 		}
 	}
 
-	sumDBEnv, _ := rt.Env.Lookup("AGY_DART_SUMMARY_DB_PATH")
-	if sumDBEnv == "" {
+	var sumDBEnv string
+	if rt != nil && rt.Env != nil {
+		sumDBEnv, _ = rt.Env.Lookup("AGY_DART_SUMMARY_DB_PATH")
+	} else {
 		sumDBEnv = os.Getenv("AGY_DART_SUMMARY_DB_PATH")
 	}
 	allowDefaultSummaryDB := strings.TrimSpace(sumDBEnv) != "" || rt.Config.SourceOf("dbPath") == config.SourceDefault
@@ -172,6 +175,35 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 
 		policy := keepalive.Resolve(keepaliveSources(rt.Config, detectedSubagent, convEnabled, convMax))
 		_ = policy
+
+		if sw, ok, _ := store.GetMeta(tx.Q, store.KeySessionWorkspace(c.ID.Direct)); ok {
+			inactive := false
+			sw.Active = &inactive
+			sw.UpdatedTs = nowMs
+			if sw.Cwd == "" && sw.Workspace != "" {
+				sw.Cwd = sw.Workspace
+			}
+			if sw.Workspace == "" && sw.Cwd != "" {
+				sw.Workspace = sw.Cwd
+			}
+			if detectedSubagent && !sw.IsSubagent {
+				sw.IsSubagent = true
+			}
+			if sw.RootSessionID == "" && c.ID.Root != "" {
+				sw.RootSessionID = c.ID.Root
+			}
+			_ = store.SetMeta(tx.Q, store.KeySessionWorkspace(c.ID.Direct), sw)
+		} else if c.Cwd != "" && !pathutil.InsideInstalledPlugin(c.Cwd) {
+			inactive := false
+			_ = store.SetMeta(tx.Q, store.KeySessionWorkspace(c.ID.Direct), store.SessionWorkspace{
+				Workspace:     string(c.Cwd),
+				Cwd:           string(c.Cwd),
+				Active:        &inactive,
+				UpdatedTs:     nowMs,
+				IsSubagent:    detectedSubagent,
+				RootSessionID: c.ID.Root,
+			})
+		}
 
 		return store.UpdateLease(tx, c.ID.Direct, func(old lease.Lease) (lease.Lease, bool) {
 			if old.UpdatedTs == 0 && !rt.Config.StallWatchdog && !rt.Config.TTLDesktopNotify && !watermarkNotifyActive && !policy.Enabled && !detectedSubagent {
@@ -297,7 +329,7 @@ func (h stopHandler) runMemoryAutoDistill(rt *Runtime, c Call, db *store.DB, exi
 	}
 	if workDir == "" {
 		if sw, ok, _ := store.GetMeta(db.Q, store.KeySessionWorkspace(c.ID.Direct)); ok {
-			workDir = sw.Workspace
+			workDir = sw.Dir()
 		}
 	}
 	if workDir == "" {
@@ -314,38 +346,57 @@ func (h stopHandler) runMemoryAutoDistill(rt *Runtime, c Call, db *store.DB, exi
 		return
 	}
 
-	cp, cpErr := db.Checkpoint(c.ID.Session)
+	cpSessionID := c.ID.Session
+	cp, cpErr := db.CheckpointRaw(c.ID.Session)
 	if (cpErr != nil || (cp.ModifiedFileCount == 0 && cp.LastTest == nil && cp.LastBuild == nil)) && c.ID.Direct != "" {
-		if convCP, cErr := db.Checkpoint(identity.SessionID(c.ID.Direct)); cErr == nil {
+		if convCP, cErr := db.CheckpointRaw(identity.SessionID(c.ID.Direct)); cErr == nil {
 			cp = convCP
+			cpSessionID = identity.SessionID(c.ID.Direct)
 		}
 	}
 
 	if cp.ModifiedFileCount > 0 || cp.LastTest != nil || cp.LastBuild != nil {
+		roots, includeDefault, lookupEnv := envBrainRootsAndDefault(rt.Env, inferBrainRootsFromTranscriptPath(c.Transcript, c.ID.Direct))
+		restoredCP := handoff.RestoreLegacyCheckpoint(c.ID.Direct, cp, handoff.LegacyCheckEvidenceOptions{
+			CheckpointSessionID: string(cpSessionID),
+			TranscriptPath:      c.Transcript,
+			BrainRoots:          roots,
+			IncludeDefaultRoots: includeDefault,
+			LookupEnv:           lookupEnv,
+		})
+
+		_, dErr := bank.DistillSession(rt.Ctx, db, memorybank.DistillInput{
+			Trigger:        "stop",
+			ConversationID: string(c.ID.Direct),
+			Checkpoint:     &restoredCP,
+			Now:            time.UnixMilli(rt.Now()).UTC(),
+		})
+		rt.Diag.Err("stop_memory_pitfalls", dErr)
+
 		fpRaw, _ := json.Marshal(struct {
 			UpdatedAt string `json:"u"`
 			ModCount  int    `json:"m"`
 			LastTest  any    `json:"t"`
 			LastBuild any    `json:"b"`
 		}{
-			UpdatedAt: cp.UpdatedAt,
-			ModCount:  cp.ModifiedFileCount,
-			LastTest:  cp.LastTest,
-			LastBuild: cp.LastBuild,
+			UpdatedAt: restoredCP.UpdatedAt,
+			ModCount:  restoredCP.ModifiedFileCount,
+			LastTest:  restoredCP.LastTest,
+			LastBuild: restoredCP.LastBuild,
 		})
 		sum := sha256.Sum256(fpRaw)
 		fp := hex.EncodeToString(sum[:6])
 
 		var parts []string
-		if len(cp.ModifiedFiles) > 0 {
-			limit := min(6, len(cp.ModifiedFiles))
-			parts = append(parts, "modified: "+strings.Join(cp.ModifiedFiles[:limit], ", "))
+		if len(restoredCP.ModifiedFiles) > 0 {
+			limit := min(6, len(restoredCP.ModifiedFiles))
+			parts = append(parts, "modified: "+strings.Join(restoredCP.ModifiedFiles[:limit], ", "))
 		}
-		if cp.LastTest != nil {
-			parts = append(parts, fmt.Sprintf("test: %s (%s)", cp.LastTest.Command, cp.LastTest.Outcome))
+		if restoredCP.LastTest != nil {
+			parts = append(parts, fmt.Sprintf("test: %s (%s)", restoredCP.LastTest.Command, restoredCP.LastTest.Outcome))
 		}
-		if cp.LastBuild != nil {
-			parts = append(parts, fmt.Sprintf("build: %s (%s)", cp.LastBuild.Command, cp.LastBuild.Outcome))
+		if restoredCP.LastBuild != nil {
+			parts = append(parts, fmt.Sprintf("build: %s (%s)", restoredCP.LastBuild.Command, restoredCP.LastBuild.Outcome))
 		}
 		if len(parts) > 0 {
 			entry := fmt.Sprintf("<!-- fp:%s -->\n- [%s] %s", fp, time.UnixMilli(rt.Now()).UTC().Format(time.RFC3339), strings.Join(parts, "; "))

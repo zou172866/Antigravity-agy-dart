@@ -2,9 +2,12 @@ package watchdog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +54,7 @@ type Deps struct {
 	Distiller     Distiller
 	Log           *diag.Log
 	StatFn        func(path string) (os.FileInfo, error)
+	ReadTailFn    func(path pathutil.Abs, maxBytes int64) (transcript.Tail, error)
 	NowWallMs     func() int64
 	NowMono       func() time.Duration
 	StaleLeaseMs  int64
@@ -146,35 +150,67 @@ type ActionResult struct {
 	Error          string          `json:"error,omitempty"`
 }
 
+type shortCliffResult struct {
+	blocked     bool
+	postCompact bool
+}
+
+type shortCliffEntry struct {
+	blocked        bool
+	postCompact    bool
+	checkedAt      int64
+	alertCheckedAt int64
+	alertOnly      bool
+}
+
+const maxShortCliffCacheEntries = 256
+
+const (
+	maxIdleLeaseRetentionMs    int64 = 24 * 60 * 60 * 1000
+	maxIdleLeaseRetentionCount       = 256
+	idleLeaseOverflowMinAgeMs  int64 = 30 * 60 * 1000
+	idleLeasePruneIntervalMs   int64 = 5 * 60 * 1000
+)
+
 type Monitor struct {
 	deps          Deps
 	statFn        func(path string) (os.FileInfo, error)
+	readTailFn    func(path pathutil.Abs, maxBytes int64) (transcript.Tail, error)
 	nowWallMs     func() int64
 	nowMono       func() time.Duration
 	monoOrigin    time.Time
 	staleLeaseMs  int64
 	orphanTurn0Ms int64
 
-	tickMu         sync.Mutex
-	kaMu           sync.Mutex
-	mu             sync.RWMutex
-	clock          driftClock
-	convMem        map[identity.ConvID]*convMemState
-	kaOverrides    map[identity.ConvID]store.KeepaliveConvState
-	lastStatus     Status
-	statCalls      atomic.Int64
-	keepaliveBusy  atomic.Int32
-	hasPoller      atomic.Bool
-	desktopOver    *bool
-	globalKAMax    *int
-	globalKASet    bool
-	coldTripGlobal bool
+	tickMu               sync.Mutex
+	kaMu                 sync.Mutex
+	kaPersistMu          sync.Mutex
+	mu                   sync.RWMutex
+	clock                driftClock
+	lastIdleLeasePruneTs int64
+	convMem              map[identity.ConvID]*convMemState
+	kaOverrides          map[identity.ConvID]store.KeepaliveConvState
+	shortCliffCache      map[string]shortCliffEntry
+	shortCliffOrder      []string
+	lastStatus           Status
+	statCalls            atomic.Int64
+	tailReadCount        atomic.Int64
+	keepaliveBusy        atomic.Int32
+	hasPoller            atomic.Bool
+	desktopOver          *bool
+	globalKAMax          *int
+	globalKASet          bool
+	coldTripGlobal       bool
 }
 
 func New(deps Deps) *Monitor {
 	statFn := deps.StatFn
 	if statFn == nil {
 		statFn = os.Stat
+	}
+	readTailFn := deps.ReadTailFn
+	if readTailFn == nil {
+		readTailFn = transcript.ReadTail
 	}
 	nowWall := deps.NowWallMs
 	if nowWall == nil {
@@ -193,20 +229,28 @@ func New(deps Deps) *Monitor {
 	if orphanMs <= 0 {
 		orphanMs = defaultOrphanTurn0Ms
 	}
-	return &Monitor{
-		deps:          deps,
-		statFn:        statFn,
-		nowWallMs:     nowWall,
-		nowMono:       nowMono,
-		monoOrigin:    origin,
-		staleLeaseMs:  staleMs,
-		orphanTurn0Ms: orphanMs,
-		convMem:       make(map[identity.ConvID]*convMemState),
-		kaOverrides:   make(map[identity.ConvID]store.KeepaliveConvState),
+	m := &Monitor{
+		deps:            deps,
+		statFn:          statFn,
+		readTailFn:      readTailFn,
+		nowWallMs:       nowWall,
+		nowMono:         nowMono,
+		monoOrigin:      origin,
+		staleLeaseMs:    staleMs,
+		orphanTurn0Ms:   orphanMs,
+		convMem:         make(map[identity.ConvID]*convMemState),
+		kaOverrides:     make(map[identity.ConvID]store.KeepaliveConvState),
+		shortCliffCache: make(map[string]shortCliffEntry),
 		lastStatus: Status{
 			Sessions: make(map[identity.ConvID]SessionStatus),
 		},
 	}
+	m.loadKeepaliveState()
+	return m
+}
+
+func (m *Monitor) TailReadCount() int64 {
+	return m.tailReadCount.Load()
 }
 
 func (m *Monitor) Run(ctx context.Context) {
@@ -427,9 +471,11 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 		if err != nil && m.deps.Log != nil {
 			m.deps.Log.Err("watchdog.AllLeases", err)
 		}
+		leases = m.pruneExpiredIdleLeases(ctx, leases, nowWall)
 	}
 
-	obs := m.observe(ctx, leases, nowWall)
+	resolvedGlobalMax, globalKASet := m.resolveGlobalKeepaliveMax(cfg)
+	obs := m.observe(ctx, leases, cfg, resolvedGlobalMax, globalKASet, nowWall)
 
 	m.mu.Lock()
 	memSnap := make(map[identity.ConvID]*convMemState, len(leases))
@@ -453,7 +499,6 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 	lastSleepJumpMs := m.clock.lastSleepJumpMs
 	m.mu.Unlock()
 
-	resolvedGlobalMax, globalKASet := m.resolveGlobalKeepaliveMax(cfg)
 	var globalKAMax *int
 	if globalKASet {
 		v := resolvedGlobalMax
@@ -497,7 +542,124 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 	return status
 }
 
-func (m *Monitor) observe(ctx context.Context, leases []store.LeaseRow, nowWall int64) map[identity.ConvID]convObservation {
+func (m *Monitor) deleteLeaseIfUnchanged(
+	ctx context.Context,
+	cid identity.ConvID,
+	expectUpdatedTs int64,
+	expectPhase lease.Phase,
+) (deleted bool, current *lease.Lease) {
+	if m.deps.DB == nil {
+		return false, nil
+	}
+	err := m.deps.DB.Update(ctx, func(tx *store.Tx) error {
+		var txErr error
+		deleted, current, txErr = store.DeleteLeaseIfUnchanged(tx, cid, expectUpdatedTs, expectPhase)
+		return txErr
+	})
+	if err != nil {
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.deleteLeaseIfUnchanged", err)
+		}
+		return false, nil
+	}
+	if deleted {
+		m.mu.Lock()
+		if cm, ok := m.convMem[cid]; ok && !cm.Keepalive.InFlight {
+			delete(m.convMem, cid)
+		}
+		m.mu.Unlock()
+	}
+	return deleted, current
+}
+
+func (m *Monitor) pruneExpiredIdleLeases(ctx context.Context, leases []store.LeaseRow, nowWall int64) []store.LeaseRow {
+	if m.deps.DB == nil || len(leases) == 0 {
+		return leases
+	}
+	if m.lastIdleLeasePruneTs > 0 && nowWall-m.lastIdleLeasePruneTs < idleLeasePruneIntervalMs {
+		return leases
+	}
+	m.lastIdleLeasePruneTs = nowWall
+
+	kept := make([]store.LeaseRow, 0, len(leases))
+	var prunableIdle []store.LeaseRow
+	for _, row := range leases {
+		l := row.Lease
+		cid := row.ConvID
+		if cid == "" {
+			cid = l.ConversationID
+		}
+		isPrunableIdle := l.Phase == lease.Idle && l.Subphase != "stopped_bg_pending"
+		if isPrunableIdle && (l.UpdatedTs <= 0 || nowWall-l.UpdatedTs > maxIdleLeaseRetentionMs) {
+			deleted, cur := m.deleteLeaseIfUnchanged(ctx, cid, l.UpdatedTs, l.Phase)
+			if deleted {
+				continue
+			}
+			if cur != nil {
+				kept = append(kept, store.LeaseRow{ConvID: cid, Lease: *cur})
+				continue
+			}
+		}
+		if isPrunableIdle {
+			prunableIdle = append(prunableIdle, row)
+		}
+		kept = append(kept, row)
+	}
+
+	if len(prunableIdle) <= maxIdleLeaseRetentionCount {
+		return kept
+	}
+
+	sort.Slice(prunableIdle, func(i, j int) bool {
+		if prunableIdle[i].Lease.UpdatedTs != prunableIdle[j].Lease.UpdatedTs {
+			return prunableIdle[i].Lease.UpdatedTs > prunableIdle[j].Lease.UpdatedTs
+		}
+		return prunableIdle[i].ConvID < prunableIdle[j].ConvID
+	})
+
+	overflowByID := make(map[identity.ConvID]store.LeaseRow)
+	for i := maxIdleLeaseRetentionCount; i < len(prunableIdle); i++ {
+		cand := prunableIdle[i]
+		if nowWall-cand.Lease.UpdatedTs >= idleLeaseOverflowMinAgeMs {
+			overflowByID[cand.ConvID] = cand
+		}
+	}
+	if len(overflowByID) == 0 {
+		return kept
+	}
+
+	finalKept := make([]store.LeaseRow, 0, len(kept))
+	for _, row := range kept {
+		cid := row.ConvID
+		if cid == "" {
+			cid = row.Lease.ConversationID
+		}
+		if ov, ok := overflowByID[cid]; ok && ov.Lease.UpdatedTs == row.Lease.UpdatedTs && ov.Lease.Phase == row.Lease.Phase {
+			deleted, cur := m.deleteLeaseIfUnchanged(ctx, cid, row.Lease.UpdatedTs, row.Lease.Phase)
+			if deleted {
+				continue
+			}
+			if cur != nil {
+				finalKept = append(finalKept, store.LeaseRow{ConvID: cid, Lease: *cur})
+				continue
+			}
+		}
+		finalKept = append(finalKept, row)
+	}
+	return finalKept
+}
+
+func (m *Monitor) observe(
+	ctx context.Context,
+	leases []store.LeaseRow,
+	cfg config.Snapshot,
+	resolvedGlobalMax int,
+	globalKASet bool,
+	nowWall int64,
+) map[identity.ConvID]convObservation {
+	cfgExplicit := cfg.SourceOf("ttlKeepalive") != config.SourceDefault ||
+		cfg.SourceOf("ttlKeepaliveMaxCount") != config.SourceDefault
+
 	out := make(map[identity.ConvID]convObservation, len(leases))
 	for _, row := range leases {
 		l := row.Lease
@@ -520,16 +682,42 @@ func (m *Monitor) observe(ctx context.Context, leases []store.LeaseRow, nowWall 
 				}
 				m.mu.RUnlock()
 			}
-			if m.deps.Host != nil {
+			m.mu.RLock()
+			o.ColdMissTripped = m.coldTripGlobal
+			distilled := false
+			if cm, ok := m.convMem[cid]; ok {
+				distilled = cm.Distilled
+			}
+			m.mu.RUnlock()
+
+			needDistill := m.deps.Distiller != nil && !distilled
+			needKeepaliveSummary := false
+			if !l.IsSubagent && l.Subphase == "stopped" {
+				var convEnabled *bool
+				var convMax *int
+				if o.KeepaliveConv != nil {
+					convEnabled = o.KeepaliveConv.Enabled
+					convMax = o.KeepaliveConv.MaxCount
+				}
+				policy := keepalive.Resolve(keepalive.Sources{
+					IsSubagent:        l.IsSubagent,
+					ConvEnabled:       convEnabled,
+					ConvMax:           convMax,
+					GlobalMax:         resolvedGlobalMax,
+					GlobalMaxExplicit: globalKASet,
+					ConfigEnabled:     cfg.TTLKeepalive,
+					ConfigMaxCount:    cfg.TTLKeepaliveMaxCount,
+					ConfigExplicit:    cfgExplicit,
+				})
+				needKeepaliveSummary = policy.Enabled
+			}
+			if m.deps.Host != nil && (needDistill || needKeepaliveSummary) {
 				if sum, ok := m.deps.Host.Summary(cid); ok && sum.Found {
 					o.Killed = sum.Killed
 					o.Archived = sum.Archived
 					o.ArchiveSummary = sum.Title
 				}
 			}
-			m.mu.RLock()
-			o.ColdMissTripped = m.coldTripGlobal
-			m.mu.RUnlock()
 			out[cid] = o
 			continue
 		}
@@ -559,7 +747,6 @@ func (m *Monitor) observe(ctx context.Context, leases []store.LeaseRow, nowWall 
 				needTail := size > 0 && (size != mem.LastInspectedSize || mtimeMs != mem.LastInspectedMtimeMs)
 				if !needTail {
 					o.Terminal = mem.LastTerminal
-					o.TerminalReason = mem.LastTerminalReason
 					o.HasAssistantSteps = mem.LastHasAssistantSteps
 				}
 				sleepGrace := mem.SleepGraceMs
@@ -611,6 +798,8 @@ func (m *Monitor) apply(ctx context.Context, acts []action, nowWall int64) {
 			m.applyNotify(ctx, a, nowWall)
 		case fireKeepalive:
 			m.applyKeepalive(ctx, a, nowWall)
+		case notifyKeepaliveExhausted:
+			m.applyKeepaliveExhausted(ctx, a, nowWall)
 		case distillArchive:
 			m.applyDistill(ctx, a)
 		}
@@ -690,9 +879,181 @@ func (m *Monitor) applyNotify(ctx context.Context, a sendNotify, nowWall int64) 
 	}
 }
 
+func shortCliffCacheKey(convID identity.ConvID, idleAnchorTs int64) string {
+	return fmt.Sprintf("%s:%d", convID, idleAnchorTs)
+}
+
+func (m *Monitor) deleteShortCliffCache(convID identity.ConvID, idleAnchorTs int64) {
+	key := shortCliffCacheKey(convID, idleAnchorTs)
+	m.mu.Lock()
+	delete(m.shortCliffCache, key)
+	m.removeShortCliffOrderLocked(key)
+	m.mu.Unlock()
+}
+
+func (m *Monitor) removeShortCliffOrderLocked(key string) {
+	n := 0
+	for _, k := range m.shortCliffOrder {
+		if k != key {
+			m.shortCliffOrder[n] = k
+			n++
+		}
+	}
+	clear(m.shortCliffOrder[n:])
+	m.shortCliffOrder = m.shortCliffOrder[:n]
+}
+
+// /compact does not advance the idle anchor. Persist postCompact and full blocked verdicts
+// across ticks; negative results stay scoped to the current tick only, and an alertOnly
+// probe never overwrites a cached full analysis.
+func (m *Monitor) evaluateShortCliffGuard(convID identity.ConvID, transcriptPath string, idleAnchorTs, nowWall int64, alertOnly bool) shortCliffResult {
+	txRaw := strings.TrimSpace(transcriptPath)
+	if convID == "" || txRaw == "" {
+		return shortCliffResult{}
+	}
+	key := shortCliffCacheKey(convID, idleAnchorTs)
+
+	m.mu.RLock()
+	cached, hasCached := m.shortCliffCache[key]
+	m.mu.RUnlock()
+	if hasCached {
+		hit := cached.postCompact
+		if !hit {
+			if alertOnly {
+				hit = cached.alertCheckedAt == nowWall || cached.checkedAt == nowWall
+			} else {
+				hit = !cached.alertOnly && (cached.blocked || cached.checkedAt == nowWall)
+			}
+		}
+		if hit {
+			if alertOnly && !cached.postCompact {
+				return shortCliffResult{}
+			}
+			return shortCliffResult{blocked: cached.blocked, postCompact: cached.postCompact}
+		}
+	}
+
+	remember := func(res shortCliffResult) shortCliffResult {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if alertOnly && !res.postCompact {
+			if existing, ok := m.shortCliffCache[key]; ok && !existing.alertOnly {
+				existing.alertCheckedAt = nowWall
+				m.shortCliffCache[key] = existing
+				return res
+			}
+		}
+		if _, exists := m.shortCliffCache[key]; !exists && len(m.shortCliffCache) >= maxShortCliffCacheEntries {
+			for len(m.shortCliffOrder) > 0 && len(m.shortCliffCache) >= maxShortCliffCacheEntries {
+				oldest := m.shortCliffOrder[0]
+				m.shortCliffOrder = m.shortCliffOrder[1:]
+				delete(m.shortCliffCache, oldest)
+			}
+		}
+		if _, exists := m.shortCliffCache[key]; !exists {
+			m.removeShortCliffOrderLocked(key)
+			m.shortCliffOrder = append(m.shortCliffOrder, key)
+		}
+		m.shortCliffCache[key] = shortCliffEntry{
+			blocked:        res.blocked,
+			postCompact:    res.postCompact,
+			checkedAt:      nowWall,
+			alertCheckedAt: nowWall,
+			alertOnly:      alertOnly,
+		}
+		return res
+	}
+
+	absPath, err := pathutil.Resolve("", txRaw)
+	if err != nil {
+		return shortCliffResult{}
+	}
+	m.tailReadCount.Add(1)
+	tail, err := m.readTailFn(absPath, 131072)
+	if err != nil || len(tail.Steps) == 0 {
+		return remember(shortCliffResult{})
+	}
+	postCompact := transcript.InspectLatestTurn(tail.Steps).HasCompactionAfterLastPlanner
+	return remember(shortCliffResult{postCompact: postCompact})
+}
+
+func (m *Monitor) clearCompactedContext(ctx context.Context, convID identity.ConvID, cur lease.Lease) {
+	if m.deps.DB == nil || cur.ContextTokens <= 0 {
+		return
+	}
+	_ = m.deps.DB.Update(ctx, func(tx *store.Tx) error {
+		return store.UpdateLease(tx, convID, func(old lease.Lease) (lease.Lease, bool) {
+			if old.UpdatedTs != cur.UpdatedTs || old.Phase != cur.Phase || old.ContextTokens <= 0 {
+				return old, false
+			}
+			old.ContextTokens = 0
+			return old, true
+		})
+	})
+}
+
+func (m *Monitor) skipCompactedAlert(ctx context.Context, l lease.Lease, idleAnchorTs, nowWall int64) bool {
+	guard := m.evaluateShortCliffGuard(l.ConversationID, l.TranscriptPath, idleAnchorTs, nowWall, true)
+	if !guard.postCompact {
+		return false
+	}
+	m.clearCompactedContext(ctx, l.ConversationID, l)
+	return true
+}
+
+func (m *Monitor) applyKeepaliveExhausted(ctx context.Context, a notifyKeepaliveExhausted, nowWall int64) {
+	if m.deps.Notifiers.Remote == nil {
+		return
+	}
+	if m.deps.DB != nil {
+		cur, ok, err := store.GetMeta(m.deps.DB.Q, store.KeyWatchdogLease(a.Conv))
+		if err != nil || !ok {
+			return
+		}
+		if cur.Phase != lease.Idle || cur.Subphase != "stopped" || cur.IsSubagent ||
+			keepalive.ComputeTiming(cur, a.EffectiveTTLSec, nowWall).IdleAnchorTs != a.Anchor {
+			return
+		}
+		if m.skipCompactedAlert(ctx, cur, a.Anchor, nowWall) {
+			return
+		}
+	}
+	m.mu.Lock()
+	st := m.getOrCreateMemLocked(a.Conv)
+	if st.LastKeepaliveExhaustedAnchor == a.Anchor {
+		m.mu.Unlock()
+		return
+	}
+	st.LastKeepaliveExhaustedAnchor = a.Anchor
+	m.mu.Unlock()
+
+	if err := m.deps.Notifiers.Remote.Send(ctx, a.Msg); err != nil && m.deps.Log != nil {
+		m.deps.Log.Err("watchdog.keepaliveExhaustedNotify", err)
+	}
+}
+
 func (m *Monitor) applyKeepalive(ctx context.Context, a fireKeepalive, nowWall int64) error {
 	if m.deps.Host == nil {
 		return errors.New("watchdog: hostapi not configured")
+	}
+
+	if !a.Manual && m.deps.DB != nil {
+		cur, ok, err := store.GetMeta(m.deps.DB.Q, store.KeyWatchdogLease(a.Conv))
+		if err != nil || !ok {
+			return errors.New("watchdog: keepalive aborted because lease could not be verified")
+		}
+		if cur.Phase != lease.Idle || cur.Subphase != "stopped" || cur.IsSubagent ||
+			keepalive.ComputeTiming(cur, a.EffectiveTTLSec, nowWall).IdleAnchorTs != a.Anchor {
+			return errors.New("watchdog: keepalive aborted because lease changed")
+		}
+		guard := m.evaluateShortCliffGuard(a.Conv, cur.TranscriptPath, a.Anchor, nowWall, false)
+		if guard.postCompact {
+			m.clearCompactedContext(ctx, a.Conv, cur)
+			return nil
+		}
+		if guard.blocked {
+			return nil
+		}
 	}
 
 	m.mu.Lock()
@@ -718,6 +1079,13 @@ func (m *Monitor) applyKeepalive(ctx context.Context, a fireKeepalive, nowWall i
 			st.Keepalive.LastIdleAnchorTs = prevAnchor
 		}
 		m.mu.Unlock()
+		if !suppress {
+			// A failed send can retry on this same idle anchor after the user compacts.
+			m.deleteShortCliffCache(a.Conv, a.Anchor)
+		}
+		if suppress {
+			m.saveKeepaliveState()
+		}
 	}
 
 	if sum, ok := m.deps.Host.Summary(a.Conv); ok && sum.Found {
@@ -730,6 +1098,15 @@ func (m *Monitor) applyKeepalive(ctx context.Context, a fireKeepalive, nowWall i
 		if meta.IsSubagent || meta.Archived || meta.IsCancelling {
 			rollback(true)
 			return errors.New("watchdog: keepalive suppressed by host metadata")
+		}
+	}
+
+	if !a.Manual && m.deps.DB != nil {
+		cur, ok, err := store.GetMeta(m.deps.DB.Q, store.KeyWatchdogLease(a.Conv))
+		if err != nil || !ok || cur.Phase != lease.Idle || cur.Subphase != "stopped" || cur.IsSubagent ||
+			keepalive.ComputeTiming(cur, a.EffectiveTTLSec, nowWall).IdleAnchorTs != a.Anchor {
+			rollback(false)
+			return errors.New("watchdog: keepalive aborted because lease changed before send")
 		}
 	}
 
@@ -748,6 +1125,7 @@ func (m *Monitor) applyKeepalive(ctx context.Context, a fireKeepalive, nowWall i
 	st.Keepalive.LastSentTs = nowWall
 	st.Keepalive.PendingAck = true
 	m.mu.Unlock()
+	m.saveKeepaliveState()
 	return nil
 }
 
@@ -922,6 +1300,7 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 			cm.Keepalive.LastIdleAnchorTs = 0
 		}
 		m.mu.Unlock()
+		m.saveKeepaliveState()
 		return ActionResult{OK: true, ConversationID: targetConv}, nil
 
 	case ActionSetTTLKeepalive:
@@ -1007,13 +1386,14 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 			}
 		}
 		m.mu.Unlock()
+		if a.ResetCount {
+			m.saveKeepaliveState()
+		}
 		return ActionResult{OK: true, ConversationID: targetConv}, nil
 
 	case ActionSetGlobalKA:
 		nextVal := 0
-		if a.Enabled != nil && !*a.Enabled {
-			nextVal = 0
-		} else if a.MaxCount != nil {
+		if a.MaxCount != nil {
 			nextVal = clampGlobalKeepaliveMax(*a.MaxCount)
 		} else if a.Enabled != nil && *a.Enabled {
 			nextVal = 1
@@ -1077,11 +1457,13 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 			if src == "" {
 				src = "sidecar_ui"
 			}
-			_ = store.SetMeta(m.deps.DB.Q, store.KeyPendingJump(), store.PendingJump{
+			if err := store.SetMeta(m.deps.DB.Q, store.KeyPendingJump(), store.PendingJump{
 				ConversationID: string(a.ConversationID),
 				RequestedTs:    now,
 				Source:         src,
-			})
+			}); err != nil {
+				return ActionResult{OK: false, ConversationID: a.ConversationID, Error: err.Error()}, err
+			}
 		}
 		focused := false
 		if !a.SkipOSFocus && m.deps.FocusFn != nil {
@@ -1091,9 +1473,10 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 				WorkspaceLabel: wsLabel,
 				ConvTitle:      convTitle,
 				Source:         a.Source,
-			}); err == nil {
-				focused = true
+			}); err != nil {
+				return ActionResult{OK: false, ConversationID: a.ConversationID, Focused: false, Error: err.Error()}, err
 			}
+			focused = true
 		}
 		return ActionResult{OK: true, ConversationID: a.ConversationID, Focused: focused}, nil
 
@@ -1112,4 +1495,118 @@ func (m *Monitor) getOrCreateMemLocked(cid identity.ConvID) *convMemState {
 		m.convMem[cid] = st
 	}
 	return st
+}
+
+type persistedKeepaliveState struct {
+	UsedCount        int   `json:"usedCount"`
+	LastIdleAnchorTs int64 `json:"lastIdleAnchorTs"`
+	LastSentTs       int64 `json:"lastSentTs"`
+	PendingAck       bool  `json:"pendingAck"`
+}
+
+func (m *Monitor) keepaliveStatePath() string {
+	if m.deps.DB == nil {
+		return ""
+	}
+	dbPath := m.deps.DB.DBPath()
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file::memory:") {
+		return ""
+	}
+	return dbPath + ".keepalive.json"
+}
+
+func (m *Monitor) loadKeepaliveState() {
+	path := m.keepaliveStatePath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.loadKeepaliveState", err)
+		}
+		return
+	}
+	var loaded map[identity.ConvID]persistedKeepaliveState
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.loadKeepaliveState", err)
+		}
+		return
+	}
+	m.mu.Lock()
+	for cid, ks := range loaded {
+		if cid == "" || (ks.UsedCount == 0 && ks.LastIdleAnchorTs == 0 && ks.LastSentTs == 0 && !ks.PendingAck) {
+			continue
+		}
+		st := m.getOrCreateMemLocked(cid)
+		st.Keepalive.UsedCount = ks.UsedCount
+		st.Keepalive.LastIdleAnchorTs = ks.LastIdleAnchorTs
+		st.Keepalive.LastSentTs = ks.LastSentTs
+		st.Keepalive.PendingAck = ks.PendingAck
+	}
+	m.mu.Unlock()
+}
+
+func (m *Monitor) saveKeepaliveState() {
+	path := m.keepaliveStatePath()
+	if path == "" {
+		return
+	}
+	m.kaPersistMu.Lock()
+	defer m.kaPersistMu.Unlock()
+
+	m.mu.RLock()
+	snap := make(map[identity.ConvID]persistedKeepaliveState)
+	for cid, st := range m.convMem {
+		ka := st.Keepalive
+		if ka.UsedCount == 0 && ka.LastIdleAnchorTs == 0 && ka.LastSentTs == 0 && !ka.PendingAck {
+			continue
+		}
+		snap[cid] = persistedKeepaliveState{
+			UsedCount:        ka.UsedCount,
+			LastIdleAnchorTs: ka.LastIdleAnchorTs,
+			LastSentTs:       ka.LastSentTs,
+			PendingAck:       ka.PendingAck,
+		}
+	}
+	m.mu.RUnlock()
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.saveKeepaliveState", err)
+		}
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".keepalive-*.tmp")
+	if err != nil {
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.saveKeepaliveState", err)
+		}
+		return
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.saveKeepaliveState", err)
+		}
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.saveKeepaliveState", err)
+		}
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		if m.deps.Log != nil {
+			m.deps.Log.Err("watchdog.saveKeepaliveState", err)
+		}
+	}
 }

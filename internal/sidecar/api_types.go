@@ -188,6 +188,11 @@ type SourceChunksRequest struct {
 	SessionID      string      `json:"sessionId,omitempty"`
 }
 
+type LocalizedTextDTO struct {
+	Zh string `json:"zh"`
+	En string `json:"en"`
+}
+
 type HandoffRequest struct {
 	Scope                 SearchScope `json:"scope,omitempty"`
 	ConversationID        string      `json:"conversationId,omitempty"`
@@ -195,7 +200,11 @@ type HandoffRequest struct {
 	Cwd                   string      `json:"cwd,omitempty"`
 	Mode                  string      `json:"mode,omitempty"`
 	ConversationConfirmed *bool       `json:"conversationConfirmed,omitempty"`
+	Confirmed             *bool       `json:"confirmed,omitempty"`
 	IncludeHandoffPrompt  *bool       `json:"includeHandoffPrompt,omitempty"`
+	FromSidecarHost       *bool       `json:"fromSidecarHost,omitempty"`
+	IncludeSafety         *bool       `json:"includeSafety,omitempty"`
+	ForCopy               *bool       `json:"forCopy,omitempty"`
 }
 
 type SafetyAuditRequest struct {
@@ -250,13 +259,14 @@ type PurgeRequest struct {
 	Scope          string `json:"scope,omitempty"`
 	ConversationID string `json:"conversationId,omitempty"`
 	SessionID      string `json:"sessionId,omitempty"`
+	Worktree       string `json:"worktree,omitempty"`
 }
 
 type MaintenanceRequest struct {
-	Action  string `json:"action,omitempty"`
-	Theme   string `json:"theme,omitempty"`
-	Palette string `json:"palette,omitempty"`
-	Lang    string `json:"lang,omitempty"`
+	Action  string      `json:"action,omitempty"`
+	Theme   UIThemeMode `json:"theme,omitempty"`
+	Palette UIPalette   `json:"palette,omitempty"`
+	Lang    UILocale    `json:"lang,omitempty"`
 }
 
 type ToggleEnabledRequest struct {
@@ -267,8 +277,6 @@ type WatchdogActionRequest struct {
 	Action         watchdog.UserActionKind `json:"action"`
 	ConversationID string                  `json:"conversationId,omitempty"`
 	SnoozeSec      *int                    `json:"snoozeSec,omitempty"`
-	Reason         string                  `json:"reason,omitempty"`
-	Source         string                  `json:"source,omitempty"`
 	ThemeMode      UIThemeMode             `json:"themeMode,omitempty"`
 	Theme          UIThemeMode             `json:"theme,omitempty"`
 	Palette        UIPalette               `json:"palette,omitempty"`
@@ -279,16 +287,13 @@ type WatchdogActionRequest struct {
 	IntervalSec    *int                    `json:"intervalSec,omitempty"`
 	FollowGlobal   *bool                   `json:"followGlobal,omitempty"`
 	ResetCount     *bool                   `json:"resetCount,omitempty"`
-	SkipOSFocus    *bool                   `json:"skipOSFocus,omitempty"`
 }
 
 type RemoteNotifyRequest struct {
-	Action      string         `json:"action,omitempty"`
-	Channel     notify.Channel `json:"channel,omitempty"`
-	Webhook     string         `json:"webhook,omitempty"`
-	URL         string         `json:"url,omitempty"`
-	Enabled     *bool          `json:"enabled,omitempty"`
-	CooldownSec *int           `json:"cooldownSec,omitempty"`
+	Action  string         `json:"action,omitempty"`
+	Channel notify.Channel `json:"channel,omitempty"`
+	Webhook string         `json:"webhook,omitempty"`
+	URL     string         `json:"url,omitempty"`
 }
 
 type StarPromptRequest struct {
@@ -350,16 +355,17 @@ func hostConversationMetaFromDomain(m hostapi.ConversationMeta) HostConversation
 }
 
 type StatsResponse struct {
-	OK         bool            `json:"ok"`
-	Scope      string          `json:"scope"`
-	SessionID  string          `json:"sessionId"`
-	Version    string          `json:"version"`
-	Stats      store.DBStats   `json:"stats"`
-	FeatureROI store.ROIReport `json:"featureRoi"`
-	Quota      quota.Snapshot  `json:"quota"`
-	Paused     bool            `json:"paused"`
-	CLIFilter  bool            `json:"cliFilter"`
-	ReadDedup  bool            `json:"readDedup"`
+	OK         bool               `json:"ok"`
+	Scope      string             `json:"scope"`
+	SessionID  string             `json:"sessionId"`
+	Version    string             `json:"version"`
+	Stats      store.DBStats      `json:"stats"`
+	FeatureROI store.ROIReport    `json:"featureRoi"`
+	NetROI     store.NetROIReport `json:"netRoi"`
+	Quota      quota.Snapshot     `json:"quota"`
+	Paused     bool               `json:"paused"`
+	CLIFilter  bool               `json:"cliFilter"`
+	ReadDedup  bool               `json:"readDedup"`
 }
 
 type DoctorResponse struct {
@@ -373,7 +379,7 @@ type DoctorResponse struct {
 type ResumeResponse struct {
 	OK                bool                     `json:"ok"`
 	SessionID         string                   `json:"sessionId"`
-	SessionCheckpoint *store.SessionCheckpoint `json:"sessionCheckpoint,omitempty"`
+	SessionCheckpoint *store.SessionCheckpoint `json:"sessionCheckpoint"`
 	RecentSources     []store.SourceSummary    `json:"recentSources"`
 	RecentEvents      []store.EventRow         `json:"recentEvents"`
 }
@@ -388,13 +394,25 @@ type CacheDiagModelProfile struct {
 	WindowTokens int `json:"windowTokens"`
 }
 
+type TranscriptSamplingDTO struct {
+	Mode          string `json:"mode"`
+	IsTailSampled bool   `json:"isTailSampled"`
+	SourceBytes   int64  `json:"sourceBytes"`
+	RetainedSteps int    `json:"retainedSteps"`
+	DroppedSteps  int    `json:"droppedSteps"`
+}
+
 type CacheDiagResponse struct {
-	OK              bool                  `json:"ok"`
-	SessionID       string                `json:"sessionId"`
-	CacheTTLSec     int                   `json:"cacheTtlSec"`
-	EstimatedTTLSec int                   `json:"estimatedTtlSec"`
-	Watermark       string                `json:"watermark"`
-	ModelProfile    CacheDiagModelProfile `json:"modelProfile"`
+	OK                 bool                    `json:"ok"`
+	SessionID          string                  `json:"sessionId"`
+	CacheTTLSec        int                     `json:"cacheTtlSec"`
+	EstimatedTTLSec    int                     `json:"estimatedTtlSec"`
+	Watermark          string                  `json:"watermark"`
+	ModelProfile       CacheDiagModelProfile   `json:"modelProfile"`
+	TranscriptFound    bool                    `json:"transcriptFound,omitempty"`
+	TurnsWithUsage     int                     `json:"turnsWithUsage,omitempty"`
+	CheckStatus        *transcript.CheckStatus `json:"checkStatus,omitempty"`
+	TranscriptSampling *TranscriptSamplingDTO  `json:"transcriptSampling,omitempty"`
 }
 
 type HandoffStallContextDTO struct {
@@ -431,7 +449,7 @@ type HandoffBriefDTO struct {
 }
 
 func handoffBriefFromDomain(b handoff.Brief) HandoffBriefDTO {
-	cp := b.Checkpoint
+	cp := store.RedactSessionCheckpoint(b.Checkpoint)
 	if cp.ModifiedFiles == nil {
 		cp.ModifiedFiles = []string{}
 	}
@@ -487,23 +505,23 @@ func handoffBriefFromDomain(b handoff.Brief) HandoffBriefDTO {
 	}
 }
 
-type HandoffLocalizedTextDTO struct {
-	Zh string `json:"zh"`
-	En string `json:"en"`
-}
-
 type HandoffResponse struct {
-	OK                    bool                     `json:"ok"`
-	Scope                 string                   `json:"scope"`
-	ConversationID        string                   `json:"conversationId,omitempty"`
-	SessionID             string                   `json:"sessionId"`
-	Mode                  string                   `json:"mode"`
-	ConfirmedConversation bool                     `json:"confirmedConversation"`
-	Markdown              string                   `json:"markdown"`
-	Anchors               *handoff.PromptAnchors   `json:"anchors,omitempty"`
-	HandoffPrompt         *HandoffLocalizedTextDTO `json:"handoffPrompt,omitempty"`
-	CompactCommand        *HandoffLocalizedTextDTO `json:"compactCommand,omitempty"`
-	Brief                 HandoffBriefDTO          `json:"brief"`
+	OK                     bool                   `json:"ok"`
+	Scope                  string                 `json:"scope"`
+	ConversationID         string                 `json:"conversationId"`
+	SessionID              string                 `json:"sessionId"`
+	Mode                   string                 `json:"mode"`
+	Markdown               string                 `json:"markdown"`
+	Summary                string                 `json:"summary"`
+	Bytes                  int                    `json:"bytes"`
+	Truncated              bool                   `json:"truncated"`
+	CompactCommand         *LocalizedTextDTO      `json:"compactCommand,omitempty"`
+	ConfirmedConversation  *bool                  `json:"confirmedConversation,omitempty"`
+	SecretRedactionEnabled *bool                  `json:"secretRedactionEnabled,omitempty"`
+	Anchors                *handoff.PromptAnchors `json:"anchors,omitempty"`
+	SampledAt              string                 `json:"sampledAt,omitempty"`
+	HandoffPrompt          *LocalizedTextDTO      `json:"handoffPrompt,omitempty"`
+	Brief                  HandoffBriefDTO        `json:"brief"`
 }
 
 type WatchdogResponse struct {
@@ -671,10 +689,16 @@ type WatchdogUIAppearanceResponse struct {
 }
 
 type WatchdogUILangResponse struct {
-	OK           bool   `json:"ok"`
-	Action       string `json:"action,omitempty"`
-	UILang       string `json:"uiLang"`
-	UILangSource string `json:"uiLangSource,omitempty"`
+	OK           bool     `json:"ok"`
+	Action       string   `json:"action,omitempty"`
+	UILang       UILocale `json:"uiLang"`
+	UILangSource string   `json:"uiLangSource,omitempty"`
+}
+
+type WatchdogGlobalKeepaliveResponse struct {
+	OK                         bool   `json:"ok"`
+	Action                     string `json:"action"`
+	GlobalTtlKeepaliveMaxCount int    `json:"globalTtlKeepaliveMaxCount"`
 }
 
 type WatchdogKeepaliveResponse struct {
@@ -685,12 +709,6 @@ type WatchdogKeepaliveResponse struct {
 	TTLKeepaliveEnabled     *bool  `json:"ttlKeepaliveEnabled,omitempty"`
 	TTLKeepaliveMaxCount    *int   `json:"ttlKeepaliveMaxCount,omitempty"`
 	TTLKeepaliveIntervalSec *int   `json:"ttlKeepaliveIntervalSec,omitempty"`
-}
-
-type WatchdogGlobalKeepaliveResponse struct {
-	OK                         bool   `json:"ok"`
-	Action                     string `json:"action"`
-	GlobalTtlKeepaliveMaxCount int    `json:"globalTtlKeepaliveMaxCount"`
 }
 
 type WatchdogFallbackActionResponse struct {
@@ -844,7 +862,7 @@ func ActionOverloadRegistry() []OverloadGroup {
 				{Key: "optimize", Request: MaintenanceRequest{}, Variants: []any{store.MaintenanceResult{}}},
 				{Key: "vacuum", Request: MaintenanceRequest{}, Variants: []any{store.MaintenanceResult{}}},
 				{Key: "checkpoint", Request: MaintenanceRequest{}, Variants: []any{store.MaintenanceResult{}}},
-				{Key: "uiAppearance", Request: MaintenanceRequest{}, Variants: []any{MaintenanceUIAppearanceResponse{}, store.MaintenanceResult{}}},
+				{Key: "uiAppearance", Request: MaintenanceRequest{}, Variants: []any{MaintenanceUIAppearanceResponse{}}},
 			},
 		},
 		{

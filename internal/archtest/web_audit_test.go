@@ -34,6 +34,8 @@ func TestWebNoUnsafeHTML(t *testing.T) {
 		{"outerHTML", regexp.MustCompile(`\bouterHTML\b`)},
 		{"insertAdjacentHTML", regexp.MustCompile(`\binsertAdjacentHTML\b`)},
 		{"document.write", regexp.MustCompile(`\bdocument\.write(?:ln)?\b`)},
+		{"eval", regexp.MustCompile(`\beval\s*\(`)},
+		{"new Function", regexp.MustCompile(`\bnew\s+Function\b`)},
 	}
 	scanExts := map[string]bool{
 		".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
@@ -41,6 +43,22 @@ func TestWebNoUnsafeHTML(t *testing.T) {
 
 	scanned := 0
 	var violations []string
+	scanFile := func(fullPath, relLabel string) error {
+		scanned++
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			return err
+		}
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		for i, line := range lines {
+			for _, r := range forbidden {
+				if r.re.MatchString(line) {
+					violations = append(violations, relLabel+":"+itoa(i+1)+": forbidden "+r.name)
+				}
+			}
+		}
+		return nil
+	}
 	err := filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -48,25 +66,15 @@ func TestWebNoUnsafeHTML(t *testing.T) {
 		if d.IsDir() || !scanExts[filepath.Ext(d.Name())] {
 			return nil
 		}
-		scanned++
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
 		rel, _ := filepath.Rel(filepath.Join(root, "web"), p)
-		rel = filepath.ToSlash(rel)
-		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-		for i, line := range lines {
-			for _, r := range forbidden {
-				if r.re.MatchString(line) {
-					violations = append(violations, rel+":"+itoa(i+1)+": forbidden "+r.name)
-				}
-			}
-		}
-		return nil
+		return scanFile(p, filepath.ToSlash(rel))
 	})
 	if err != nil {
 		t.Fatalf("walk %s: %v", srcRoot, err)
+	}
+	macScriptPath := filepath.Join(root, "sidecars", "dashboard", "popout-island-mac.js")
+	if err := scanFile(macScriptPath, "sidecars/dashboard/popout-island-mac.js"); err != nil {
+		t.Fatalf("scan %s: %v", macScriptPath, err)
 	}
 	if scanned == 0 {
 		t.Fatalf("expected web/src files to scan, found 0")
@@ -360,10 +368,6 @@ func auditInstalledWebLicenses(t *testing.T, nodeModulesDir string, rootDeps, ro
 				errs = append(errs, name+"@"+inst.Version+": missing license metadata")
 				continue
 			}
-			if forbiddenLicRE.MatchString(inst.License) {
-				errs = append(errs, name+"@"+inst.Version+": forbidden license "+inst.License)
-				continue
-			}
 			if isRuntime {
 				if !isAllowedSPDX(inst.License, runtimeAllowed, forbiddenLicRE) {
 					errs = append(errs, name+"@"+inst.Version+": runtime license "+inst.License+" not strictly MIT/BSD/ISC/0BSD")
@@ -415,36 +419,118 @@ func normalizeNPMLicense(raw json.RawMessage, multi []json.RawMessage) string {
 }
 
 func isAllowedSPDX(expr string, allowed map[string]bool, forbidden *regexp.Regexp) bool {
-	if expr == "" || forbidden.MatchString(expr) {
+	tokens := tokenizeSPDX(expr)
+	if len(tokens) == 0 {
 		return false
 	}
-	cleaned := strings.TrimSpace(strings.NewReplacer("(", "", ")", "").Replace(expr))
-	if allowed[cleaned] {
-		return true
-	}
-	orRE := regexp.MustCompile(`(?i)\s+OR\s+`)
-	if orRE.MatchString(cleaned) {
-		for _, part := range orRE.Split(cleaned, -1) {
-			if allowed[strings.TrimSpace(part)] {
-				return true
-			}
-		}
+	p := spdxParser{tokens: tokens, allowed: allowed, forbidden: forbidden}
+	val, ok := p.parseOr()
+	if !ok || p.pos != len(p.tokens) {
 		return false
 	}
-	andRE := regexp.MustCompile(`(?i)\s+AND\s+`)
-	if andRE.MatchString(cleaned) {
-		parts := andRE.Split(cleaned, -1)
-		if len(parts) == 0 {
-			return false
+	return val
+}
+
+func tokenizeSPDX(expr string) []string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
 		}
-		for _, part := range parts {
-			if !allowed[strings.TrimSpace(part)] {
-				return false
-			}
-		}
-		return true
 	}
-	return false
+	for i := 0; i < len(expr); i++ {
+		ch := expr[i]
+		switch ch {
+		case '(', ')':
+			flush()
+			tokens = append(tokens, string(ch))
+		case ' ', '\t', '\r', '\n':
+			flush()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return tokens
+}
+
+type spdxParser struct {
+	tokens    []string
+	pos       int
+	allowed   map[string]bool
+	forbidden *regexp.Regexp
+}
+
+func (p *spdxParser) peek() string {
+	if p.pos >= len(p.tokens) {
+		return ""
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *spdxParser) parseOr() (bool, bool) {
+	val, ok := p.parseAnd()
+	if !ok {
+		return false, false
+	}
+	for strings.EqualFold(p.peek(), "OR") {
+		p.pos++
+		rhs, ok := p.parseAnd()
+		if !ok {
+			return false, false
+		}
+		val = val || rhs
+	}
+	return val, true
+}
+
+func (p *spdxParser) parseAnd() (bool, bool) {
+	val, ok := p.parsePrimary()
+	if !ok {
+		return false, false
+	}
+	for strings.EqualFold(p.peek(), "AND") {
+		p.pos++
+		rhs, ok := p.parsePrimary()
+		if !ok {
+			return false, false
+		}
+		val = val && rhs
+	}
+	return val, true
+}
+
+func (p *spdxParser) parsePrimary() (bool, bool) {
+	tok := p.peek()
+	if tok == "" || tok == ")" || strings.EqualFold(tok, "AND") || strings.EqualFold(tok, "OR") || strings.EqualFold(tok, "WITH") {
+		return false, false
+	}
+	if tok == "(" {
+		p.pos++
+		val, ok := p.parseOr()
+		if !ok || p.peek() != ")" {
+			return false, false
+		}
+		p.pos++
+		return val, true
+	}
+	atom := tok
+	p.pos++
+	if strings.EqualFold(p.peek(), "WITH") {
+		p.pos++
+		exc := p.peek()
+		if exc == "" || exc == "(" || exc == ")" || strings.EqualFold(exc, "AND") || strings.EqualFold(exc, "OR") || strings.EqualFold(exc, "WITH") {
+			return false, false
+		}
+		p.pos++
+		atom = atom + " WITH " + exc
+	}
+	if p.forbidden != nil && p.forbidden.MatchString(atom) {
+		return false, true
+	}
+	return p.allowed[atom], true
 }
 
 func stripJSONCTrailingCommas(raw string) string {
@@ -505,4 +591,42 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestIsAllowedSPDX(t *testing.T) {
+	runtimeAllowed := map[string]bool{
+		"MIT": true, "BSD-2-Clause": true, "BSD-3-Clause": true, "ISC": true, "0BSD": true,
+	}
+	devAllowed := map[string]bool{
+		"MIT": true, "MIT-0": true, "BSD-2-Clause": true, "BSD-3-Clause": true,
+		"ISC": true, "0BSD": true, "Unlicense": true, "CC0-1.0": true, "CC-BY-4.0": true, "Apache-2.0": true,
+	}
+	forbidden := regexp.MustCompile(`(?i)\b(A?GPL|LGPL|BUSL|BSL|ELV2|ELASTIC|MPL|SSPL|CPAL|OSL|EPL|CDDL)\b`)
+
+	cases := []struct {
+		expr    string
+		allowed map[string]bool
+		want    bool
+	}{
+		{"MIT", runtimeAllowed, true},
+		{"GPL-3.0-only", runtimeAllowed, false},
+		{"MIT OR GPL-3.0", runtimeAllowed, true},
+		{"MIT OR GPL-3.0", devAllowed, true},
+		{"(MIT OR WTFPL) AND Apache-2.0", runtimeAllowed, false},
+		{"(MIT OR WTFPL) AND Apache-2.0", devAllowed, true},
+		{"(MIT OR GPL-3.0) AND WTFPL", devAllowed, false},
+		{"MIT AND GPL-3.0", devAllowed, false},
+		{"MIT AND (BSD-3-Clause OR WTFPL)", runtimeAllowed, true},
+		{"Apache-2.0 AND (MIT OR GPL-3.0)", runtimeAllowed, false},
+		{"Apache-2.0 AND (MIT OR GPL-3.0)", devAllowed, true},
+		{"MIT WITH LLVM-exception", runtimeAllowed, false},
+		{"(MIT OR BSD-3-Clause", runtimeAllowed, false},
+		{"MIT AND", runtimeAllowed, false},
+		{"", runtimeAllowed, false},
+	}
+	for _, tc := range cases {
+		if got := isAllowedSPDX(tc.expr, tc.allowed, forbidden); got != tc.want {
+			t.Errorf("isAllowedSPDX(%q) = %v, want %v", tc.expr, got, tc.want)
+		}
+	}
 }

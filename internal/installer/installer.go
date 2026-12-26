@@ -2,9 +2,12 @@ package installer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,10 +15,13 @@ import (
 	"strings"
 
 	"agy-dart/internal/buildinfo"
+	"agy-dart/internal/coexist"
 	"agy-dart/internal/config"
+	"agy-dart/internal/filters"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/proc"
 	"agy-dart/internal/store"
+	"agy-dart/internal/utf8cap"
 )
 
 type Action string
@@ -39,6 +45,8 @@ type Options struct {
 	Project      pathutil.Abs
 	JSON         bool
 	Purge        bool
+	BinShim      bool
+	BinShimDir   string
 	SourceBinary string
 	ProbePID     func(int) bool
 }
@@ -56,6 +64,15 @@ type Target interface {
 	Detect(l Layout) bool
 	Precondition(l Layout, o Options, readFile func(pathutil.Abs) ([]byte, error)) error
 	Desired(l Layout, o Options) []Artifact
+}
+
+func targetDesired(t Target, l Layout, o Options) ([]Artifact, error) {
+	if dc, ok := t.(interface {
+		desiredChecked(Layout, Options) ([]Artifact, error)
+	}); ok {
+		return dc.desiredChecked(l, o)
+	}
+	return t.Desired(l, o), nil
 }
 
 type Result struct {
@@ -77,14 +94,19 @@ type TargetReport struct {
 	Error    string     `json:"error,omitempty"`
 }
 
+type CoexistenceWarning = coexist.Warning
+
 type DoctorReport struct {
-	OK          bool           `json:"ok"`
-	Version     string         `json:"version"`
-	Mode        ReadMode       `json:"mode,omitempty"`
-	ToolLoading ToolLoading    `json:"toolLoading,omitempty"`
-	CutoffBytes int            `json:"cutoffBytes,omitempty"`
-	DBIntegrity string         `json:"dbIntegrity,omitempty"`
-	Targets     []TargetReport `json:"targets"`
+	OK                  bool                           `json:"ok"`
+	Version             string                         `json:"version"`
+	Mode                ReadMode                       `json:"mode,omitempty"`
+	ToolLoading         ToolLoading                    `json:"toolLoading,omitempty"`
+	CutoffBytes         int                            `json:"cutoffBytes,omitempty"`
+	DBIntegrity         string                         `json:"dbIntegrity,omitempty"`
+	ProjectFilters      *filters.FilterFileDiagnostics `json:"projectFilters,omitempty"`
+	GlobalFilters       *filters.FilterFileDiagnostics `json:"globalFilters,omitempty"`
+	CoexistenceWarnings []CoexistenceWarning           `json:"coexistenceWarnings,omitempty"`
+	Targets             []TargetReport                 `json:"targets"`
 }
 
 type StatusReport struct {
@@ -216,8 +238,55 @@ func resolveSelectedTargets(l Layout, raw []TargetName, detectOnlyForAll bool) (
 	return out, nil
 }
 
+func globalPluginRoot(home pathutil.Abs) pathutil.Abs {
+	return pathutil.Abs(filepath.Join(string(home), ".gemini", "config", "plugins", "agy-dart"))
+}
+
+func isProjectLayout(l Layout) bool {
+	if l.PluginRoot == "" || l.Home == "" {
+		return false
+	}
+	return normFileKey(l.PluginRoot) != normFileKey(globalPluginRoot(l.Home))
+}
+
+func projectJournalsDir(home pathutil.Abs) string {
+	return filepath.Join(string(home), ".agy-dart", "projects")
+}
+
 func journalPathFor(l Layout, name TargetName) pathutil.Abs {
+	if name == TargetAgy && isProjectLayout(l) {
+		sum := sha256.Sum256([]byte(normFileKey(l.PluginRoot)))
+		hash := hex.EncodeToString(sum[:16])
+		return pathutil.Abs(filepath.Join(projectJournalsDir(l.Home), hash+"-"+string(name)+"-install.json"))
+	}
 	return pathutil.Abs(filepath.Join(string(l.Home), ".agy-dart", string(name)+"-install.json"))
+}
+
+func pathInTargetScope(l Layout, name TargetName, p pathutil.Abs) bool {
+	switch name {
+	case TargetAgy:
+		return isWithinRoot(p, l.PluginRoot)
+	case TargetClaude:
+		if l.Home != "" {
+			claudeJSON := pathutil.Abs(filepath.Join(string(l.Home), ".claude.json"))
+			if normFileKey(p) == normFileKey(claudeJSON) || isWithinRoot(p, pathutil.Abs(filepath.Join(string(l.Home), ".claude"))) {
+				return true
+			}
+		}
+		return isWithinRoot(p, l.Runtime)
+	case TargetCodex:
+		if l.Home != "" && isWithinRoot(p, pathutil.Abs(filepath.Join(string(l.Home), ".codex"))) {
+			return true
+		}
+		return isWithinRoot(p, l.Runtime)
+	case TargetDSH:
+		if l.Home != "" && isWithinRoot(p, pathutil.Abs(filepath.Join(string(l.Home), ".dsh"))) {
+			return true
+		}
+		return isWithinRoot(p, l.Runtime)
+	default:
+		return false
+	}
 }
 
 func lockPathFor(l Layout) pathutil.Abs {
@@ -256,6 +325,10 @@ func validateOptions(opts *Options) error {
 }
 
 func Install(ctx context.Context, env config.Env, opts Options) (Result, error) {
+	return install(ctx, env, opts, true)
+}
+
+func install(ctx context.Context, env config.Env, opts Options, persistMode bool) (Result, error) {
 	opts.Action = ActionInstall
 	if err := validateOptions(&opts); err != nil {
 		return Result{}, err
@@ -281,6 +354,18 @@ func Install(ctx context.Context, env config.Env, opts Options) (Result, error) 
 		}
 	}
 
+	var shimDir pathutil.Abs
+	if opts.BinShim {
+		var serr error
+		shimDir, serr = resolveBinShimDir(l, env, opts)
+		if serr != nil {
+			return Result{}, serr
+		}
+		if err := checkBinShimPreconditions(shimDir); err != nil {
+			return Result{}, err
+		}
+	}
+
 	totalChanged := 0
 	var appliedNames []TargetName
 	for _, t := range targets {
@@ -289,8 +374,13 @@ func Install(ctx context.Context, env config.Env, opts Options) (Result, error) 
 		if err != nil {
 			return Result{}, err
 		}
-		desired := t.Desired(l, opts)
-		changes, err := Diff(desired, j, readFileSafe)
+		desired, err := targetDesired(t, l, opts)
+		if err != nil {
+			return Result{}, err
+		}
+		changes, err := diffWithScope(desired, j, readFileSafe, func(p pathutil.Abs) bool {
+			return pathInTargetScope(l, t.Name(), p)
+		})
 		if err != nil {
 			return Result{}, err
 		}
@@ -301,10 +391,18 @@ func Install(ctx context.Context, env config.Env, opts Options) (Result, error) 
 		appliedNames = append(appliedNames, t.Name())
 	}
 
-	if opts.Mode != "" && opts.Project == "" {
+	if persistMode && opts.Mode != "" && opts.Project == "" {
 		if err := persistGlobalModeCutoff(env, opts.Mode); err != nil {
 			return Result{}, err
 		}
+	}
+
+	if opts.BinShim {
+		shimChanged, serr := installBinShims(shimDir, shimTargetBinary(l, targets))
+		if serr != nil {
+			return Result{}, serr
+		}
+		totalChanged += shimChanged
 	}
 
 	return Result{
@@ -347,7 +445,28 @@ func Uninstall(ctx context.Context, env config.Env, opts Options) (Result, error
 		removedNames = append(removedNames, t.Name())
 	}
 
-	cleanupSharedRuntimeIfUnused(l)
+	touchesSharedRuntime := !isProjectLayout(l)
+	for _, name := range removedNames {
+		if name != TargetAgy {
+			touchesSharedRuntime = true
+			break
+		}
+	}
+	if touchesSharedRuntime {
+		cleanupSharedRuntimeIfUnused(l)
+	}
+
+	if opts.BinShim {
+		shimDir, serr := resolveBinShimDir(l, env, opts)
+		if serr != nil {
+			return Result{}, serr
+		}
+		shimChanged, uerr := uninstallBinShims(shimDir)
+		if uerr != nil {
+			return Result{}, uerr
+		}
+		totalChanged += shimChanged
+	}
 
 	return Result{
 		OK:         true,
@@ -366,11 +485,20 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 		return 0, err
 	}
 
-	desired := t.Desired(l, opts)
-	_, _, jsonByPath, blocks, jsonOrder, err := flattenArtifacts(desired)
+	desired, err := targetDesired(t, l, opts)
 	if err != nil {
 		return 0, err
 	}
+	files, bins, jsonByPath, blocks, jsonOrder, err := flattenArtifacts(desired)
+	if err != nil {
+		return 0, err
+	}
+
+	inScope := func(p pathutil.Abs) bool {
+		return pathInTargetScope(l, t.Name(), p)
+	}
+	_, jStatErr := os.Stat(string(jPath))
+	hasManagedInstall := jStatErr == nil || len(j.Files) > 0
 
 	var changes []Change
 	handledKeys := make(map[string]bool)
@@ -379,6 +507,9 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 		handledKeys[k] = true
 		entries := jsonByPath[k]
 		p := entries[0].Path
+		if !inScope(p) {
+			continue
+		}
 		before, rerr := readFileSafe(p)
 		if rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) {
@@ -401,6 +532,9 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 	for _, blk := range blocks {
 		k := normFileKey(blk.Path)
 		handledKeys[k] = true
+		if !inScope(blk.Path) {
+			continue
+		}
 		before, rerr := readFileSafe(blk.Path)
 		if rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) {
@@ -426,6 +560,43 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 		}
 	}
 
+	if t.Name() == TargetAgy {
+		// Remove plugin-owned files under PluginRoot even when Go overwrote a pre-existing v1.22.17 file or skipped a byte-identical one.
+		for _, b := range bins {
+			k := normFileKey(b.Dst)
+			if handledKeys[k] {
+				continue
+			}
+			handledKeys[k] = true
+			if !hasManagedInstall || !inScope(b.Dst) || normFileKey(b.Dst) == normFileKey(l.Bin) {
+				continue
+			}
+			if _, rerr := os.Lstat(string(b.Dst)); rerr == nil {
+				changes = append(changes, Change{Path: b.Dst, Kind: ChangeDelete})
+			}
+		}
+		for _, f := range files {
+			k := normFileKey(f.Path)
+			if handledKeys[k] {
+				continue
+			}
+			handledKeys[k] = true
+			if !inScope(f.Path) {
+				continue
+			}
+			isLocalRule := strings.HasSuffix(strings.ToLower(string(f.Path)), ".local.md")
+			if (isLocalRule || f.PreserveIfExists) && !opts.Purge {
+				continue
+			}
+			if !hasManagedInstall && !(opts.Purge && isLocalRule) {
+				continue
+			}
+			if _, rerr := os.Lstat(string(f.Path)); rerr == nil {
+				changes = append(changes, Change{Path: f.Path, Kind: ChangeDelete})
+			}
+		}
+	}
+
 	var keys []string
 	for k := range j.Files {
 		if !handledKeys[k] {
@@ -435,10 +606,13 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 	sort.Strings(keys)
 	for _, k := range keys {
 		entry := j.Files[k]
-		if !entry.OwnedNew {
+		if t.Name() != TargetAgy && !entry.OwnedNew {
 			continue
 		}
 		p := pathutil.Abs(entry.Path)
+		if !inScope(p) {
+			continue
+		}
 		if !opts.Purge && strings.HasSuffix(strings.ToLower(string(p)), ".local.md") {
 			continue
 		}
@@ -455,9 +629,13 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 	}
 	_ = os.Remove(string(jPath))
 
+	stopAt := string(l.Home)
+	if t.Name() == TargetAgy {
+		stopAt = filepath.Dir(string(l.PluginRoot))
+	}
 	for _, ch := range changes {
 		if ch.Kind == ChangeDelete {
-			pruneEmptyParents(filepath.Dir(string(ch.Path)), string(l.Home))
+			pruneEmptyParents(filepath.Dir(string(ch.Path)), stopAt)
 		}
 	}
 	return len(changes), nil
@@ -484,10 +662,41 @@ func pruneEmptyParents(dir, stopAt string) {
 	}
 }
 
+func journalReferencesRuntime(jPath, runtimeRoot pathutil.Abs) bool {
+	if _, err := os.Stat(string(jPath)); err != nil {
+		return false
+	}
+	j, err := LoadJournal(jPath)
+	if err != nil {
+		return true
+	}
+	for _, entry := range j.Files {
+		if isWithinRoot(pathutil.Abs(entry.Path), runtimeRoot) {
+			return true
+		}
+	}
+	return false
+}
+
 func cleanupSharedRuntimeIfUnused(l Layout) {
 	for _, host := range []TargetName{TargetClaude, TargetCodex, TargetDSH} {
 		if _, err := os.Stat(string(journalPathFor(l, host))); err == nil {
 			return
+		}
+	}
+	globalAgyJournal := pathutil.Abs(filepath.Join(string(l.Home), ".agy-dart", string(TargetAgy)+"-install.json"))
+	if journalReferencesRuntime(globalAgyJournal, l.Runtime) {
+		return
+	}
+	if entries, err := os.ReadDir(projectJournalsDir(l.Home)); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			jp := pathutil.Abs(filepath.Join(projectJournalsDir(l.Home), ent.Name()))
+			if journalReferencesRuntime(jp, l.Runtime) {
+				return
+			}
 		}
 	}
 	_ = os.Remove(string(l.Bin))
@@ -502,10 +711,11 @@ func persistGlobalModeCutoff(env config.Env, mode ReadMode) error {
 		return fmt.Errorf("unknown mode %q", mode)
 	}
 	cfg := config.Load(env)
-	if cfg.DBPath == "" {
+	rawDB := cfg.EffectiveDBPath(env)
+	if rawDB == "" {
 		return nil
 	}
-	dbPath, err := pathutil.Resolve("", cfg.DBPath)
+	dbPath, err := pathutil.Resolve("", rawDB)
 	if err != nil {
 		return err
 	}
@@ -546,19 +756,63 @@ func SetToolLoading(ctx context.Context, env config.Env, opts Options) (Result, 
 	}
 	opts.Action = ActionToolLoading
 	opts.Targets = []TargetName{TargetAgy}
-	if opts.Mode == "" {
+	modeExplicit := opts.Mode != ""
+	if !modeExplicit {
 		if l, err := ResolveLayout(env, opts); err == nil {
-			if detected, ok := detectModeFromHooks(l); ok {
+			if opts.Project != "" {
+				if detected, ok := detectModeFromHooks(l); ok {
+					opts.Mode = detected
+				}
+			} else if detected, ok := detectEffectiveMode(env, l); ok {
 				opts.Mode = detected
 			}
 		}
 	}
-	res, err := Install(ctx, env, opts)
+	res, err := install(ctx, env, opts, modeExplicit)
 	if err != nil {
 		return Result{}, err
 	}
 	res.Action = ActionToolLoading
 	return res, nil
+}
+
+func readGlobalCutoff(env config.Env) (int, bool) {
+	if env == nil {
+		env = config.OSEnv()
+	}
+	cfg := config.Load(env)
+	rawDB := cfg.EffectiveDBPath(env)
+	if rawDB == "" {
+		return 0, false
+	}
+	dbPath, err := pathutil.Resolve("", rawDB)
+	if err != nil {
+		return 0, false
+	}
+	db, err := store.Open(dbPath, store.MustExist, store.ServerProfile)
+	if err != nil {
+		return 0, false
+	}
+	defer db.Close()
+	cutoff, ok, err := store.GetMeta(db.Q, store.KeyCutoffGlobal())
+	if err != nil || !ok || cutoff <= 0 {
+		return 0, false
+	}
+	return cutoff, true
+}
+
+func detectEffectiveMode(env config.Env, l Layout) (ReadMode, bool) {
+	mode, ok := detectModeFromHooks(l)
+	if mode == ModeNoReadHook {
+		return ModeNoReadHook, true
+	}
+	if !ok {
+		return "", false
+	}
+	if cutoff, cok := readGlobalCutoff(env); cok {
+		return modeFromCutoff(cutoff), true
+	}
+	return mode, true
 }
 
 func detectModeFromHooks(l Layout) (ReadMode, bool) {
@@ -660,8 +914,15 @@ func inspectTarget(l Layout, t Target, opts Options) TargetReport {
 		rep.Error = err.Error()
 		return rep
 	}
-	desired := t.Desired(l, opts)
-	changes, err := Diff(desired, j, readFileSafe)
+	desired, err := targetDesired(t, l, opts)
+	if err != nil {
+		rep.State = "conflict"
+		rep.Error = err.Error()
+		return rep
+	}
+	changes, err := diffWithScope(desired, j, readFileSafe, func(p pathutil.Abs) bool {
+		return pathInTargetScope(l, t.Name(), p)
+	})
 	if err != nil {
 		rep.State = "conflict"
 		rep.Error = err.Error()
@@ -687,6 +948,9 @@ func inspectTarget(l Layout, t Target, opts Options) TargetReport {
 }
 
 func Doctor(_ context.Context, env config.Env, opts Options) (DoctorReport, error) {
+	if env == nil {
+		env = config.OSEnv()
+	}
 	if err := validateOptions(&opts); err != nil {
 		return DoctorReport{}, err
 	}
@@ -718,8 +982,8 @@ func Doctor(_ context.Context, env config.Env, opts Options) (DoctorReport, erro
 	}
 
 	cfg := config.Load(env)
-	if cfg.DBPath != "" {
-		if dbPath, perr := pathutil.Resolve("", cfg.DBPath); perr == nil {
+	if rawDB := cfg.EffectiveDBPath(env); rawDB != "" {
+		if dbPath, perr := pathutil.Resolve("", rawDB); perr == nil {
 			if db, derr := store.Open(dbPath, store.MustExist, store.ServerProfile); derr == nil {
 				defer db.Close()
 				if integ, ierr := db.IntegrityCheck(); ierr == nil {
@@ -745,16 +1009,53 @@ func Doctor(_ context.Context, env config.Env, opts Options) (DoctorReport, erro
 		}
 		rep.Targets = append(rep.Targets, tr)
 	}
+
+	projDir := string(opts.Project)
+	if projDir == "" {
+		projDir = env.Cwd()
+	}
+	if projDir != "" {
+		if absProj, perr := pathutil.Resolve(env.Cwd(), projDir); perr == nil {
+			pDiag := filters.InspectProject(absProj)
+			if pDiag.Exists {
+				rep.ProjectFilters = &pDiag
+			}
+		}
+	}
+	gDiag := filters.InspectGlobal(env, "")
+	if gDiag.Exists {
+		rep.GlobalFilters = &gDiag
+	}
+	pluginsParent := filepath.Dir(string(l.PluginRoot))
+	cfgDir := ""
+	if strings.EqualFold(filepath.Base(pluginsParent), "plugins") {
+		cfgDir = filepath.Dir(pluginsParent)
+	}
+	execPath, _ := os.Executable()
+	discovered := coexist.DiscoverPluginDirs(coexist.DiscoverOptions{
+		HomeDir:      string(l.Home),
+		ConfigDir:    cfgDir,
+		WorkspaceDir: projDir,
+		ExecPath:     execPath,
+	})
+	pluginDirs := append([]string{pluginsParent}, discovered...)
+	if warnings := coexist.ScanDirs(pluginDirs...); len(warnings) > 0 {
+		rep.CoexistenceWarnings = warnings
+	}
+
 	return rep, nil
 }
 
 func Status(_ context.Context, env config.Env, opts Options) (StatusReport, error) {
+	if env == nil {
+		env = config.OSEnv()
+	}
 	l, err := ResolveLayout(env, opts)
 	if err != nil {
 		return StatusReport{}, err
 	}
 	if opts.Mode == "" {
-		if m, ok := detectModeFromHooks(l); ok {
+		if m, ok := detectEffectiveMode(env, l); ok {
 			opts.Mode = m
 		}
 	}
@@ -806,6 +1107,26 @@ func Main(io proc.Stdio, env config.Env, opts Options) int {
 			for _, t := range r.Targets {
 				_, _ = fmt.Fprintf(io.Out, "  %s: %s\n", t.Target, t.State)
 			}
+			if r.ProjectFilters != nil && r.ProjectFilters.Exists {
+				printDoctorFilterDiagSection(io.Out, "Project filters", r.ProjectFilters)
+			}
+			if r.GlobalFilters != nil && r.GlobalFilters.Exists &&
+				(r.ProjectFilters == nil || !r.ProjectFilters.Exists ||
+					filters.NormalizeFilterPathKey(r.GlobalFilters.Path) != filters.NormalizeFilterPathKey(r.ProjectFilters.Path)) {
+				printDoctorFilterDiagSection(io.Out, "Global filters ", r.GlobalFilters)
+			}
+			if len(r.CoexistenceWarnings) > 0 {
+				_, _ = fmt.Fprintf(io.Out, "  Coexistence warnings (%d):\n", len(r.CoexistenceWarnings))
+				for _, w := range r.CoexistenceWarnings {
+					_, _ = fmt.Fprintf(io.Out, "    ! [%s] %s (%s): %s\n",
+						sanitizeDoctorTerminalText(w.Severity, 16),
+						sanitizeDoctorTerminalText(w.Plugin, 64),
+						sanitizeDoctorTerminalText(w.Kind, 48),
+						sanitizeDoctorTerminalText(w.Reason, 200),
+					)
+					_, _ = fmt.Fprintf(io.Out, "      -> %s\n", sanitizeDoctorTerminalText(w.Recommendation, 160))
+				}
+			}
 			if !r.OK {
 				return 1
 			}
@@ -843,4 +1164,59 @@ func Main(io proc.Stdio, env config.Env, opts Options) int {
 		return 1
 	}
 	return writeOut(out)
+}
+
+const maxDoctorPrintRejected = 5
+
+func sanitizeDoctorTerminalText(raw string, maxBytes int) string {
+	clean := filters.StripANSIAndProgress(raw)
+	var b strings.Builder
+	b.Grow(len(clean))
+	prevSpace := false
+	for _, r := range clean {
+		if r < 0x20 || r == 0x7f {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	out := strings.TrimSpace(b.String())
+	if maxBytes > 0 && len(out) > maxBytes {
+		out = utf8cap.Truncate(out, maxBytes)
+	}
+	return out
+}
+
+func printDoctorFilterDiagSection(out io.Writer, label string, diag *filters.FilterFileDiagnostics) {
+	safePath := sanitizeDoctorTerminalText(diag.Path, 240)
+	if diag.Error != "" {
+		_, _ = fmt.Fprintf(out, "  - %s : ERROR (%s) at %s\n", label, sanitizeDoctorTerminalText(diag.Error, 80), safePath)
+		return
+	}
+	_, _ = fmt.Fprintf(out, "  - %s : %d loaded, %d rejected (%s)\n", label, diag.LoadedCount, diag.RejectedCount, safePath)
+	shown := diag.Rejected
+	if len(shown) > maxDoctorPrintRejected {
+		shown = shown[:maxDoctorPrintRejected]
+	}
+	for _, rej := range shown {
+		_, _ = fmt.Fprintf(out, "      ! rejected [%s] (%s: %s)\n",
+			sanitizeDoctorTerminalText(rej.ID, 48),
+			sanitizeDoctorTerminalText(rej.Field, 24),
+			sanitizeDoctorTerminalText(rej.Reason, 48),
+		)
+	}
+	if extra := len(diag.Rejected) - len(shown); extra > 0 {
+		_, _ = fmt.Fprintf(out, "      ... (+%d more rejected; pass --json for full list)\n", extra)
+	}
 }

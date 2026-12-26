@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -219,6 +220,89 @@ func TestLikelyBinaryAndMatchesFileType(t *testing.T) {
 			t.Errorf("MatchesFileType(%q, %q) = %v, want %v", tc.path, tc.ft, got, tc.want)
 		}
 	}
+}
+
+func TestEscapedWildcardsStayLiteral(t *testing.T) {
+	root := t.TempDir()
+	rules := strings.Join([]string{
+		`lit\*star.txt`,
+		`lit\?q.txt`,
+		`pre*\*end`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(rules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := Load(root, ProfileWalk)
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"lit*star.txt", true},
+		{"litABCstar.txt", false},
+		{"lit?q.txt", true},
+		{"litXq.txt", false},
+		{"preX*Y*end", true},
+		{"preXend", false},
+	}
+	for _, tc := range cases {
+		if got := m.Ignored(tc.path, false); got != tc.want {
+			t.Errorf("Ignored(%q, false) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	// Ignored normalizes '\\' to '/' for Windows relative paths, so verify escaped
+	// literal backslashes directly at rule parsing and segment matching.
+	rWild, ok := parseRuleLine(`slash\\*.log`, false)
+	if !ok || !ruleMatchesCandidate(rWild, []string{`slash\sub.log`}, false) || ruleMatchesCandidate(rWild, []string{"slashXsub.log"}, false) {
+		t.Fatalf("unexpected match behavior for escaped backslash before wildcard: ok=%v rule=%+v", ok, rWild)
+	}
+	rExact, ok := parseRuleLine(`exact\\file`, false)
+	if !ok || !ruleMatchesCandidate(rExact, []string{`exact\file`}, false) || ruleMatchesCandidate(rExact, []string{"exactfile"}, false) {
+		t.Fatalf("unexpected match behavior for escaped backslash literal: ok=%v rule=%+v", ok, rExact)
+	}
+}
+
+func TestConcurrentReloadIgnoredAndLoadForDir(t *testing.T) {
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	subA := filepath.Join(rootA, "pkg")
+	subB := filepath.Join(rootB, "pkg")
+	for _, d := range []string{subA, subB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(rootA, ".gitignore"), []byte("*.tmp\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootB, ".gitignore"), []byte("*.bak\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(subA, ".ignore"), []byte("*.gen\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(subB, ".ignore"), []byte("*.out\n"), 0o644)
+
+	m := Load(rootA, ProfileWalk)
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				if id == 0 {
+					if i%2 == 0 {
+						m.Reload(rootB)
+					} else {
+						m.Reload(rootA)
+					}
+					continue
+				}
+				if i%2 == 0 {
+					m.LoadForDir(subA)
+					_ = m.Ignored("pkg/file.tmp", false)
+				} else {
+					m.LoadForDir(subB)
+					_ = m.Ignored("pkg/file.bak", false)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
 
 func TestGitInfoExcludeAndPrecedence(t *testing.T) {

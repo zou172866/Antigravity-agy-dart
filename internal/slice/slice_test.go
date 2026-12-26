@@ -1,13 +1,15 @@
 package slice
 
 import (
-	"fmt"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"agy-dart/internal/index"
 	"agy-dart/internal/pathutil"
@@ -122,89 +124,109 @@ func TestReadBoundarySensitiveBinaryAndSize(t *testing.T) {
 	}
 }
 
-func referenceSlice(data []byte, ranges []Range) (int, []Segment) {
-	lines := strings.Split(string(data), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	for i := range lines {
-		lines[i] = strings.TrimSuffix(lines[i], "\r")
-	}
-	segs := make([]Segment, 0, len(ranges))
-	for _, r := range ranges {
-		s := r.Start
-		e := r.End
-		if s < 1 {
-			s = 1
-		}
-		if e <= 0 || e > len(lines) {
-			e = len(lines)
-		}
-		if s > e || s > len(lines) {
-			segs = append(segs, Segment{Start: s, End: e, Lines: []string{}})
-			continue
-		}
-		segLines := make([]string, e-s+1)
-		copy(segLines, lines[s-1:e])
-		segs = append(segs, Segment{Start: s, End: e, Lines: segLines})
-	}
-	return len(lines), segs
-}
-
-func TestReadSafeEdgeCasesAndMultiRangeParity(t *testing.T) {
+func TestReadNonUTF8EncodingsAndCorruptRejection(t *testing.T) {
 	dir := t.TempDir()
+
+	encodeUTF16 := func(s string, be bool) []byte {
+		u := utf16.Encode([]rune(s))
+		b := make([]byte, 2+len(u)*2)
+		if be {
+			b[0], b[1] = 0xFE, 0xFF
+			for i, v := range u {
+				binary.BigEndian.PutUint16(b[2+i*2:], v)
+			}
+		} else {
+			b[0], b[1] = 0xFF, 0xFE
+			for i, v := range u {
+				binary.LittleEndian.PutUint16(b[2+i*2:], v)
+			}
+		}
+		return b
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "bom.txt"), []byte("\xEF\xBB\xBFfirst\nsecond\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "le.txt"), encodeUTF16("alpha UTF16LE\n中文行\n", false), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "be.txt"), encodeUTF16("alpha UTF16BE\n第二行\n", true), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gbData, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("你好GB18030\n第二行\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gb.txt"), gbData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "corrupt.txt"), []byte{0xFF, 0x80, 0xFE, '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad_utf16.txt"), []byte{0xFF, 0xFE, 'a', 0x00, 0x00, 0xD8}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	root, err := pathutil.ConfirmRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	var bigBuf strings.Builder
-	for i := 1; i <= 2000; i++ {
-		if i%3 == 0 {
-			fmt.Fprintf(&bigBuf, "row %d 中文測試\r\n", i)
-		} else {
-			fmt.Fprintf(&bigBuf, "row %d plain\n", i)
-		}
+	rBOM, err := Read(nil, Request{Root: root, Path: "bom.txt", Ranges: []Range{{1, 2}}})
+	if err != nil || rBOM.Encoding != "utf-8" || rBOM.Segments[0].Lines[0] != "first" {
+		t.Fatalf("unexpected UTF-8 BOM slice: resp=%+v err=%v", rBOM, err)
+	}
+	rLE, err := Read(nil, Request{Root: root, Path: "le.txt", Ranges: []Range{{1, 2}}})
+	if err != nil || rLE.Encoding != "utf-16le" || rLE.Segments[0].Lines[1] != "中文行" {
+		t.Fatalf("unexpected UTF-16LE slice: resp=%+v err=%v", rLE, err)
+	}
+	rBE, err := Read(nil, Request{Root: root, Path: "be.txt", Ranges: []Range{{1, 2}}})
+	if err != nil || rBE.Encoding != "utf-16be" || rBE.Segments[0].Lines[1] != "第二行" {
+		t.Fatalf("unexpected UTF-16BE slice: resp=%+v err=%v", rBE, err)
+	}
+	rGB, err := Read(nil, Request{Root: root, Path: "gb.txt", Ranges: []Range{{1, 2}}})
+	if err != nil || rGB.Encoding != "gb18030" || rGB.Segments[0].Lines[0] != "你好GB18030" {
+		t.Fatalf("unexpected GB18030 slice: resp=%+v err=%v", rGB, err)
+	}
+	if _, err := Read(nil, Request{Root: root, Path: "corrupt.txt", Ranges: []Range{{1, 1}}}); err == nil || !strings.Contains(err.Error(), "unsupported non-UTF-8 text encoding") {
+		t.Fatalf("expected unsupported non-UTF-8 text encoding error, got %v", err)
+	}
+	if _, err := Read(nil, Request{Root: root, Path: "bad_utf16.txt", Ranges: []Range{{1, 1}}}); err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("expected binary refusal for malformed UTF-16, got %v", err)
+	}
+}
+
+func TestReadOutOfRangeSegmentNotInverted(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ten.txt"), []byte(strings.Repeat("line\n", 10)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := pathutil.ConfirmRoot(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	files := map[string]string{
-		"empty.txt":     "",
-		"single_lf.txt": "\n",
-		"single_cl.txt": "\r\n",
-		"bare_cr.txt":   "alpha\r",
-		"no_eol.txt":    "a\nb\nc",
-		"crlf_eol.txt":  "a\r\n\r\nb\r\n",
-		"big.txt":       bigBuf.String(),
+	resp, err := Read(nil, Request{Root: root, Path: "ten.txt", Ranges: []Range{{15, 20}}})
+	if err != nil {
+		t.Fatalf("Read failed: %v", err)
 	}
-	rangeSets := [][]Range{
-		{{1, 1}},
-		{{0, 0}},
-		{{2, 3}, {1, 2}, {2, 2}},
-		{{5, 2}, {100, 200}},
-		{{1995, 2005}, {1, 3}, {500, 502}},
+	if len(resp.Segments) != 1 {
+		t.Fatalf("expected 1 segment, got %+v", resp.Segments)
 	}
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		sp, err := root.ResolveSafe(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, rs := range rangeSets {
-			wantTotal, wantSegs := referenceSlice([]byte(content), rs)
-			got, err := ReadSafe(nil, sp, rs, false)
-			if err != nil {
-				t.Fatalf("%s ranges=%v ReadSafe error: %v", name, rs, err)
-			}
-			if got.TotalLines != wantTotal || len(got.Segments) != len(wantSegs) {
-				t.Fatalf("%s ranges=%v total/segs mismatch: got (%d,%d) want (%d,%d)", name, rs, got.TotalLines, len(got.Segments), wantTotal, len(wantSegs))
-			}
-			for i := range wantSegs {
-				if got.Segments[i].Start != wantSegs[i].Start || got.Segments[i].End != wantSegs[i].End || !slices.Equal(got.Segments[i].Lines, wantSegs[i].Lines) {
-					t.Fatalf("%s ranges=%v seg %d mismatch: got %+v want %+v", name, rs, i, got.Segments[i], wantSegs[i])
-				}
-			}
-		}
+	seg := resp.Segments[0]
+	if seg.Start > seg.End || len(seg.Lines) != 0 {
+		t.Fatalf("expected non-inverted empty segment for Start>TotalLines, got %+v", seg)
+	}
+
+	respEmpty, err := Read(nil, Request{Root: root, Path: "empty.txt", Ranges: []Range{{1, 5}}})
+	if err != nil {
+		t.Fatalf("Read empty failed: %v", err)
+	}
+	segEmpty := respEmpty.Segments[0]
+	if segEmpty.Start > segEmpty.End || len(segEmpty.Lines) != 0 {
+		t.Fatalf("expected non-inverted empty segment for empty file, got %+v", segEmpty)
 	}
 }

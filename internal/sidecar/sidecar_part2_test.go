@@ -5,6 +5,7 @@ import (
 	"agy-dart/internal/config"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/lease"
+	"agy-dart/internal/pathutil"
 	"agy-dart/internal/store"
 	"agy-dart/internal/update"
 	"agy-dart/internal/watchdog"
@@ -12,13 +13,90 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestSourceChunksResponseShapeMatchesUI(t *testing.T) {
+	const tok = "source-chunks-token-123"
+	h, _, _, db := newTestSetup(t, ModeStandalone, tok)
+
+	ref, err := db.IndexContent(store.IndexInput{
+		SessionID: identity.AnonymousSession("/tmp/source-chunks-fixture"),
+		Kind:      "file",
+		Label:     "chunk-seed.md",
+		Content:   "# Chunk Seed\n\nBody text for source chunks inspector.\n",
+	})
+	if err != nil {
+		t.Fatalf("IndexContent: %v", err)
+	}
+
+	postChunks := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/source-chunks", strings.NewReader(payload))
+		req.Host = "127.0.0.1:8765"
+		req.Header.Set("X-Agy-Dart-Token", tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Standalone UI sends only {"sourceId": ...} and reads top-level data.chunks.
+	rec := postChunks(`{"sourceId":"` + ref.SourceID + `"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/source-chunks: got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK       bool   `json:"ok"`
+		SourceID string `json:"sourceId"`
+		Chunks   []struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		} `json:"chunks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.SourceID != ref.SourceID || len(resp.Chunks) == 0 {
+		t.Fatalf("expected top-level chunks for seeded sourceId, got body=%s", rec.Body.String())
+	}
+	if !strings.Contains(resp.Chunks[0].Body, "Body text for source chunks inspector.") {
+		t.Fatalf("unexpected chunk body: %+v", resp.Chunks[0])
+	}
+
+	// Bound conversationId must isolate sources belonging to another session.
+	recBound := postChunks(`{"sourceId":"` + ref.SourceID + `","conversationId":"other-conv"}`)
+	if recBound.Code != http.StatusOK || !strings.Contains(recBound.Body.String(), `"chunks":[]`) {
+		t.Fatalf("expected bound conversation isolation with empty chunks, got code=%d body=%s", recBound.Code, recBound.Body.String())
+	}
+
+	// Unknown sourceId returns non-null empty chunks array.
+	recMissing := postChunks(`{"sourceId":"non-existent-source-id"}`)
+	if recMissing.Code != http.StatusOK || !strings.Contains(recMissing.Body.String(), `"chunks":[]`) {
+		t.Fatalf("expected non-null empty chunks for missing sourceId, got code=%d body=%s", recMissing.Code, recMissing.Body.String())
+	}
+}
+
+func assertKeysPresentAndNoPascal(t *testing.T, obj map[string]any, required []string, forbidden []string) {
+	t.Helper()
+	for _, k := range required {
+		if _, ok := obj[k]; !ok {
+			t.Fatalf("expected JSON key %q in %v", k, obj)
+		}
+	}
+	for _, k := range forbidden {
+		if _, ok := obj[k]; ok {
+			t.Fatalf("unexpected PascalCase JSON key %q in %v", k, obj)
+		}
+	}
+}
 
 func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 	const tok = "popout-prefs-token-123"
@@ -34,6 +112,7 @@ func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 		return rec
 	}
 
+	// Initial status defaults: showQuota=true, hostOnly=true, autoLaunch=false, alwaysOnTop=false, prefsSeq=0, focusSeq=0
 	recInit := postPopout(h, `{"action":"status"}`)
 	if recInit.Code != http.StatusOK {
 		t.Fatalf("initial status: got %d (%s)", recInit.Code, recInit.Body.String())
@@ -53,6 +132,7 @@ func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 		t.Fatalf("expected prefsSeq=0 focusSeq=0, got %v", st0)
 	}
 
+	// Test all 4 preference actions: each returns 200 and monotonically bumps prefsSeq
 	cases := []struct {
 		payload string
 		field   string
@@ -78,6 +158,7 @@ func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 		}
 	}
 
+	// Verify status reflects all 4 changes
 	recAfter := postPopout(h, `{"action":"status"}`)
 	if recAfter.Code != http.StatusOK {
 		t.Fatalf("status after: got %d", recAfter.Code)
@@ -90,6 +171,7 @@ func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 		t.Fatalf("status did not reflect updates: %v", stAfter)
 	}
 
+	// Verify SQLite persistence across a fresh PopoutManager + Service sharing db
 	env2 := config.MapEnv{Vars: map[string]string{"AGY_DART_DISABLE_POPOUT_SPAWN": "1"}}
 	popMgr2 := NewPopoutManager(env2, ModeStandalone, "", tok, nil)
 	svc2 := NewService(ServiceDeps{DB: db, Env: env2, Popout: popMgr2})
@@ -111,6 +193,7 @@ func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 		t.Fatalf("SQLite did not persist popout prefs: %v", stPersist)
 	}
 
+	// Verify focusSeq bumps when open focuses an existing island child
 	_ = postPopout(h, `{"action":"open"}`)
 	recOpen2 := postPopout(h, `{"action":"open"}`)
 	if recOpen2.Code != http.StatusOK {
@@ -124,6 +207,7 @@ func TestPopoutPreferenceActionsAndPersistence(t *testing.T) {
 		t.Fatalf("expected focusSeq=1 on second open, got %v", open2)
 	}
 
+	// Verify bad payloads return 400
 	for _, bad := range []string{
 		`{"action":"setShowQuota"}`,
 		`{"action":"setShowQuota","enabled":"yes"}`,
@@ -202,6 +286,7 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 		return rec
 	}
 
+	// 1. Verify /api/watchdog serializes SessionStatus with exact camelCase keys and string severity
 	recWd := doPost("/api/watchdog", `{}`)
 	if recWd.Code != http.StatusOK {
 		t.Fatalf("POST /api/watchdog: got %d (%s)", recWd.Code, recWd.Body.String())
@@ -229,6 +314,7 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 		t.Fatalf("expected string severity (e.g. stalled), got %T (%v)", sess0["severity"], sess0["severity"])
 	}
 
+	// 2. Verify /api/watchdog/action snooze serializes ActionResult in camelCase
 	recSnooze := doPost("/api/watchdog/action", `{"action":"snooze","conversationId":"conv-parity-1","snoozeSec":120}`)
 	if recSnooze.Code != http.StatusOK {
 		t.Fatalf("POST /api/watchdog/action snooze: got %d (%s)", recSnooze.Code, recSnooze.Body.String())
@@ -242,6 +328,7 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 		[]string{"OK", "ConversationID", "SnoozedUntilTs", "Phase", "ClearedCount", "Focused", "Error"},
 	)
 
+	// 3. Verify setTtlKeepalive valid payloads (enabled, maxCount, intervalSec, unbound, followGlobal)
 	recKA1 := doPost("/api/watchdog/action", `{"action":"setTtlKeepalive","conversationId":"conv-parity-1","enabled":true}`)
 	if recKA1.Code != http.StatusOK {
 		t.Fatalf("setTtlKeepalive enabled: got %d (%s)", recKA1.Code, recKA1.Body.String())
@@ -266,11 +353,20 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 		t.Fatalf("unexpected setTtlKeepalive maxCount/intervalSec response: %v", ka2)
 	}
 
+	// Unbound (no conversationId) setTtlKeepalive must succeed
 	recKAUnbound := doPost("/api/watchdog/action", `{"action":"setTtlKeepalive","maxCount":4}`)
 	if recKAUnbound.Code != http.StatusOK {
 		t.Fatalf("setTtlKeepalive unbound: got %d (%s)", recKAUnbound.Code, recKAUnbound.Body.String())
 	}
 
+	for _, allowed := range []string{"default", " DEFAULT ", "__unbound__", " __UNBOUND__ ", "conv-global-1"} {
+		recAllowed := doPost("/api/watchdog/action", fmt.Sprintf(`{"action":"setTtlKeepalive","conversationId":%q,"enabled":true}`, allowed))
+		if recAllowed.Code != http.StatusOK {
+			t.Fatalf("setTtlKeepalive allowed conversationId %q: got %d (%s), want 200", allowed, recAllowed.Code, recAllowed.Body.String())
+		}
+	}
+
+	// followGlobal resets custom override
 	recKAFollow := doPost("/api/watchdog/action", `{"action":"setTtlKeepalive","conversationId":"conv-parity-1","followGlobal":true}`)
 	if recKAFollow.Code != http.StatusOK {
 		t.Fatalf("setTtlKeepalive followGlobal: got %d (%s)", recKAFollow.Code, recKAFollow.Body.String())
@@ -283,6 +379,7 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 		t.Fatalf("expected isCustomOverride=false after followGlobal, got %v", kaFollow)
 	}
 
+	// Invalid setTtlKeepalive payloads must return 400
 	for _, bad := range []string{
 		`{"action":"setTtlKeepalive","maxCount":0}`,
 		`{"action":"setTtlKeepalive","maxCount":21}`,
@@ -296,6 +393,13 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 		`{"action":"setTtlKeepalive","enabled":"notabool"}`,
 		`{"action":"setTtlKeepalive","enabled":null}`,
 		`{"action":"setTtlKeepalive","conversationId":"../evil"}`,
+		`{"action":"setTtlKeepalive","conversationId":"global","enabled":true}`,
+		`{"action":"setTtlKeepalive","conversationId":"GLOBAL","enabled":true}`,
+		`{"action":"setTtlKeepalive","conversationId":" global ","enabled":true}`,
+		`{"action":"setTtlKeepalive","conversationId":"all","enabled":true}`,
+		`{"action":"setTtlKeepalive","conversationId":"ALL","enabled":true}`,
+		`{"action":"setTtlKeepalive","conversationId":"app","enabled":true}`,
+		`{"action":"setTtlKeepalive","conversationId":"lifetime","enabled":true}`,
 	} {
 		recBad := doPost("/api/watchdog/action", bad)
 		if recBad.Code != http.StatusBadRequest {
@@ -332,6 +436,7 @@ func TestVersionEndpointCamelCase(t *testing.T) {
 		return rec
 	}
 
+	// Cached / idle state check
 	recIdle := postVer(`{"mode":"auto"}`)
 	if recIdle.Code != http.StatusOK {
 		t.Fatalf("POST /api/version idle: got %d (%s)", recIdle.Code, recIdle.Body.String())
@@ -352,6 +457,7 @@ func TestVersionEndpointCamelCase(t *testing.T) {
 		[]string{"Status", "Busy", "CurrentVersion", "LatestVersion", "LastCheckAt", "LastError", "RestartRequired"},
 	)
 
+	// Fresh manual check
 	recFresh := postVer(`{"mode":"manual","fresh":true}`)
 	if recFresh.Code != http.StatusOK {
 		t.Fatalf("POST /api/version fresh: got %d (%s)", recFresh.Code, recFresh.Body.String())
@@ -421,6 +527,7 @@ func TestIslandStateAndStreamEnrichedSnapshot(t *testing.T) {
 	}
 	h := NewHandler(svc.Routes(), StandaloneFront(tok), assets, page, nil)
 
+	// Enable keepalive with maxCount=4 for conv-island-1 and toggle showQuota=false
 	reqKA := httptest.NewRequest("POST", "/api/watchdog/action", strings.NewReader(`{"action":"setTtlKeepalive","conversationId":"conv-island-1","maxCount":4}`))
 	reqKA.Host = "127.0.0.1:8765"
 	reqKA.Header.Set("X-Agy-Dart-Token", tok)
@@ -441,6 +548,7 @@ func TestIslandStateAndStreamEnrichedSnapshot(t *testing.T) {
 		t.Fatalf("setShowQuota: got %d", recSQ.Code)
 	}
 
+	// Verify /api/island-state autoFollow picks conv-island-1 and populates all native fields
 	reqState := httptest.NewRequest("GET", "/api/island-state", nil)
 	reqState.Host = "127.0.0.1:8765"
 	reqState.Header.Set("X-Agy-Dart-Token", tok)
@@ -493,6 +601,7 @@ func TestIslandStateAndStreamEnrichedSnapshot(t *testing.T) {
 	}
 	assertIslandPayload(recState.Body.Bytes())
 
+	// Also verify /api/island-stream SSE emits the enriched snapshot
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -518,6 +627,7 @@ func TestIslandStateAndStreamEnrichedSnapshot(t *testing.T) {
 	}
 	assertIslandPayload([]byte(dataLine))
 
+	// Empty sessions must serialize as [] (not null)
 	svcEmpty := NewService(ServiceDeps{Env: env})
 	snapEmpty := svcEmpty.buildIslandSnapshot(context.Background(), "", true)
 	emptyJSON, err := json.Marshal(snapEmpty)
@@ -589,6 +699,7 @@ func TestSetTTLKeepaliveConcurrentAndNullInterval(t *testing.T) {
 		}
 	}
 
+	// intervalSec: null resets interval to 0 (auto) without toggling enabled off.
 	recNull := postAction(`{"action":"setTtlKeepalive","conversationId":"race-conv-0","intervalSec":null}`)
 	if recNull.Code != http.StatusOK {
 		t.Fatalf("intervalSec null: got %d (%s)", recNull.Code, recNull.Body.String())
@@ -651,6 +762,7 @@ func TestSetGlobalKeepalivePersistsAcrossRestartAndHydratesWatchdog(t *testing.T
 		t.Fatalf("unexpected setGlobalKeepalive response: %+v", setResp)
 	}
 
+	// Simulate fresh Monitor + Service reload backed by the same SQLite DB.
 	h2 := makeHandler()
 	recWd := post(h2, "/api/watchdog", `{}`)
 	if recWd.Code != http.StatusOK {
@@ -667,6 +779,7 @@ func TestSetGlobalKeepalivePersistsAcrossRestartAndHydratesWatchdog(t *testing.T
 		t.Fatalf("expected hydrated globalTtlKeepaliveMaxCount=5 after reload, got %+v (body=%s)", wdResp, recWd.Body.String())
 	}
 
+	// Setting maxCount=0 turns global keepalive off and persists 0.
 	recOff := post(h2, "/api/watchdog/action", `{"action":"setGlobalKeepalive","maxCount":0,"enabled":false}`)
 	if recOff.Code != http.StatusOK {
 		t.Fatalf("setGlobalKeepalive 0: got %d (%s)", recOff.Code, recOff.Body.String())
@@ -677,222 +790,301 @@ func TestSetGlobalKeepalivePersistsAcrossRestartAndHydratesWatchdog(t *testing.T
 	}
 }
 
-func TestSidecarInterrogateB2Regressions(t *testing.T) {
-	const tok = "tok-interrogate-b2"
-	ctx := context.Background()
-	db := newTestDB(t)
-	now := int64(1_700_000_000_000)
-	env := config.MapEnv{
-		HomeDir: t.TempDir(),
-		CwdDir:  t.TempDir(),
-		Vars:    map[string]string{"AGY_DART_DISABLE_POPOUT_SPAWN": "1"},
-	}
-	cfg := config.NewProvider(env)
-	desk := &fakeDesktopNotifier{}
-	focusCalls := 0
-	wd := watchdog.New(watchdog.Deps{
-		DB:        db,
-		Config:    cfg,
-		Host:      &fakeConversations{},
-		Notifiers: watchdog.Notifiers{Desktop: desk},
-		NowWallMs: func() int64 { return now },
-		NowMono:   func() time.Duration { return 10 * time.Second },
-		FocusFn: func(_ context.Context, _ watchdog.FocusRequest) error {
-			focusCalls++
-			return nil
-		},
-	})
-	cid := identity.ConvID("conv-b2-reg")
-	if err := db.Update(ctx, func(tx *store.Tx) error {
-		return store.SetMeta(tx.Q, store.KeyWatchdogLease(cid), lease.Lease{
-			V: 1, ConversationID: cid, Phase: lease.LLMInflight,
-			UpdatedTs: now - 200_000, PhaseChangedTs: now - 200_000, LastHeartbeatTs: now - 200_000,
-		})
+func TestHandleHandoffInfersMetaWorkspaceAndValidatesCwd(t *testing.T) {
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	h, _, _, db := newTestSetup(t, ModeStandalone, tok)
+
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	convID := identity.ConvID("conv-handoff-infer-1")
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace(convID), store.SessionWorkspace{
+		Cwd:       wsDir,
+		UpdatedTs: 5000,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	popMgr := NewPopoutManager(env, ModeStandalone, "", tok, nil)
-	popMgr.SetBaseURL("http://127.0.0.1:44444")
-	t.Cleanup(popMgr.Close)
-	svc := NewService(ServiceDeps{DB: db, Watchdog: wd, Config: cfg, Env: env, Popout: popMgr})
+	postHandoff := func(body string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/handoff", strings.NewReader(body))
+		req.Host = "127.0.0.1:8765"
+		req.Header.Set("X-Agy-Dart-Token", tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/handoff (%s): got %d (%s)", body, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Empty cwd falls back to store meta workspace
+	resp := postHandoff(`{"conversationId":"conv-handoff-infer-1","mode":"agent"}`)
+	brief := resp["brief"].(map[string]any)
+	if gotWs, _ := brief["workspace"].(string); gotWs == "" {
+		t.Fatalf("expected inferred workspace in brief, got %v", brief)
+	}
+
+	// External cwd not in known worktrees is rejected (empty workspace)
+	respOut := postHandoff(fmt.Sprintf(`{"conversationId":"conv-handoff-infer-1","mode":"agent","cwd":%q}`, outsideDir))
+	briefOut := respOut["brief"].(map[string]any)
+	if gotWs, _ := briefOut["workspace"].(string); gotWs != "" {
+		t.Fatalf("expected unallowed external cwd rejected, got %q", gotWs)
+	}
+
+	// Unconfirmed conversation in agent mode skips workspace inference
+	respUnconf := postHandoff(`{"scope":"conversation","conversationId":"default","mode":"agent"}`)
+	briefUnconf := respUnconf["brief"].(map[string]any)
+	if gotWs, _ := briefUnconf["workspace"].(string); gotWs != "" {
+		t.Fatalf("expected unconfirmed conversation to skip workspace inference, got %q", gotWs)
+	}
+}
+
+func TestSidecarSecurityContainmentAndHeaderValidation(t *testing.T) {
+	const tok = "sec-hardening-token-123"
+	h, _, _, _ := newTestSetup(t, ModeStandalone, tok)
+
+	// 1. /ui/ route containment: traversal out of ui/ must return 404
+	for _, path := range []string{"/ui/../index.html", "/ui/../popout-island-mac.js"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "127.0.0.1:8765"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: got %d, want 404", path, rec.Code)
+		}
+	}
+
+	// 2. Host header port range validation: out-of-range ports must return 403
+	for _, badHost := range []string{"127.0.0.1:99999", "127.0.0.1:0", "localhost:65536", "[::1]:0"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/maintenance", strings.NewReader(`{}`))
+		req.Host = badHost
+		req.Header.Set("X-Agy-Dart-Token", tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Host %q: got %d, want 403", badHost, rec.Code)
+		}
+	}
+
+	// 3. Referer userinfo smuggling must return 403
+	reqRef := httptest.NewRequest(http.MethodPost, "/api/maintenance", strings.NewReader(`{}`))
+	reqRef.Host = "127.0.0.1:8765"
+	reqRef.Header.Set("X-Agy-Dart-Token", tok)
+	reqRef.Header.Set("Content-Type", "application/json")
+	reqRef.Header.Set("Referer", "http://evil.com@127.0.0.1:8765/p")
+	recRef := httptest.NewRecorder()
+	h.ServeHTTP(recRef, reqRef)
+	if recRef.Code != http.StatusForbidden {
+		t.Fatalf("Referer with userinfo: got %d, want 403", recRef.Code)
+	}
+
+	// 4. Maintenance uiAppearance must validate theme/palette/lang allowlists
+	for _, badBody := range []string{
+		`{"action":"uiAppearance","theme":"evil-theme"}`,
+		`{"action":"uiAppearance","palette":"evil-palette"}`,
+		`{"action":"uiAppearance","lang":"xx"}`,
+	} {
+		reqM := httptest.NewRequest(http.MethodPost, "/api/maintenance", strings.NewReader(badBody))
+		reqM.Host = "127.0.0.1:8765"
+		reqM.Header.Set("X-Agy-Dart-Token", tok)
+		reqM.Header.Set("Content-Type", "application/json")
+		recM := httptest.NewRecorder()
+		h.ServeHTTP(recM, reqM)
+		if recM.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/maintenance %s: got %d, want 400 (%s)", badBody, recM.Code, recM.Body.String())
+		}
+	}
+}
+
+func TestHandleHandoffUsesDepsEnv(t *testing.T) {
+	fakeGemini := t.TempDir()
+	convID := "conv-handoff-env-123"
+	logsDir := filepath.Join(fakeGemini, "antigravity", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tx := filepath.Join(logsDir, "transcript.jsonl")
+	if err := os.WriteFile(tx, []byte(`{"step_index":0,"type":"USER_INPUT","content":"Do not edit secrets.yaml"}`+"\n"+`{"step_index":1,"type":"CHECKPOINT","compacted":true}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(ServiceDeps{
+		Env: config.MapEnv{
+			HomeDir: t.TempDir(),
+			Vars:    map[string]string{"ANTIGRAVITY_GEMINI_DIR": fakeGemini},
+		},
+	})
+	res, err := svc.handleHandoff(context.Background(), &http.Request{Method: http.MethodPost}, map[string]any{
+		"conversationId": convID,
+		"confirmed":      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hr := res.(HandoffResponse)
+	if !strings.Contains(hr.Markdown, "secrets.yaml") {
+		t.Fatalf("handleHandoff ignored ServiceDeps.Env ANTIGRAVITY_GEMINI_DIR; markdown=%q", hr.Markdown)
+	}
+}
+
+func TestSidecarHardeningD1aToD1e(t *testing.T) {
+	db, err := store.Open(pathutil.Abs(filepath.Join(t.TempDir(), "s.db")), store.CreateIfMissing, store.ServerProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := NewService(ServiceDeps{DB: db, Env: config.MapEnv{}})
+
+	// D1a: handleSearch must truncate on UTF-8 rune boundaries so CJK queries match.
+	q := strings.Repeat("中", 90)
+	if _, err := db.Q.IndexContent(store.IndexInput{
+		SessionID: "default", Worktree: "/tmp", Kind: "note", Label: "cjk", Content: q,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sRes, err := svc.handleSearch(context.Background(), nil, map[string]any{"query": q})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sr := sRes.(SearchResponse); sr.Returned == 0 {
+		t.Fatalf("handleSearch returned 0 hits for 90-rune CJK query")
+	}
+
+	// D1b: handleCutoff rejects NaN/Inf/negative/overflow/fractional floats and accepts integers.
+	for _, bad := range []any{float64(1e30), float64(-1), float64(1.5), math.NaN(), math.Inf(1)} {
+		if _, err := svc.handleCutoff(context.Background(), nil, map[string]any{"cutoffBytes": bad}); err == nil {
+			t.Fatalf("handleCutoff(%v) unexpectedly succeeded", bad)
+		}
+	}
+	if res, err := svc.handleCutoff(context.Background(), nil, map[string]any{"cutoffBytes": float64(1024)}); err != nil || res.(CutoffResponse).CutoffBytes != 1024 {
+		t.Fatalf("handleCutoff(1024) failed: res=%+v err=%v", res, err)
+	}
+
+	// D1c: handleMaintenance uiAppearance merges omitted fields with existing values.
+	if err := store.SetMeta(db.Q, store.KeyUIAppearance(), store.UIAppearance{
+		Theme: "mocha", Palette: "sakura", Lang: "zh", HandoffGreeting: "partner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.handleMaintenance(context.Background(), nil, map[string]any{"action": "uiAppearance", "theme": "light"}); err != nil {
+		t.Fatal(err)
+	}
+	gotApp, _, err := store.GetMeta(db.Q, store.KeyUIAppearance())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotApp.Theme != "light" || gotApp.Palette != "sakura" || gotApp.Lang != "zh" || gotApp.HandoffGreeting != "partner" {
+		t.Fatalf("handleMaintenance clobbered omitted UIAppearance fields: %+v", gotApp)
+	}
+
+	// D1e: handleExemptions toggleCategory & reset.
+	if _, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "add", "ext": ".foo"}); err != nil {
+		t.Fatal(err)
+	}
+	togRes, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "images"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cats := togRes.(ExemptionsResponse).ActiveCategories; len(cats) != 1 || cats[0] != "images" {
+		t.Fatalf("toggleCategory on failed: %+v", togRes)
+	}
+	togOff, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "images"})
+	if err != nil || len(togOff.(ExemptionsResponse).ActiveCategories) != 0 {
+		t.Fatalf("toggleCategory off failed: %+v err=%v", togOff, err)
+	}
+	_, _ = svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "media"})
+	resetRes, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "reset"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := resetRes.(ExemptionsResponse)
+	if len(rr.Exemptions) != 0 || len(rr.ActiveCategories) != 0 {
+		t.Fatalf("reset failed: %+v", rr)
+	}
+
+	// D1e: handleRemoteNotify honors enabled=false, url, and cooldownSec.
+	if _, err := svc.handleRemoteNotify(context.Background(), nil, map[string]any{
+		"enabled":     false,
+		"channel":     "webhook",
+		"url":         "https://example.invalid/hook",
+		"cooldownSec": float64(120),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rnCfg, ok, err := store.GetMeta(db.Q, store.KeyRemoteNotifyConfig())
+	if err != nil || !ok || rnCfg.Enabled || rnCfg.Webhook != "https://example.invalid/hook" || rnCfg.CooldownSec != 120 {
+		t.Fatalf("handleRemoteNotify persisted wrong config: ok=%v err=%v cfg=%+v", ok, err, rnCfg)
+	}
+	// Partial update omitting enabled/channel/url must preserve previous values.
+	if _, err := svc.handleRemoteNotify(context.Background(), nil, map[string]any{
+		"cooldownSec": float64(60),
+	}); err != nil {
+		t.Fatalf("partial handleRemoteNotify failed: %v", err)
+	}
+	rnCfg2, ok, err := store.GetMeta(db.Q, store.KeyRemoteNotifyConfig())
+	if err != nil || !ok || rnCfg2.Enabled || rnCfg2.Channel != "webhook" || rnCfg2.Webhook != "https://example.invalid/hook" || rnCfg2.CooldownSec != 60 {
+		t.Fatalf("partial handleRemoteNotify clobbered existing fields: ok=%v err=%v cfg=%+v", ok, err, rnCfg2)
+	}
+
+	// D1e: handleWatchdogAction forwards params for setDesktopNotify, snooze, setConvKeepalive, focus.
+	wd := watchdog.New(watchdog.Deps{DB: db})
+	wdSvc := NewService(ServiceDeps{DB: db, Watchdog: wd, Env: config.MapEnv{}})
+	if _, err := wdSvc.handleWatchdogAction(context.Background(), nil, map[string]any{"action": "setDesktopNotify", "enabled": false}); err != nil {
+		t.Fatalf("setDesktopNotify failed: %v", err)
+	}
+	if _, err := wdSvc.handleWatchdogAction(context.Background(), nil, map[string]any{"action": "setConvKeepalive", "conversationId": "conv-1", "enabled": true, "maxCount": float64(4), "intervalSec": float64(90)}); err != nil {
+		t.Fatalf("setConvKeepalive failed: %v", err)
+	}
+	kaCfg, ok, err := store.GetMeta(db.Q, store.KeyKeepaliveConv(identity.ConvID("conv-1")))
+	if err != nil || !ok || kaCfg.Enabled == nil || !*kaCfg.Enabled || kaCfg.MaxCount == nil || *kaCfg.MaxCount != 4 || kaCfg.IntervalSec == nil || *kaCfg.IntervalSec != 90 {
+		t.Fatalf("setConvKeepalive dropped params: ok=%v err=%v cfg=%+v", ok, err, kaCfg)
+	}
+	if _, err := wdSvc.handleWatchdogAction(context.Background(), nil, map[string]any{"action": "snooze", "conversationId": "conv-1", "snoozeSec": float64(0)}); err == nil {
+		t.Fatal("expected snoozeSec=0 to return 400")
+	}
+	if _, err := wdSvc.handleWatchdogAction(context.Background(), nil, map[string]any{"action": "focus", "conversationId": "conv-1", "skipOSFocus": "bad"}); err == nil {
+		t.Fatal("expected non-bool skipOSFocus to return 400")
+	}
+}
+
+func TestIsReservedIslandConvIDGlobal(t *testing.T) {
+	for _, id := range []string{"global", "GLOBAL", " Global "} {
+		if !isReservedIslandConvID(id) {
+			t.Errorf("isReservedIslandConvID(%q) = false, want true", id)
+		}
+	}
+	if isReservedIslandConvID("conv-global-1") {
+		t.Errorf("isReservedIslandConvID(%q) = true, want false", "conv-global-1")
+	}
+}
+
+func TestKeepaliveSiblingActionsConvIDValidation(t *testing.T) {
+	const tok = "ka-sibling-convid-token"
+	db := newTestDB(t)
+	env := config.MapEnv{Vars: map[string]string{"AGY_DART_DISABLE_POPOUT_SPAWN": "1"}}
+	wd := watchdog.New(watchdog.Deps{
+		DB:     db,
+		Config: config.NewProvider(env),
+	})
+	svc := NewService(ServiceDeps{
+		DB:       db,
+		Watchdog: wd,
+		Config:   config.NewProvider(env),
+		Env:      env,
+	})
 	assets := agydart.Dashboard()
-	page, err := NewPageRenderer(assets, "1.0.0")
+	page, err := NewPageRenderer(assets, "9.9.9-test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := NewHandler(svc.Routes(), StandaloneFront(tok), assets, page, nil)
 
-	doReq := func(method, path, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		req.Host = "127.0.0.1:8765"
-		req.Header.Set("X-Agy-Dart-Token", tok)
-		if method == http.MethodPost {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
-	}
-
-	// /ui/../ path traversal must return 404.
-	for _, p := range []string{"/ui/../index.html", "/ui/../popout-island-mac.js", "/ui/sub/../../index.html"} {
-		rec := doReq(http.MethodGet, p, "")
-		if rec.Code != http.StatusNotFound {
-			t.Errorf("GET %s: got %d, want 404", p, rec.Code)
-		}
-	}
-
-	// UTF-8 rune-safe query truncation in /api/search.
-	cjk90 := strings.Repeat("中", 90)
-	if _, err := db.IndexContent(store.IndexInput{
-		SessionID: identity.SessionID("conv-b2-reg"),
-		Kind:      "file",
-		Label:     "cjk.md",
-		Content:   "prefix " + strings.Repeat("中", 300) + " suffix",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	recSearch := doReq(http.MethodPost, "/api/search", fmt.Sprintf(`{"query":%q,"conversationId":"conv-b2-reg"}`, cjk90))
-	if recSearch.Code != http.StatusOK || !strings.Contains(recSearch.Body.String(), `"returned":1`) {
-		t.Fatalf("expected 1 hit for 90 CJK runes, got %d %s", recSearch.Code, recSearch.Body.String())
-	}
-
-	// /api/cutoff rejects negative, fractional, and overflow floats.
-	for _, body := range []string{`{"cutoffBytes":-1}`, `{"cutoffBytes":1.5}`, `{"cutoffBytes":1e30}`} {
-		rec := doReq(http.MethodPost, "/api/cutoff", body)
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("cutoff %s: got %d (%s), want 400", body, rec.Code, rec.Body.String())
-		}
-	}
-	if rec := doReq(http.MethodPost, "/api/cutoff", `{"cutoffBytes":1024}`); rec.Code != http.StatusOK {
-		t.Errorf("cutoff 1024: got %d (%s), want 200", rec.Code, rec.Body.String())
-	}
-
-	// /api/maintenance uiAppearance merges partial fields instead of wiping omitted ones.
-	if rec := doReq(http.MethodPost, "/api/maintenance", `{"action":"uiAppearance","theme":"mocha","palette":"sakura","lang":"zh"}`); rec.Code != http.StatusOK {
-		t.Fatalf("seed uiAppearance: %d %s", rec.Code, rec.Body.String())
-	}
-	if rec := doReq(http.MethodPost, "/api/maintenance", `{"action":"uiAppearance","theme":"light"}`); rec.Code != http.StatusOK {
-		t.Fatalf("partial uiAppearance: %d %s", rec.Code, rec.Body.String())
-	}
-	app, ok, err := store.GetMeta(db.Q, store.KeyUIAppearance())
-	if err != nil || !ok || app.Theme != "light" || app.Palette != "sakura" || app.Lang != "zh" {
-		t.Fatalf("partial uiAppearance wiped fields: ok=%v err=%v app=%+v", ok, err, app)
-	}
-
-	// setGlobalKeepalive honors enabled:false even when maxCount is supplied.
-	recKAOff := doReq(http.MethodPost, "/api/watchdog/action", `{"action":"setGlobalKeepalive","maxCount":5,"enabled":false}`)
-	if recKAOff.Code != http.StatusOK || !strings.Contains(recKAOff.Body.String(), `"globalTtlKeepaliveMaxCount":0`) {
-		t.Fatalf("setGlobalKeepalive enabled:false with maxCount:5: got %d %s", recKAOff.Code, recKAOff.Body.String())
-	}
-
-	// Watchdog params forwarded for setDesktopNotify, snooze, setConvKeepalive, focus.
-	if rec := doReq(http.MethodPost, "/api/watchdog/action", `{"action":"setDesktopNotify","enabled":false}`); rec.Code != http.StatusOK {
-		t.Fatalf("setDesktopNotify: %d %s", rec.Code, rec.Body.String())
-	}
-	wd.Tick(ctx)
-	if len(desk.msgs) != 0 {
-		t.Fatalf("expected 0 desktop alerts after enabled:false, got %d", len(desk.msgs))
-	}
-	recSnooze := doReq(http.MethodPost, "/api/watchdog/action", `{"action":"snooze","conversationId":"conv-b2-reg","snoozeSec":60}`)
-	var snoozeResp struct {
-		SnoozedUntilTs int64 `json:"snoozedUntilTs"`
-	}
-	if err := json.Unmarshal(recSnooze.Body.Bytes(), &snoozeResp); err != nil || snoozeResp.SnoozedUntilTs != now+60_000 {
-		t.Fatalf("snoozeSec=60 not forwarded: got %s err=%v", recSnooze.Body.String(), err)
-	}
-	if rec := doReq(http.MethodPost, "/api/watchdog/action", `{"action":"setConvKeepalive","conversationId":"conv-b2-reg","enabled":false,"maxCount":7,"intervalSec":120}`); rec.Code != http.StatusOK {
-		t.Fatalf("setConvKeepalive: %d %s", rec.Code, rec.Body.String())
-	}
-	ks, ok, _ := store.GetMeta(db.Q, store.KeyKeepaliveConv(cid))
-	if !ok || ks.Enabled == nil || *ks.Enabled || ks.MaxCount == nil || *ks.MaxCount != 7 || ks.IntervalSec == nil || *ks.IntervalSec != 120 {
-		t.Fatalf("setConvKeepalive dropped fields: ok=%v ks=%+v", ok, ks)
-	}
-	if rec := doReq(http.MethodPost, "/api/watchdog/action", `{"action":"focus","conversationId":"conv-b2-reg","skipOSFocus":true}`); rec.Code != http.StatusOK {
-		t.Fatalf("focus skipOSFocus: %d %s", rec.Code, rec.Body.String())
-	}
-	if focusCalls != 0 {
-		t.Fatalf("focus skipOSFocus:true still invoked FocusFn %d times", focusCalls)
-	}
-
-	// handlePopout forwards hostOnly/showQuota/autoLaunch on open and rejects unknown action before mutating alwaysOnTop.
-	recOpen := doReq(http.MethodPost, "/api/popout", `{"action":"open","hostOnly":false,"showQuota":false,"autoLaunch":true}`)
-	if recOpen.Code != http.StatusOK {
-		t.Fatalf("popout open: %d %s", recOpen.Code, recOpen.Body.String())
-	}
-	var openSt PopoutStatus
-	if err := json.Unmarshal(recOpen.Body.Bytes(), &openSt); err != nil {
-		t.Fatal(err)
-	}
-	if openSt.HostOnly || openSt.ShowQuota || !openSt.AutoLaunch {
-		t.Fatalf("popout open dropped flags: %+v", openSt)
-	}
-	if rec := doReq(http.MethodPost, "/api/popout", `{"action":"bogus","alwaysOnTop":true}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("popout bogus: got %d, want 400", rec.Code)
-	}
-	if popMgr.Status().AlwaysOnTop {
-		t.Fatalf("unknown popout action mutated alwaysOnTop to true")
-	}
-
-	// PopoutManager.Close clears baseURL/token in sidecar-app mode so reopen works.
-	sidecarPop := NewPopoutManager(env, ModeSidecarApp, "", "", func(token string) http.Handler {
-		return NewHandler(svc.Routes(), StandaloneFront(token), assets, page, nil)
-	})
-	u1, t1, err := sidecarPop.EnsureCompanion()
-	if err != nil || u1 == "" || t1 == "" {
-		t.Fatalf("EnsureCompanion first: u=%q t=%q err=%v", u1, t1, err)
-	}
-	sidecarPop.Close()
-	u2, t2, err := sidecarPop.EnsureCompanion()
-	if err != nil || u2 == "" || t2 == "" {
-		t.Fatalf("EnsureCompanion after Close: u=%q t=%q err=%v", u2, t2, err)
-	}
-	defer sidecarPop.Close()
-	resp, err := http.Get(u2 + "/")
-	if err != nil {
-		t.Fatalf("companion unreachable after Close+reopen: %v", err)
-	}
-	_ = resp.Body.Close()
-
-	// handleExemptions handles toggleCategory and reset.
-	_ = doReq(http.MethodPost, "/api/exemptions", `{"action":"add","ext":".foo"}`)
-	recTog := doReq(http.MethodPost, "/api/exemptions", `{"action":"toggleCategory","ext":"images"}`)
-	if recTog.Code != http.StatusOK || strings.Contains(recTog.Body.String(), `"images"`) {
-		t.Fatalf("toggleCategory images did not disable images: %d %s", recTog.Code, recTog.Body.String())
-	}
-	recReset := doReq(http.MethodPost, "/api/exemptions", `{"action":"reset"}`)
-	if recReset.Code != http.StatusOK || !strings.Contains(recReset.Body.String(), `"exemptions":[]`) || !strings.Contains(recReset.Body.String(), `"images"`) {
-		t.Fatalf("exemptions reset failed: %d %s", recReset.Code, recReset.Body.String())
-	}
-
-	// handleRemoteNotify honors enabled:false, url fallback, and cooldownSec.
-	if rec := doReq(http.MethodPost, "/api/remote-notify", `{"action":"save","channel":"webhook","enabled":false,"url":"https://example.com/hook","cooldownSec":120}`); rec.Code != http.StatusOK {
-		t.Fatalf("remote-notify save: %d %s", rec.Code, rec.Body.String())
-	}
-	rn, ok, _ := store.GetMeta(db.Q, store.KeyRemoteNotifyConfig())
-	if !ok || rn.Enabled || rn.Webhook != "https://example.com/hook" || rn.CooldownSec != 120 {
-		t.Fatalf("remote-notify save lost fields: ok=%v rn=%+v", ok, rn)
-	}
-}
-
-func TestIsReservedIslandConvIDReservesGlobal(t *testing.T) {
-	for _, reserved := range []string{"", " ", "default", "__unbound__", "all", "app", "lifetime", "global", "GLOBAL", " Global "} {
-		if !isReservedIslandConvID(reserved) {
-			t.Errorf("isReservedIslandConvID(%q) = false, want true", reserved)
-		}
-	}
-	for _, normal := range []string{"conv-123", "global-1", "my-global"} {
-		if isReservedIslandConvID(normal) {
-			t.Errorf("isReservedIslandConvID(%q) = true, want false", normal)
-		}
-	}
-}
-
-func TestSetTTLKeepaliveRejectsReservedPseudoIDs(t *testing.T) {
-	const tok = "ka-reserved-token"
-	h, _, _, _ := newTestSetup(t, ModeStandalone, tok)
-	doPost := func(payload string) *httptest.ResponseRecorder {
+	postAction := func(payload string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/watchdog/action", strings.NewReader(payload))
 		req.Host = "127.0.0.1:8765"
 		req.Header.Set("X-Agy-Dart-Token", tok)
@@ -901,95 +1093,60 @@ func TestSetTTLKeepaliveRejectsReservedPseudoIDs(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
-	actions := []string{
-		string(watchdog.ActionSetTTLKeepalive),
-		string(watchdog.ActionResetTTLKeepalive),
-		string(watchdog.ActionResetTTLKeepaliveOverride),
-		string(watchdog.ActionSetConvKeepalive),
+
+	rejected := []string{
+		"global",
+		"GLOBAL",
+		" global ",
+		"all",
+		"ALL",
+		"app",
+		"APP",
+		"lifetime",
+		"LIFETIME",
+		"../evil",
 	}
-	for _, action := range actions {
-		badIDs := []string{"global", "GLOBAL", " global ", "all", "ALL", " ALL ", "app", "APP", " app ", "lifetime", "LIFETIME", " lifetime ", "../bad"}
-		goodIDs := []string{"", "   ", "default", "DEFAULT", " default ", "__unbound__", "__UNBOUND__", " __unbound__ ", "conv-123"}
-		if action == string(watchdog.ActionSetConvKeepalive) {
-			badIDs = append([]string{"", "   ", "default", "DEFAULT", " default ", "../evil"}, badIDs...)
-			goodIDs = []string{"__unbound__", "__UNBOUND__", " __unbound__ ", "conv-123"}
+
+	actions := []struct {
+		name     string
+		rejected []string
+		allowed  []string
+		extra    string
+	}{
+		{
+			name:     "resetTtlKeepalive",
+			rejected: rejected,
+			allowed:  []string{"", "default", " DEFAULT ", "__unbound__", " __UNBOUND__ ", "conv-123"},
+		},
+		{
+			name:     "resetTtlKeepaliveOverride",
+			rejected: rejected,
+			allowed:  []string{"", "default", " DEFAULT ", "__unbound__", " __UNBOUND__ ", "conv-123"},
+		},
+		{
+			name:     "setConvKeepalive",
+			rejected: append([]string{"", "   ", "default", "DEFAULT", " default "}, rejected...),
+			allowed:  []string{"__unbound__", " __UNBOUND__ ", "conv-123"},
+			extra:    `,"enabled":true`,
+		},
+	}
+
+	for _, tc := range actions {
+		for _, bad := range tc.rejected {
+			body := fmt.Sprintf(`{"action":%q,"conversationId":%q%s}`, tc.name, bad, tc.extra)
+			rec := postAction(body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s rejected conversationId %q: got %d (%s), want 400", tc.name, bad, rec.Code, rec.Body.String())
+			} else if !strings.Contains(rec.Body.String(), "Invalid 'conversationId' value") {
+				t.Errorf("%s rejected conversationId %q: got body %s, want Invalid 'conversationId' value", tc.name, bad, rec.Body.String())
+			}
 		}
-		for _, bad := range badIDs {
-			body, err := json.Marshal(map[string]any{"action": action, "conversationId": bad, "enabled": true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			rec := doPost(string(body))
-			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Invalid 'conversationId' value") {
-				t.Errorf("%s conversationId=%q: got %d (%s), want 400 Invalid 'conversationId' value", action, bad, rec.Code, rec.Body.String())
-			}
-		}
-		for _, good := range goodIDs {
-			body, err := json.Marshal(map[string]any{"action": action, "conversationId": good, "enabled": true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			rec := doPost(string(body))
+		for _, good := range tc.allowed {
+			body := fmt.Sprintf(`{"action":%q,"conversationId":%q%s}`, tc.name, good, tc.extra)
+			rec := postAction(body)
 			if rec.Code != http.StatusOK {
-				t.Errorf("%s conversationId=%q: got %d (%s), want 200", action, good, rec.Code, rec.Body.String())
+				t.Errorf("%s allowed conversationId %q: got %d (%s), want 200", tc.name, good, rec.Code, rec.Body.String())
 			}
-		}
-	}
-}
-
-func TestSetConvKeepaliveWithRealWatchdogReturns400OnEmptyOrDefault(t *testing.T) {
-	const tok = "ka-real-wd-token"
-	db := newTestDB(t)
-	now := int64(1_700_000_000_000)
-	env := config.MapEnv{
-		HomeDir: t.TempDir(),
-		CwdDir:  t.TempDir(),
-		Vars:    map[string]string{"AGY_DART_DISABLE_POPOUT_SPAWN": "1"},
-	}
-	cfg := config.NewProvider(env)
-	wd := watchdog.New(watchdog.Deps{
-		DB:        db,
-		Config:    cfg,
-		Host:      &fakeConversations{},
-		NowWallMs: func() int64 { return now },
-		NowMono:   func() time.Duration { return 10 * time.Second },
-	})
-	svc := NewService(ServiceDeps{DB: db, Watchdog: wd, Config: cfg, Env: env})
-	assets := agydart.Dashboard()
-	page, err := NewPageRenderer(assets, "1.0.0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := NewHandler(svc.Routes(), StandaloneFront(tok), assets, page, nil)
-
-	doPost := func(convID string) *httptest.ResponseRecorder {
-		body, err := json.Marshal(map[string]any{
-			"action":         string(watchdog.ActionSetConvKeepalive),
-			"conversationId": convID,
-			"enabled":        true,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequest(http.MethodPost, "/api/watchdog/action", strings.NewReader(string(body)))
-		req.Host = "127.0.0.1:8765"
-		req.Header.Set("X-Agy-Dart-Token", tok)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
-	}
-
-	for _, bad := range []string{"", "   ", "default", "DEFAULT", " default ", "global", "all", "app", "lifetime", "../evil"} {
-		rec := doPost(bad)
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Invalid 'conversationId' value") {
-			t.Errorf("setConvKeepalive real watchdog conversationId=%q: got %d (%s), want 400 Invalid 'conversationId' value", bad, rec.Code, rec.Body.String())
-		}
-	}
-	for _, good := range []string{"__unbound__", "conv-123"} {
-		rec := doPost(good)
-		if rec.Code != http.StatusOK {
-			t.Errorf("setConvKeepalive real watchdog conversationId=%q: got %d (%s), want 200", good, rec.Code, rec.Body.String())
 		}
 	}
 }

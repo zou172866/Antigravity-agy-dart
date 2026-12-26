@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"strings"
 )
 
 // GetUIText returns the localized UI string for key, or key itself when the
@@ -65,60 +64,6 @@ func FormatQuotaCountdown(resetAtMs int64, pct int, nowMs int64, isZh bool) stri
 		return fmt.Sprintf("%dm", int64(math.Ceil(float64(diffSec)/60.0)))
 	}
 	return "<1m"
-}
-
-// collapseLineBreaks replaces each run of CR/LF characters with one space.
-func collapseLineBreaks(text string) string {
-	var b strings.Builder
-	b.Grow(len(text))
-	prevCrLf := false
-	for _, r := range text {
-		if r == '\r' || r == '\n' {
-			if !prevCrLf {
-				b.WriteByte(' ')
-				prevCrLf = true
-			}
-			continue
-		}
-		b.WriteRune(r)
-		prevCrLf = false
-	}
-	return b.String()
-}
-
-// WrapInlineCode wraps text in a Markdown code span whose delimiter is one
-// backtick longer than the longest backtick run inside it.
-func WrapInlineCode(text string) string {
-	s := trimASCII(collapseLineBreaks(text))
-	maxRun, curRun := 0, 0
-	for _, r := range s {
-		if r == '`' {
-			curRun++
-			if curRun > maxRun {
-				maxRun = curRun
-			}
-		} else {
-			curRun = 0
-		}
-	}
-	delim := strings.Repeat("`", maxRun+1)
-	if s != "" && (strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`")) {
-		return delim + " " + s + " " + delim
-	}
-	return delim + s + delim
-}
-
-// SanitizePromptPlainText flattens line breaks and code-wraps text that
-// contains a code fence so it cannot break out of a single prompt line.
-func SanitizePromptPlainText(text string) string {
-	s := trimASCII(collapseLineBreaks(text))
-	if s == "" {
-		return ""
-	}
-	if strings.Contains(s, "```") {
-		return WrapInlineCode(s)
-	}
-	return s
 }
 
 // PromptResolveStatus says where a resolved handoff prompt came from.
@@ -281,33 +226,4 @@ func ResolvePromptFromHandoff(snap map[string]any, expectedConvID string, isZh b
 		Status: PromptStatusLegacyCompat,
 		Text:   handoff.FormatSemanticPrompt(legacyPromptInput(anchors, isZh)),
 	}
-}
-
-// BuildPromptFromHandoff is the owner-agnostic variant used when no
-// conversation id is known: server handoffPrompt first, then the legacy
-// anchors through handoff.FormatSemanticPrompt. It returns "" when the
-// snapshot is unconfirmed or carries an empty handoffPrompt.
-func BuildPromptFromHandoff(snap map[string]any, isZh bool) string {
-	if snap == nil {
-		return ""
-	}
-	if v, present := snap["ok"]; present {
-		if b, ok := jsonBool(v); !ok || !b {
-			return ""
-		}
-	}
-	if scope, present := snap["scope"]; present {
-		if s, ok := jsonString(scope); !ok || trimASCII(s) != "conversation" {
-			return ""
-		}
-	}
-	anchors, anchorsOK := jsonObject(snap["anchors"])
-	if !isConfirmed(snap, "confirmedConversation") || !anchorsOK || !isConfirmed(anchors, "confirmed") {
-		return ""
-	}
-	if _, present := snap["handoffPrompt"]; present {
-		text, _ := serverPrompt(snap, isZh)
-		return text
-	}
-	return handoff.FormatSemanticPrompt(legacyPromptInput(anchors, isZh))
 }

@@ -1,11 +1,10 @@
 package edit
 
 import (
+	"agy-dart/internal/lazyre"
 	"fmt"
 	"strconv"
 	"strings"
-
-	"agy-dart/internal/lazyre"
 )
 
 func (r Receipt) Markdown() string {
@@ -74,12 +73,16 @@ func writeAppliedLine(b *strings.Builder, a AppliedFile) {
 	if a.HunkCount == 1 {
 		suffix = ""
 	}
-	fmt.Fprintf(b, "- %s: updated (%d match%s), lines %s\n", a.Path, a.HunkCount, suffix, deltaStr)
+	shiftNote := ""
+	if len(a.ShiftedHunks) > 0 {
+		shiftNote = "; auto-shifted " + strings.Join(a.ShiftedHunks, ", ")
+	}
+	fmt.Fprintf(b, "- %s: updated (%d match%s%s), lines %s\n", a.Path, a.HunkCount, suffix, shiftNote, deltaStr)
 }
 
 var (
 	appliedCreatedRE = lazyre.New(`^-\s+(.+?):\s+created,\s+lines\s+([+-]?\d+)$`)
-	appliedUpdatedRE = lazyre.New(`^-\s+(.+?):\s+updated\s+\((\d+)\s+match(?:es)?\),\s+lines\s+([+-]?\d+)$`)
+	appliedUpdatedRE = lazyre.New(`^-\s+(.+?):\s+updated\s+\((\d+)\s+match(?:es)?(?:;\s+auto-shifted\s+([^)]+))?\),\s+lines\s+([+-]?\d+)$`)
 )
 
 func ParseReceipt(markdown string) (Receipt, bool) {
@@ -141,12 +144,21 @@ func ParseReceipt(markdown string) (Receipt, bool) {
 				})
 			} else if m := appliedUpdatedRE.FindStringSubmatch(line); m != nil {
 				cnt, _ := strconv.Atoi(m[2])
-				delta, _ := strconv.Atoi(m[3])
+				var shifted []string
+				if strings.TrimSpace(m[3]) != "" {
+					for _, s := range strings.Split(m[3], ",") {
+						if tr := strings.TrimSpace(s); tr != "" {
+							shifted = append(shifted, tr)
+						}
+					}
+				}
+				delta, _ := strconv.Atoi(m[4])
 				r.Applied = append(r.Applied, AppliedFile{
-					Path:      m[1],
-					Created:   false,
-					HunkCount: cnt,
-					LineDelta: delta,
+					Path:         m[1],
+					Created:      false,
+					HunkCount:    cnt,
+					LineDelta:    delta,
+					ShiftedHunks: shifted,
 				})
 			}
 		case "rolledback":

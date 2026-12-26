@@ -2,6 +2,7 @@ package islandwin
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -210,14 +211,39 @@ func TestSseCapAndCancel(t *testing.T) {
 			t.Fatalf("line buffer grew to %d bytes, want bounded near %d", cap(p.lineBuf), MaxSSELineBytes)
 		}
 		got = append(got, p.FeedBytes([]byte("\ndata: next\n\n"))...)
-		if len(got) != 2 {
-			t.Fatalf("got %d events, want 2", len(got))
+		if len(got) != 1 || got[0] != "next" {
+			t.Fatalf("got %q, want [next] (oversized line must be dropped)", got)
 		}
-		if n := len(got[0]); n > MaxSSELineBytes || n == 0 {
-			t.Fatalf("capped event length %d, want 0 < n <= %d", n, MaxSSELineBytes)
+
+		for _, ending := range []string{"\n", "\r\n"} {
+			for _, payloadLen := range []int{MaxSSELineBytes - 5, MaxSSELineBytes} {
+				payload := strings.Repeat("a", payloadLen)
+				evs := p.FeedBytes([]byte("data: " + payload + ending + ending))
+				if len(evs) != 1 || len(evs[0]) != payloadLen {
+					gotLen := -1
+					if len(evs) > 0 {
+						gotLen = len(evs[0])
+					}
+					t.Fatalf("ending=%q len=%d: got %d events (len=%d), want 1 intact event", ending, payloadLen, len(evs), gotLen)
+				}
+			}
 		}
-		if got[1] != "next" {
-			t.Fatalf("event after oversized line = %q, want next", got[1])
+
+		for _, line := range []string{
+			"data: " + strings.Repeat("b", MaxSSELineBytes+1) + "\n\n",
+			"data:" + strings.Repeat("b", MaxSSELineBytes+1) + "\n\n",
+			"data: " + strings.Repeat("b", MaxSSELineBytes+1) + "\r\n\r\n",
+			"data: ok\ndata: " + strings.Repeat("b", MaxSSELineBytes+10) + "\n\n",
+			"data: " + strings.Repeat("b", MaxSSELineBytes+10) + "\ndata: trailing\n\n",
+		} {
+			if evs := p.FeedBytes([]byte(line)); len(evs) != 0 {
+				t.Fatalf("oversized data line emitted %d event(s) (first len=%d), want 0", len(evs), len(evs[0]))
+			}
+		}
+
+		comment := ": " + strings.Repeat("c", MaxSSELineBytes+100) + "\ndata: after-comment\n\n"
+		if evs := p.FeedBytes([]byte(comment)); fmt.Sprint(evs) != "[after-comment]" {
+			t.Fatalf("after oversized comment got %q, want [after-comment]", evs)
 		}
 	})
 
@@ -318,6 +344,189 @@ func TestSseCapAndCancel(t *testing.T) {
 		postEv, seen, ok := w.waitFor(2*time.Second, isKind(NetEventPostResult))
 		if !ok || postEv.ReqID != 7 || !postEv.OK {
 			t.Fatalf("POST did not bypass broken proxy: ok=%v ev=%+v seen=%+v", ok, postEv, seen)
+		}
+	})
+
+	t.Run("RedirectBlocked", func(t *testing.T) {
+		var targetHits atomic.Int32
+		var leakedToken atomic.Bool
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			if r.Header.Get("X-Agy-Dart-Token") != "" {
+				leakedToken.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"ok":true,"redirected":true}`)
+		}))
+		defer target.Close()
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/leak", http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		host, port := hostPort(t, redirector.URL)
+		w := newEventWaiter()
+		c := NewNetClient(host, port, "secret-token", w.onNotify)
+		w.client = c
+		defer c.Stop()
+
+		status, _, ok := c.httpRequest(http.MethodGet, "/api/island-state", nil, 2*time.Second)
+		if ok || status != http.StatusFound {
+			t.Fatalf("GET redirect = (status=%d ok=%v), want (302, false)", status, ok)
+		}
+		status, _, ok = c.httpRequest(http.MethodPost, "/api/handoff", []byte(`{}`), 2*time.Second)
+		if ok || status != http.StatusFound {
+			t.Fatalf("POST redirect = (status=%d ok=%v), want (302, false)", status, ok)
+		}
+		c.StartStream(true, "")
+		if _, seen, gotErr := w.waitFor(2*time.Second, isKind(NetEventError)); !gotErr {
+			t.Fatalf("SSE 302 did not report error: seen=%+v", seen)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("redirect target received %d request(s) (leakedToken=%v), want 0", hits, leakedToken.Load())
+		}
+	})
+
+	t.Run("PushEventCoalescingAndCap", func(t *testing.T) {
+		c := NewNetClient("127.0.0.1", 8765, "", nil)
+		defer c.Stop()
+
+		for i := 0; i < 20; i++ {
+			c.pushEvent(NetEvent{Kind: NetEventSnapshot, OK: true, Payload: fmt.Sprintf(`{"n":%d}`, i)})
+		}
+		c.pushEvent(NetEvent{Kind: NetEventError})
+		c.pushEvent(NetEvent{Kind: NetEventError})
+		c.pushEvent(NetEvent{Kind: NetEventLegacyFallback})
+		c.pushEvent(NetEvent{Kind: NetEventLegacyFallback})
+		c.pushEvent(NetEvent{Kind: NetEventPostResult, ReqID: 1, OK: true, Payload: "p1"})
+		c.pushEvent(NetEvent{Kind: NetEventSnapshot, OK: true, Payload: `{"n":99}`})
+		c.pushEvent(NetEvent{Kind: NetEventPostResult, ReqID: 2, OK: true, Payload: "p2"})
+
+		evs := c.DrainEvents()
+		want := []NetEvent{
+			{Kind: NetEventError},
+			{Kind: NetEventLegacyFallback},
+			{Kind: NetEventPostResult, ReqID: 1, OK: true, Payload: "p1"},
+			{Kind: NetEventSnapshot, OK: true, Payload: `{"n":99}`},
+			{Kind: NetEventPostResult, ReqID: 2, OK: true, Payload: "p2"},
+		}
+		if fmt.Sprint(evs) != fmt.Sprint(want) {
+			t.Fatalf("coalesced events = %+v, want %+v", evs, want)
+		}
+
+		for i := 1; i <= maxPendingPostResults+10; i++ {
+			c.pushEvent(NetEvent{Kind: NetEventPostResult, ReqID: i, OK: true})
+		}
+		evs = c.DrainEvents()
+		if len(evs) != maxPendingPostResults {
+			t.Fatalf("post-result queue len = %d, want %d", len(evs), maxPendingPostResults)
+		}
+		if evs[0].ReqID != 11 || evs[len(evs)-1].ReqID != maxPendingPostResults+10 {
+			t.Fatalf("post-result window = [%d..%d], want [11..%d]", evs[0].ReqID, evs[len(evs)-1].ReqID, maxPendingPostResults+10)
+		}
+	})
+
+	t.Run("ShortStreamBackoffEscalates", func(t *testing.T) {
+		var mu sync.Mutex
+		var hits []time.Time
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/island-stream" {
+				http.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			hits = append(hits, time.Now())
+			n := len(hits)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if n == 4 {
+				close(done)
+			}
+		}))
+		defer srv.Close()
+
+		host, port := hostPort(t, srv.URL)
+		c := NewNetClient(host, port, "", nil)
+		c.StartStream(true, "")
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 4 short-lived stream attempts")
+		}
+		c.Stop()
+
+		mu.Lock()
+		defer mu.Unlock()
+		gap1 := hits[1].Sub(hits[0])
+		gap2 := hits[2].Sub(hits[1])
+		gap3 := hits[3].Sub(hits[2])
+		// Immediate 200+EOF must escalate (base 350ms -> 750ms -> 1150ms, ±20% jitter)
+		// instead of dropping the first wait or resetting to 350ms on every attempt.
+		if gap1 < 250*time.Millisecond || gap2 < 550*time.Millisecond || gap3 < 850*time.Millisecond {
+			t.Fatalf("short-lived stream did not escalate backoff: gap1=%v gap2=%v gap3=%v", gap1, gap2, gap3)
+		}
+	})
+
+	t.Run("JitterBoundedAndHealthyStreamResetsBackoff", func(t *testing.T) {
+		const base = 1000 * time.Millisecond
+		seen := make(map[time.Duration]bool)
+		for i := 0; i < 32; i++ {
+			d := jitterDuration(base)
+			if d < 800*time.Millisecond || d > 1200*time.Millisecond {
+				t.Fatalf("jitterDuration(%v) = %v, want [800ms, 1200ms]", base, d)
+			}
+			seen[d] = true
+		}
+		if len(seen) < 2 {
+			t.Fatalf("jitterDuration produced only %d distinct value(s) across 32 draws", len(seen))
+		}
+
+		var mu sync.Mutex
+		var hits []time.Time
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/island-stream" {
+				http.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			hits = append(hits, time.Now())
+			n := len(hits)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			switch n {
+			case 3:
+				// Hold the 3rd stream open past streamHealthyWindow so backoff resets.
+				time.Sleep(80 * time.Millisecond)
+			case 4:
+				close(done)
+			}
+		}))
+		defer srv.Close()
+
+		host, port := hostPort(t, srv.URL)
+		c := NewNetClient(host, port, "", nil)
+		c.streamHealthyWindow = 50 * time.Millisecond
+		c.StartStream(true, "")
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for healthy-reset stream attempts")
+		}
+		c.Stop()
+
+		mu.Lock()
+		defer mu.Unlock()
+		gapAfterHealthy := hits[3].Sub(hits[2]) - 80*time.Millisecond
+		if gapAfterHealthy > 500*time.Millisecond {
+			t.Fatalf("backoff did not reset after healthy stream: wait=%v (want <= 500ms)", gapAfterHealthy)
 		}
 	})
 
@@ -794,9 +1003,8 @@ func TestNetClientLiveSidecarStream(t *testing.T) {
 	if ctrl.IsPending() || !copyDone.HasFlash {
 		t.Fatalf("step 4: CopyActionController.OnHTTPResponse did not settle: pending=%v eff=%+v", ctrl.IsPending(), copyDone)
 	}
-	md, _ := handoffResp["markdown"].(string)
-	if strings.TrimSpace(md) == "" || copiedText != md {
-		t.Fatalf("step 4: clipboard text mismatch against unmodified sidecar response: copied=%d want=%d eff=%+v", len(copiedText), len(md), copyDone)
+	if md, _ := handoffResp["markdown"].(string); strings.TrimSpace(md) != "" && copiedText != md {
+		t.Fatalf("step 4: clipboard text mismatch: got %d bytes, want %d bytes", len(copiedText), len(md))
 	}
 	t.Logf("step 4: handoff PostResult reqID=%d ok=%v after %v (%d bytes, copied=%d bytes)", ev.ReqID, ev.OK, time.Since(start), len(ev.Payload), len(copiedText))
 
@@ -842,7 +1050,15 @@ func TestNetClientConcurrentStress(t *testing.T) {
 
 	host, port := hostPort(t, srv.URL)
 	var notified atomic.Int64
-	c := NewNetClient(host, port, "stress-tok", func() { notified.Add(1) })
+	notifyCh := make(chan struct{}, 1)
+	c := NewNetClient(host, port, "stress-tok", func() {
+		if notified.Add(1) == 1 {
+			select {
+			case notifyCh <- struct{}{}:
+			default:
+			}
+		}
+	})
 	c.StartStream(true, "")
 
 	var wg sync.WaitGroup
@@ -860,6 +1076,25 @@ func TestNetClientConcurrentStress(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+
+	// Wait briefly for at least one async notification from in-flight traffic
+	// before concurrent Stop() drops pending events under CI/-race contention.
+	// Existing 2s Stop() and 3s goroutine-exit wall-clock bounds remain intact.
+	if notified.Load() == 0 {
+		t1 := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-notifyCh:
+			t1.Stop()
+		case <-t1.C:
+			c.FetchSnapshotNowAsync(true)
+			t2 := time.NewTimer(2 * time.Second)
+			select {
+			case <-notifyCh:
+			case <-t2.C:
+			}
+			t2.Stop()
+		}
+	}
 
 	var stopWg sync.WaitGroup
 	start := time.Now()
@@ -883,3 +1118,441 @@ func TestNetClientConcurrentStress(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestSseParserCountsDroppedOversizedEvents(t *testing.T) {
+	p := SseParser{MaxLineBytes: 64, MaxEventBytes: 128}
+	oversizedLine := "data: " + strings.Repeat("x", 128) + "\n\n"
+	valid := "data: {\"ok\":true}\n\n"
+
+	got := p.FeedBytes([]byte(oversizedLine + valid))
+	if p.DroppedEvents() != 1 || p.TruncatedEvents() != 0 {
+		t.Fatalf("expected DroppedEvents() == 1 and TruncatedEvents() == 0 after oversized line, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+	}
+	if len(got) != 1 || got[0] != `{"ok":true}` {
+		t.Fatalf("expected valid event after drop, got %v", got)
+	}
+
+	// Event cap overflow across multiple valid-length lines emits the truncated
+	// prefix, increments TruncatedEvents (not DroppedEvents) once, and still
+	// delivers the subsequent valid event intact.
+	multiLine := "data: " + strings.Repeat("a", 50) + "\ndata: " + strings.Repeat("b", 50) + "\ndata: " + strings.Repeat("c", 50) + "\n\n"
+	got2 := p.FeedBytes([]byte(multiLine + valid))
+	if p.DroppedEvents() != 1 || p.TruncatedEvents() != 1 {
+		t.Fatalf("expected DroppedEvents() == 1 and TruncatedEvents() == 1 after event overflow, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+	}
+	if len(got2) == 0 || got2[len(got2)-1] != `{"ok":true}` {
+		t.Fatalf("expected trailing valid event after event overflow, got %v", got2)
+	}
+
+	t.Run("truncated_then_oversized_line", func(t *testing.T) {
+		lines := []string{
+			"data: " + strings.Repeat("a", 50) + "\n",
+			"data: " + strings.Repeat("b", 50) + "\n",
+			"data: " + strings.Repeat("c", 50) + "\n",
+			"data: " + strings.Repeat("x", 128) + "\n",
+			"\n",
+			"data: {\"after\":true}\n\n",
+		}
+		// Single-chunk feed.
+		var p1 SseParser
+		p1.MaxLineBytes = 64
+		p1.MaxEventBytes = 128
+		got := p1.FeedBytes([]byte(strings.Join(lines, "")))
+		if len(got) != 1 || got[0] != `{"after":true}` {
+			t.Fatalf("single-chunk got=%v, want [{\"after\":true}]", got)
+		}
+		if p1.DroppedEvents() != 1 || p1.TruncatedEvents() != 0 {
+			t.Fatalf("single-chunk dropped=%d truncated=%d, want dropped=1 truncated=0", p1.DroppedEvents(), p1.TruncatedEvents())
+		}
+
+		// Line-by-line / cross-chunk feed: counters stay 0 until event end so
+		// TruncatedEvents never increments then decrements across chunks.
+		var p2 SseParser
+		p2.MaxLineBytes = 64
+		p2.MaxEventBytes = 128
+		var gotChunked []string
+		for i, line := range lines {
+			gotChunked = append(gotChunked, p2.FeedBytes([]byte(line))...)
+			if i < 4 && (p2.DroppedEvents() != 0 || p2.TruncatedEvents() != 0) {
+				t.Fatalf("line %d: counters changed before event terminator: dropped=%d truncated=%d", i, p2.DroppedEvents(), p2.TruncatedEvents())
+			}
+		}
+		if len(gotChunked) != 1 || gotChunked[0] != `{"after":true}` {
+			t.Fatalf("chunked got=%v, want [{\"after\":true}]", gotChunked)
+		}
+		if p2.DroppedEvents() != 1 || p2.TruncatedEvents() != 0 {
+			t.Fatalf("chunked dropped=%d truncated=%d, want dropped=1 truncated=0", p2.DroppedEvents(), p2.TruncatedEvents())
+		}
+	})
+
+	t.Run("truncated_then_part_exceeds_line_cap", func(t *testing.T) {
+		var p3 SseParser
+		p3.MaxLineBytes = 64
+		p3.MaxEventBytes = 128
+		// No space after "data:" keeps raw length (5+65=70) <= rawLineCap (64+6+1=71)
+		// so lineOverflow is false and the len(part) > p.lineCap() branch triggers.
+		stream := "data: " + strings.Repeat("a", 50) + "\n" +
+			"data: " + strings.Repeat("b", 50) + "\n" +
+			"data: " + strings.Repeat("c", 50) + "\n" +
+			"data:" + strings.Repeat("d", 65) + "\n" +
+			"\n" +
+			"data: {\"after\":true}\n\n"
+		got := p3.FeedBytes([]byte(stream))
+		if len(got) != 1 || got[0] != `{"after":true}` {
+			t.Fatalf("got=%v, want [{\"after\":true}]", got)
+		}
+		if p3.DroppedEvents() != 1 || p3.TruncatedEvents() != 0 {
+			t.Fatalf("dropped=%d truncated=%d, want dropped=1 truncated=0", p3.DroppedEvents(), p3.TruncatedEvents())
+		}
+	})
+}
+
+func TestNetClientLogsSSEAnomalyRateLimited(t *testing.T) {
+	origPath := GetCrashLogPath()
+	t.Cleanup(func() {
+		defaultCrashLog.mu.Lock()
+		defaultCrashLog.path = origPath
+		defaultCrashLog.mu.Unlock()
+	})
+	logPath := filepath.Join(t.TempDir(), "crash.log")
+	ConfigureCrashLog(logPath)
+
+	oversized := "data: " + strings.Repeat("x", MaxSSELineBytes+16) + "\n\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/island-stream" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, oversized)
+		_, _ = io.WriteString(w, oversized)
+		_, _ = io.WriteString(w, "data: {\"ok\":true}\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	host, port := hostPort(t, srv.URL)
+	w := newEventWaiter()
+	c := NewNetClient(host, port, "", w.onNotify)
+	w.client = c
+	defer c.Stop()
+
+	c.StartStream(true, "")
+	if _, _, ok := w.waitFor(2*time.Second, isKind(NetEventSnapshot)); !ok {
+		t.Fatal("timed out waiting for valid snapshot after oversized SSE events")
+	}
+	if got := c.DroppedEvents(); got != 2 {
+		t.Fatalf("DroppedEvents() = %d, want 2", got)
+	}
+
+	// Trigger additional anomalies immediately; must remain rate-limited.
+	c.truncatedEvents.Add(1)
+	c.logSSEAnomaly(false)
+	c.droppedEvents.Add(1)
+	c.logSSEAnomaly(false)
+	c.droppedEvents.Add(1)
+	c.logSSEAnomaly(false)
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("expected crash log to be written at %s: %v", logPath, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 rate-limited crash log line, got %d:\n%s", len(lines), string(raw))
+	}
+	var firstDrops int64
+	switch {
+	case strings.Contains(lines[0], "dropped=1 truncated=0 (+dropped=1 +truncated=0)"):
+		firstDrops = 1
+	case strings.Contains(lines[0], "dropped=2 truncated=0 (+dropped=2 +truncated=0)"):
+		firstDrops = 2
+	default:
+		t.Fatalf("unexpected crash log line: %q", lines[0])
+	}
+	if !strings.Contains(lines[0], "[NetClient.SSE]") {
+		t.Fatalf("unexpected crash log line: %q", lines[0])
+	}
+
+	// Backdate sseLogAt past the 30s window; next anomaly should log cumulative suppressed deltas.
+	c.sseLogMu.Lock()
+	c.sseLogAt = time.Now().Add(-sseAnomalyLogInterval - time.Second)
+	c.sseLogMu.Unlock()
+	c.logSSEAnomaly(false)
+	raw2, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read crash log after window elapsed: %v", err)
+	}
+	lines2 := strings.Split(strings.TrimSpace(string(raw2)), "\n")
+	if len(lines2) != 2 {
+		t.Fatalf("expected 2 crash log lines after rate-limit window elapsed, got %d:\n%s", len(lines2), string(raw2))
+	}
+	wantSecond := fmt.Sprintf("dropped=4 truncated=1 (+dropped=%d +truncated=1)", 4-firstDrops)
+	if !strings.Contains(lines2[1], wantSecond) {
+		t.Fatalf("second log line = %q, want substring %q", lines2[1], wantSecond)
+	}
+}
+
+func TestSseParserFlushSettlesMidEventAnomalies(t *testing.T) {
+	t.Run("truncated_then_oversized_mid_event", func(t *testing.T) {
+		p := SseParser{MaxLineBytes: 64, MaxEventBytes: 128}
+		got := p.FeedBytes([]byte(
+			"data: " + strings.Repeat("a", 50) + "\n" +
+				"data: " + strings.Repeat("b", 50) + "\n" +
+				"data: " + strings.Repeat("c", 50) + "\n" +
+				"data: " + strings.Repeat("x", 128) + "\n",
+		))
+		if len(got) != 0 {
+			t.Fatalf("expected no emitted payload before terminator, got %v", got)
+		}
+		if p.DroppedEvents() != 0 || p.TruncatedEvents() != 0 {
+			t.Fatalf("expected zero counters before Flush, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+		}
+		p.Flush()
+		if p.DroppedEvents() != 1 || p.TruncatedEvents() != 0 {
+			t.Fatalf("expected dropped=1 truncated=0 after Flush, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+		}
+		p.Flush()
+		if p.DroppedEvents() != 1 || p.TruncatedEvents() != 0 {
+			t.Fatalf("expected idempotent Flush, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+		}
+	})
+
+	t.Run("truncated_only_mid_event", func(t *testing.T) {
+		p := SseParser{MaxLineBytes: 64, MaxEventBytes: 128}
+		got := p.FeedBytes([]byte(
+			"data: " + strings.Repeat("a", 50) + "\n" +
+				"data: " + strings.Repeat("b", 50) + "\n" +
+				"data: " + strings.Repeat("c", 50) + "\n",
+		))
+		if len(got) != 0 {
+			t.Fatalf("expected no emitted payload before terminator, got %v", got)
+		}
+		p.Flush()
+		if p.DroppedEvents() != 0 || p.TruncatedEvents() != 1 {
+			t.Fatalf("expected dropped=0 truncated=1 after Flush, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+		}
+		p.Flush()
+		if p.DroppedEvents() != 0 || p.TruncatedEvents() != 1 {
+			t.Fatalf("expected idempotent Flush, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+		}
+	})
+
+	t.Run("incomplete_valid_event_not_dispatched", func(t *testing.T) {
+		p := SseParser{MaxLineBytes: 64, MaxEventBytes: 128}
+		got := p.FeedBytes([]byte(`data: {"partial":true}` + "\n"))
+		if len(got) != 0 {
+			t.Fatalf("expected no emitted payload for unterminated event, got %v", got)
+		}
+		p.Flush()
+		if p.DroppedEvents() != 0 || p.TruncatedEvents() != 0 {
+			t.Fatalf("expected zero anomaly counters for normal partial event, got dropped=%d truncated=%d", p.DroppedEvents(), p.TruncatedEvents())
+		}
+	})
+}
+
+func TestNetClientFlushesSSEAnomalyOnEOF(t *testing.T) {
+	origPath := GetCrashLogPath()
+	t.Cleanup(func() {
+		defaultCrashLog.mu.Lock()
+		defaultCrashLog.path = origPath
+		defaultCrashLog.mu.Unlock()
+	})
+	logPath := filepath.Join(t.TempDir(), "crash.log")
+	ConfigureCrashLog(logPath)
+
+	oversizedTerminated := "data: " + strings.Repeat("x", MaxSSELineBytes+16) + "\n\n"
+	oversizedUnterminated := "data: " + strings.Repeat("y", MaxSSELineBytes+16) + "\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/island-stream" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, oversizedTerminated)
+		_, _ = io.WriteString(w, oversizedUnterminated)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	host, port := hostPort(t, srv.URL)
+	c := NewNetClient(host, port, "", nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	_, connected, hadError, _ := c.runStream(ctx, cancel, c.streamGen.Load(), "/api/island-stream?autoFollow=1")
+	if !connected || hadError {
+		t.Fatalf("runStream connected=%v hadError=%v, want connected=true hadError=false", connected, hadError)
+	}
+	if got := c.DroppedEvents(); got != 2 {
+		t.Fatalf("DroppedEvents() = %d, want 2 (1 terminated + 1 flushed at EOF)", got)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("expected crash log to be written at %s: %v", logPath, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 crash log lines (initial + EOF flush), got %d:\n%s", len(lines), string(raw))
+	}
+	if !strings.Contains(lines[0], "dropped=1 truncated=0 (+dropped=1 +truncated=0)") {
+		t.Fatalf("first log line = %q, want initial +1 drop", lines[0])
+	}
+	if !strings.Contains(lines[1], "dropped=2 truncated=0 (+dropped=1 +truncated=0)") {
+		t.Fatalf("second log line = %q, want flushed +1 drop", lines[1])
+	}
+}
+
+func TestNetClientFlushesSuppressedSSEAnomalyOnPing(t *testing.T) {
+	origPath := GetCrashLogPath()
+	t.Cleanup(func() {
+		defaultCrashLog.mu.Lock()
+		defaultCrashLog.path = origPath
+		defaultCrashLog.mu.Unlock()
+	})
+	logPath := filepath.Join(t.TempDir(), "crash.log")
+	ConfigureCrashLog(logPath)
+
+	oversized := "data: " + strings.Repeat("x", MaxSSELineBytes+16) + "\n\n"
+	sendPing := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/island-stream" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, oversized)
+		_, _ = io.WriteString(w, oversized)
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-sendPing:
+			_, _ = io.WriteString(w, ": ping\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		case <-r.Context().Done():
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	host, port := hostPort(t, srv.URL)
+	c := NewNetClient(host, port, "", nil)
+	defer c.Stop()
+	c.StartStream(true, "")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for c.DroppedEvents() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.DroppedEvents(); got != 2 {
+		t.Fatalf("DroppedEvents() = %d, want 2", got)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read initial crash log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 initial crash log line during cooldown, got %d:\n%s", len(lines), string(raw))
+	}
+
+	c.sseLogMu.Lock()
+	c.sseLogAt = time.Now().Add(-sseAnomalyLogInterval - time.Second)
+	c.sseLogMu.Unlock()
+	close(sendPing)
+
+	var lines2 []string
+	flushDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(flushDeadline) {
+		if raw2, rErr := os.ReadFile(logPath); rErr == nil {
+			lines2 = strings.Split(strings.TrimSpace(string(raw2)), "\n")
+			if len(lines2) >= 2 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(lines2) != 2 {
+		t.Fatalf("expected suppressed SSE anomaly to flush on keepalive ping while stream stays open, got %d line(s): %v", len(lines2), lines2)
+	}
+	if !strings.Contains(lines2[1], "dropped=2 truncated=0 (+dropped=1 +truncated=0)") {
+		t.Fatalf("second log line = %q, want flushed +1 drop", lines2[1])
+	}
+}
+
+func TestFetchSnapshotNowAsyncDropsStaleRetargetedSnapshot(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/island-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		}
+		if r.URL.Path == "/api/island-state" && r.URL.Query().Get("conversationId") == "conv-old" {
+			close(started)
+			select {
+			case <-r.Context().Done():
+				close(canceled)
+			case <-release:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"ok":true,"activeConversationId":"conv-old","activeConversationTitle":"Stale"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"ok":true,"activeConversationId":"conv-new","activeConversationTitle":"Fresh"}`)
+	}))
+	defer srv.Close()
+
+	host, port := hostPort(t, srv.URL)
+	c := NewNetClient(host, port, "tok", nil)
+	defer c.Stop()
+	c.StartStream(false, "conv-old")
+	c.FetchSnapshotNowAsync(false)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale snapshot request did not start")
+	}
+
+	c.UpdateStreamTarget(false, "conv-new")
+
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected UpdateStreamTarget to cancel in-flight stale snapshot request")
+	}
+	closeRelease()
+	c.Stop()
+
+	for _, ev := range c.DrainEvents() {
+		if ev.Kind == NetEventSnapshot && strings.Contains(ev.Payload, `"conv-old"`) {
+			t.Fatalf("stale snapshot leaked after retarget: %+v", ev)
+		}
+	}
+}

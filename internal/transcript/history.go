@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"agy-dart/internal/lazyre"
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"agy-dart/internal/ignore"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/security"
 )
@@ -33,7 +33,7 @@ type ReadHistoryResult struct {
 
 var (
 	reDeliveryHeader = lazyre.New(`^\[Message\][ \t]+timestamp=(\S+)[ \t]+sender=([A-Za-z0-9._-]+)[ \t]+(?:priority=\S+[ \t]+)?content=([\s\S]+)$`)
-	reSliceHeader    = lazyre.New(`(?m)^## (?:Slice|Outline): ([^\r\n]+?) \(\d+ lines\)\r?$`)
+	reSliceHeader    = lazyre.New(`(?m)^## (?:Slice|Outline): ([^\r\n]+?) \(\d+ lines\)(?: \[[^\r\n]+\])?\r?$`)
 )
 
 func verifyHandleMatchesPath(f *os.File, realPath pathutil.Abs) (os.FileInfo, error) {
@@ -111,7 +111,6 @@ func RecoverReadHistory(transcriptPath pathutil.Abs, workspaceRoot pathutil.Abs)
 		}
 		if typeUpper == "SYSTEM_MESSAGE" && strings.ToUpper(strField(m, "source")) == "SYSTEM" && !isFailedStepMap(m) {
 			if sender, body, ok := extractSubagentDelivery(extractStepText(m["content"])); ok && pendingSubagentDeliveries[sender] {
-				delete(pendingSubagentDeliveries, sender)
 				redacted, _ := security.Redact(body)
 				if strings.TrimSpace(redacted) != "" {
 					records = append(records, ReadRecord{
@@ -402,11 +401,11 @@ type InstructionRecoveryResult struct {
 }
 
 var (
-	reRevocation  = lazyre.New(`(?i)\b(?:no longer|revoke|cancel|stop allowing|do not allow|disallow|forbid)\b`)
-	reRestriction = lazyre.New(`(?i)\b(?:do not|don't|never|must not|only|avoid|without|forbid|prohibit)\b`)
+	reRevocation  = lazyre.New(`(?i)\b(?:no longer|revoke|cancel|stop allowing|do not allow|disallow|forbid)\b|撤销|撤回|收回|取消|不再允许`)
+	reRestriction = lazyre.New(`(?i)\b(?:do not|don't|never|must not|not allowed|only|avoid|without|forbid|prohibit)\b|禁止|严禁|不要|不得|不能|请勿|切勿|不允许|不可以|不可|只读`)
 	reCondition   = lazyre.New(`(?i)\b(?:until|unless|before|after|when|only if|require|verify)\b`)
 	reScope       = lazyre.New(`(?i)\b(?:only in|inside|scope|limit to|restrict to|within)\b`)
-	reGrant       = lazyre.New(`(?i)\b(?:allow|permit|approved|you may|go ahead|authorized|grant)\b`)
+	reGrant       = lazyre.New(`(?i)\b(?:allow|permit|approved|you may|you can|you\s+are\s+(?:now\s+)?(?:allowed|authorized|permitted)\s+to|you['’]re\s+(?:now\s+)?(?:allowed|authorized|permitted)\s+to|go ahead|authorized|grant)\b|(?:允许|可以|请(?:你)?)(?:编辑|修改|改动|改|读取|查看)`)
 )
 
 func ClassifyInstructionKind(text string) InstructionKind {
@@ -426,9 +425,17 @@ func ClassifyInstructionKind(text string) InstructionKind {
 	}
 }
 
+// IsNonHumanSourceStep reports whether a transcript step's source metadata
+// indicates a non-human origin (e.g., tool, system, notice, or relay).
 func IsNonHumanSourceStep(m map[string]any) bool {
 	if m == nil {
 		return false
+	}
+	if r, ok := m["role"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case "assistant", "model", "system", "tool":
+			return true
+		}
 	}
 	switch src := m["source"].(type) {
 	case string:

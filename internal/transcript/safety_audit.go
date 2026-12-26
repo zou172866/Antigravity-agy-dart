@@ -1,13 +1,13 @@
 package transcript
 
 import (
+	"agy-dart/internal/lazyre"
 	"bytes"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/pathutil"
 )
 

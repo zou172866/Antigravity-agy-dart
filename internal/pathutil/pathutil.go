@@ -1,14 +1,14 @@
 package pathutil
 
 import (
+	"agy-dart/internal/lazyre"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"agy-dart/internal/lazyre"
 )
 
 type Abs string
@@ -30,6 +30,12 @@ var installedPluginPathRE = lazyre.New(
 )
 
 func stripExtendedPrefix(p string) string {
+	if isWindowsVolumeGUIDPath(p) {
+		if strings.HasPrefix(p, `\??\`) {
+			return `\\?\` + p[4:]
+		}
+		return p
+	}
 	if len(p) >= 8 && strings.EqualFold(p[:8], `\\?\UNC\`) {
 		return `\\` + p[8:]
 	}
@@ -66,15 +72,18 @@ func Resolve(base, p string) (Abs, error) {
 	return Abs(filepath.Clean(stripExtendedPrefix(abs))), nil
 }
 
+func isWindowsVolumeGUIDPath(p string) bool {
+	lower := strings.ToLower(p)
+	return strings.HasPrefix(lower, `\\?\volume{`) ||
+		strings.HasPrefix(lower, `//?/volume{`) ||
+		strings.HasPrefix(lower, `\??\volume{`)
+}
+
 func Real(p Abs) (Abs, error) {
 	if p == "" {
 		return "", errors.New("pathutil: empty path")
 	}
-	resolved, err := filepath.EvalSymlinks(string(p))
-	if err != nil {
-		return "", err
-	}
-	return Abs(filepath.Clean(stripExtendedPrefix(resolved))), nil
+	return realPath(p)
 }
 
 func ConfirmRoot(raw string) (ConfirmedRoot, error) {
@@ -195,6 +204,36 @@ func StripNTFS(p string) string {
 		segs[i] = seg
 	}
 	return drivePrefix + strings.Join(segs, "/")
+}
+
+// ParseLocalFileURI parses a local file:// URI into a native filesystem path,
+// rejecting userinfo, non-localhost hosts, ports, queries, and fragments.
+func ParseLocalFileURI(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(s), "file://") {
+		return "", false
+	}
+	if strings.ContainsRune(s, '#') {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Opaque != "" {
+		return "", false
+	}
+	if u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
+		return "", false
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' {
+		p = p[1:]
+	}
+	if p == "" {
+		return "", false
+	}
+	return filepath.FromSlash(p), true
 }
 
 func ExpandHome(p, home string) string {

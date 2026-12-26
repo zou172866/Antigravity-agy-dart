@@ -62,8 +62,7 @@ func (s *Severity) UnmarshalJSON(data []byte) error {
 	}
 	parsed, ok := ParseSeverity(str)
 	if !ok {
-		*s = SeverityIdle
-		return nil
+		return fmt.Errorf("lease: invalid severity %q", str)
 	}
 	*s = parsed
 	return nil

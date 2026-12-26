@@ -1050,8 +1050,8 @@ func checkSnapshots(root string) error {
 		return p
 	}
 	p := pool()
-	if p.WaitBrief(confirmed, time.Second) != nil {
-		return fmt.Errorf("cold WaitBrief returned a workspace without a snapshot")
+	if p.WaitBrief(real, 0) != nil {
+		return fmt.Errorf("nonblocking cold WaitBrief returned a workspace")
 	}
 	first, err := p.GetOrBuild(real)
 	p.Close()
@@ -1061,7 +1061,14 @@ func checkSnapshots(root string) error {
 	if p.Get(real) != nil {
 		return fmt.Errorf("Close retained a workspace")
 	}
-	files, err := filepath.Glob(filepath.Join(snapDir, "*.agyfst"))
+	// Close does not join asynchronous snapshot writers.
+	var files []string
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		files, err = filepath.Glob(filepath.Join(snapDir, "*.agyfst"))
+		if err != nil || len(files) > 0 {
+			break
+		}
+	}
 	if err != nil || len(files) != 1 {
 		return fmt.Errorf("expected one snapshot after Close, got %v (%v)", files, err)
 	}
@@ -1110,8 +1117,8 @@ func checkSnapshots(root string) error {
 	}
 	p = pool()
 	defer p.Close()
-	ws := p.WaitBrief(confirmed, 5*time.Second)
-	if ws == nil || ws.Mode() != index.ModeTrigramOnly || ws.ID() == first.ID() || p.WaitBrief(confirmed, 0) != ws {
+	ws := p.WaitBrief(real, 5*time.Second)
+	if ws == nil || ws.Mode() != index.ModeTrigramOnly || ws.ID() == first.ID() || p.WaitBrief(real, 0) != ws {
 		return fmt.Errorf("WaitBrief failed to publish a fresh v4 workspace")
 	}
 	for rel, body := range changes {
@@ -1163,8 +1170,14 @@ func checkSnapshots(root string) error {
 		return err
 	}
 	rebuilt.Close()
-	if _, err := index.LoadSnapshot(file, real, index.DefaultFullBudgetBytes); err != nil {
-		return fmt.Errorf("failed to replace corrupt snapshot: %w", err)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		_, err = index.LoadSnapshot(file, real, index.DefaultFullBudgetBytes)
+		if err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("failed to replace corrupt snapshot: %w", err)
+		}
 	}
 	fmt.Println("  AGYFST04: round trip, WaitBrief, invalidate, Close and corruption fallback PASS")
 	return nil
@@ -1234,6 +1247,73 @@ func run() int {
 		}
 	}
 
+	// Exercise ALTER TABLE on a disposable pre-upgrade event row. A fresh
+	// database with the column already present would bypass this path.
+	const migration = `
+package store
+
+import "testing"
+
+func TestFormalLegacyEventMigration(t *testing.T) {
+	db := openTestDB(t)
+	for _, sql := range []string{
+		"ALTER TABLE events DROP COLUMN output_bytes",
+		"INSERT INTO events(session_id, worktree, agent, kind, tool, bytes, sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES ('old','ws','antigravity','execution','ctx_execute',100,100,0,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')",
+	} {
+		if _, err := db.raw.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if db.probeFastPath() {
+		t.Fatal("legacy schema accepted without output_bytes")
+	}
+	if err := db.ensureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.raw.QueryRow("SELECT count(*) FROM events WHERE session_id='old' AND output_bytes IS NULL").Scan(&count); err != nil || count != 1 {
+		t.Fatal("legacy event lost or output_bytes fabricated", count, err)
+	}
+}
+`
+	repo, err := filepath.Abs(wsFlag)
+	if err != nil {
+		fmt.Println(err)
+		return 2
+	}
+	src := filepath.Join(root, "migration_test.go")
+	overlay := filepath.Join(root, "store.json")
+	mapping, err := json.Marshal(map[string]any{"Replace": map[string]string{filepath.Join(repo, "internal", "store", "formal_migration_test.go"): src}})
+	if err != nil {
+		fmt.Println(err)
+		return 2
+	}
+	if err = os.WriteFile(src, []byte(migration), 0600); err != nil {
+		fmt.Println(err)
+		return 2
+	}
+	if err = os.WriteFile(overlay, mapping, 0600); err != nil {
+		fmt.Println(err)
+		return 2
+	}
+	for _, test := range []struct{ pkg, pattern string }{
+		{"ignore", "Test(GitInfoExcludeAndPrecedence)"},
+		{"index", "Test(SnapshotV4DetectsIdenticalStatWriteAcrossRestart|PoolDiscardsPreCT01SnapshotWithIdenticalStatWrite|SnapshotV4RejectsTrailingPostingsBytesWithRecomputedCRC)"},
+		{"index", "Test(WarmSyncRebuildsMatcherOnExternalGitignore|WarmSyncDetectsPreservedStatGitignoreEdit|PoolRebuildsWhenGitignoreCreatedOfflineBeforeSnapshotLoad|WorkspaceWatcherExternalIgnoreAndIdenticalStatWrite)"},
+		{"index", "Test(SnapshotV4CodecRoundTripIntegrityAndCompressionRatio|PoolInvalidateQueuedDuringInflightBuild|InvalidateBlocksSymlinkParentEscapeAndTracksCorpusBytes|SnapshotCorruptAndTruncatedRejectedCleanly)"},
+		{"store", "Test(FormalLegacyEventMigration|PurgeStaleParsesEventTimestamps|SavingsAccountingComparableOutputAndLegacyIsolation)"},
+	} {
+		cmd := exec.Command("go", "test", "-overlay", overlay, "-count=1", "-v", "-run", "^"+test.pattern+"$", "./internal/"+test.pkg)
+		cmd.Dir = wsFlag
+		data, err := cmd.CombinedOutput()
+		fmt.Print(string(data))
+		for _, name := range strings.Split(strings.TrimSuffix(strings.TrimPrefix(test.pattern, "Test("), ")"), "|") {
+			if err != nil || !bytes.Contains(data, []byte("--- PASS: Test"+name+" (")) {
+				fmt.Println("FAIL: missing passing test", name)
+				return 1
+			}
+		}
+	}
 	if err := checkSnapshots(root); err != nil {
 		fmt.Println("FAIL:", err)
 		return 1

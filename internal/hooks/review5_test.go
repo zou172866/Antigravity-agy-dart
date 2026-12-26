@@ -72,7 +72,7 @@ func TestReview5PostToolUseRequiresPositivePassEvidence(t *testing.T) {
 				"is_error": false,
 			},
 			wantPass:  false,
-			wantCount: 1,
+			wantCount: 2,
 		},
 		{
 			name:     "run_checks_zero_total_header",
@@ -234,8 +234,15 @@ func TestReview5PostToolUseRequiresPositivePassEvidence(t *testing.T) {
 				t.Fatalf("UnresolvedCount=%d want %d: %+v", lt.UnresolvedCount, tc.wantCount, lt)
 			}
 			if !tc.wantPass {
-				if lt.ExitCode == nil || *lt.ExitCode != 7 || !strings.Contains(lt.FailureExcerpt, "APRICOT_731") {
-					t.Fatalf("lost failure details: %+v", lt)
+				foundAlpha := false
+				for _, f := range lt.UnresolvedFailures {
+					if f.ExitCode != nil && *f.ExitCode == 7 && strings.Contains(f.FailureExcerpt, "APRICOT_731") {
+						foundAlpha = true
+						break
+					}
+				}
+				if !foundAlpha {
+					t.Fatalf("lost ALPHA exit=7 / APRICOT_731 failure details: %+v", lt)
 				}
 			}
 		})
@@ -300,6 +307,6 @@ func TestReview5PostToolUseApplyEditsPlaceholderPreservesFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cp.LastTest == nil || cp.LastTest.OK || !strings.Contains(cp.LastTest.FailureExcerpt, "PLUM_BUILD_FAIL") {
-		t.Fatalf("expected failed LastTest preserved for go test verify, got %+v (lastBuild=%+v)", cp.LastTest, cp.LastBuild)
+		t.Fatalf("expected failed LastTest preserved, got %+v", cp.LastTest)
 	}
 }

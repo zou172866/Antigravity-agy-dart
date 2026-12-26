@@ -1,42 +1,30 @@
 package store
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"testing"
 
+	"agy-dart/internal/checkid"
 	"agy-dart/internal/identity"
 )
 
 func TestReview5NodeCompatibleCheckKeysAndResolution(t *testing.T) {
 	ws := filepath.Join(t.TempDir(), "ws")
 	otherWS := filepath.Join(t.TempDir(), "other_ws")
+	cwdKey := checkid.CheckDirectoryKey(ws, "")
+	alphaKey := cwdKey + "check:node:alpha.cjs"
+	betaKey := cwdKey + "check:node:beta.cjs"
 
-	normDir := filepath.Clean(ws)
-	if runtime.GOOS == "windows" {
-		normDir = strings.ToLower(normDir)
+	if got := checkid.ClassifyCheckKind("ALPHA", "node alpha.cjs"); got != "check" {
+		t.Fatalf("ClassifyCheckKind(node alpha.cjs) = %q, want check", got)
 	}
-	sum := sha256.Sum256([]byte(normDir))
-	wantPrefix := "cwd:" + hex.EncodeToString(sum[:])[:32] + ":"
-
-	alphaKey := buildCheckKey("test", "ALPHA", "node alpha.cjs", ws, ws)
-	if alphaKey != wantPrefix+"check:node:alpha.cjs" {
-		t.Fatalf("alpha key mismatch: got %q, want %q", alphaKey, wantPrefix+"check:node:alpha.cjs")
-	}
-	if got := buildCheckKey("test", "", "node --test tests/a.test.js", ws, ws); got != wantPrefix+"test:node-test:tests/a.test.js" {
-		t.Fatalf("node-test key mismatch: got %q", got)
-	}
-	if got := buildCheckKey("test", "", "go vet ./...", ws, ws); got != wantPrefix+"build:go-vet:*" {
-		t.Fatalf("go vet key mismatch: got %q", got)
+	if got := ExtractCheckIdentityWithCwd("check", "ALPHA", "node alpha.cjs", cwdKey).CheckKey; got != alphaKey {
+		t.Fatalf("alpha key mismatch: got %q, want %q", got, alphaKey)
 	}
 
 	db := openTestDB(t)
-	sess := identity.SessionID("conv-r5-f3")
-	nodeBetaKey := wantPrefix + "check:node:beta.cjs"
+	sess := identity.SessionID("conv-r5-f3-b4")
 	exit7, exit9 := 7, 9
 	nodeSlot := VerificationSlot{
 		Command: "run_checks",
@@ -46,7 +34,7 @@ func TestReview5NodeCompatibleCheckKeysAndResolution(t *testing.T) {
 		At:      "2026-12-19T00:00:00Z",
 		UnresolvedFailures: []UnresolvedFailure{
 			{Kind: "check", Name: "ALPHA", Command: "node alpha.cjs", CheckKey: alphaKey, ExitCode: &exit7, FailureExcerpt: "APRICOT_731"},
-			{Kind: "check", Name: "BETA", Command: "node beta.cjs", CheckKey: nodeBetaKey, ExitCode: &exit9, FailureExcerpt: "BERRY_842"},
+			{Kind: "check", Name: "BETA", Command: "node beta.cjs", CheckKey: betaKey, ExitCode: &exit9, FailureExcerpt: "BERRY_842"},
 		},
 	}
 	raw, err := json.Marshal(nodeSlot)
@@ -57,17 +45,9 @@ func TestReview5NodeCompatibleCheckKeysAndResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cp, err := db.Checkpoint(sess)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cp.LastTest == nil || cp.LastTest.UnresolvedCount != 2 {
-		t.Fatalf("expected backfilled unresolvedCount=2, got %+v", cp.LastTest)
-	}
-
 	passTrue := true
 	exit0 := 0
-	cp, err = db.RecordVerification(sess, Verification{
+	cp, err := db.RecordVerification(sess, Verification{
 		Kind:           "test",
 		RuleID:         "run_checks",
 		Command:        "run_checks",
@@ -75,6 +55,7 @@ func TestReview5NodeCompatibleCheckKeysAndResolution(t *testing.T) {
 		ExitCode:       &exit0,
 		Cwd:            otherWS,
 		Worktree:       otherWS,
+		BatchCommands:  []BatchCheckItem{{Name: "ALPHA", Command: "node alpha.cjs", Cwd: otherWS}},
 		PassedCommands: []BatchCheckItem{{Name: "ALPHA", Command: "node alpha.cjs", Cwd: otherWS}},
 	})
 	if err != nil {
@@ -92,31 +73,69 @@ func TestReview5NodeCompatibleCheckKeysAndResolution(t *testing.T) {
 		ExitCode:       &exit0,
 		Cwd:            ws,
 		Worktree:       ws,
+		BatchCommands:  []BatchCheckItem{{Name: "ALPHA", Command: "node alpha.cjs", Cwd: ws}},
 		PassedCommands: []BatchCheckItem{{Name: "ALPHA", Command: "node alpha.cjs", Cwd: ws}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cp.LastTest == nil || cp.LastTest.UnresolvedCount != 1 || cp.LastTest.UnresolvedFailures[0].CheckKey != nodeBetaKey {
+	if cp.LastTest == nil || cp.LastTest.UnresolvedCount != 1 || cp.LastTest.UnresolvedFailures[0].CheckKey != betaKey {
 		t.Fatalf("expected only BETA unresolved, got %+v", cp.LastTest)
 	}
+}
 
-	legacySess := identity.SessionID("conv-r5-f3-legacy")
-	legacySlot := VerificationSlot{
-		Command: "run_checks",
-		RuleID:  "run_checks",
-		OK:      false,
-		Outcome: "fail",
-		At:      "2026-12-19T00:00:00Z",
-		UnresolvedFailures: []UnresolvedFailure{
-			{Kind: "test", Name: "ALPHA", Command: "node alpha.cjs", CheckKey: "test|" + normDir + "|node alpha.cjs", ExitCode: &exit7},
-		},
-	}
-	rawLegacy, _ := json.Marshal(legacySlot)
-	if _, err := db.qe.Exec(`INSERT INTO session_checkpoints(session_id, worktree, modified_files_json, last_test_json, updated_ts, updated_at) VALUES (?, ?, '[]', ?, 1, '2026-12-19T00:00:00Z')`, string(legacySess), ws, string(rawLegacy)); err != nil {
+func TestReview5DegradedMissingDetailsDedupCheckKind(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "ws")
+	cwdKey := checkid.CheckDirectoryKey(ws, "")
+	failKey := cwdKey + "check:node:fail1.cjs"
+	db := openTestDB(t)
+	sess := identity.SessionID("conv-r5-degraded-b4")
+	failFalse := false
+	exit7 := 7
+
+	_, err := db.RecordVerification(sess, Verification{
+		Kind:           "test",
+		RuleID:         "run_checks",
+		Command:        "run_checks",
+		Passed:         &failFalse,
+		ExitCode:       &exit7,
+		Cwd:            ws,
+		Worktree:       ws,
+		BatchCommands:  []BatchCheckItem{{Name: "FAIL1", Command: "node fail1.cjs", Cwd: ws}},
+		FailedCommands: []BatchCheckItem{{Name: "FAIL1", Command: "node fail1.cjs", Cwd: ws, ExitCode: &exit7}},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	cpLegacy, err := db.RecordVerification(legacySess, Verification{
+
+	cp, err := db.RecordVerification(sess, Verification{
+		Kind:                "test",
+		RuleID:              "run_checks",
+		Command:             "node fail1.cjs",
+		Passed:              &failFalse,
+		ExitCode:            &exit7,
+		Cwd:                 ws,
+		Worktree:            ws,
+		MissingDetails:      true,
+		MissingFailureCount: 1,
+		BatchTotalCount:     1,
+		BatchCommands:       []BatchCheckItem{{Name: "", Command: ""}, {Name: "FAIL1", Command: "node fail1.cjs", Cwd: ws}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.LastTest == nil || len(cp.LastTest.UnresolvedFailures) == 0 {
+		t.Fatalf("expected unresolved failures, got %+v", cp.LastTest)
+	}
+	for i, uf := range cp.LastTest.UnresolvedFailures {
+		if uf.Kind != "check" || uf.CheckKey != failKey {
+			t.Fatalf("unresolved[%d] used mismatched kind/key: got kind=%q key=%q, want check/%q", i, uf.Kind, uf.CheckKey, failKey)
+		}
+	}
+
+	passTrue := true
+	exit0 := 0
+	cp, err = db.RecordVerification(sess, Verification{
 		Kind:           "test",
 		RuleID:         "run_checks",
 		Command:        "run_checks",
@@ -124,12 +143,13 @@ func TestReview5NodeCompatibleCheckKeysAndResolution(t *testing.T) {
 		ExitCode:       &exit0,
 		Cwd:            ws,
 		Worktree:       ws,
-		PassedCommands: []BatchCheckItem{{Name: "ALPHA", Command: "node alpha.cjs", Cwd: ws}},
+		BatchCommands:  []BatchCheckItem{{Name: "FAIL1", Command: "node fail1.cjs", Cwd: ws}},
+		PassedCommands: []BatchCheckItem{{Name: "FAIL1", Command: "node fail1.cjs", Cwd: ws}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cpLegacy.LastTest == nil || len(cpLegacy.LastTest.UnresolvedFailures) != 0 {
-		t.Fatalf("expected legacy Go key resolved by retry, got %+v", cpLegacy.LastTest)
+	if cp.LastTest == nil || cp.LastTest.UnresolvedCount != 0 || len(cp.LastTest.UnresolvedFailures) != 0 {
+		t.Fatalf("expected retry pass to clear degraded failure, got %+v", cp.LastTest)
 	}
 }

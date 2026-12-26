@@ -67,6 +67,7 @@ func newSchemaGen() *schemaGen {
 			reflect.TypeOf(store.StatsBreakdown{}):    "StatsBreakdown",
 			reflect.TypeOf(store.ROIReport{}):         "ROIReport",
 			reflect.TypeOf(store.FeatureROIMetric{}):  "FeatureROIMetric",
+			reflect.TypeOf(store.NetROIReport{}):      "NetROIReport",
 			reflect.TypeOf(store.DoctorInfo{}):        "DoctorInfo",
 			reflect.TypeOf(store.StorageHealth{}):     "StorageHealth",
 			reflect.TypeOf(store.SessionCheckpoint{}): "SessionCheckpoint",
@@ -260,7 +261,7 @@ func generateAPIContractWithExtra(endpoints []EndpointSpec, overloads []Overload
 			return "", err
 		}
 		var respTS string
-		if ep.Path == "/api/island-stream" {
+		if ep.Kind == KindStream && reflect.TypeOf(ep.Response) == reflect.TypeOf(IslandSnapshotResponse{}) {
 			respTS = "IslandSnapshotEvent"
 		} else if ep.ResponseUnion != "" {
 			respTS = ep.ResponseUnion

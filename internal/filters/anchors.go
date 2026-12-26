@@ -1,25 +1,195 @@
 package filters
 
 import (
+	"agy-dart/internal/lazyre"
 	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/utf8cap"
 )
 
 var (
 	failErrorLineRE    = lazyre.New(`(?i)(?:(?:^|\b)(?:error|err!|fail(?:ed|ure)?|fatal|panic|exception|traceback|assertionerror|syntaxerror|typeerror|referenceerror|rangeerror|enoent|eacces|econnrefused|not\s+ok|segmentation fault|segfault)(?:\b|:|$)|(?:^|\s)[✖✗](?:\s|$)|\bERR_[A-Z0-9_]{3,}\b)`)
 	pascalErrorClassRE = lazyre.New(`\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b(?:\s*[:\[(]|$)`)
+	kotlinErrorLineRE  = lazyre.New(`^\s*e:\s+(?:file:///|[^\r\n]+\.kts?:\s*(?:\d+|\(\d+,\s*\d+\)))`)
 	zeroErrorCountRE   = lazyre.New(`(?i)\b0\s+(?:errors?|fail(?:ed|ures?)?)\b`)
 	zeroErrorKVRE      = lazyre.New(`(?i)\b(?:errors?|fail(?:ed|ures?)?)\s*[:=]?\s*0(?:\s+(?:pass(?:ed)?|fail(?:ed|ures?)?|errors?|warnings?|skipped?|ignored|todo|total|ok|tests?|suites?|assertions?|duration)\b|[.,;)\]\}|/(]|$)`)
 	failureTimeoutRE   = lazyre.New(`(?i)\btimed\s+out\b`)
-	ansiOSCSequenceRE  = lazyre.New(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	ansiCSISequenceRE  = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	ansiShortEscapeRE  = lazyre.New(`\x1b[@-Z\\-_]`)
 )
+
+func stripANSIFast(s string) string {
+	idx := strings.IndexByte(s, '\x1b')
+	if idx < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	start := 0
+	for i := idx; i < n; {
+		if s[i] != '\x1b' {
+			next := strings.IndexByte(s[i:], '\x1b')
+			if next < 0 {
+				break
+			}
+			i += next
+		}
+		if i+1 >= n {
+			break
+		}
+		c := s[i+1]
+		end := -1
+		switch {
+		case c == ']': // OSC: \x1b][^\x07\x1b]*(?:\x07|\x1b\\)
+			j := i + 2
+			for j < n && s[j] != '\x07' && s[j] != '\x1b' {
+				j++
+			}
+			if j < n && s[j] == '\x07' {
+				end = j + 1
+			} else if j+1 < n && s[j] == '\x1b' && s[j+1] == '\\' {
+				end = j + 2
+			}
+		case c == '[': // CSI: \x1b\[[0-9:;<=>?]*[ -/]*[@-~]
+			j := i + 2
+			for j < n && s[j] >= '0' && s[j] <= '?' {
+				j++
+			}
+			for j < n && s[j] >= ' ' && s[j] <= '/' {
+				j++
+			}
+			if j < n && s[j] >= '@' && s[j] <= '~' {
+				end = j + 1
+			}
+		case c >= ' ' && c <= '/': // NF: \x1b[ -/]+[0-~]
+			j := i + 2
+			for j < n && s[j] >= ' ' && s[j] <= '/' {
+				j++
+			}
+			if j < n && s[j] >= '0' && s[j] <= '~' {
+				end = j + 1
+			}
+		case (c >= '@' && c <= 'Z') || (c >= '\\' && c <= '_'): // short escape: \x1b[@-Z\\-_]
+			end = i + 2
+		}
+		if end > i {
+			b.WriteString(s[start:i])
+			start = end
+			i = end
+		} else {
+			i++
+		}
+	}
+	if start == 0 {
+		return s
+	}
+	b.WriteString(s[start:])
+	return b.String()
+}
+
+func containsFoldASCII(s, lowerNeedle string) bool {
+	nl := len(lowerNeedle)
+	if nl == 0 {
+		return true
+	}
+	if len(s) < nl {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUp := first
+	if first >= 'a' && first <= 'z' {
+		firstUp = first - 32
+	}
+	limit := len(s) - nl
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUp {
+			continue
+		}
+		ok := true
+		for j := 1; j < nl; j++ {
+			hc := s[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 32
+			}
+			if hc != lowerNeedle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func matchFoldAt(s string, i int, lower string) bool {
+	if i+len(lower) > len(s) {
+		return false
+	}
+	for j := 1; j < len(lower); j++ {
+		c := s[i+j]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if c != lower[j] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasFailureLineHint(s string, includeTimeout bool) bool {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		raw := s[i]
+		c := raw
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		switch c {
+		case 'e':
+			if raw == 'e' && i+1 < n && s[i+1] == ':' {
+				return true
+			}
+			if matchFoldAt(s, i, "err") ||
+				matchFoldAt(s, i, "except") ||
+				matchFoldAt(s, i, "enoent") ||
+				matchFoldAt(s, i, "eacces") ||
+				matchFoldAt(s, i, "econnrefused") {
+				return true
+			}
+		case 'f':
+			if matchFoldAt(s, i, "fail") || matchFoldAt(s, i, "fatal") {
+				return true
+			}
+		case 'p':
+			if matchFoldAt(s, i, "panic") {
+				return true
+			}
+		case 't':
+			if matchFoldAt(s, i, "trace") || (includeTimeout && matchFoldAt(s, i, "timed")) {
+				return true
+			}
+		case 's':
+			if matchFoldAt(s, i, "segfault") || matchFoldAt(s, i, "segmentation") {
+				return true
+			}
+		case 'n':
+			if matchFoldAt(s, i, "not") {
+				return true
+			}
+		case 0xE2:
+			if i+2 < n && s[i+1] == 0x9C && (s[i+2] == 0x96 || s[i+2] == 0x97) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func StripANSIAndProgress(text string) string {
 	if text == "" {
@@ -28,9 +198,7 @@ func StripANSIAndProgress(text string) string {
 	if !strings.ContainsRune(text, '\x1b') && !strings.ContainsRune(text, '\r') {
 		return text
 	}
-	clean := ansiOSCSequenceRE.ReplaceAllString(text, "")
-	clean = ansiCSISequenceRE.ReplaceAllString(clean, "")
-	clean = ansiShortEscapeRE.ReplaceAllString(clean, "")
+	clean := stripANSIFast(text)
 	clean = strings.ReplaceAll(clean, "\r\n", "\n")
 	if strings.ContainsRune(clean, '\r') {
 		lines := strings.Split(clean, "\n")
@@ -56,16 +224,23 @@ func IsFailureAnchorLine(line string, includeTimeout bool) bool {
 	if strings.TrimSpace(line) == "" {
 		return false
 	}
+	if !hasFailureLineHint(line, includeTimeout) {
+		return false
+	}
 	cleaned := line
-	if strings.ContainsRune(cleaned, '0') {
+	if strings.ContainsRune(cleaned, '0') && (containsFoldASCII(cleaned, "err") || containsFoldASCII(cleaned, "fail")) {
 		cleaned = zeroErrorCountRE.ReplaceAllString(cleaned, " ")
 		cleaned = zeroErrorKVRE.ReplaceAllString(cleaned, " ")
 		if strings.TrimSpace(cleaned) == "" {
 			return false
 		}
+		if !hasFailureLineHint(cleaned, includeTimeout) {
+			return false
+		}
 	}
 	return failErrorLineRE.MatchString(cleaned) ||
 		pascalErrorClassRE.MatchString(cleaned) ||
+		kotlinErrorLineRE.MatchString(cleaned) ||
 		(includeTimeout && failureTimeoutRE.MatchString(cleaned))
 }
 
@@ -122,7 +297,7 @@ func CompactFailureWithErrorAnchors(text string, maxBytes int) (string, bool) {
 	}
 	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	if len(normalized) <= maxBytes {
-		return normalized, true
+		return normalized, false
 	}
 	rawLines := strings.Split(normalized, "\n")
 	numLines := len(rawLines)

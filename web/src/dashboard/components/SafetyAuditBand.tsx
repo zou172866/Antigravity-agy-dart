@@ -33,7 +33,7 @@ export function SafetyAuditBand({ state, store }: SafetyAuditBandProps): JSX.Ele
   if (status === 'disabled') {
     badgeText = t(locale, 'safetyBadgeDisabled');
     inlineText = t(locale, 'safetyInlineDisabled');
-  } else if (status === 'no_events' || status === 'no_safety_events') {
+  } else if (status === 'no_safety_events' || status === 'no_events') {
     badgeClass = 'badge is-ok';
     badgeText = t(locale, 'safetyBadgeNoEvents');
     inlineText = t(locale, 'safetyInlineNoEvents', { bytes: formatBytes(bytes) });
@@ -53,11 +53,11 @@ export function SafetyAuditBand({ state, store }: SafetyAuditBandProps): JSX.Ele
       lim: PRECHECK_RATE_LIMIT,
       pct: prePct,
     });
-  } else if (status === 'burst' || status === 'heavy_burst') {
+  } else if (status === 'heavy_burst' || status === 'burst') {
     badgeClass = 'badge is-warn';
     badgeText = t(locale, 'safetyBadgeBurst');
     inlineText = t(locale, 'safetyInlineBurst', { heavy });
-  } else if (status === 'avalanche' || status === '429_avalanche') {
+  } else if (status === '429_avalanche' || status === 'avalanche') {
     badgeClass = 'badge is-danger';
     badgeText = t(locale, 'safetyBadgeAvalanche');
     inlineText = t(locale, 'safetyInlineAvalanche', {

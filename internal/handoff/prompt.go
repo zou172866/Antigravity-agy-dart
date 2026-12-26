@@ -1,14 +1,13 @@
 package handoff
 
 import (
+	"agy-dart/internal/lazyre"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
-
-	"agy-dart/internal/lazyre"
 )
 
 const HandoffGreetingCustomMaxChars = 24

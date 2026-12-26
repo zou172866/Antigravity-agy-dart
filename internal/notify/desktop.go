@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"agy-dart/internal/lazyre"
 	"context"
 	"fmt"
 	"os"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"agy-dart/internal/identity"
-	"agy-dart/internal/lazyre"
 	"agy-dart/internal/proc"
 	"agy-dart/internal/security"
 	"agy-dart/internal/utf8cap"

@@ -614,7 +614,7 @@ func TestHibernateD2DWorkingSetChild(t *testing.T) {
 		t.Skip("subprocess helper for TestHibernateD2DWorkingSet")
 	}
 	debug.SetGCPercent(20)
-	debug.SetMemoryLimit(8 << 20)
+	debug.SetMemoryLimit(memoryLimitBytes)
 	r := newTestRenderer(t)
 	st := newDemoState()
 	sp := NewSpringEngine()

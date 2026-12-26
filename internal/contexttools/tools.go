@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ type Deps struct {
 	Now                      func() time.Time
 	BrainRoots               []pathutil.Abs
 	DisableDefaultBrainRoots bool
+	AppStartTs               int64
+	startedTs                int64
 	issuedInstructions       *issuedInstructionCache
 }
 
@@ -57,11 +60,41 @@ func (d Deps) snapshot() config.Snapshot {
 	return config.Load(d.env())
 }
 
+func (d Deps) snapshotFor(workspaceDir string) config.Snapshot {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return d.snapshot()
+	}
+	if d.Config != nil {
+		return d.Config.CurrentForWorkspace(workspaceDir)
+	}
+	return config.LoadWithWorkspace(d.env(), workspaceDir)
+}
+
+func denySensitiveFor(snap config.Snapshot) bool {
+	guard := strings.ToLower(strings.TrimSpace(snap.SensitiveFileGuard))
+	return guard != "off" && guard != "allow" && guard != "ignore"
+}
+
 func (d Deps) now() time.Time {
 	if d.Now != nil {
 		return d.Now()
 	}
 	return time.Now()
+}
+
+func (d Deps) appStartTs(db *store.DB) int64 {
+	if d.AppStartTs > 0 {
+		return d.AppStartTs
+	}
+	if db != nil {
+		if ts, ok, err := store.GetMeta(db.Q, store.KeyAppStartTs()); err == nil && ok && ts > 0 {
+			return ts
+		}
+	}
+	if d.startedTs > 0 {
+		return d.startedTs
+	}
+	return d.now().UnixMilli()
 }
 
 func (d Deps) fetchText(ctx context.Context, rawURL string, lim security.FetchLimits) (string, error) {
@@ -81,6 +114,9 @@ func (d Deps) openStore() (*store.DB, error) {
 func Tools(d Deps) []mcp.Tool {
 	if d.issuedInstructions == nil {
 		d.issuedInstructions = newIssuedInstructionCache()
+	}
+	if d.startedTs <= 0 {
+		d.startedTs = d.now().UnixMilli()
 	}
 	tools := make([]mcp.Tool, 0, len(toolSpecs))
 	for _, spec := range toolSpecs {
@@ -167,14 +203,19 @@ func (d Deps) resolveCwd(ctx context.Context, c mcp.Call, argCwd string, require
 		rl = c.Session
 	}
 	if d.Workspace != nil {
-		cr, confirmed, err := d.Workspace.Root(ctx, argCwd, rl)
+		res, err := d.Workspace.Resolve(ctx, workspace.ResolveOptions{
+			CwdArg:               argCwd,
+			Roots:                rl,
+			ConversationID:       c.Meta.ConversationID,
+			RootConversationID:   c.Meta.RootConversationID,
+			ParentConversationID: c.Meta.ParentConversationID,
+			SessionID:            c.Meta.SessionID,
+			RequireConfirmed:     requireConfirmed,
+		})
 		if err != nil {
 			return pathutil.ConfirmedRoot{}, false, err
 		}
-		if requireConfirmed && !confirmed {
-			return pathutil.ConfirmedRoot{}, false, fmt.Errorf("workspace root could not be confirmed; pass an active workspace absolute path in 'cwd'")
-		}
-		return cr, confirmed, nil
+		return res.Root, res.Confirmed, nil
 	}
 	target := strings.TrimSpace(argCwd)
 	if target == "" {
@@ -193,7 +234,13 @@ func (d Deps) resolveCwd(ctx context.Context, c mcp.Call, argCwd string, require
 	if err != nil {
 		return pathutil.ConfirmedRoot{}, false, err
 	}
-	confirmed := strings.TrimSpace(argCwd) != ""
+	confirmed := strings.TrimSpace(argCwd) != "" && filepath.IsAbs(target)
+	if !confirmed && pathutil.InsideInstalledPlugin(cr.Real()) {
+		return pathutil.ConfirmedRoot{}, false, fmt.Errorf(
+			"Workspace root could not be determined (server cwd is inside plugin directory '%s'). Pass the active workspace absolute path in 'cwd'.",
+			cr.Real(),
+		)
+	}
 	if requireConfirmed && !confirmed {
 		return pathutil.ConfirmedRoot{}, false, fmt.Errorf("workspace root could not be confirmed; pass an active workspace absolute path in 'cwd'")
 	}
@@ -286,6 +333,175 @@ func executionPreview(text string, maxBytes int) string {
 	head := utf8cap.Truncate(text, headBudget)
 	tail := utf8cap.Truncate(reverseTailSlice(text, tailBudget), tailBudget)
 	return head + marker + tail
+}
+
+var previewErrorAnchors = []string{
+	"error", "fatal", "panic", "exception", "traceback", "failed", "failure", "exit=", "assertion",
+}
+
+func tokenizePreviewIntent(intent string) []string {
+	if strings.TrimSpace(intent) == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 2 {
+			tok := cur.String()
+			if _, ok := seen[tok]; !ok {
+				seen[tok] = struct{}{}
+				tokens = append(tokens, tok)
+			}
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(intent); i++ {
+		c := intent[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c >= 0x80 {
+			cur.WriteByte(c)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// executionPreviewForIntent combines mksglu/context-mode (ADR-0016 budgeted greedy
+// selection sorted back to reading order) with rtk-ai/rtk error-anchor preservation
+// so buried failure/intent lines are never dropped by blind head/tail slicing.
+func executionPreviewForIntent(text, intent string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(text) <= maxBytes {
+		return text
+	}
+	if maxBytes < 128 {
+		return executionPreview(text, maxBytes)
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) < 4 {
+		return executionPreview(text, maxBytes)
+	}
+
+	intentTokens := tokenizePreviewIntent(intent)
+	type scoredLine struct {
+		idx   int
+		score int
+	}
+	var hits []scoredLine
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		score := 0
+		for _, anchor := range previewErrorAnchors {
+			if strings.Contains(lower, anchor) {
+				score += 10
+				break
+			}
+		}
+		for _, tok := range intentTokens {
+			if strings.Contains(lower, tok) {
+				score += 4
+			}
+		}
+		if score > 0 {
+			hits = append(hits, scoredLine{idx: i, score: score})
+		}
+	}
+	if len(hits) == 0 {
+		return executionPreview(text, maxBytes)
+	}
+
+	// Highest score first; ties favor later/newest lines (ADR-0016).
+	sort.Slice(hits, func(a, b int) bool {
+		if hits[a].score != hits[b].score {
+			return hits[a].score > hits[b].score
+		}
+		return hits[a].idx > hits[b].idx
+	})
+
+	selected := make(map[int]string)
+	// Reserve headroom for omit markers between non-contiguous selected spans.
+	omitReserve := 256
+	if omitReserve > maxBytes/4 {
+		omitReserve = maxBytes / 4
+	}
+	lineBudget := maxBytes - omitReserve
+	used := 0
+	const singleLineCap = 400
+
+	tryPick := func(idx int) bool {
+		if idx < 0 || idx >= len(lines) {
+			return false
+		}
+		if _, exists := selected[idx]; exists {
+			return true
+		}
+		line := lines[idx]
+		if len(line) > singleLineCap {
+			line = utf8cap.Truncate(line, singleLineCap)
+		}
+		cost := len(line) + 1
+		if used+cost > lineBudget {
+			return false
+		}
+		selected[idx] = line
+		used += cost
+		return true
+	}
+
+	for _, h := range hits {
+		tryPick(h.idx)
+	}
+	if len(selected) == 0 {
+		return executionPreview(text, maxBytes)
+	}
+	// Fill remaining budget with brief head/tail context for orientation.
+	for i := 0; i < 2 && i < len(lines); i++ {
+		tryPick(i)
+	}
+	for i := len(lines) - 2; i < len(lines); i++ {
+		tryPick(i)
+	}
+
+	// Restore original reading order.
+	idxs := make([]int, 0, len(selected))
+	for idx := range selected {
+		idxs = append(idxs, idx)
+	}
+	sort.Ints(idxs)
+
+	var b strings.Builder
+	b.Grow(used + omitReserve)
+	prev := -1
+	for _, idx := range idxs {
+		if prev == -1 && idx > 0 {
+			b.WriteString(fmt.Sprintf("... [omitted %d lines] ...\n", idx))
+		} else if prev >= 0 && idx > prev+1 {
+			b.WriteString(fmt.Sprintf("\n... [omitted %d lines] ...\n", idx-prev-1))
+		} else if prev >= 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(selected[idx])
+		prev = idx
+	}
+	if prev < len(lines)-1 {
+		b.WriteString(fmt.Sprintf("\n... [omitted %d lines] ...", len(lines)-1-prev))
+	}
+
+	out := b.String()
+	if len(out) > maxBytes {
+		return utf8cap.Truncate(out, maxBytes)
+	}
+	return out
 }
 
 func reverseTailSlice(s string, maxBytes int) string {

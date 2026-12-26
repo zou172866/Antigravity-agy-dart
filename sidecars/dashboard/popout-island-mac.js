@@ -135,25 +135,44 @@ function getTempDir() {
   if (raw && raw.charAt(0) === "/") {
     return raw.replace(/\/+$/, "");
   }
-  return "/tmp";
+  return "";
 }
 
 function resolveSafeLogPath(raw) {
   if (isSafePosixAbsPath(raw)) return raw.trim();
-  return getTempDir() + "/agy-dart-island-crash.log";
+  var dir = getTempDir();
+  if (!dir) return "";
+  return dir + "/agy-dart-island-crash.log";
+}
+
+function writeCrashStderr(line) {
+  try {
+    var nsData = $(line).dataUsingEncoding($.NSUTF8StringEncoding);
+    if (isObjCNil(nsData)) return;
+    var stderr = $.NSFileHandle.fileHandleWithStandardError;
+    if (!isObjCNil(stderr)) {
+      stderr.writeData(nsData);
+    }
+  } catch (e) {}
 }
 
 function logCrash(source, detail) {
   try {
-    if (!_crashLogPath || !isSafePosixAbsPath(_crashLogPath)) return;
-    if (isPathSymlink(_crashLogPath)) return;
+    var line = new Date().toISOString() + " [" + String(source || "island") + "] " + String(detail || "") + "\n";
+    if (!_crashLogPath || !isSafePosixAbsPath(_crashLogPath)) {
+      writeCrashStderr(line);
+      return;
+    }
+    if (isPathSymlink(_crashLogPath)) {
+      writeCrashStderr(line);
+      return;
+    }
     var fm = $.NSFileManager.defaultManager;
     var nsPath = $(_crashLogPath);
     var dir = unwrapStr(nsPath.stringByDeletingLastPathComponent);
     if (dir && !fm.fileExistsAtPath($(dir))) {
       fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(dir), true, $(), $());
     }
-    var line = new Date().toISOString() + " [" + String(source || "island") + "] " + String(detail || "") + "\n";
     var nsData = $(line).dataUsingEncoding($.NSUTF8StringEncoding);
     if (isObjCNil(nsData)) return;
     var truncate = false;
@@ -183,30 +202,64 @@ function logCrash(source, detail) {
   } catch (e) {}
 }
 
+// Note: open(..., O_NOFOLLOW) is variadic and unsafe to bind via ObjC.bindFunction on arm64 Darwin,
+// so lock/log paths stay in per-user NSTemporaryDirectory() (or explicit env paths) and check symlink state.
 function acquireSingleInstanceLock(lockPath) {
-  if (!_flockBound || !isSafePosixAbsPath(lockPath)) return true;
-  if (isPathSymlink(lockPath)) return false;
+  if (!_flockBound) {
+    logCrash("lock", "flock_unbound");
+    return false;
+  }
+  if (!isSafePosixAbsPath(lockPath)) {
+    logCrash("lock", "invalid_lock_path:" + (lockPath || "<empty>"));
+    return false;
+  }
+  if (isPathSymlink(lockPath)) {
+    logCrash("lock", "symlink_refused");
+    return false;
+  }
   try {
     var fm = $.NSFileManager.defaultManager;
     var nsPath = $(lockPath);
     var dir = unwrapStr(nsPath.stringByDeletingLastPathComponent);
     if (dir && !fm.fileExistsAtPath($(dir))) {
-      fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(dir), true, $(), $());
+      var dirAttrs = $.NSDictionary.dictionaryWithObjectForKey(
+        $.NSNumber.numberWithUnsignedLong(448),
+        $.NSFilePosixPermissions
+      );
+      if (!fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(dir), true, dirAttrs, $())) {
+        logCrash("lock", "mkdir_failed");
+        return false;
+      }
     }
     if (!fm.fileExistsAtPath(nsPath)) {
-      fm.createFileAtPathContentsAttributes(nsPath, $.NSData.data, $());
+      var fileAttrs = $.NSDictionary.dictionaryWithObjectForKey(
+        $.NSNumber.numberWithUnsignedLong(384),
+        $.NSFilePosixPermissions
+      );
+      if (!fm.createFileAtPathContentsAttributes(nsPath, $.NSData.data, fileAttrs)) {
+        logCrash("lock", "create_failed");
+        return false;
+      }
     }
-    if (isPathSymlink(lockPath)) return false;
+    if (isPathSymlink(lockPath)) {
+      logCrash("lock", "symlink_refused_after_create");
+      return false;
+    }
     var fh = $.NSFileHandle.fileHandleForUpdatingAtPath(nsPath);
-    if (isObjCNil(fh)) return false;
+    if (isObjCNil(fh)) {
+      logCrash("lock", "open_failed");
+      return false;
+    }
     var fd = fh.fileDescriptor;
     if (typeof fd !== "number" || fd <= 2) {
       fh.closeFile;
+      logCrash("lock", "invalid_fd:" + String(fd));
       return false;
     }
     var rc = $.flock(fd, LOCK_EX | LOCK_NB);
     if (rc !== 0) {
       fh.closeFile;
+      logCrash("lock", "flock_busy_or_failed");
       return false;
     }
     try {
@@ -223,7 +276,7 @@ function acquireSingleInstanceLock(lockPath) {
     return true;
   } catch (e) {
     logCrash("lock", String(e));
-    return true;
+    return false;
   }
 }
 
@@ -326,9 +379,7 @@ function run() {
   var smokeExitMs = clampNum(readEnv("AGY_DART_ISLAND_SMOKE_EXIT_MS", "0"), 0, 60000, 0);
   var targetUrl = readEnv("AGY_DART_ISLAND_URL", "");
   var rawLogPath = readEnv("AGY_DART_ISLAND_LOG_PATH", "");
-  if (rawLogPath) {
-    _crashLogPath = resolveSafeLogPath(rawLogPath);
-  }
+  _crashLogPath = resolveSafeLogPath(rawLogPath);
 
   var allowedOrigin = "";
   if (!isDemoMode) {
@@ -343,7 +394,8 @@ function run() {
 
   var defaultLockName = isDemoMode ? "agy-dart-island-demo.lock" : "agy-dart-island.lock";
   var rawLockPath = readEnv("AGY_DART_ISLAND_LOCK_PATH", "");
-  var lockPath = isSafePosixAbsPath(rawLockPath) ? rawLockPath : getTempDir() + "/" + defaultLockName;
+  var lockDir = getTempDir();
+  var lockPath = isSafePosixAbsPath(rawLockPath) ? rawLockPath : lockDir ? lockDir + "/" + defaultLockName : "";
   if (!acquireSingleInstanceLock(lockPath)) {
     $.exit(11);
     return;
@@ -694,6 +746,9 @@ function run() {
           }
         }
       },
+      // JXA bridges Objective-C NSBlock params as opaque objects rather than callable JS functions,
+      // so decidePolicyForNavigationAction:decisionHandler: cannot safely invoke its handler without
+      // risking NSInternalInconsistencyException; enforce origin across all three navigation callbacks.
       "webView:didStartProvisionalNavigation:": {
         types: ["void", ["id", "id"]],
         implementation: function (wv, _nav) {

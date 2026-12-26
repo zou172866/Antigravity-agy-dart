@@ -229,6 +229,17 @@ func normFileKey(p pathutil.Abs) string {
 	return k
 }
 
+func isWithinRoot(p, root pathutil.Abs) bool {
+	if p == "" || root == "" {
+		return false
+	}
+	rel, err := filepath.Rel(normFileKey(root), normFileKey(p))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
 func readFileSafe(p pathutil.Abs) ([]byte, error) {
 	if err := guardNoSymlinkChain(string(p)); err != nil {
 		return nil, err
@@ -391,6 +402,10 @@ func flattenArtifacts(desired []Artifact) ([]File, []Binary, map[string][]JSONEn
 }
 
 func Diff(desired []Artifact, owned *Journal, readFile func(pathutil.Abs) ([]byte, error)) ([]Change, error) {
+	return diffWithScope(desired, owned, readFile, nil)
+}
+
+func diffWithScope(desired []Artifact, owned *Journal, readFile func(pathutil.Abs) ([]byte, error), inScope func(pathutil.Abs) bool) ([]Change, error) {
 	if readFile == nil {
 		readFile = readFileSafe
 	}
@@ -609,6 +624,9 @@ func Diff(desired []Artifact, owned *Journal, readFile func(pathutil.Abs) ([]byt
 	for _, k := range staleKeys {
 		entry := owned.Files[k]
 		p := pathutil.Abs(entry.Path)
+		if inScope != nil && !inScope(p) {
+			continue
+		}
 		before, rerr := readFile(p)
 		if rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) {
@@ -632,10 +650,45 @@ func Apply(ctx context.Context, changes []Change, j *Journal, journalPath pathut
 	if j == nil {
 		j = NewJournal()
 	}
+	dirty := false
+	saveProgress := func(applyErr error) error {
+		if !dirty || journalPath == "" {
+			return applyErr
+		}
+		saveErr := SaveJournal(journalPath, j)
+		if applyErr != nil {
+			if saveErr != nil {
+				return errors.Join(applyErr, saveErr)
+			}
+			return applyErr
+		}
+		return saveErr
+	}
+
 	for _, ch := range changes {
 		if err := ctx.Err(); err != nil {
-			return err
+			return saveProgress(err)
 		}
+		switch ch.Kind {
+		case ChangeCreate, ChangeUpdate:
+			if ch.SrcBinary != "" {
+				if err := copyBinaryAtomic(ch.SrcBinary, string(ch.Path)); err != nil {
+					return saveProgress(err)
+				}
+			} else {
+				if err := writeFileAtomic(string(ch.Path), ch.After, ch.Mode); err != nil {
+					return saveProgress(err)
+				}
+			}
+		case ChangeDelete:
+			if err := guardNoSymlinkChain(string(ch.Path)); err != nil {
+				return saveProgress(err)
+			}
+			if err := os.Remove(string(ch.Path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return saveProgress(err)
+			}
+		}
+
 		k := normFileKey(ch.Path)
 		switch ch.Kind {
 		case ChangeCreate, ChangeUpdate:
@@ -650,38 +703,9 @@ func Apply(ctx context.Context, changes []Change, j *Journal, journalPath pathut
 		case ChangeDelete:
 			delete(j.Files, k)
 		}
+		dirty = true
 	}
-	if journalPath != "" {
-		if err := SaveJournal(journalPath, j); err != nil {
-			return err
-		}
-	}
-
-	for _, ch := range changes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch ch.Kind {
-		case ChangeCreate, ChangeUpdate:
-			if ch.SrcBinary != "" {
-				if err := copyBinaryAtomic(ch.SrcBinary, string(ch.Path)); err != nil {
-					return err
-				}
-			} else {
-				if err := writeFileAtomic(string(ch.Path), ch.After, ch.Mode); err != nil {
-					return err
-				}
-			}
-		case ChangeDelete:
-			if err := guardNoSymlinkChain(string(ch.Path)); err != nil {
-				return err
-			}
-			if err := os.Remove(string(ch.Path)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-	}
-	return nil
+	return saveProgress(nil)
 }
 
 func sha256HexIfNonEmpty(b []byte, ownedNew bool) string {

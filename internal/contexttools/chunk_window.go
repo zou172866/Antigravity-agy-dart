@@ -30,8 +30,8 @@ func buildChunkWindowReply(win *store.ChunkWindowResult, targetOrd int, byteOffs
 
 func (r chunkWindowReply) Fit(b utf8cap.Budget) mcp.Payload {
 	maxPayload := int(b) - 150
-	if maxPayload < 512 {
-		maxPayload = 512
+	if maxPayload < 0 {
+		maxPayload = 0
 	}
 
 	label := searchLabel(r.win.Label)
@@ -115,9 +115,11 @@ func (r chunkWindowReply) Fit(b utf8cap.Budget) mcp.Payload {
 
 	const contHint = "Repeat ctx_search with the same sourceId and ord, setting byteOffset to nextByteOffset."
 
+	// First check if target chunk alone fits.
 	singleChunks := []store.Chunk{*target}
 	text, size := renderFields(singleChunks, false, 0, "", target.Ord, target.Ord, target.Ord > 0, target.Ord < r.win.ChunkCount-1)
 	if size > maxPayload {
+		// Binary search the largest exact UTF-8 prefix of target.Body without adding any suffix to body.
 		origBody := target.Body
 		lo, hi := 0, len(origBody)
 		best := ""
@@ -155,6 +157,7 @@ func (r chunkWindowReply) Fit(b utf8cap.Budget) mcp.Payload {
 		return mcp.Payload{Text: text}
 	}
 
+	// Add whole neighbors in order, stopping immediately on first overflow (never emit partial neighbor).
 	kept := []store.Chunk{*target}
 	truncatedNeighbors := false
 	for _, nb := range neighbors {

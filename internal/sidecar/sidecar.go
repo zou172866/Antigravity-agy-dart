@@ -85,8 +85,8 @@ func Main(ctx context.Context, stdio proc.Stdio, env config.Env, opts Options) i
 	snap := cfgProv.Current()
 
 	var db *store.DB
-	if snap.DBPath != "" {
-		if absDB, err := pathutil.Resolve("", snap.DBPath); err == nil {
+	if rawDB := snap.EffectiveDBPath(env); rawDB != "" {
+		if absDB, err := pathutil.Resolve("", rawDB); err == nil {
 			if opened, err := store.Open(absDB, store.CreateIfMissing, store.ServerProfile); err == nil {
 				db = opened
 				defer func() { _ = db.Close() }()
@@ -136,13 +136,22 @@ func Main(ctx context.Context, stdio proc.Stdio, env config.Env, opts Options) i
 
 	var front Front
 	var listenPort int
+	instMode := "standalone"
+	if mode == ModeSidecarApp {
+		instMode = "hosted"
+	}
+	dashInst, _ := NewDashboardInstance(instMode)
 	if mode == ModeSidecarApp {
 		uiToken, _ := env.Lookup("ANTIGRAVITY_SIDECAR_UI_TOKEN")
 		portStr, _ := env.Lookup("ANTIGRAVITY_SIDECAR_WEB_PORT")
 		listenPort, _ = strconv.Atoi(strings.TrimSpace(portStr))
-		front = SidecarAppFront(strings.TrimSpace(uiToken), func() []byte {
+		front, err = SidecarAppFront(strings.TrimSpace(uiToken), func() []byte {
 			return LoadHostPreload(env)
 		})
+		if err != nil {
+			_, _ = fmt.Fprintf(stdio.Err, "agy-dart sidecar: sidecar front: %v\n", err)
+			return 1
+		}
 	} else {
 		tok, err := GenerateToken()
 		if err != nil {
@@ -154,6 +163,9 @@ func Main(ctx context.Context, stdio proc.Stdio, env config.Env, opts Options) i
 			listenPort = ResolveStandalonePort(env, opts.Popout)
 		}
 		front = StandaloneFront(string(tok))
+	}
+	if dashInst != nil {
+		front.AssetHeaders = dashInst.Headers
 	}
 
 	popMgr := NewPopoutManager(env, mode, "", front.Token, func(companionToken string) http.Handler {
@@ -185,6 +197,19 @@ func Main(ctx context.Context, stdio proc.Stdio, env config.Env, opts Options) i
 		return 1
 	}
 	boundPort := ln.Addr().(*net.TCPAddr).Port
+	if dashInst != nil {
+		dashRoot := ""
+		if r, ok := env.Lookup("AGY_DART_PLUGIN_ROOT"); ok && strings.TrimSpace(r) != "" {
+			dashRoot = strings.TrimSpace(r)
+		} else if exePath, err := os.Executable(); err == nil && exePath != "" {
+			dashRoot = filepath.Dir(filepath.Dir(exePath))
+		}
+		if dashRoot != "" {
+			if unregister := dashInst.Register(dashRoot, boundPort, env.Home()); unregister != nil {
+				defer unregister()
+			}
+		}
+	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", boundPort)
 	if mode == ModeStandalone {
 		popMgr.SetBaseURL(baseURL)

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"agy-dart/internal/hostapi"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/lease"
+	"agy-dart/internal/notify"
 	"agy-dart/internal/quota"
 	"agy-dart/internal/store"
 	"agy-dart/internal/update"
@@ -162,7 +164,11 @@ func newContractHarness(t *testing.T, mode Mode, withOptionalDeps bool) *contrac
 
 	var front Front
 	if mode == ModeSidecarApp {
-		front = SidecarAppFront(testContractToken, func() []byte { return []byte("// preload\n") })
+		var err error
+		front, err = SidecarAppFront(testContractToken, func() []byte { return []byte("// preload\n") })
+		if err != nil {
+			t.Fatalf("SidecarAppFront: %v", err)
+		}
 	} else {
 		front = StandaloneFront(testContractToken)
 	}
@@ -310,7 +316,7 @@ func TestAPIContractCharacterizationAllRoutes(t *testing.T) {
 
 	// Read routes (10)
 	statsObj := checkRoute("POST", "/api/stats", `{"scope":"conversation","conversationId":"conv-contract-1"}`, []string{
-		"ok", "scope", "sessionId", "version", "stats", "featureRoi", "quota", "paused", "cliFilter", "readDedup",
+		"ok", "scope", "sessionId", "version", "stats", "featureRoi", "netRoi", "quota", "paused", "cliFilter", "readDedup",
 	})
 	if statsObj["ok"] != true || statsObj["scope"] != "conversation" {
 		t.Fatalf("unexpected /api/stats: %v", statsObj)
@@ -376,7 +382,7 @@ func TestAPIContractCharacterizationAllRoutes(t *testing.T) {
 
 	checkRoute("POST", "/api/toggle-active", `{"paused":true}`, []string{"ok", "paused"})
 	checkRoute("POST", "/api/paused", `{"paused":false}`, []string{"ok", "paused"})
-	checkRoute("POST", "/api/purge", `{"scope":"session","conversationId":"conv-contract-1"}`, []string{"ok", "purged", "deletedRows"})
+	checkRoute("POST", "/api/purge", `{"scope":"conversation","conversationId":"conv-contract-purge"}`, []string{"ok", "purged", "deletedRows"})
 	checkRoute("POST", "/api/maintenance", `{"action":"optimize"}`, []string{"ok", "ftsOptimized", "vacuumed", "checkpointStatus", "storageHealth"})
 	checkRoute("POST", "/api/maintenance", `{"action":"uiAppearance","theme":"mocha","palette":"sakura","lang":"en"}`, []string{"ok", "appearance"})
 	checkRoute("POST", "/api/cli-filter", `{"enabled":true}`, []string{"ok", "enabled"})
@@ -393,6 +399,10 @@ func TestAPIContractCharacterizationAllRoutes(t *testing.T) {
 	checkRoute("POST", "/api/watchdog/action", `{"action":"resetTtlKeepaliveOverride","conversationId":"conv-contract-1"}`, []string{
 		"ok", "action", "conversationId", "isCustomOverride", "ttlKeepaliveEnabled", "ttlKeepaliveMaxCount", "ttlKeepaliveIntervalSec",
 	})
+	globalKAObj := checkRoute("POST", "/api/watchdog/action", `{"action":"setGlobalKeepalive","maxCount":5,"enabled":true}`, []string{
+		"ok", "action", "globalTtlKeepaliveMaxCount",
+	})
+	assertMatchesOverloadStruct(t, "WatchdogActionOverloads", string(watchdog.ActionSetGlobalKA), globalKAObj)
 	checkRoute("POST", "/api/watchdog/action", `{"action":"snooze","conversationId":"conv-contract-1","snoozeSec":120}`, []string{
 		"ok", "conversationId", "snoozedUntilTs", "phase",
 	})
@@ -693,36 +703,161 @@ func TestSchemaGeneratorRefusesUntaggedFieldsAndDeterministic(t *testing.T) {
 	}
 }
 
+func TestSchemaGeneratorUsesKindStreamNotHardcodedPath(t *testing.T) {
+	type customEvent struct {
+		OK bool `json:"ok"`
+	}
+	dts, err := GenerateAPIContract([]EndpointSpec{
+		{Path: "/api/custom-island-stream", Kind: KindStream, Request: IslandStateRequest{}, Response: IslandSnapshotResponse{}},
+		{Path: "/api/other-stream", Kind: KindStream, Request: EmptyRequest{}, Response: customEvent{}},
+	}, nil, EnumValues())
+	if err != nil {
+		t.Fatalf("GenerateAPIContract: %v", err)
+	}
+	if !strings.Contains(dts, `"/api/custom-island-stream": { kind: "stream"; request: IslandStateRequest; response: IslandSnapshotEvent };`) {
+		t.Fatalf("expected custom KindStream IslandSnapshotResponse to map to IslandSnapshotEvent:\n%s", dts)
+	}
+	if !strings.Contains(dts, `"/api/other-stream": { kind: "stream"; request: EmptyRequest; response: customEvent };`) {
+		t.Fatalf("expected non-island KindStream endpoint to keep its own response type:\n%s", dts)
+	}
+}
+
+func assertMatchesOverloadStruct(t *testing.T, groupName, key string, obj map[string]any) {
+	t.Helper()
+	var entry *OverloadEntry
+	for _, g := range ActionOverloadRegistry() {
+		if g.Name != groupName {
+			continue
+		}
+		for i := range g.Entries {
+			if g.Entries[i].Key == key {
+				entry = &g.Entries[i]
+				break
+			}
+		}
+	}
+	if entry == nil {
+		t.Fatalf("missing overload %s[%q]", groupName, key)
+	}
+	for _, v := range entry.Variants {
+		rt := reflect.TypeOf(v)
+		if rt.Kind() != reflect.Struct {
+			continue
+		}
+		allowed := make(map[string]bool)
+		required := make([]string, 0)
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			tag := sf.Tag.Get("json")
+			if tag == "" || tag == "-" {
+				continue
+			}
+			parts := strings.Split(tag, ",")
+			name := parts[0]
+			if name == "" {
+				continue
+			}
+			allowed[name] = true
+			omitempty := false
+			for _, opt := range parts[1:] {
+				if opt == "omitempty" {
+					omitempty = true
+				}
+			}
+			if !omitempty {
+				required = append(required, name)
+			}
+		}
+		matched := true
+		for k := range obj {
+			if !allowed[k] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			for _, req := range required {
+				if _, ok := obj[req]; !ok {
+					matched = false
+					break
+				}
+			}
+		}
+		if matched {
+			return
+		}
+	}
+	t.Fatalf("%s[%q] response %v did not match any declared struct variant %+v", groupName, key, obj, entry.Variants)
+}
+
+func assertStringSetEqual(t *testing.T, name string, gotSlice []string, want map[string]bool) {
+	t.Helper()
+	got := make(map[string]bool, len(gotSlice))
+	for _, v := range gotSlice {
+		if got[v] {
+			t.Fatalf("%s contains duplicate value %q", name, v)
+		}
+		got[v] = true
+		if !want[v] {
+			t.Fatalf("%s contains unexpected value %q", name, v)
+		}
+	}
+	for k := range want {
+		if !got[k] {
+			t.Fatalf("%s missing domain validator value %q", name, k)
+		}
+	}
+}
+
 func TestEnumRegistryMatchesDomainValidators(t *testing.T) {
 	enums := EnumValues()
+	assertStringSetEqual(t, "EnumValues().LeasePhases", enums.LeasePhases, map[string]bool{
+		lease.Idle.String():        true,
+		lease.LLMInflight.String(): true,
+		lease.ToolRunning.String(): true,
+		lease.SubagentBG.String():  true,
+	})
 	for _, p := range enums.LeasePhases {
 		if _, ok := lease.ParsePhase(p); !ok {
 			t.Fatalf("EnumValues().LeasePhases contains invalid phase %q", p)
 		}
 	}
+	assertStringSetEqual(t, "EnumValues().LeaseSeverities", enums.LeaseSeverities, map[string]bool{
+		lease.SeverityIdle.String():    true,
+		lease.SeverityActive.String():  true,
+		lease.SeveritySuspect.String(): true,
+		lease.SeverityStalled.String(): true,
+		lease.SeveritySnoozed.String(): true,
+	})
 	for _, sev := range enums.LeaseSeverities {
 		if _, ok := lease.ParseSeverity(sev); !ok {
 			t.Fatalf("EnumValues().LeaseSeverities contains invalid severity %q", sev)
 		}
 	}
-	for _, pal := range enums.UIPalettes {
-		if !validUIPalettes[pal] {
-			t.Fatalf("validUIPalettes missing %q", pal)
-		}
-	}
-	for _, tm := range enums.UIThemeModes {
-		if !validUIThemeModes[tm] {
-			t.Fatalf("validUIThemeModes missing %q", tm)
-		}
-	}
-	for _, eff := range enums.EffectiveThemes {
-		if !validEffectiveThemes[eff] {
-			t.Fatalf("validEffectiveThemes missing %q", eff)
-		}
-	}
-	for _, loc := range enums.UILocales {
-		if !validUILocales[loc] {
-			t.Fatalf("validUILocales missing %q", loc)
-		}
-	}
+	assertStringSetEqual(t, "EnumValues().UIPalettes", enums.UIPalettes, validUIPalettes)
+	assertStringSetEqual(t, "EnumValues().UIThemeModes", enums.UIThemeModes, validUIThemeModes)
+	assertStringSetEqual(t, "EnumValues().EffectiveThemes", enums.EffectiveThemes, validEffectiveThemes)
+	assertStringSetEqual(t, "EnumValues().UILocales", enums.UILocales, validUILocales)
+	assertStringSetEqual(t, "EnumValues().RemoteNotifyChannels", enums.RemoteNotifyChannels, map[string]bool{
+		string(notify.ChannelWebhook):  true,
+		string(notify.ChannelTelegram): true,
+		string(notify.ChannelFeishu):   true,
+		string(notify.ChannelDingTalk): true,
+		string(notify.ChannelBark):     true,
+		string(notify.ChannelNtfy):     true,
+	})
+	assertStringSetEqual(t, "EnumValues().UpdateSources", enums.UpdateSources, map[string]bool{
+		string(update.SourceAuto):     true,
+		string(update.SourceOfficial): true,
+		string(update.SourceCN):       true,
+	})
+	assertStringSetEqual(t, "EnumValues().PurgeScopes", enums.PurgeScopes, map[string]bool{
+		string(store.PurgeSession):  true,
+		string(store.PurgeWorktree): true,
+		string(store.PurgeAll):      true,
+		string(store.PurgeStale):    true,
+	})
 }

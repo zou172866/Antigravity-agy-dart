@@ -77,6 +77,7 @@ package sidecar
 import (
 	"agy-dart/internal/identity"
 	iw "agy-dart/internal/islandwin"
+	"agy-dart/internal/sqlite"
 	"agy-dart/internal/store"
 	"bytes"
 	"encoding/json"
@@ -94,10 +95,24 @@ func TestFormalHandoffIsland(t *testing.T) {
 	const a, b = "conv-alpha", "conv-beta"
 	const marker, otherMarker = "ALPHA_MARKER_731", "BETA_MARKER_912"
 	h, _, _, db := newTestSetup(t, ModeStandalone, token)
-	for id, label := range map[string]string{a: marker, b: otherMarker} {
+	const appMarker = "APP_MARKER_517"
+	for id, label := range map[string]string{a: marker, b: otherMarker, "app": appMarker} {
+		if _, err := db.Q.RecordModifiedFile(identity.SessionID(id), []string{"CP_" + label + ".go"}, "", "edit"); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := db.IndexContent(store.IndexInput{SessionID: identity.SessionID(id), Kind: "file", Label: label, Content: label}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// An app-only fixture or a timestamp tie can hide cross-session fallback.
+	// Make the newest checkpoint belong to the attached conversation.
+	fixture, err := sqlite.Open(db.DBPath(), sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec("UPDATE session_checkpoints SET updated_ts = CASE WHEN session_id = ? THEN 2 ELSE 1 END", a); err != nil {
+		t.Fatal(err)
 	}
 	type M = map[string]any
 	post := func(t *testing.T, p M) (M, string) {
@@ -112,6 +127,12 @@ func TestFormalHandoffIsland(t *testing.T) {
 		req.Header.Set("X-Agy-Dart-Token", token)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
+		if strings.EqualFold(strings.TrimSpace(p["scope"].(string)), "global") {
+			if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), appMarker) || strings.Contains(w.Body.String(), marker) || strings.Contains(w.Body.String(), otherMarker) {
+				t.Fatalf("NoGlobalScopeEscalation: %d %s", w.Code, w.Body.String())
+			}
+			return nil, w.Body.String()
+		}
 		var snap M
 		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &snap) != nil || snap["ok"] != true {
 			t.Fatalf("POST %s -> %d %s", data, w.Code, w.Body.String())
@@ -128,13 +149,22 @@ func TestFormalHandoffIsland(t *testing.T) {
 				if key != "conversationId" {
 					p["sessionId"] = a
 				}
-				resolved, _ := resolveSessionScope(p)
-				snap, body := post(t, p)
-				leaked := strings.Contains(body, marker) || strings.Contains(body, otherMarker)
-				if resolved == "conversation" || snap["scope"] != "global" || snap["confirmedConversation"] != false || leaked || snap["anchors"].(M)["confirmed"] != false || snap["handoffPrompt"] != nil || snap["compactCommand"] != nil {
-					t.Errorf("NoGlobalScopeEscalation: POST /api/handoff scope=%s %s=%s conversationConfirmed=true -> resolved=%s scope=%v confirmedConversation=%v marker=%t", scope, key, a, resolved, snap["scope"], snap["confirmedConversation"], leaked)
+				if _, _, err := resolveSessionScope(p); err == nil {
+					t.Fatal("accepted global")
 				}
+				post(t, p)
 			})
+		}
+	}
+	for _, scope := range []string{"app", " SESSION "} {
+		snap, raw := post(t, M{"scope": scope, "mode": "agent", "conversationId": a, "conversationConfirmed": true, "includeHandoffPrompt": true})
+		appBrief := snap["brief"].(M)
+		checkpoint := appBrief["checkpoint"].(M)["modifiedFiles"]
+		sources := appBrief["recentSources"].([]any)
+		if !reflect.DeepEqual(checkpoint, []any{"CP_" + appMarker + ".go"}) ||
+			len(sources) != 1 || sources[0].(M)["label"] != appMarker ||
+			strings.Contains(raw, marker) || strings.Contains(raw, otherMarker) || snap["scope"] != "app" || snap["sessionId"] != "app" || snap["confirmedConversation"] != false || snap["anchors"].(M)["confirmed"] != false || snap["handoffPrompt"].(M)["en"] != "" || snap["handoffPrompt"].(M)["zh"] != "" {
+			t.Errorf("AppScopeIsAggregate scope=%q: %+v", scope, snap)
 		}
 	}
 	const prompt, brief, compact = iw.FlashButtonCopyPrompt, iw.FlashButtonCopyBrief, iw.FlashButtonCopyCompact
@@ -163,7 +193,7 @@ func TestFormalHandoffIsland(t *testing.T) {
 			}
 			r := start(btn)
 			ok, body := post(t, r.Payload)
-			if !strings.Contains(body, marker) || strings.Contains(body, otherMarker) || ok["confirmedConversation"] != true || ok["anchors"].(M)["confirmed"] != true {
+			if !strings.Contains(body, marker) || strings.Contains(body, otherMarker) || !strings.Contains(body, "CP_"+marker) || (btn != brief && (ok["confirmedConversation"] != true || ok["anchors"].(M)["confirmed"] != true)) {
 				t.Fatalf("missing or mixed confirmed marker: %s", body)
 			}
 			if btn == prompt && iw.ResolvePromptFromHandoff(ok, a, state.IsZh()).Status != iw.PromptStatusServer {
@@ -201,8 +231,22 @@ func TestFormalHandoffIsland(t *testing.T) {
 			p := maps.Clone(r.Payload)
 			p["conversationConfirmed"] = false
 			denied, raw := post(t, p)
-			if strings.Contains(raw, marker) || strings.Contains(raw, otherMarker) || denied["confirmedConversation"] != false || denied["anchors"].(M)["confirmed"] != false || denied["handoffPrompt"] != nil || denied["compactCommand"] != nil || denied["markdown"] != "" {
+			empty := maps.Clone(p)
+			empty["conversationId"] = "empty-fixture"
+			control, _ := post(t, empty)
+			if strings.Contains(raw, appMarker) || strings.Contains(raw, marker) || strings.Contains(raw, otherMarker) {
 				t.Fatalf("unconfirmed leak: %s", raw)
+			}
+			for _, k := range []string{"markdown", "brief", "compactCommand", "summary"} {
+				if !reflect.DeepEqual(denied[k], control[k]) {
+					t.Fatalf("unconfirmed %s differs from empty session: %s", k, raw)
+				}
+			}
+			if btn != brief {
+				anchors := denied["anchors"].(M)
+				if denied["confirmedConversation"] != false || anchors["confirmed"] != false || len(anchors) != 2 || (btn == prompt && !reflect.DeepEqual(denied["handoffPrompt"], M{"zh": "", "en": ""})) {
+					t.Fatalf("unconfirmed agent data: %s", raw)
+				}
 			}
 			other := maps.Clone(r.Payload)
 			other["conversationId"] = b
@@ -210,7 +254,16 @@ func TestFormalHandoffIsland(t *testing.T) {
 			if !strings.Contains(raw, otherMarker) || strings.Contains(raw, marker) {
 				t.Fatal("foreign marker control failed")
 			}
-			bad := []M{denied, foreign}
+			bad := []M{foreign}
+			if btn == brief {
+				// Full mode omits confirmation. Only the empty-session template is safe.
+				success(start(btn), denied)
+			} else {
+				bad = append(bad, denied)
+			}
+			app := maps.Clone(ok)
+			app["scope"] = "app"
+			bad = append(bad, app)
 			for k, v := range (M{"scope": "global", "conversationId": b, "confirmedConversation": false}) {
 				s := maps.Clone(ok)
 				s[k] = v

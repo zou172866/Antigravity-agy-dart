@@ -206,22 +206,6 @@ export function createMcpAppClient(options: McpAppClientOptions): McpAppClientCo
   let lastReportedWidth = 0;
   let lastReportedHeight = 0;
   let resizeObserver: ResizeObserver | null = null;
-  let lockedHostOrigin: string | null = null;
-
-  const normalizeHostOrigin = (raw: unknown): string | null => {
-    if (typeof raw !== 'string' || !raw || raw !== raw.trim()) return null;
-    if (raw.toLowerCase() === 'null') return null;
-    try {
-      const parsed = new URL(raw);
-      if (!parsed.origin || parsed.origin === 'null') return null;
-      if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-      if (parsed.pathname !== '' && parsed.pathname !== '/') return null;
-      if (parsed.origin !== raw) return null;
-      return parsed.origin;
-    } catch {
-      return null;
-    }
-  };
 
   const emitState = () => {
     options.onStateChange({
@@ -231,6 +215,18 @@ export function createMcpAppClient(options: McpAppClientOptions): McpAppClientCo
       tornDown,
     });
   };
+
+  let lockedHostOrigin: string | null = null;
+  if (doc.referrer) {
+    try {
+      const refOrigin = new URL(doc.referrer).origin;
+      if (refOrigin && refOrigin !== 'null') {
+        lockedHostOrigin = refOrigin;
+      }
+    } catch {
+      // ignore invalid referrer
+    }
+  }
 
   const postMessageRpc = (msg: Record<string, unknown>) => {
     if (win.parent && win.parent !== win) {
@@ -374,12 +370,23 @@ export function createMcpAppClient(options: McpAppClientOptions): McpAppClientCo
 
   const onHostMessage = (event: MessageEvent) => {
     if (tornDown) return;
-    if (win.parent && win.parent !== win) {
-      if (event.source !== win.parent) return;
-      const origin = normalizeHostOrigin(event.origin);
-      if (!origin) return;
-      if (lockedHostOrigin !== null && origin !== lockedHostOrigin) return;
-      if (lockedHostOrigin === null) lockedHostOrigin = origin;
+    if (win.parent && win.parent !== win && event.source !== win.parent) return;
+    const rawOrigin = typeof event.origin === 'string' ? event.origin : '';
+    if (!rawOrigin || rawOrigin !== rawOrigin.trim() || rawOrigin === 'null') return;
+    let msgOrigin: string | null = null;
+    try {
+      const parsed = new URL(rawOrigin);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.origin === rawOrigin) {
+        msgOrigin = parsed.origin;
+      }
+    } catch {
+      msgOrigin = null;
+    }
+    if (!msgOrigin) return;
+    if (lockedHostOrigin) {
+      if (msgOrigin !== lockedHostOrigin) return;
+    } else {
+      lockedHostOrigin = msgOrigin;
     }
     const msg = event?.data as Record<string, unknown> | null;
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
@@ -404,9 +411,10 @@ export function createMcpAppClient(options: McpAppClientOptions): McpAppClientCo
     }
 
     if (!method && hasId) {
-      const p = pending.get(msg.id as number);
+      if (typeof msg.id !== 'number' || !Number.isFinite(msg.id)) return;
+      const p = pending.get(msg.id);
       if (p) {
-        pending.delete(msg.id as number);
+        pending.delete(msg.id);
         const rpcErr = msg.error as { message?: string } | undefined;
         if (rpcErr) {
           p.reject(new Error(rpcErr.message || 'RPC error'));
