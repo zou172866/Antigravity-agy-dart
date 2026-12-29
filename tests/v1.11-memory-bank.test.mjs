@@ -751,6 +751,18 @@ test("Stage1-6: Subagent isolation, archive retry after lock timeout, and GET /a
     subphase: "stopped",
     updatedTs: Date.now()
   });
+  const nativeCopies = [
+    { id: "conv-http-prompt", mode: "agent", includeHandoffPrompt: true },
+    { id: "conv-http-brief", mode: "full" },
+    { id: "conv-http-compact", mode: "agent" }
+  ];
+  for (const { id } of nativeCopies) {
+    s2.recordModifiedFiles(id, [path.join(ws, id + ".js")], { worktree: ws, tool: "edit_file" });
+    writeWatchdogLease(s2, {
+      conversationId: id, rootSessionId: id, cwd: ws,
+      phase: WATCHDOG_PHASES.IDLE, subphase: "stopped", updatedTs: Date.now()
+    });
+  }
   s2.close();
 
   const csrfToken = "handoff-mem-csrf";
@@ -787,6 +799,24 @@ test("Stage1-6: Subagent isolation, archive retry after lock timeout, and GET /a
     const getRes = await reqJson(port, `/api/handoff?conversationId=conv-http-1`, "GET", null);
     assert.equal(getRes.status, 200);
     assert.equal(fs.existsSync(path.join(memDirHttp, "topics", "sessions.md")), false, "Read-only GET /api/handoff must not write memory bank");
+    for (const { id, ...payload } of nativeCopies) {
+      const copyRes = await reqJson(port, "/api/handoff", "POST", {
+        scope: "conversation", conversationId: id,
+        conversationConfirmed: true, forCopy: true, ...payload
+      });
+      assert.equal(copyRes.status, 200);
+      assert.equal(fs.existsSync(path.join(memDirHttp, "topics", "sessions.md")), false, "marked copy must not distill");
+      console.log("MARKED COPY " + id + " -> no sessions.md");
+    }
+    for (const { id, ...payload } of nativeCopies) {
+      const copyRes = await reqJson(port, "/api/handoff", "POST", {
+        scope: "conversation", conversationId: id,
+        conversationConfirmed: true, ...payload
+      });
+      assert.equal(copyRes.status, 200);
+      assert.ok(fs.readFileSync(path.join(memDirHttp, "topics", "sessions.md"), "utf8").includes(id + ".js"), "unmarked copy must reproduce distillation in isolated fixture");
+      console.log("UNMARKED COPY " + id + " -> wrote synthetic file marker");
+    }
 
     const postRes = await reqJson(port, "/api/handoff", "POST", {
       conversationId: "conv-http-1",

@@ -5494,11 +5494,11 @@ function Invoke-CopyAction([string]$btnKey) {
   $script:copyDeadlineTimer.Start()
 
   if ($btnKey -eq "CopyPromptBtn") {
-    $body = @{ scope = "conversation"; mode = "agent"; includeHandoffPrompt = $true; conversationId = $cid; conversationConfirmed = $true }
+    $body = @{ scope = "conversation"; mode = "agent"; includeHandoffPrompt = $true; conversationId = $cid; conversationConfirmed = $true; forCopy = $true }
   } elseif ($btnKey -eq "CopyBriefBtn") {
-    $body = @{ scope = "conversation"; mode = "full"; conversationId = $cid; conversationConfirmed = $true }
+    $body = @{ scope = "conversation"; mode = "full"; conversationId = $cid; conversationConfirmed = $true; forCopy = $true }
   } else {
-    $body = @{ scope = "conversation"; mode = "agent"; conversationId = $cid; conversationConfirmed = $true }
+    $body = @{ scope = "conversation"; mode = "agent"; conversationId = $cid; conversationConfirmed = $true; forCopy = $true }
   }
 
   $ctxObj = @{
