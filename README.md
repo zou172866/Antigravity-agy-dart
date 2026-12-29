@@ -1,45 +1,50 @@
 <div align="center">
 
-[简体中文](README.zh-CN.md) · **English**
+**English** · [简体中文](README.zh-CN.md)　|　[Install](#quick-start) · [Changelog](CHANGELOG.md)
 
-<img src="assets/logo.svg" alt="agy-dart logo" width="80" />
+<h1><img src="assets/hero.webp" alt="agy-dart · Find the right lines. Save context for code. A robot holds a target with a dart in the bullseye." width="100%" /></h1>
 
-# agy-dart
+**Why make your AI read thousands of log lines to find one error?**<br />
+agy-dart filters logs locally and reads code by line range, leaving your AI coding agent more context for the fix.
 
-**Zero-dependency context, prompt-cache, and session-rescue harness for AI coding agents**
+**Install for**　[Antigravity](#google-antigravity) · [Codex](#openai-codex) · [Claude Code](#other-cli-targets) · [DeepSeek Harness](#other-cli-targets)
 
-Built for **Google Antigravity**, **OpenAI Codex** (`GTP-dart`), **Claude Code**, and **DeepSeek Harness**
-
-[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&color=f59e0b)](https://github.com/zou172866/Antigravity-agy-dart/stargazers)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Node.js 22.16+ (22.x) or 24+](https://img.shields.io/badge/Node.js-22.16%2B_(22.x)_or_24%2B-38bdf8.svg)](package.json)
-[![Tests: 1,242 passing](https://img.shields.io/badge/Tests-1%2C242_passing-10b981.svg)](AI_REVIEW_BRIEF.md)
-[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
-[![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
-[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
-
-[Quick Start](#quick-start) · [Supported Agents](#supported-agents) · [MCP Tools](#mcp-tools--permissions) · [Settings](#settings) · [Changelog](CHANGELOG.md) · [Pair with agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [Security](SECURITY.md)
+[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![Join our Telegram group](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
+If agy-dart helped you spot a clue, give it a **Star**.
 
 </div>
 
----
+## Two warnings, 60,000 lines apart
 
-## Supported Agents
+In [this synthetic build test](https://github.com/zou172866/Antigravity-agy-dart/blob/6e1d2aa69976d49b6df8445d20c0abbc8e4da302/tests/v1.6-fast-hardening.test.mjs#L1145-L1170), `run_checks` from `agy-dart_fast` returns **a single copy** of the repeated build message. Your agent still sees the early codec warning, the late schema warning and the final status.
 
-| Coding Agent | Integration Mode | What You Get |
-| :--- | :--- | :--- |
-| **Google Antigravity** | Native plugin (default) | 5 lifecycle hooks, 12 MCP tools, live Aux Pane dashboard, native Dynamic Island (Windows C++20 / macOS AppKit), silent quota-burn monitor, idle wake-up guard, and Ed25519 self-updater |
-| **OpenAI Codex** | Standalone native plugin [**`GTP-dart v0.1.0`**](gtp-dart/README.md) · or `--target codex` | Verified on **Codex CLI `0.177.1`**: local SQLite FTS5 log/doc indexing, thread-scoped `/compact` checkpoints, crash recovery snapshots, and an optional read-only Windows Dynamic Island & sidebar reading `CODEX_HOME/sessions` |
-| **Claude Code** | CLI target (`--target claude`) | Zero-dependency `fast` + `context` MCP servers with automatic uninstall restore records |
-| **DeepSeek Harness (`dsh`)** | Native runtime (`--target dsh`) | Isolated `~/.agy-dart/dsh-runtime`, per-session index isolation, and post-compaction user-correction recovery |
+```text
+warning: EARLY_CODEC_FALLBACK
+compiled asset manifest
+warning: LATE_SCHEMA_MISMATCH
+audit finished
+```
 
----
+We measured **1,440,075 bytes** of raw output and **354 bytes** for the full MCP reply, including JSON-RPC. These figures cover one tool call. Token usage and cost for a whole conversation depend on the model and task.
+
+<details>
+<summary>Run the example locally</summary>
+
+With [Node.js](#quick-start) installed, run this command from the repository root. The first test checks for both warnings, the final status line and an 8,800-byte reply limit. Timing information can change the exact size slightly between runs.
+
+```bash
+node --test --test-name-pattern="fast evidence survives capture and escaped JSON-RPC budgets" tests/v1.6-fast-hardening.test.mjs
+```
+
+</details>
 
 ## Quick Start
 
-Requires **Node.js 22.16+ (22.x) or Node.js 24+** (uses Node's built-in SQLite FTS5 trigram engine; zero third-party npm packages).
+Use **Node.js 22.16+ (22.x) or 24+** with built-in SQLite FTS5. No third-party npm packages are required.
 
-### Google Antigravity (one-line install)
+[Compare agents](#supported-agents) · [MCP tools](#mcp-tools--permissions) · [Settings](#settings) · [Updates](#how-to-update)
+
+### Google Antigravity
 
 **Windows (PowerShell):**
 
@@ -53,9 +58,13 @@ irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/in
 curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.sh | sh
 ```
 
-### OpenAI Codex (`GTP-dart` standalone plugin)
+Restart or reload Antigravity, start a new chat and open **agy-dart Context** in the right Aux Pane.
 
-Download the verified standalone package [**`GTP-dart-0.1.0-classic-island.zip`**](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) ([SHA-256](gtp-dart/GTP-dart-0.1.0-classic-island.zip.sha256)), extract it (keeping `.agents`), and run:
+### OpenAI Codex
+
+The standalone **GTP-dart** plugin has its own [MCP tools](gtp-dart/README.md#mcp-tools-gtp_dart). For `run_checks`, use the [CLI install](#other-cli-targets).
+
+With a Codex CLI that supports `codex plugin`, download [**`GTP-dart-0.1.0-classic-island.zip`**](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) ([SHA-256](gtp-dart/GTP-dart-0.1.0-classic-island.zip.sha256)), extract it to a permanent location (keeping `.agents`) and run this from the extracted `GTP-dart` folder.
 
 ```bash
 npm run install:codex
@@ -63,15 +72,31 @@ npm run install:codex
 
 See [**`gtp-dart/README.md`**](gtp-dart/README.md) for Codex `/hooks` setup, MCP tool boundaries, local verification (`npm run verify:codex`), and the optional Windows Dynamic Island (`Start-Island.cmd`).
 
-### Claude Code / DeepSeek Harness / Codex via Unified CLI
+### Other CLI targets
+
+Clone the release, then choose one of the commands below.
 
 ```bash
 git clone --branch v1.22.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
+```
 
-node bin/agy-dart.mjs install --target codex     # OpenAI Codex
-node bin/agy-dart.mjs install --target claude    # Claude Code
-node bin/agy-dart.mjs install --target dsh       # DeepSeek Harness (--profile <name> or --mcp-only)
+**Claude Code**
+
+```bash
+node bin/agy-dart.mjs install --target claude
+```
+
+**DeepSeek Harness** (optional `--profile <name>` or `--mcp-only`)
+
+```bash
+node bin/agy-dart.mjs install --target dsh
+```
+
+**OpenAI Codex** (alternative to the standalone plugin)
+
+```bash
+node bin/agy-dart.mjs install --target codex
 ```
 
 <details>
@@ -101,23 +126,26 @@ node scripts/install.mjs uninstall                      # Uninstall (preserves ~
 
 ---
 
-## Verified Engineering Guarantees
+## Supported Agents
 
-All constraints below are enforced continuously by the repository test suite and CI audit scripts ([`AI_REVIEW_BRIEF.md`](AI_REVIEW_BRIEF.md)):
-
-| Guarantee | Measured / Enforced Value | Verification |
+| Agent | Integration | What you get |
 | :--- | :--- | :--- |
-| **Runtime dependencies** | `0` third-party npm packages (pure Node.js ESM + `node:sqlite` FTS5) | `npm run verify:pkg` |
-| **MCP inline response cap** | `<= 8.8 KB` UTF-8 safe (prevents ~10 KB temp-file spill & extra read turns) | `tests/v1.2-property-fuzz.test.mjs` |
-| **Turn-0 prefix stability** | `<= 4,000` tokens budget, canonical sorted `tools/list` SHA-256, zero mid-turn hook prefix pollution | `npm run prefix:budget` · `scripts/cache-audit.mjs` |
-| **JSON-RPC stdio hygiene** | Exact `0` bytes on `stderr` across both MCP servers and all 5 lifecycle hooks | `tests/v1.2-hardening.test.mjs` |
-| **Native Windows Dynamic Island** | `~29 ms` cold start, `~5 MB` RAM (zero-dep C++20 `WinExe`, SHA-256 + Ed25519 verified) | `native/island-win/` · auto-updates atomically |
-| **Automated regression coverage** | `1,248` test cases across `156` suites (`v1.22.17`) | `npm test` · `npm run brief:check` |
-| **Security boundaries** | SSRF hop-by-hop DNS pinning, static ReDoS filter rejection, shell metacharacter guard, Sidecar CSRF/origin checks, secret redaction | [`SECURITY.md`](SECURITY.md) |
+| [**Google Antigravity**](#google-antigravity) | Native plugin | 5 hooks, 12 MCP tools, a live dashboard, a floating Dynamic Island, quota monitoring and session recovery |
+| [**OpenAI Codex**](#openai-codex) | [GTP-dart](gtp-dart/README.md) or [CLI](#other-cli-targets) | The standalone plugin adds local log search, thread-specific checkpoints and an optional read-only Windows display |
+| [**Claude Code**](#other-cli-targets) | `--target claude` | The `fast` and `context` MCP servers, with restore records for uninstall |
+| [**DeepSeek Harness**](#other-cli-targets) | `--target dsh` | Isolated runtime, per-session search and recovery of user corrections after compaction |
 
-<p align="center">
-  <img alt="Before vs With agy-dart comparison" src="assets/demo-comparison.svg" width="860" />
-</p>
+## What It Solves
+
+In **Antigravity**, you can keep working in the same chat while agy-dart handles the following tasks.
+
+- **Read less output.** Batch searches, read specific line ranges and check several edits together. Search indexed logs locally when you need more detail.
+- **Watch the cache.** The side panel shows the expiry countdown and the last 15 turns of cache activity. Automatic keepalive is opt-in.
+- **Pick up after a break.** Review changed files and unresolved checks after `/compact`, or copy a handoff into a new chat if the current one stalls.
+- **Track quota use.** Spot repeated background reviews in local logs and block empty idle notifications while letting task results through.
+
+<details>
+<summary>How the Antigravity plugin works</summary>
 
 <p align="center">
   <picture>
@@ -127,18 +155,28 @@ All constraints below are enforced continuously by the repository test suite and
   </picture>
 </p>
 
+</details>
+
 ---
 
-## What It Solves
+## Verified Engineering Guarantees
 
-Once installed, `agy-dart` runs quietly in the background — **no new commands to memorize**:
+[![CI](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-98F5FF.svg)](LICENSE)
+[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 
-1. **Batch small steps into fewer turns**: Combines parallel searches (`batch_search`), multi-file edits + checks (`apply_edits`), and multi-range reads (`read_slices`) so long chat histories are not resent turn after turn.
-2. **Trim noisy logs & outline huge files**: Keeps only key failure lines from multi-thousand-line test or build logs in context while indexing the full output locally in SQLite FTS5; hands the agent a line-numbered outline first on large source files.
-3. **Preserve KV cache & keep warm on demand**: Keeps the controllable request prefix stable, suppresses unchanged duplicate reads, tracks 15-turn cache trends, and offers opt-in **Auto-Keepalive** or one-click **Warm 1×** pings.
-4. **Live dashboard, Native Dynamic Island & stall rescue**: Displays live context fill, cache countdown, blocked noise, and cross-window alerts in the Aux Pane or floating Dynamic Island (**16 synced themes** across **8 palettes**), with one-click progress handoff when a session stalls or nears its limit.
-5. **Stop silent quota burn & idle wake-ups**: Monitors local logs for background re-reviews that silently drain 5-hour quota, flags excessive thinking-token burn, and blocks empty host idle wake-up notifications before inference (passing through real user messages and finished tasks).
-6. **Survive repeated `/compact` cycles**: Tracks modified files, unresolved test failures, saved reference IDs, per-file read/edit grants (including revocations), and user corrections so agents resume cleanly without losing late-turn constraints.
+See the [engineering brief](AI_REVIEW_BRIEF.md) for the implementation and checks behind these figures.
+
+| Guarantee | Measured / Enforced Value | Verification |
+| :--- | :--- | :--- |
+| **Runtime dependencies** | `0` third-party npm packages (pure Node.js ESM + `node:sqlite` FTS5) | `npm run verify:pkg` |
+| **MCP inline response cap** | `<= 8.8 KB` UTF-8 safe (prevents ~10 KB temp-file spill & extra read turns) | `tests/v1.2-property-fuzz.test.mjs` |
+| **Turn-0 prefix stability** | `<= 4,000` tokens budget, canonical sorted `tools/list` SHA-256, zero mid-turn hook prefix pollution | `npm run prefix:budget` · `scripts/cache-audit.mjs` |
+| **JSON-RPC stdio hygiene** | Exact `0` bytes on `stderr` across both MCP servers and all 5 lifecycle hooks | `tests/v1.2-hardening.test.mjs` |
+| **Native Windows Dynamic Island** | `~29 ms` cold start, `~5 MB` RAM (zero-dep C++20 `WinExe`, SHA-256 + Ed25519 verified) | `native/island-win/` · auto-updates atomically |
+| **Automated regression coverage** | [Current test and suite counts](AI_REVIEW_BRIEF.md) | `npm test` · `npm run brief:check` |
+| **Security boundaries** | SSRF hop-by-hop DNS pinning, static ReDoS filter rejection, shell metacharacter guard, Sidecar CSRF/origin checks, secret redaction | [`SECURITY.md`](SECURITY.md) |
 
 ---
 
@@ -224,7 +262,7 @@ node bin/agy-dart.mjs compare <before> <after>      # Compare token usage across
 <summary><strong>Developer local checks (for contributors)</strong></summary>
 
 ```bash
-npm test                                           # Run full 1,242-test suite
+npm test                                           # Run the full test suite
 npm run verify:pkg                                 # Verify installer import graph & file list
 npm run prefix:budget                              # Verify Turn-0 startup token budget
 npm run brief:check                                # Verify AI_REVIEW_BRIEF.md metrics match source
@@ -257,6 +295,7 @@ While `agy-dart` protects your **token budget, KV cache, and session state**, it
 
 ## Community, Credits & License
 
+- [**Join the agy-dart group on Telegram**](https://t.me/+dAuPPgKky0FmMDg1) to ask about setup and share tips for saving context.
 - **Issues & Pull Requests**: Open a [GitHub Issue](https://github.com/zou172866/Antigravity-agy-dart/issues) for bugs, compatibility reports, or benchmarks. Chinese community groups and sponsorship options are listed in [`README.zh-CN.md`](README.zh-CN.md#社群交流与定制合作).
 - **License & Credits**: [MIT License](LICENSE). Incorporates and adapts MIT-licensed code from [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) and [Domush/antigravity-plugin-context-mode](https://github.com/Domush/antigravity-plugin-context-mode); full attributions and design references are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

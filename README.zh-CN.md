@@ -1,64 +1,191 @@
 <div align="center">
 
-**简体中文** · [English](README.md)
+**简体中文** · [English](README.md)　|　[安装](#怎么安装) · [更新](#怎么更新) · [社群](#社群交流与定制合作)
 
-<img src="assets/logo.svg" alt="agy-dart logo" width="80" />
+<h1><img src="assets/hero.zh-CN.webp" alt="agy-dart · 找得准，读得少。把上下文留给代码。小机器人手中的靶盘上，一支飞镖正中靶心。" width="100%" /></h1>
 
-# agy-dart
+**查一条报错，何必让 AI 读完上万行日志？**<br />
+agy-dart 在本地筛选日志，按需读取相关代码，把更多上下文留给分析和修复。
 
-**AI 编程智能体零依赖上下文与缓存护航插件 — 省 Token · 稳 KV 缓存 · 盯紧后台偷烧 · 跨压缩不断片**
+**选择工具**　[Antigravity](#怎么安装) · [Codex](#在其他-ai-工具里使用cli-命令行) · [Claude Code](#在其他-ai-工具里使用cli-命令行) · [DeepSeek Harness](#在其他-ai-工具里使用cli-命令行)
 
-支持 **Google Antigravity** · **OpenAI Codex（`GTP-dart` 独立插件）** · **Claude Code** · **DeepSeek Harness**
-
-零额外依赖 · 装好自动在后台工作 · 自带右侧面板
-
-[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&color=f59e0b)](https://github.com/zou172866/Antigravity-agy-dart/stargazers)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Tests: 1,242 passing](https://img.shields.io/badge/Tests-1%2C242_passing-10b981.svg)](AI_REVIEW_BRIEF.md)
-[![Node.js 22.16+ (22.x) 或 24+](https://img.shields.io/badge/Node.js-22.16%2B_(22.x)_or_24%2B-38bdf8.svg)](package.json)
-[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
-[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
-[![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
-[![Sponsor](https://img.shields.io/badge/Sponsor-❤_赞助支持-ec4899.svg)](#赞助与支持)
-[![QQ 群](https://img.shields.io/badge/QQ交流群-1131633447-12B7F5.svg)](#社群交流与定制合作)
-[![WeChat](https://img.shields.io/badge/微信交流_&_定制-zhijianzhizou-07c160.svg)](#社群交流与定制合作)
-
-[怎么安装](#怎么安装) · [怎么更新](#怎么更新) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [更新日志](#更新日志) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
-
-**Codex 独立插件** · [下载 GTP-dart 0.1.0 经典灵动岛版（ZIP）](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) · [安装与使用](https://github.com/zou172866/Antigravity-agy-dart/tree/main/gtp-dart)
+[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![加入 Telegram 交流群](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
+如果它帮你找到了关键线索，欢迎点亮右上角的 **Star**。
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.zh-CN.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.zh-CN.svg" />
-    <img alt="agy-dart 架构示意图" src="assets/architecture-dark.zh-CN.svg" width="860" />
-  </picture>
-</p>
+## 隔着 6 万行重复日志，两条警告都在
 
-<p align="center">
-  <img alt="开启 agy-dart 前后对比" src="assets/demo-comparison.zh-CN.svg" width="860" />
-</p>
+在[这次模拟构建测试](https://github.com/zou172866/Antigravity-agy-dart/blob/6e1d2aa69976d49b6df8445d20c0abbc8e4da302/tests/v1.6-fast-hardening.test.mjs#L1145-L1170)中，`agy-dart_fast` 的 `run_checks` 把 6 万行相同的构建信息缩成了 **1 行**，同时保留了首尾两条警告和完成状态。
+
+```text
+warning: EARLY_CODEC_FALLBACK
+compiled asset manifest
+warning: LATE_SCHEMA_MISMATCH
+audit finished
+```
+
+这次实测的原始日志为 **1,440,075 字节**，完整 MCP 回复为 **354 字节**，含 JSON-RPC 封装。这里比较的是一次工具调用的字节数，整段对话的 Token 用量和费用还取决于模型和任务。
+
+<details>
+<summary>在本地复现这组测试</summary>
+
+[安装 Node.js](#怎么安装) 后，在源码仓库根目录运行下面的命令。第一条用例检查两条警告和完成信息是否保留，以及回复是否在 8,800 字节内。回复包含耗时，所以不同运行的字节数可能略有变化。
+
+```bash
+node --test --test-name-pattern="fast evidence survives capture and escaped JSON-RPC budgets" tests/v1.6-fast-hardening.test.mjs
+```
+
+</details>
+
+## 怎么安装
+
+需要先安装 **Node.js 22.16+（22.x）或 24+**。插件零第三方依赖，安装时会自动检查 Node.js 内置的本地搜索数据库（SQLite FTS5 / trigram）是否可用。
+
+[各工具功能对比](#支持的-ai-编程工具) · [设置](#设置调节) · [更新日志](#更新日志) · [赞助与支持](#赞助与支持)
+
+### 方法一：终端一行命令直装（免手动克隆）
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.ps1 | iex
+```
+
+**macOS / Linux：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.sh | sh
+```
+
+装好后重启或刷新 Antigravity，打开新对话。在右侧辅助面板选择 **agy-dart Context** 就能查看上下文用量。
+
+### 方法二：直接发给 Antigravity 帮你装
+
+复制下面这句发给 Antigravity 就行：
+
+```text
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.22.17 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+```
+
+### 方法三：克隆仓库自定义安装
+
+```bash
+git clone --branch v1.22.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+cd Antigravity-agy-dart
+```
+
+安装到 Antigravity 时，按系统选择下面一条命令。其他工具请跳到[对应的安装命令](#在其他-ai-工具里使用cli-命令行)。
+
+**Windows PowerShell**（`-InstallRg` 可同时安装快速搜索工具 `rg`）
+
+```powershell
+.\install.ps1 -InstallRg
+```
+
+**macOS / Linux**
+
+```bash
+./install.sh
+```
+
+<details>
+<summary>管理命令、面板排查、压缩后检查和卸载说明</summary>
+
+**常用管理命令：**
+
+```bash
+node scripts/install.mjs install                     # 全局安装（本机有 GEMINI_HOME 或 T3 ACP 目录会自动同步）
+node scripts/install.mjs install --project /项目路径  # 只装到单个项目
+node scripts/install.mjs doctor                      # 检查安装状态
+node scripts/install.mjs uninstall                   # 卸载
+```
+
+升级重装会自动保留你自建的 `rules/*.local.md`；以前单独装过旧版 `agy-fast` 或 `antigravity-plugin-context-mode` 的话，去插件列表把旧的关掉即可。
+
+**找不到右侧面板时**，在 Antigravity 2.40+ 展开右侧辅助面板（Aux Pane），选择 **agy-dart Context**。也可以在支持 Sidecar 链接的 Antigravity 对话里打开 `sidecar://agy-dart/dashboard/`。如果希望面板服务启动时自动打开灵动岛，在 `~/.agy-dart/config.json` 中设置 `"islandAutoLaunch": true`。
+
+运行 `agy-dart doctor`，查看 **Sidecar live**。独立面板验证通过后会显示本机直达网址。由反重力托管的面板显示端口和在反重力内打开的 Sidecar 链接。如果升级前面板已经在运行，请重启面板一次，让它登记运行状态。JSON 报告保留表示安装状态的 `sidecar` 字段，新增 `sidecarRuntime` 列出运行中的实例。
+
+**压缩后核对检查结果**　提交代码不会清除检查失败。即使最新测试通过，也请查看 `ctx_resume` 的 `unresolvedFailures`。重跑时保持原工作目录、文件、分片、配置和测试名大小写。长命令会显示首尾，两个省略号之间是简短标识，重跑请使用工具回执中的原命令。旧版截断的筛选条件如果无法通过原会话核实，失败记录会保留。旧版曾误判通过的检查需要重新运行。
+
+**搭配其他插件使用时**，agy-dart 已包含 agy-fast 的批量工具。同时启用独立的 agy-fast 会重复加载工具和规则。若还用 Tokless 做审计，可先单独运行 agy-dart，再加上 Tokless，用相同的任务对比耗时、输入量和缓存命中率。
+
+本机存下来的文档索引和用量记录保存在 `~/.agy-dart/context.db`，卸载插件时不会误删。想清掉当前对话的索引，卸载前让 AI 跑一次 `ctx_purge`（软件没传会话 ID 时会清理当前项目的未归属记录）；想把所有项目的记录一并清干净，带上 `scope: "all"` 即可。全局卸载也会清理安装器记录过的 Gemini / T3 同步副本；遇到早年手动装过、无法确认归属的旧副本时，会列出路径和单独清理命令，不会乱删。
+
+</details>
+
+---
+
+## 在其他 AI 工具里使用（CLI 命令行）
+
+**Codex 独立插件** · [下载 GTP-dart 0.1.0 经典灵动岛版（ZIP）](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) · [安装与使用](gtp-dart/README.md#安装-codex-插件)
+
+GTP-dart 有自己的[工具清单](gtp-dart/README.md#mcp-tools-gtp_dart)。在 Codex 里使用上面演示的 `run_checks`，请选择下方的命令行安装方式。
+
+先按[方法三](#方法三克隆仓库自定义安装)克隆仓库并进入目录，再选一条命令。安装器会把还原清单保存在 `~/.agy-dart/`。
+
+**Claude Code**
+
+```bash
+node bin/agy-dart.mjs install --target claude
+```
+
+**OpenAI Codex**（与独立插件二选一）
+
+```bash
+node bin/agy-dart.mjs install --target codex
+```
+
+**DeepSeek Harness**（可选 `--profile <名称>` 或 `--mcp-only`）
+
+```bash
+node bin/agy-dart.mjs install --target dsh
+```
+
+DSH 使用独立目录 `~/.agy-dart/dsh-runtime`。升级已有配置时，逐个运行 `node bin/agy-dart.mjs install --target dsh --profile desktop`，把 `desktop` 换成对应的配置名。旧共享目录会保留，供其他工具继续使用。仅使用 MCP 的配置请保留 `--mcp-only`。
+
+DSH 原生插件会把工具调用关联到当前会话。压缩后，插件最多回看 8,192 个事件、256 KiB 用户文本，预览本会话中识别出的用户约束。预览不完整时，可用 `ctx_resume` 查看恢复结果，再按提示用 `ctx_search` 分页读取。授权不明确时应向用户确认。仅安装 MCP 时不会启用这些原生功能。
+
+<details>
+<summary>其他命令行工具与默认安装方式</summary>
+
+不指定 `--target` 时，`node bin/agy-dart.mjs install` 默认安装到 Antigravity。
+
+```bash
+node bin/agy-dart.mjs dashboard                      # 在浏览器里单独打开监控面板
+node bin/agy-dart.mjs audit safety                   # 查最近有没有后台“偷烧额度”
+node bin/agy-dart.mjs audit skills                   # 体检本机已装 Skill 各自占了多少开场额度
+node bin/agy-dart.mjs audit harness --workspace .    # 0-LLM 静态体检旧模型冗余提示词、悬空复查与强制派工反模式
+node bin/agy-dart.mjs outline <文件>                 # 查看大文件的函数/类目录（带行号）
+node bin/agy-dart.mjs session <ID>                   # 看某次对话花了多少 token
+node bin/agy-dart.mjs compare <前> <后>              # 对比两次对话的消耗
+```
+
+</details>
 
 ---
 
 ## 支持的 AI 编程工具
 
-| 工具 | 接入方式 | 核心能力 |
+| 工具 | 接入方式 | 主要功能 |
 | :--- | :--- | :--- |
-| **Google Antigravity** | 原生插件（默认） | 5 大生命周期 Hooks、12 个 MCP 工具、右侧实时面板、Windows C++20 / macOS 原生灵动岛、后台偷烧与空闲唤醒守卫、Ed25519 一键自更新 |
-| **OpenAI Codex** | 独立原生插件 [**`GTP-dart v0.1.0`**](gtp-dart/README.md#简体中文) · 或 `--target codex` | 已实测验证 **Codex CLI `0.177.1`**：SQLite FTS5 有界日志/文档索引、按线程隔离 `/compact` 检查点、异常中断恢复与只读 `CODEX_HOME/sessions` Windows 灵动岛 |
-| **Claude Code** | CLI 安装（`--target claude`） | 零依赖 `fast` + `context` 双 MCP 服务，卸载自动还原原配置 |
-| **DeepSeek Harness (`dsh`)** | 原生运行时（`--target dsh`） | 独立 `~/.agy-dart/dsh-runtime`、会话级检索隔离与压缩后用户更正恢复 |
-
----
+| [**Google Antigravity**](#怎么安装) | 原生插件 | 5 个生命周期钩子、12 个 MCP 工具、实时面板、灵动岛、额度监测和会话交接 |
+| [**OpenAI Codex**](gtp-dart/README.md#简体中文) | [GTP-dart 独立插件](gtp-dart/README.md#安装-codex-插件) 或 [命令行](#在其他-ai-工具里使用cli-命令行) | 独立插件提供本地日志检索、按线程保存的检查点和可选的 Windows 只读灵动岛 |
+| [**Claude Code**](#在其他-ai-工具里使用cli-命令行) | `--target claude` | 接入 `fast` 和 `context` 两个 MCP 服务，卸载时可还原配置 |
+| [**DeepSeek Harness**](#在其他-ai-工具里使用cli-命令行) | `--target dsh` | 独立运行环境、按会话检索、压缩后找回用户更正 |
 
 ## 这个插件能帮你干什么？
 
-`agy-dart` 是专为 **Google Antigravity** 打造的省额度、保缓存与会话护航插件（也支持通过 `--target` 装到 DeepSeek Harness、Claude Code 和 Codex）。
+以 **Antigravity** 为例，装好后照常聊天就行。
 
-装好后在后台自动生效，**不用背新命令，平时照常打字聊天就行**：
+- **少读重复内容。** 一次搜多个关键词，读大文件时先看目录和行号。日志太长就先看关键报错，需要细节时再检索本地索引。
+- **看清缓存还剩多久。** 右侧面板和灵动岛会显示上下文用量、缓存倒计时和额度。自动续温默认关闭，可以按需开启。
+- **换对话也能接着干。** 执行 `/compact` 后可以回查改过的文件和没解决的测试失败。对话卡住时，从面板复制交接信息，贴到新对话继续。
+- **查出后台耗额的原因。** 插件会从本地日志识别反复审查长对话的情况，拦下空闲唤醒，同时保留新消息和任务完成通知。
+
+<details>
+<summary>查看批量操作、缓存续温、额度监测和会话恢复的细节</summary>
 
 ### 1. 合并零碎操作，少跑冤枉轮次
 AI 要搜好几个关键词时一次同时搜完，要改多个文件时一次改完并顺手跑测试，不用把整段聊天记录反复发好几轮。
@@ -94,69 +221,27 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 **怎么看输出统计**　`ctx_stats` 用可比较的命令输出和裁剪前的搜索结果作基数，扣除已记录的工具回复，包括切片、索引、编辑和回查。负差只表示回复比这份基数大。拦截提示、请求量和索引量单列。旧记录仍可查询，缺少完整回复长度的记录及缺失片段不计收益。Token 按每 4 字节折算，无法据此推断模型实际用量、缓存或费用。
 
-> Antigravity 官方更新很勤，点一下右上角 **Star** 方便随时跟进兼容更新。
+</details>
 
----
+<details>
+<summary>查看 Antigravity 插件架构和工程检查</summary>
 
-## 怎么安装
+[![CI](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-98F5FF.svg)](LICENSE)
+[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 
-需要先安装 **Node.js 22.16+（22.x）或 24+**。插件零第三方依赖，安装时会自动检查 Node.js 内置的本地搜索数据库（SQLite FTS5 / trigram）是否可用。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.zh-CN.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.zh-CN.svg" />
+    <img alt="agy-dart 架构示意图" src="assets/architecture-dark.zh-CN.svg" width="860" />
+  </picture>
+</p>
 
-### 方法一：终端一行命令直装（免手动克隆）
+[审阅简报](AI_REVIEW_BRIEF.md) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
 
-**Windows（PowerShell）：**
-
-```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.ps1 | iex
-```
-
-**macOS / Linux：**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.sh | sh
-```
-
-### 方法二：直接发给 Antigravity 帮你装
-
-复制下面这句发给 Antigravity 就行：
-
-```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.22.17 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
-```
-
-### 方法三：克隆仓库自定义安装
-
-```powershell
-git clone --branch v1.22.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
-cd Antigravity-agy-dart
-
-# Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
-.\install.ps1 -InstallRg
-
-# macOS / Linux
-./install.sh
-```
-
-**常用管理命令：**
-
-```bash
-node scripts/install.mjs install                     # 全局安装（本机有 GEMINI_HOME 或 T3 ACP 目录会自动同步）
-node scripts/install.mjs install --project /项目路径  # 只装到单个项目
-node scripts/install.mjs doctor                      # 检查安装状态
-node scripts/install.mjs uninstall                   # 卸载
-```
-
-装完重启或刷新一下 Antigravity 窗口，新开对话即生效。升级重装会自动保留你自建的 `rules/*.local.md`；以前单独装过旧版 `agy-fast` 或 `antigravity-plugin-context-mode` 的话，去插件列表把旧的关掉即可。
-
-**找不到右侧面板时**，在 Antigravity 2.40+ 展开右侧辅助面板（Aux Pane），选择 **agy-dart Context**。也可以在支持 Sidecar 链接的 Antigravity 对话里打开 `sidecar://agy-dart/dashboard/`。如果希望面板服务启动时自动打开灵动岛，在 `~/.agy-dart/config.json` 中设置 `"islandAutoLaunch": true`。
-
-运行 `agy-dart doctor`，查看 **Sidecar live**。独立面板验证通过后会显示本机直达网址。由反重力托管的面板显示端口和在反重力内打开的 Sidecar 链接。如果升级前面板已经在运行，请重启面板一次，让它登记运行状态。JSON 报告保留表示安装状态的 `sidecar` 字段，新增 `sidecarRuntime` 列出运行中的实例。
-
-**压缩后核对检查结果**　提交代码不会清除检查失败。即使最新测试通过，也请查看 `ctx_resume` 的 `unresolvedFailures`。重跑时保持原工作目录、文件、分片、配置和测试名大小写。长命令会显示首尾，两个省略号之间是简短标识，重跑请使用工具回执中的原命令。旧版截断的筛选条件如果无法通过原会话核实，失败记录会保留。旧版曾误判通过的检查需要重新运行。
-
-**搭配其他插件使用时**，agy-dart 已包含 agy-fast 的批量工具。同时启用独立的 agy-fast 会重复加载工具和规则。若还用 Tokless 做审计，可先单独运行 agy-dart，再加上 Tokless，用相同的任务对比耗时、输入量和缓存命中率。
-
-本机存下来的文档索引和用量记录保存在 `~/.agy-dart/context.db`，卸载插件时不会误删。想清掉当前对话的索引，卸载前让 AI 跑一次 `ctx_purge`（软件没传会话 ID 时会清理当前项目的未归属记录）；想把所有项目的记录一并清干净，带上 `scope: "all"` 即可。全局卸载也会清理安装器记录过的 Gemini / T3 同步副本；遇到早年手动装过、无法确认归属的旧副本时，会列出路径和单独清理命令，不会乱删。
+</details>
 
 ---
 
@@ -273,6 +358,9 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 `sidecars/dashboard/ui/app.js` 在复制前重新取数并校验会话，取消网页悬浮窗的 5 秒复用窗口。`sidecars/dashboard/server.mjs` 隔离总览和会话检查点，复制触发的读取不会写入长期记忆。回归测试覆盖连续复制、延迟响应、读取失败和多会话总览。
 
 </details>
+
+<details>
+<summary>查看 v1.22.12 至 v1.22.16 的更新记录</summary>
 
 ### v1.22.16
 
@@ -395,36 +483,9 @@ Regression tests cover overlapping cache warnings, exhausted keepalives, remote 
 
 </details>
 
+</details>
+
 > 完整历史更新日志（`v1.1.0` – `v1.22.17`）已独立归档至 [**`CHANGELOG.md`**](CHANGELOG.md)，历史签名安装包见 [**GitHub Releases**](https://github.com/zou172866/Antigravity-agy-dart/releases)。
-
----
-
-## 在其他 AI 工具里使用（CLI 命令行）
-
-`node bin/agy-dart.mjs` 默认装到 Antigravity，也可以加上 `--target` 装到其他工具（安装时会自动记一份还原清单在 `~/.agy-dart/` 里，以后卸载能干净恢复原样，不会弄乱你原来的配置）：
-
-```bash
-node bin/agy-dart.mjs install                        # 装到 Antigravity（默认）
-node bin/agy-dart.mjs install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
-node bin/agy-dart.mjs install --target claude        # 装到 Claude Code
-node bin/agy-dart.mjs install --target codex         # 装到 Codex
-```
-
-DSH 使用独立目录 `~/.agy-dart/dsh-runtime`。升级已有配置时，逐个运行 `node bin/agy-dart.mjs install --target dsh --profile desktop`，把 `desktop` 换成对应的配置名。旧共享目录会保留，供其他工具继续使用。仅使用 MCP 的配置请保留 `--mcp-only`。
-
-DSH 原生插件会把工具调用关联到当前会话。压缩后，插件最多回看 8,192 个事件、256 KiB 用户文本，预览本会话中识别出的用户约束。预览不完整时，可用 `ctx_resume` 查看恢复结果，再按提示用 `ctx_search` 分页读取。授权不明确时应向用户确认。仅安装 MCP 时不会启用这些原生功能。
-
-几个顺手的命令行小工具：
-
-```bash
-node bin/agy-dart.mjs dashboard                      # 在浏览器里单独打开监控面板
-node bin/agy-dart.mjs audit safety                   # 查最近有没有后台“偷烧额度”
-node bin/agy-dart.mjs audit skills                   # 体检本机已装 Skill 各自占了多少开场额度
-node bin/agy-dart.mjs audit harness --workspace .    # 0-LLM 静态体检旧模型冗余提示词、悬空复查与强制派工反模式
-node bin/agy-dart.mjs outline <文件>                 # 查看大文件的函数/类目录（带行号）
-node bin/agy-dart.mjs session <ID>                   # 看某次对话花了多少 token
-node bin/agy-dart.mjs compare <前> <后>              # 对比两次对话的消耗
-```
 
 ---
 
@@ -458,6 +519,8 @@ npm run cache:simulate
 
 ## 赞助与支持
 
+[加入交流群](#社群交流与定制合作) · [个人赞赏](#个人赞赏支持) · [商务合作](#社群交流与定制合作)
+
 ### 企业品牌展位（Sponsors · 虚位以待）
 
 `agy-dart` 的用户高度集中于高频使用 **Google Antigravity、Claude Code、Codex** 的重度 AI 开发者与技术团队负责人。欢迎大模型 API 平台、算力厂商与开发者工具品牌按月投放品牌 Logo 与直达链接：
@@ -485,7 +548,8 @@ npm run cache:simulate
 
 ## 社群交流与定制合作
 
-- **开发者交流群（QQ 群 / 微信群）**：
+- **开发者交流群**
+  - [**加入 Telegram 交流群**](https://t.me/+dAuPPgKky0FmMDg1)，讨论安装问题，分享节省上下文的技巧。
   - **QQ 交流群**：**`1131633447`**（直接搜群号加入「AI 编程省流与 Agent 实战交流群」）；
   - **微信交流群**：添加作者微信 **`zhijianzhizou`**（请备注 `Antigravity` 或 `agy` 邀你入群），第一时间获取额度优化技巧、多智能体工作流实战经验与版本更新动态。
   <!-- 后续导出固定群二维码或公众号二维码后可在此展示：<img src=".github/assets/wechat-group.png" width="200" alt="微信交流群" /> -->
