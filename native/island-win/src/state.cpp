@@ -726,6 +726,7 @@ CopyUiEffect CopyActionController::Trigger(
   body.Set("scope", JsonValue::MakeString("conversation"));
   body.Set("conversationId", JsonValue::MakeString(cid));
   body.Set("conversationConfirmed", JsonValue::MakeBool(true));
+  body.Set("forCopy", JsonValue::MakeBool(true));
   if (btn == FlashButtonId::CopyPrompt) {
     body.Set("mode", JsonValue::MakeString("agent"));
     body.Set("includeHandoffPrompt", JsonValue::MakeBool(true));

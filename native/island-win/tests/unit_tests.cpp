@@ -551,6 +551,7 @@ void TestCopyControllerAndTooltips() {
   EXPECT(e1.deadlineMs == 12000 && e1.request.timeoutMs == 12000);
   EXPECT(e1.flashText == island::GetUiText("copyBusy", true));
   EXPECT(e1.request.payload.Get("mode")->AsString() == "agent");
+  EXPECT(e1.request.payload.Has("forCopy") && e1.request.payload.Get("forCopy")->AsBool(false));
   EXPECT(e1.request.payload.Get("includeHandoffPrompt")->AsBool(false) == true);
   EXPECT(e1.request.payload.Get("conversationId")->AsString() == "conv-A");
   EXPECT(e1.request.payload.Get("conversationConfirmed")->AsBool(false) == true);
@@ -574,6 +575,7 @@ void TestCopyControllerAndTooltips() {
   // 3. CopyBrief: keeps full mode & copies markdown; empty markdown preserves clipboard
   auto eBrief = ctrl.Trigger(island::FlashButtonId::CopyBrief, st, true, writeClip);
   EXPECT(eBrief.startRequest && eBrief.request.payload.Get("mode")->AsString() == "full");
+  EXPECT(eBrief.request.payload.Has("forCopy") && eBrief.request.payload.Get("forCopy")->AsBool(false));
   EXPECT(!eBrief.request.payload.Has("includeHandoffPrompt"));
   island::JsonValue briefResp;
   EXPECT(island::ParseJson("{\"ok\":true,\"scope\":\"conversation\",\"conversationId\":\"conv-A\",\"markdown\":\"# Full Brief A\"}", briefResp));
@@ -632,6 +634,7 @@ void TestCopyControllerAndTooltips() {
   // Compact timeout triggers generic fallback, late response dropped; stale op NEVER triggers fallback
   clipBuf = L"KEEP_COMPACT";
   auto eCmpTo = ctrl.Trigger(island::FlashButtonId::CopyCompact, st, true, writeClip);
+  EXPECT(eCmpTo.request.payload.Has("forCopy") && eCmpTo.request.payload.Get("forCopy")->AsBool(false));
   auto eCmpToFire = ctrl.OnDeadlineTimeout(eCmpTo.request.opSeq, st, writeClip);
   EXPECT(eCmpToFire.flashText == island::GetUiText("copiedGeneric", true));
   EXPECT(clipBuf.find(L"/compact 保留当前任务目标") == 0);
