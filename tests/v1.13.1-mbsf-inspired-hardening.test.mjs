@@ -529,6 +529,9 @@ test("v1.13.1-P1-Memory: slot upsert (sessions/decisions), pitfall ×N folding, 
   assert.equal(applyHollow.reason, "semantic_gate_failed");
 
   // 3. consolidateMemoryBankDeterministic: dryRun + live write + user preamble/postamble byte-exact + partial live path kept + >30d evicted + dead paths evicted
+  // The CLI uses the real clock. Give both paths the same session ages.
+  const pruneNow = Date.now();
+  const daysAgo = (days) => new Date(pruneNow - days * 86_400_000).toISOString().slice(0, 10);
   const customSessions = [
     "# Topic: sessions",
     "",
@@ -536,22 +539,22 @@ test("v1.13.1-P1-Memory: slot upsert (sessions/decisions), pitfall ×N folding, 
     "",
     "<!-- agy-dart:auto-entries -->",
     "",
-    "### 2026-10-01 · old milestone beyond 30d",
+    `### ${daysAgo(60)} · old milestone beyond 30d`,
     "<!-- entry:111111111111 -->",
     "- **Context**: trigger=stop | conv=old00001",
     "- **Modified (1)**: `src/alive.js`",
     "",
-    "### 2026-11-25 · legacy conv dup 1",
+    `### ${daysAgo(5)} · legacy conv dup 1`,
     "<!-- entry:222222222222 -->",
     "- **Context**: trigger=stop | conv=dup99999",
     "- **Modified (1)**: `src/alive.js`",
     "",
-    "### 2026-11-29 · legacy conv dup 2 (latest)",
+    `### ${daysAgo(1)} · legacy conv dup 2 (latest)`,
     "<!-- entry:333333333333 -->",
     "- **Context**: trigger=handoff | conv=dup99999",
     "- **Modified (2)**: `src/alive.js`, `src/missing-one.js`",
     "",
-    "### 2026-11-29 · all referenced files deleted",
+    `### ${daysAgo(1)} · all referenced files deleted`,
     "<!-- entry:444444444444 -->",
     "- **Context**: trigger=stop | conv=dead1111",
     "- **Modified (2)**: `src/gone-a.js`, `src/gone-b.js`",
@@ -572,7 +575,7 @@ test("v1.13.1-P1-Memory: slot upsert (sessions/decisions), pitfall ×N folding, 
     cfg,
     staleDays: 30,
     dryRun: true,
-    nowFn: () => Date.parse("2026-11-30T12:00:00Z")
+    nowFn: () => pruneNow
   });
   assert.equal(dryRes.ok, true);
   assert.equal(dryRes.dryRun, true);

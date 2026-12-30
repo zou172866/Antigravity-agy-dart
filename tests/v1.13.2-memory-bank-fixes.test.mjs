@@ -366,39 +366,41 @@ test("v1.13.2-OldP1-2: memory prune keeps valid root-level/absolute file refs an
 
   // --- Part A: Root-level files (`README.md`, `./Makefile:2`) + in-workspace absolute path + truly dead paths ---
   const singleSessionsPath = path.join(memSingle, "topics", "sessions.md");
+  // Keep all seven entries recent so only file references determine eviction in the CLI.
+  const sessionDate = new Date().toISOString().slice(0, 10);
   const singleSessionsBody = [
     "# Topic: sessions",
     "",
     "<!-- agy-dart:auto-entries -->",
     "",
-    "### 2026-11-29 · cites live root README.md plus removed file",
+    `### ${sessionDate} · cites live root README.md plus removed file`,
     "<!-- entry:101010101010 -->",
     "- **Context**: trigger=stop | conv=root0001",
     "- **Modified (2)**: `README.md`, `src/removed.js`",
     "",
-    "### 2026-11-29 · cites ./Makefile:1 plus removed file",
+    `### ${sessionDate} · cites ./Makefile:1 plus removed file`,
     "<!-- entry:202020202020 -->",
     "- **Context**: trigger=stop | conv=root0002",
     "- **Modified (2)**: `./Makefile:1`, `src/removed.js`",
     "",
-    "### 2026-11-29 · cites absolute in-workspace README.md plus removed file",
+    `### ${sessionDate} · cites absolute in-workspace README.md plus removed file`,
     "<!-- entry:303030303030 -->",
     "- **Context**: trigger=stop | conv=root0003",
     `- **Modified (2)**: \`${readmeA}#L1-L5\`, \`src/removed.js\``,
     "",
-    "### 2026-11-29 · cites only code identifiers",
+    `### ${sessionDate} · cites only code identifiers`,
     "<!-- entry:404040404040 -->",
     "- Always check `res.ok` and `err.code` before retrying.",
     "",
-    "### 2026-11-29 · absolute path with spaces",
+    `### ${sessionDate} · absolute path with spaces`,
     "<!-- entry:606060606060 -->",
     `- Files: \`${designNotes}\`, \`src/removed.js\``,
     "",
-    "### 2026-11-29 · relative path with spaces",
+    `### ${sessionDate} · relative path with spaces`,
     "<!-- entry:707070707070 -->",
     "- Files: `Design Notes.md`, `src/removed.js`",
     "",
-    "### 2026-11-29 · all referenced files truly dead",
+    `### ${sessionDate} · all referenced files truly dead`,
     "<!-- entry:505050505050 -->",
     "- **Context**: trigger=stop | conv=dead0001",
     "- **Modified (2)**: `src/removed.js`, `src/also-gone.js`",
@@ -414,8 +416,7 @@ test("v1.13.2-OldP1-2: memory prune keeps valid root-level/absolute file refs an
   // auditMemoryBank must stay conservative and NOT flag `res.ok` / `err.code` as stalePaths
   const auditSingle = auditMemoryBank({
     workspaceDir: wsA,
-    cfg: { memoryBank: true, memoryDir: memSingle },
-    nowFn: fixedNow
+    cfg: { memoryBank: true, memoryDir: memSingle }
   });
   assert.equal(auditSingle.ok, true);
   assert.equal(
@@ -428,8 +429,7 @@ test("v1.13.2-OldP1-2: memory prune keeps valid root-level/absolute file refs an
   const drySingle = consolidateMemoryBankDeterministic({
     workspaceDir: wsA,
     cfg: { memoryBank: true, memoryDir: memSingle },
-    dryRun: true,
-    nowFn: fixedNow
+    dryRun: true
   });
   assert.equal(drySingle.ok, true);
   assert.equal(drySingle.changed, true);
