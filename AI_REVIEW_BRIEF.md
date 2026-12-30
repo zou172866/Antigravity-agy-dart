@@ -1,11 +1,11 @@
 # `agy-dart` — AI 审阅技术简报（AI Review Brief）
 
 <!-- AUTO:INTRO:START -->
-> **本文档用途**：面向代码审阅 AI / 架构审计 AI / 安全审查 AI 的高密度项目总览与审阅路线图。对应当前版本 `v1.22.17`。代码行数、模块映射与测试数量由 `scripts/gen-review-brief.mjs` 自动同步并受 `--check` 漂移守卫保护。
+> **本文档用途**：面向代码审阅 AI / 架构审计 AI / 安全审查 AI 的高密度项目总览与审阅路线图。对应当前版本 `v1.22.18`。代码行数、模块映射与测试数量由 `scripts/gen-review-brief.mjs` 自动同步并受 `--check` 漂移守卫保护。
 <!-- AUTO:INTRO:END -->
 
 <!-- AUTO:META:START -->
-> **同步快照（由 `scripts/gen-review-brief.mjs` 自动维护）**：版本 `v1.22.17` · 核心追踪文件 106 个（合计 157,097 行） · 测试套件 156 个 / 1248 个用例 · 可运行 `node scripts/gen-review-brief.mjs --check` 检验零漂移。
+> **同步快照（由 `scripts/gen-review-brief.mjs` 自动维护）**：版本 `v1.22.18` · 核心追踪文件 106 个（合计 157,132 行） · 测试套件 156 个 / 1250 个用例 · 可运行 `node scripts/gen-review-brief.mjs --check` 检验零漂移。
 <!-- AUTO:META:END -->
 
 ---
@@ -206,7 +206,7 @@ flowchart TB
 | `sidecars/dashboard/popout-island-mac.js` | 891 | macOS 零依赖原生无框灵动岛宿主脚本（通过系统内置 `osascript -l JavaScript` 调用 AppKit `NSPanel` 与 WebKit `WKWebView` 承载 `?popout=1&frameless=1`，仅从环境变量读取回环地址） |
 | `sidecars/dashboard/http-helpers.mjs` | 13 | Sidecar 共享 HTTP 响应头大小写无关读取工具（`getHeader`，供 `version-check` 与 `update-archive` 共用） |
 | `sidecars/dashboard/http-security.mjs` | 266 | Sidecar HTTP 回环安全守卫：严格 `Host`/`Origin`/`Referer`/`Sec-Fetch-Site`、CSRF Token 常量时间比对、64 KB 有界 JSON 读取与参数校验 |
-| `sidecars/dashboard/update-coordinator.mjs` | 339 | Sidecar 版本检查、一键升级与静默自动更新编排器（单飞防并发、失败熔断与状态重置） |
+| `sidecars/dashboard/update-coordinator.mjs` | 343 | Sidecar 版本检查、一键升级与静默自动更新编排器（单飞防并发、失败熔断与状态重置） |
 | `sidecars/dashboard/quota-fetcher.mjs` | 1,102 | 官方 `agy` CLI 只读额度采集与单飞编排器（`execFile` 零壳安全调用、`gemini`/`3p` 解析、3 分钟活动/跨重置点节流与 SQLite `meta` 缓存） |
 | `sidecars/dashboard/runtime-discovery.mjs` | 96 | 按安装目录验证本机独立或托管面板的运行地址 |
 | `sidecars/dashboard/server.mjs` | 7,967 | Sidecar HTTP / SidecarApp 服务 + 常驻 Stall Watchdog 巡检与空闲自动 SQLite `VACUUM`：严格收紧 CSP 并统一托管 `/ui/*` 静态资源、提供 `/api/stats` 统一覆盖来源与碎片健康、`/api/maintenance` 无损压缩动作 |
@@ -219,9 +219,9 @@ flowchart TB
 | `sidecars/dashboard/ui/handoff-prompt.js` | 387 | 浏览器主面板与 Node 服务端共享的四节语义交接指令纯函数模板、称呼规范化与安全脱敏/代理项清理 |
 | `sidecars/dashboard/ui/popout-worker.js` | 36 | 独立小窗同源 Web Worker 1s 心跳定时器（免受 Chromium 主线程后台节流，驱动 TTL 倒计时与合并轮询） |
 | `sidecars/dashboard/ui/app.js` | 12,454 | 仪表盘主控逻辑：全部 `/api/*` 统一 POST JSON + CSRF、核心设置覆盖提示、SQLite 碎片展示与无损压缩、1s 本地倒计时及 `beforeunload`/`pagehide`/`pageshow` 生命周期管理 |
-| `sidecars/dashboard/version-check.mjs` | 1,002 | GitHub Releases SemVer 解析、发布包资产与 SHA-256 摘要筛选、单飞去重与限流冷却 |
+| `sidecars/dashboard/version-check.mjs` | 1,008 | GitHub Releases SemVer 解析、发布包资产与 SHA-256 摘要筛选、单飞去重与限流冷却 |
 | `sidecars/dashboard/update-archive.mjs` | 379 | 更新归档安全下载与 tar.gz 解包（HTTPS 域名白名单、16 MiB/48 MiB 封顶、PAX/ustar 校验、防符号链接/穿越/重名与 SHA-256 核验） |
-| `sidecars/dashboard/version-update.mjs` | 1,473 | 主/次宿主在线自更新引擎：优先消费并校验 `scripts/package-manifest.json`、固定批准摘要、同盘暂存替换、逆序回滚与退役清理 |
+| `sidecars/dashboard/version-update.mjs` | 1,498 | 主/次宿主在线自更新引擎：优先消费并校验 `scripts/package-manifest.json`、固定批准摘要、同盘暂存替换、逆序回滚与退役清理 |
 <!-- AUTO:CODE_MAP:END -->
 
 ---
@@ -300,7 +300,7 @@ WAL 模式 + `busy_timeout = 5000` + `synchronous = NORMAL` + `_withBusyRetry` �
 ```bash
 # 1. 全量 156 个测试套件（覆盖全部生命周期钩子、双 MCP、缓存诊断、看门狗、多宿主安装/自更新、性能优化与安全回归）
 npm test
-# 预期基线：1248/1248 PASS, 0 fail
+# 预期基线：1250/1250 PASS, 0 fail
 
 # 2. 静态 Import 图打包完整性与 runtime/devtools 隔离校验
 npm run verify:pkg

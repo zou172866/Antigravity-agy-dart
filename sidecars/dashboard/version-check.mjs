@@ -9,6 +9,7 @@ export const RELEASES_URL = `https://github.com/${REPO}/releases`;
 export const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 export const LATEST_MANIFEST_RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/latest.json`;
 export const LATEST_MANIFEST_JSDELIVR_URL = `https://cdn.jsdelivr.net/gh/${REPO}@main/latest.json`;
+export const GO_BRIDGE_VERSION = "1.22.18";
 export const CN_MIRROR_PREFIXES = Object.freeze([
   "https://ghfast.top/",
   "https://gh-proxy.com/"
@@ -805,7 +806,12 @@ export function createVersionChecker({
       const signal = AbortSignal.timeout(timeoutMs);
       try {
         if (candidate.kind === "manifest") {
-          const res = await fetchAllowlistedResponse(candidate.url, {
+          // Older clients need main/latest.json to discover this bridge. Keep the
+          // island checker on that feed and use a separate signed plugin feed here.
+          const manifestUrl = currentVersion === GO_BRIDGE_VERSION
+            ? candidate.url.replace(/\/latest\.json$/, "/go-v2/latest.json")
+            : candidate.url;
+          const res = await fetchAllowlistedResponse(manifestUrl, {
             fetchImpl,
             headers: {
               Accept: "application/json",

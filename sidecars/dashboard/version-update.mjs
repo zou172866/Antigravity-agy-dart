@@ -2,7 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
-import { compareVersions, isValidReleaseAssetUrl, parseVersion, REPO } from "./version-check.mjs";
+import { compareVersions, GO_BRIDGE_VERSION, isValidReleaseAssetUrl, parseVersion, RELEASES_URL, REPO } from "./version-check.mjs";
 import { downloadArchive, downloadArchiveWithFallback, readReleaseArchive, UpdateError } from "./update-archive.mjs";
 import { bindHookInstallRoot } from "../../scripts/hook-bootstrap.mjs";
 
@@ -1186,11 +1186,18 @@ async function syncOwnedSecondaryHosts(
   return { syncedCount, warnings };
 }
 
-/**
- * Evaluate whether a discovered release qualifies for opt-in silent auto-install:
- * requires same major version, a verified SHA-256 release asset, and no open failure
- * circuit breaker for the same target version.
- */
+// The only automatic major transition is the signed v2.0.1 compatibility package.
+// Check both discovery and the fresh lookup, which may fall back to the GitHub API.
+function allowedAutoVersion(cur, latest, release) {
+  return cur.core[0] === latest.core[0] || (
+    cur.version === GO_BRIDGE_VERSION && latest.version === "2.0.1" &&
+    release.signatureVerified === true && release.releaseTag === "v2.0.1" &&
+    release.assetName === "agy-dart-2.0.1.tgz" &&
+    release.assetUrl === RELEASES_URL + "/download/v2.0.1/agy-dart-2.0.1.tgz" &&
+    release.assetSha256 === "a848bda64b479fd199f4460e7c4a738925f7ec272f2995ff81c6eecba42eaca7"
+  );
+}
+
 export function evaluateAutoInstallEligibility({ release, currentVersion, failedVersion = "" } = {}) {
   const cur = parseVersion(currentVersion);
   if (!cur) return { eligible: false, skipReason: "invalidVersion" };
@@ -1211,7 +1218,7 @@ export function evaluateAutoInstallEligibility({ release, currentVersion, failed
   if (compareVersions(latest.version, cur.version) !== 1) {
     return { eligible: false, skipReason: "notUpdate" };
   }
-  if (cur.core[0] !== latest.core[0]) {
+  if (!allowedAutoVersion(cur, latest, release)) {
     return { eligible: false, skipReason: "majorUpgrade", targetVersion: latest.version };
   }
   const hasVerifiedAsset = Boolean(
@@ -1291,7 +1298,8 @@ export function createPluginUpdater({
       const root = await resolveInstalledRoot(sidecarDirectory, { pluginsDirectory, allowCustomRoot });
       await reclaimStaleUpdateMarker(join(root, UPDATE_MARKER_NAME), markerOptions);
       const localManifest = await readDiskJson(root, "plugin.json");
-      const currentVersion = parseVersion(localManifest?.version)?.version;
+      const installedVersion = parseVersion(localManifest?.version);
+      const currentVersion = installedVersion?.version;
       if (!currentVersion || localManifest?.name !== PLUGIN_NAME) {
         throw new UpdateError("notInstalled");
       }
@@ -1368,6 +1376,20 @@ export function createPluginUpdater({
         return { ...failure("releaseChanged", step), ...extra };
       }
 
+      if (automatic && !allowedAutoVersion(installedVersion, releaseParsed, release)) {
+        throw new UpdateError("releaseChanged");
+      }
+      const autoMigration = automatic && installedVersion.core[0] !== releaseParsed.core[0];
+      if (autoMigration) {
+        // Match the published Go installer's supported locations and six builds.
+        const global = join(await realpath(homedir()), ".gemini/config/plugins", PLUGIN_NAME);
+        const project = resolve(root, "../../..", ".agents/plugins", PLUGIN_NAME);
+        if ((!isSamePath(root, global) && !isSamePath(root, project)) ||
+            !["win32", "linux", "darwin"].includes(process.platform) ||
+            !["x64", "arm64"].includes(process.arch)) {
+          return { ok: true, status: "skipped", reason: "manualMigration" };
+        }
+      }
       step = "download";
       const freshAssetUrl = typeof release.assetUrl === "string" ? release.assetUrl.trim() : "";
       const freshAssetSha256 = typeof release.assetSha256 === "string" ? release.assetSha256.trim().toLowerCase() : "";
@@ -1428,6 +1450,9 @@ export function createPluginUpdater({
         await writeFile(destination, relPath === "hooks.json" ? bindReleaseHooks(bytes, root) : bytes, { flag: "wx" });
       }
 
+      if (automatic && !options.canAutoInstall?.()) {
+        return { ok: true, status: "skipped", reason: "installDisabled" };
+      }
       step = "replace";
       await replaceInstalledFiles(
         root,
@@ -1440,7 +1465,7 @@ export function createPluginUpdater({
       );
 
       step = "sync-secondary";
-      const syncSummary = await syncOwnedSecondaryHosts(root, selectedFiles, {
+      const syncSummary = autoMigration ? { syncedCount: 0, warnings: [] } : await syncOwnedSecondaryHosts(root, selectedFiles, {
         syncedHostsDir,
         move,
         caseInsensitiveFs

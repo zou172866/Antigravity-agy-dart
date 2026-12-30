@@ -144,6 +144,7 @@ export function createUpdateCoordinator({
         ? await updater(parsed.version, {
             automatic: true,
             requireVerifiedAsset: true,
+            canAutoInstall: () => isAutoUpdateCheckEnabled() && store.isAutoUpdateInstallEnabled(),
             ...(approvedAsset ? { expectedAsset: approvedAsset } : {}),
             ...sourceOpts
           })
@@ -299,6 +300,9 @@ export function createUpdateCoordinator({
       );
       if (updRes?.status === "updated") {
         return { ok: true, action: "updated", result: updRes };
+      }
+      if (updRes?.status === "skipped") {
+        return { ok: true, action: "checked", release, autoInstallSkipped: updRes.reason };
       }
       const failReason = updRes?.reason || "install";
       if (!NON_CIRCUIT_AUTO_FAIL_REASONS.has(failReason)) {

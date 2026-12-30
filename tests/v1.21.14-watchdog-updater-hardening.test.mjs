@@ -734,11 +734,14 @@ test("v1.21.14-4a: CN mirror candidates are staleProne so manual check continues
 });
 
 test("v1.21.14-4b: default manual handlePluginUpdate enforces requireVerifiedAsset and rejects unverified release with zero downloads", async (t) => {
+  const bridgeFeeds = [LATEST_MANIFEST_RAW_URL, LATEST_MANIFEST_JSDELIVR_URL].map(
+    url => url.replace("/latest.json", "/go-v2/latest.json")
+  );
   const tmpDir = makeTempDir("agy-v12114-coord-verify-");
   const installedRoot = path.join(tmpDir, "plugins", "agy-dart");
   const sidecarDir = path.join(installedRoot, "sidecars", "dashboard");
   fs.mkdirSync(sidecarDir, { recursive: true });
-  fs.writeFileSync(path.join(installedRoot, "plugin.json"), JSON.stringify({ name: "agy-dart", version: "1.21.13" }));
+  fs.writeFileSync(path.join(installedRoot, "plugin.json"), JSON.stringify({ name: "agy-dart", version: "1.22.18" }));
   fs.writeFileSync(path.join(sidecarDir, "sidecar.json"), JSON.stringify({ name: "dashboard" }));
 
   const origFetch = globalThis.fetch;
@@ -749,7 +752,7 @@ test("v1.21.14-4b: default manual handlePluginUpdate enforces requireVerifiedAss
   globalThis.fetch = async (url) => {
     const s = String(url);
     fetchedUrls.push(s);
-    if (s === LATEST_MANIFEST_RAW_URL || s === LATEST_MANIFEST_JSDELIVR_URL) {
+    if (bridgeFeeds.includes(s)) {
       return makeJsonRes(404, { message: "Not Found" }, s);
     }
     if (s === LATEST_RELEASE_API) {
@@ -778,7 +781,7 @@ test("v1.21.14-4b: default manual handlePluginUpdate enforces requireVerifiedAss
     sidecarDirectory: sidecarDir,
     getRuntimeStore: () => null,
     getExistingRuntimeStore: () => null,
-    getPackageVersion: () => "1.21.13",
+    getPackageVersion: () => "1.22.18",
     invalidateVersionCache: () => {}
   });
 
@@ -788,7 +791,7 @@ test("v1.21.14-4b: default manual handlePluginUpdate enforces requireVerifiedAss
   assert.equal(res.reason, "noVerifiedAsset", "Manual /api/update must reject releases without verified SHA-256 asset");
   assert.deepEqual(
     fetchedUrls,
-    [LATEST_MANIFEST_RAW_URL, LATEST_MANIFEST_JSDELIVR_URL, LATEST_RELEASE_API],
+    [...bridgeFeeds, LATEST_RELEASE_API],
     "Zero archive/tarball download requests may occur when asset is unverified"
   );
 });

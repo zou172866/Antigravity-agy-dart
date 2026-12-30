@@ -64,7 +64,7 @@
             <span id="version-check-dot" class="version-dot hidden" aria-hidden="true"></span>
             <span id="version-check-label" data-i18n="versionCheckBtn">Check Update</span>
           </button>
-          <button id="auto-update-install-btn" type="button" onclick="toggleAutoUpdateInstall()" class="toggle-chip" data-enabled="0" data-i18n-title="autoUpdateInstallTip" title="Off by default. When enabled, silently installs same-major GitHub Releases with verified SHA-256 packages (skips active keepalives and trips a per-version circuit breaker on failure).">Auto-Update: OFF</button>
+          <button id="auto-update-install-btn" type="button" onclick="toggleAutoUpdateInstall()" class="toggle-chip" data-enabled="0" data-i18n-title="autoUpdateInstallTip" title="Off by default. Automatically installs verified updates within this major version and migrates v1.22.18 to Go v2.0.1 without another prompt.">Auto-Update: OFF</button>
           <details id="update-source-fold" class="update-source-fold" style="display:inline-flex;align-items:center;position:relative;font-size:11px;margin-left:2px;">
             <summary style="cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:2px;padding:2px 6px;border-radius:999px;border:1px solid var(--border-subtle,rgba(127,127,127,0.25));user-select:none;color:var(--text-secondary);" title="更新源 / Update Source">
               <span aria-hidden="true">▾</span>

@@ -2,6 +2,36 @@
 
 All notable changes to **agy-dart** are documented here. Signed release archives and SHA-256 checksums are published on [GitHub Releases](https://github.com/zou172866/Antigravity-agy-dart/releases).
 
+### v1.22.18
+
+#### 本次更新了什么
+
+- 从 v1.14.0 起，标准全局或单项目安装的 1.x 用户开启自动检查和自动安装后，Antigravity 内的面板会先收到 v1.22.18。过渡版启动后会自动升级到 [Go v2.0.1](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1)，无需额外确认。
+- 只检查更新或关闭自动安装的用户仍可自行决定何时升级。过渡版保留现有开关。自定义安装目录和其他宿主中的副本请手动更新。
+
+#### 怎么更新
+
+**自动升级**　保持 Antigravity 面板开启。看到 Go 版安装完成的提示后，重启 Antigravity。升级会保留设置、历史记录和本地规则。v1.13.2 及更早版本无法自动收到过渡版，请直接安装 Go 版。
+
+**面板手动更新**　在 agy-dart Context 中点击「检查更新」和「立即更新」。如果先装到了 v1.22.18，重启 Antigravity 后再检查一次，看到 Go v2.0.1 后点击「立即更新」。
+
+**直接安装 Go 版**　可跳过过渡版。退出宿主，备份插件目录和 `~/.agy-dart`，从 [Go v2.0.1 下载页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1) 获取对应平台的可执行文件，并按 `SHA256SUMS.txt` 校验。macOS 和 Linux 先用 `chmod +x` 赋予执行权限。全局安装时给程序传入 `install`，单项目安装时在项目根目录传入 `install --project`。安装完成后重启宿主。
+
+#### English Summary
+
+- With automatic checks and installation enabled, the Antigravity panel upgrades standard global and project installs from v1.14.0 or later in the 1.x series via v1.22.18 to Go v2.0.1 without another prompt. Restart Antigravity after installation. For v1.13.2 and earlier, install Go directly.
+- Your settings stay unchanged. For manual updates, choose **Check Update** and **Update Now**. If the panel installs v1.22.18 first, restart Antigravity and repeat for Go. Update custom paths and secondary host copies manually.
+- To skip the bridge, verify the [Go v2.0.1 binary](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1) against `SHA256SUMS.txt`, then run it with `install` globally or `install --project` in your project root.
+
+<details>
+<summary>技术细节与验证 / Technical Details & Verification</summary>
+
+- 跨主版本自动安装仅适用于 v1.22.18 到 Go v2.0.1。1.x 安装脚本固定使用 v1.22.18 源码标签。GitHub 最新正式版仍为 Go v2.0.1。
+- Go 迁移清单的 Ed25519 签名已验证，清单指定了 `agy-dart-2.0.1.tgz` 和对应的 SHA-256 摘要。PowerShell 和 Shell 安装脚本均通过语法检查。
+- Windows、macOS 和 Linux 可选 x64 或 ARM64 二进制文件。手动安装时可运行 `doctor` 检查安装状态。
+
+</details>
+
 ### v1.22.17
 
 #### 本次更新了什么

@@ -40,6 +40,8 @@ node --test --test-name-pattern="fast evidence survives capture and escaped JSON
 
 ## 怎么安装
 
+下方命令安装的是 1.x 用户使用的 **v1.22.18 过渡版**。新用户可直接安装 [Go v2.0.1 正式版](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1)。
+
 需要先安装 **Node.js 22.16+（22.x）或 24+**。插件零第三方依赖，安装时会自动检查 Node.js 内置的本地搜索数据库（SQLite FTS5 / trigram）是否可用。
 
 [各工具功能对比](#支持的-ai-编程工具) · [设置](#设置调节) · [更新日志](#更新日志) · [赞助与支持](#赞助与支持)
@@ -49,13 +51,13 @@ node --test --test-name-pattern="fast evidence survives capture and escaped JSON
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.18/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.17/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.18/install.sh | sh
 ```
 
 装好后重启或刷新 Antigravity，打开新对话。在右侧辅助面板选择 **agy-dart Context** 就能查看上下文用量。
@@ -65,13 +67,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.2
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.22.17 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.22.18 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```bash
-git clone --branch v1.22.17 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.22.18 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 ```
 
@@ -247,20 +249,18 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 ## 怎么更新
 
-已经装过 `agy-dart` 的老用户，推荐直接用前两种方式升级，**不用先卸载**：
+如果你使用 v1.14.0 或更新的 1.x 版，并已开启自动检查和自动安装，标准全局或单项目安装会在 Antigravity 面板运行时先收到 v1.22.18。过渡版启动后会自动升级到 Go v2.0.1，无需额外确认。自动安装默认关闭，只检查更新的用户仍可手动选择升级时间。
 
-### 方式一：右侧面板一键更新（最省事，推荐）
-1. 打开 Antigravity 右侧的 **agy-dart Context** 面板，点顶栏 **「检查更新」**，发现新版后点 **「立即更新」** 即可原地升级并自动重连。
+### 在面板手动更新
+1. 打开 Antigravity 右侧的 **agy-dart Context** 面板，点顶栏 **「检查更新」**，发现新版后点 **「立即更新」**。如果先装到了 v1.22.18，重启 Antigravity 后再检查一次，更新至 Go v2.0.1。
 2. 如果 GitHub 直连较慢，点顶栏的 **「自动 / 官方直连 / 国内镜像」** 切换到国内镜像再查。
-3. 想彻底省心，可把旁边的 **「自动更新：关/开」** 设为开启（默认关闭；打开后同大版本新发布会在后台静默升级）。
-4. 全程校验作者 Ed25519 数字签名与安装包 SHA-256 摘要，遇到异常会自动回滚到旧版，不会把插件升坏。
 
-### 方式二：终端重跑一行安装命令（原地覆盖升级）
-直接复制上方 [怎么安装 → 方法一](#方法一终端一行命令直装免手动克隆) 中最新版的一行 PowerShell / Shell 命令再执行一遍即可。升级完成后重启或刷新 Antigravity 窗口生效。
+### 直接安装 Go 版
+退出宿主，备份插件目录和 `~/.agy-dart`，从 [Go v2.0.1 下载页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1) 获取对应平台的可执行文件，并按 `SHA256SUMS.txt` 校验。macOS 和 Linux 先用 `chmod +x` 赋予执行权限。全局安装时给程序传入 `install`，单项目安装时在项目根目录传入 `install --project`。安装完成后重启宿主。
 
-### 方式三：特殊安装方式与排查兜底
-- **用 `git clone` 手动装的**：为了防止覆盖你的本地源码，插件目录里包含 `.git` 时，面板在线自更新会自动停用。请进入仓库目录执行 `git pull`，再跑一遍 `node scripts/install.mjs install`。
-- **面板提示「缺少已校验安装包」或网络失败**：可以直接重跑方式二的一行命令，或前往 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-dart/releases/latest) 手动下载最新正式包更新。
+### 特殊安装方式与排查
+- **自定义安装目录和其他宿主的副本**请手动更新。插件目录里包含 `.git` 时，面板也会停用自更新，避免覆盖本地源码。
+- **面板提示「缺少已校验安装包」或网络失败**时可按上方步骤直接安装 Go 版。如需单独安装过渡版，请使用[一行命令](#方法一终端一行命令直装免手动克隆)。
 - **手动独立打开的网页面板 / 悬浮窗**：用 `node bin/agy-dart.mjs dashboard` 或 `popout` 手动拉起的独立进程，在升级写盘后不会突然退出断连，等方便时刷新或重开窗口即可切到新版。
 
 ### 升级会丢配置和历史数据吗？
@@ -335,6 +335,39 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ## 更新日志
 
+### v1.22.18
+
+#### 本次更新了什么
+
+- 从 v1.14.0 起，标准全局或单项目安装的 1.x 用户开启自动检查和自动安装后，Antigravity 内的面板会先收到 v1.22.18。过渡版启动后会自动升级到 [Go v2.0.1](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1)，无需额外确认。
+- 只检查更新或关闭自动安装的用户仍可自行决定何时升级。过渡版保留现有开关。自定义安装目录和其他宿主中的副本请手动更新。
+
+#### 怎么更新
+
+**自动升级**　保持 Antigravity 面板开启。看到 Go 版安装完成的提示后，重启 Antigravity。升级会保留设置、历史记录和本地规则。v1.13.2 及更早版本无法自动收到过渡版，请直接安装 Go 版。
+
+**面板手动更新**　在 agy-dart Context 中点击「检查更新」和「立即更新」。如果先装到了 v1.22.18，重启 Antigravity 后再检查一次，看到 Go v2.0.1 后点击「立即更新」。
+
+**直接安装 Go 版**　可跳过过渡版。退出宿主，备份插件目录和 `~/.agy-dart`，从 [Go v2.0.1 下载页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1) 获取对应平台的可执行文件，并按 `SHA256SUMS.txt` 校验。macOS 和 Linux 先用 `chmod +x` 赋予执行权限。全局安装时给程序传入 `install`，单项目安装时在项目根目录传入 `install --project`。安装完成后重启宿主。
+
+#### English Summary
+
+- With automatic checks and installation enabled, the Antigravity panel upgrades standard global and project installs from v1.14.0 or later in the 1.x series via v1.22.18 to Go v2.0.1 without another prompt. Restart Antigravity after installation. For v1.13.2 and earlier, install Go directly.
+- Your settings stay unchanged. For manual updates, choose **Check Update** and **Update Now**. If the panel installs v1.22.18 first, restart Antigravity and repeat for Go. Update custom paths and secondary host copies manually.
+- To skip the bridge, verify the [Go v2.0.1 binary](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1) against `SHA256SUMS.txt`, then run it with `install` globally or `install --project` in your project root.
+
+<details>
+<summary>技术细节与验证 / Technical Details & Verification</summary>
+
+- 跨主版本自动安装仅适用于 v1.22.18 到 Go v2.0.1。1.x 安装脚本固定使用 v1.22.18 源码标签。GitHub 最新正式版仍为 Go v2.0.1。
+- Go 迁移清单的 Ed25519 签名已验证，清单指定了 `agy-dart-2.0.1.tgz` 和对应的 SHA-256 摘要。PowerShell 和 Shell 安装脚本均通过语法检查。
+- Windows、macOS 和 Linux 可选 x64 或 ARM64 二进制文件。手动安装时可运行 `doctor` 检查安装状态。
+
+</details>
+
+<details>
+<summary>查看 v1.22.12 至 v1.22.17 的更新记录</summary>
+
 ### v1.22.17
 
 #### 本次更新了什么
@@ -358,9 +391,6 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 `sidecars/dashboard/ui/app.js` 在复制前重新取数并校验会话，取消网页悬浮窗的 5 秒复用窗口。`sidecars/dashboard/server.mjs` 隔离总览和会话检查点，复制触发的读取不会写入长期记忆。回归测试覆盖连续复制、延迟响应、读取失败和多会话总览。
 
 </details>
-
-<details>
-<summary>查看 v1.22.12 至 v1.22.16 的更新记录</summary>
 
 ### v1.22.16
 
@@ -485,7 +515,7 @@ Regression tests cover overlapping cache warnings, exhausted keepalives, remote 
 
 </details>
 
-> 完整历史更新日志（`v1.1.0` – `v1.22.17`）已独立归档至 [**`CHANGELOG.md`**](CHANGELOG.md)，历史签名安装包见 [**GitHub Releases**](https://github.com/zou172866/Antigravity-agy-dart/releases)。
+> 完整历史更新日志（`v1.1.0` – `v1.22.18`）已独立归档至 [**`CHANGELOG.md`**](CHANGELOG.md)，历史签名安装包见 [**GitHub Releases**](https://github.com/zou172866/Antigravity-agy-dart/releases)。
 
 ---
 

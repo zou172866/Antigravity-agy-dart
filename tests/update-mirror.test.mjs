@@ -371,16 +371,17 @@ test("createUpdateCoordinator default checker keeps CN mirrors for default uiLan
     return { res, seenUrls };
   };
 
+  const goManifestUrl = `https://raw.githubusercontent.com/${REPO}/main/go-v2/latest.json`;
   try {
     // 1. Unpersisted default ({ lang: "en", source: "default" }) must still default to CN mirrors
     const defOut = await runWithStore({ getUiLangInfo: () => ({ lang: "en", source: "default" }) });
     assert.equal(defOut.res.ok, true);
-    assert.equal(defOut.seenUrls[0], `${CN_MIRROR_PREFIXES[0]}${LATEST_MANIFEST_RAW_URL}`);
+    assert.equal(defOut.seenUrls[0], `${CN_MIRROR_PREFIXES[0]}${goManifestUrl}`);
 
     // 2. Persisted SQLite English ({ lang: "en", source: "sqlite" }) selects official direct first
     const enOut = await runWithStore({ getUiLangInfo: () => ({ lang: "en", source: "sqlite" }) });
     assert.equal(enOut.res.ok, true);
-    assert.equal(enOut.seenUrls[0], LATEST_MANIFEST_RAW_URL);
+    assert.equal(enOut.seenUrls[0], goManifestUrl);
 
     // 3. Throwing SQLite store must not throw HTTP 500; falls back cleanly to CN mirrors
     const busyOut = await runWithStore({
@@ -389,7 +390,7 @@ test("createUpdateCoordinator default checker keeps CN mirrors for default uiLan
       }
     });
     assert.equal(busyOut.res.ok, true);
-    assert.equal(busyOut.seenUrls[0], `${CN_MIRROR_PREFIXES[0]}${LATEST_MANIFEST_RAW_URL}`);
+    assert.equal(busyOut.seenUrls[0], `${CN_MIRROR_PREFIXES[0]}${goManifestUrl}`);
   } finally {
     globalThis.fetch = origFetch;
   }
