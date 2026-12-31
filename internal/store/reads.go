@@ -716,16 +716,10 @@ func (q Q) RecordGhostInterception(g GhostInterception) error {
 		now = time.Now().UnixMilli()
 	}
 	cutoff := g.CutoffBytes
-	if cutoff < 0 {
-		cutoff = 0
-	}
-	if cutoff == 0 {
+	if cutoff <= 0 {
 		cutoff = DefaultCutoffBytes
 	}
-	size := g.FileSize
-	if size < 0 {
-		size = 0
-	}
+	size := max(g.FileSize, 0)
 	_, err := q.qe.Exec(`
 		INSERT INTO ghost_interceptions (
 			session_id, file_path, file_size, cutoff_bytes, blocked_ts, recall_reads, recall_bytes, recall_closed
@@ -747,9 +741,7 @@ func (q Q) UpdateGhostRecall(sess identity.SessionID, p pathutil.Abs, bytesRead 
 	if norm == "" {
 		return 0, nil
 	}
-	if bytesRead < 0 {
-		bytesRead = 0
-	}
+	bytesRead = max(bytesRead, 0)
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
