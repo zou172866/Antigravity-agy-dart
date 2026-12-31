@@ -950,20 +950,19 @@ var (
 )
 
 type quotePair struct {
-	open  rune
 	close rune
-	shell string
 	bit   uint32
+	shell string
 }
 
 var quotePairs = map[rune]quotePair{
-	'"':      {open: '"', close: '"', shell: `""`, bit: 1 << 0},
-	'\'':     {open: '\'', close: '\'', shell: `''`, bit: 1 << 1},
-	'\u201c': {open: '\u201c', close: '\u201d', shell: "\u201c\u201d", bit: 1 << 2},
-	'\u2018': {open: '\u2018', close: '\u2019', shell: "\u2018\u2019", bit: 1 << 3},
-	'「':      {open: '「', close: '」', shell: "「」", bit: 1 << 4},
-	'『':      {open: '『', close: '』', shell: "『』", bit: 1 << 5},
-	'«':      {open: '«', close: '»', shell: "«»", bit: 1 << 6},
+	'"':      {close: '"', shell: `""`, bit: 1 << 0},
+	'\'':     {close: '\'', shell: `''`, bit: 1 << 1},
+	'\u201c': {close: '\u201d', shell: "\u201c\u201d", bit: 1 << 2},
+	'\u2018': {close: '\u2019', shell: "\u2018\u2019", bit: 1 << 3},
+	'「':      {close: '」', shell: "「」", bit: 1 << 4},
+	'『':      {close: '』', shell: "『』", bit: 1 << 5},
+	'«':      {close: '»', shell: "«»", bit: 1 << 6},
 }
 
 type savedSpan struct {
