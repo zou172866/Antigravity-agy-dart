@@ -445,7 +445,7 @@ func makeToolClass(name, kind string, isBg bool, summary string) ToolClass {
 }
 
 func Transition(old Lease, ev Event, nowMs int64) (Lease, bool) {
-	next := cloneLease(old)
+	next := nextLease(old)
 	if next.V == 0 {
 		next.V = 1
 	}
@@ -573,28 +573,9 @@ func transitionPreToolUse(old, next Lease, ev PreToolUse, nowMs int64) (Lease, b
 
 	switch {
 	case preserveLowerTierParallel:
-		next.Phase = old.Phase
-		next.Subphase = old.Subphase
-		next.ActiveTool = old.ActiveTool
-		next.ActiveToolKind = old.ActiveToolKind
-		next.ActiveToolSummary = old.ActiveToolSummary
-		next.ActiveToolCallID = old.ActiveToolCallID
 		next.PendingSlowCalls = recentPendingSlow
-		next.PhaseChangedTs = old.PhaseChangedTs
 	case len(otherSlowOnDeny) > 0:
-		keep := pickSlowCall(otherSlowOnDeny, old.ActiveToolCallID)
-		next.Phase = ToolRunning
-		next.Subphase = orDefault(keep.Subphase, "sync_cmd")
-		next.ActiveTool = keep.ActiveTool
-		next.ActiveToolKind = keep.ActiveToolKind
-		next.ActiveToolSummary = keep.ActiveToolSummary
-		next.ActiveToolCallID = keep.ID
-		next.PendingSlowCalls = otherSlowOnDeny
-		if keep.PhaseChangedTs > 0 {
-			next.PhaseChangedTs = keep.PhaseChangedTs
-		} else {
-			next.PhaseChangedTs = old.PhaseChangedTs
-		}
+		resumeSlowTool(&next, otherSlowOnDeny, "sync_cmd")
 	case !ev.Allowed:
 		next.Phase = LLMInflight
 		next.Subphase = DeriveLLMSubphase(next.ContextTokens, next.MediaCount, next.IsCompactCmd, next.Model)
@@ -606,7 +587,6 @@ func transitionPreToolUse(old, next Lease, ev PreToolUse, nowMs int64) (Lease, b
 		if ev.Tool.IsBackground {
 			next.Phase = SubagentBG
 			next.Subphase = truncStr(ev.Tool.Kind, 48)
-			next.PendingSlowCalls = []SlowCall{}
 		} else {
 			next.Phase = ToolRunning
 			if ev.Tool.Kind == "sync_cmd" || ev.Tool.Kind == "mcp_long" {
@@ -628,8 +608,6 @@ func transitionPreToolUse(old, next Lease, ev PreToolUse, nowMs int64) (Lease, b
 					filtered = filtered[len(filtered)-MaxPendingSlowCalls:]
 				}
 				next.PendingSlowCalls = filtered
-			} else {
-				next.PendingSlowCalls = []SlowCall{}
 			}
 		}
 		if old.StartedTs == 0 || old.Phase == Idle {
@@ -729,31 +707,11 @@ func transitionPostToolUse(old, next Lease, ev PostToolUse, nowMs int64) (Lease,
 			next.ActiveToolSummary = flattenText(ev.Tool.Summary, 180)
 		}
 		next.ActiveToolCallID = toolCallID
-		next.PendingSlowCalls = []SlowCall{}
 		next.PhaseChangedTs = nowMs
 	case preserveByPendingID:
-		keep := pickSlowCall(remainingPendingSlow, old.ActiveToolCallID)
-		next.Phase = ToolRunning
-		next.Subphase = orDefault(keep.Subphase, orDefault(old.Subphase, "sync_cmd"))
-		next.ActiveTool = keep.ActiveTool
-		next.ActiveToolKind = keep.ActiveToolKind
-		next.ActiveToolSummary = keep.ActiveToolSummary
-		next.ActiveToolCallID = keep.ID
-		next.PendingSlowCalls = remainingPendingSlow
-		if keep.PhaseChangedTs > 0 {
-			next.PhaseChangedTs = keep.PhaseChangedTs
-		} else {
-			next.PhaseChangedTs = old.PhaseChangedTs
-		}
+		resumeSlowTool(&next, remainingPendingSlow, orDefault(old.Subphase, "sync_cmd"))
 	case preserveExistingSlowTool:
-		next.Phase = old.Phase
-		next.Subphase = old.Subphase
-		next.ActiveTool = old.ActiveTool
-		next.ActiveToolKind = old.ActiveToolKind
-		next.ActiveToolSummary = old.ActiveToolSummary
-		next.ActiveToolCallID = old.ActiveToolCallID
 		next.PendingSlowCalls = remainingPendingSlow
-		next.PhaseChangedTs = old.PhaseChangedTs
 	default:
 		next.Phase = LLMInflight
 		next.Subphase = DeriveLLMSubphase(next.ContextTokens, next.MediaCount, next.IsCompactCmd, next.Model)
@@ -976,13 +934,23 @@ func filterSlowCallsExcluding(calls []SlowCall, excludeID string) []SlowCall {
 	return out
 }
 
-func pickSlowCall(calls []SlowCall, preferID string) SlowCall {
+// resumeSlowTool restores a nonempty list from extractLivePendingSlowCalls.
+func resumeSlowTool(next *Lease, calls []SlowCall, fallbackSubphase string) {
+	keep := calls[len(calls)-1]
 	for _, c := range calls {
-		if c.ID == preferID {
-			return c
+		if c.ID == next.ActiveToolCallID {
+			keep = c
+			break
 		}
 	}
-	return calls[len(calls)-1]
+	next.Phase = ToolRunning
+	next.Subphase = orDefault(keep.Subphase, fallbackSubphase)
+	next.ActiveTool = keep.ActiveTool
+	next.ActiveToolKind = keep.ActiveToolKind
+	next.ActiveToolSummary = keep.ActiveToolSummary
+	next.ActiveToolCallID = keep.ID
+	next.PendingSlowCalls = calls
+	next.PhaseChangedTs = keep.PhaseChangedTs
 }
 
 func clearActiveTool(l *Lease) {
@@ -1004,7 +972,7 @@ func stampHeartbeat(l *Lease, prevHb, nowMs int64, hookEvent string) {
 	l.AckedUntilTs = 0
 }
 
-func cloneLease(l Lease) Lease {
+func nextLease(l Lease) Lease {
 	cp := l
 	if l.InvocationNum != nil {
 		v := *l.InvocationNum
@@ -1014,12 +982,8 @@ func cloneLease(l Lease) Lease {
 		v := *l.InitialNumSteps
 		cp.InitialNumSteps = &v
 	}
-	if l.PendingSlowCalls != nil {
-		cp.PendingSlowCalls = make([]SlowCall, len(l.PendingSlowCalls))
-		copy(cp.PendingSlowCalls, l.PendingSlowCalls)
-	} else {
-		cp.PendingSlowCalls = []SlowCall{}
-	}
+	// Each transition rebuilds pending calls from the live entries in the old lease.
+	cp.PendingSlowCalls = []SlowCall{}
 	return cp
 }
 
