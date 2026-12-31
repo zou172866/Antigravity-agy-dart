@@ -93,9 +93,20 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			i++
 			return rest[i], nil
 		}
-		parseBoolFlag := func(defaultVal bool) (bool, error) {
+		parseIntFlag := func(minValue int) (int, error) {
+			v, err := nextVal()
+			if err != nil {
+				return 0, err
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n < minValue {
+				return 0, fmt.Errorf("invalid %s %q", name, v)
+			}
+			return n, nil
+		}
+		parseBoolFlag := func() (bool, error) {
 			if !hasEq {
-				return defaultVal, nil
+				return true, nil
 			}
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "1", "true", "yes", "on":
@@ -120,13 +131,9 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 		case "--sandbox-tmp":
 			cmd.SandboxTmp = true
 		case "--max-chars":
-			v, err := nextVal()
+			n, err := parseIntFlag(1)
 			if err != nil {
 				return err
-			}
-			n, err := strconv.Atoi(strings.TrimSpace(v))
-			if err != nil || n < 1 {
-				return fmt.Errorf("invalid --max-chars %q", v)
 			}
 			cmd.MaxChars = n
 			cmd.HasMaxChars = true
@@ -243,25 +250,17 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					}
 					hasSearchMods = true
 				case "--context", "-C":
-					v, err := nextVal()
+					n, err := parseIntFlag(0)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 0 {
-						return fmt.Errorf("invalid %s %q", name, v)
 					}
 					cmd.SearchContext = n
 					cmd.SearchHasContext = true
 					hasSearchMods = true
 				case "--max-results":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --max-results %q", v)
 					}
 					cmd.SearchMaxResults = n
 					cmd.SearchHasMaxResults = true
@@ -356,7 +355,7 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					if pendingHunk == nil {
 						return fmt.Errorf("'--replace-all' requires an active '--old <target>' hunk")
 					}
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
@@ -365,44 +364,36 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					if pendingHunk == nil {
 						return fmt.Errorf("'--start-line' requires an active '--old <target>' hunk")
 					}
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --start-line %q", v)
 					}
 					pendingHunk.StartLine = n
 				case "--end-line":
 					if pendingHunk == nil {
 						return fmt.Errorf("'--end-line' requires an active '--old <target>' hunk")
 					}
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
 					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --end-line %q", v)
-					}
 					pendingHunk.EndLine = n
 				case "--diff":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
 					cmd.EditDiff = b
 					cmd.EditDiffSet = true
 				case "--dry-run":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
 					cmd.EditDryRun = b
 					cmd.EditDryRunSet = true
 				case "--best-effort":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
@@ -416,23 +407,15 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					cmd.EditVerify = v
 					cmd.EditVerifySet = true
 				case "--verify-timeout":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --verify-timeout %q", v)
 					}
 					cmd.EditVerifyTimeout = n
 				case "--max-verify-chars":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --max-verify-chars %q", v)
 					}
 					cmd.EditMaxVerifyChars = n
 				default:
@@ -442,7 +425,7 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			case RoleCheck:
 				switch name {
 				case "--fail-fast":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
@@ -463,23 +446,15 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					}
 					cmd.CheckOutputMode = m
 				case "--concurrency":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --concurrency %q", v)
 					}
 					cmd.CheckConcurrency = n
 				case "--timeout":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --timeout %q", v)
 					}
 					cmd.CheckTimeoutSec = n
 				default:
