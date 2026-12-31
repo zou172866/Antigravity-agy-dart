@@ -5,22 +5,13 @@ import (
 
 	"agy-dart/internal/mcp"
 	"agy-dart/internal/utf8cap"
-	"agy-dart/internal/workspace"
 )
 
 // CallForCLI invokes a fast tool by canonical name and returns its bounded payload
 // alongside a structured CLI exit code (0 on success, 1 on failure) without
 // re-parsing rendered Markdown text.
 func CallForCLI(ctx context.Context, d Deps, toolName string, rawArgs []byte, budget utf8cap.Budget) (mcp.Payload, int, bool) {
-	if d.Cache == nil {
-		d.Cache = NewSearchCache()
-	}
-	if d.Budget <= 0 {
-		d.Budget = defaultCallBudget
-	}
-	if d.Workspace == nil {
-		d.Workspace = workspace.NewResolver(d.Config, nil)
-	}
+	d = d.withDefaults()
 	call := mcp.Call{Args: rawArgs, TextBudget: budget}
 	var (
 		reply  mcp.Reply

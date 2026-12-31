@@ -38,7 +38,7 @@ type Deps struct {
 	Budget        time.Duration
 }
 
-func Tools(d Deps) []mcp.Tool {
+func (d Deps) withDefaults() Deps {
 	if d.Cache == nil {
 		d.Cache = NewSearchCache()
 	}
@@ -48,6 +48,11 @@ func Tools(d Deps) []mcp.Tool {
 	if d.Workspace == nil {
 		d.Workspace = workspace.NewResolver(d.Config, nil)
 	}
+	return d
+}
+
+func Tools(d Deps) []mcp.Tool {
+	d = d.withDefaults()
 	return []mcp.Tool{
 		newApplyEditsTool(d),
 		newBatchSearchTool(d),
