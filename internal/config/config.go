@@ -546,11 +546,7 @@ func parseRemoteChannel(raw any, _ bool) (any, bool) {
 }
 
 func parseRemoteEvents(raw any, _ bool) (any, bool) {
-	items, fromString, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-		})
-	})
+	items, fromString, ok := splitStringOrSlice(raw, isListSeparator)
 	if !ok {
 		return nil, false
 	}
@@ -620,7 +616,11 @@ func parseUILang(raw any, _ bool) (any, bool) {
 	return nil, false
 }
 
-func splitStringOrSlice(raw any, split func(string) []string) (items []string, fromString bool, ok bool) {
+func isListSeparator(r rune) bool {
+	return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+}
+
+func splitStringOrSlice(raw any, isSeparator func(rune) bool) (items []string, fromString bool, ok bool) {
 	switch v := raw.(type) {
 	case []any:
 		for _, el := range v {
@@ -636,17 +636,13 @@ func splitStringOrSlice(raw any, split func(string) []string) (items []string, f
 		if t == "" {
 			return nil, true, false
 		}
-		return split(t), true, true
+		return strings.FieldsFunc(t, isSeparator), true, true
 	}
 	return nil, false, false
 }
 
 func parseExemptExtensions(raw any, _ bool) (any, bool) {
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-		})
-	})
+	items, _, ok := splitStringOrSlice(raw, isListSeparator)
 	if !ok {
 		return nil, false
 	}
@@ -673,10 +669,8 @@ func parseExemptExtensions(raw any, _ bool) (any, bool) {
 }
 
 func parseExemptPaths(raw any, _ bool) (any, bool) {
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == '\r' || r == '\n'
-		})
+	items, _, ok := splitStringOrSlice(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\r' || r == '\n'
 	})
 	if !ok {
 		return nil, false
@@ -707,13 +701,11 @@ func parseExemptPaths(raw any, _ bool) (any, bool) {
 }
 
 func parseSafetyLogPaths(raw any, _ bool) (any, bool) {
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			if runtime.GOOS == "windows" {
-				return r == ';' || r == '\r' || r == '\n'
-			}
-			return r == ':' || r == ';' || r == '\r' || r == '\n'
-		})
+	items, _, ok := splitStringOrSlice(raw, func(r rune) bool {
+		if runtime.GOOS == "windows" {
+			return r == ';' || r == '\r' || r == '\n'
+		}
+		return r == ':' || r == ';' || r == '\r' || r == '\n'
 	})
 	if !ok {
 		return nil, false
@@ -738,11 +730,7 @@ func parseEnvNameList(raw any, _ bool) (any, bool) {
 	if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
 		return []string{}, true
 	}
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-		})
-	})
+	items, _, ok := splitStringOrSlice(raw, isListSeparator)
 	if !ok {
 		return nil, false
 	}
