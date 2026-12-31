@@ -111,6 +111,10 @@ func batchSearchSchema() mcp.Schema {
 						"maximum":     20,
 						"description": "Surrounding context lines (0-20) shown before and after each match.",
 					},
+					"cursor": map[string]any{
+						"type":        "string",
+						"description": "Copy the [Resume] cursor to continue a single-file text or regex line search. Keep the file and query unchanged.",
+					},
 					"maxResults": map[string]any{
 						"type":        "integer",
 						"minimum":     1,

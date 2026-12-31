@@ -114,6 +114,7 @@ type Matcher struct {
 	pruned          map[string]struct{}
 	caseInsensitive bool
 	includeHidden   bool
+	explicitDist    string
 	dirRules        map[string][]rule
 	loadedDirs      map[string]bool
 	totalRules      int
@@ -141,6 +142,14 @@ func (m *Matcher) SetIncludeHidden(include bool) {
 	m.mu.Lock()
 	m.includeHidden = include
 	m.mu.Unlock()
+}
+
+// IncludeDist overrides only the built-in pruning of one named directory.
+// Project ignore rules and the pruning of its descendants still apply.
+func (m *Matcher) IncludeDist(rel string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.explicitDist = rel
 }
 
 func (m *Matcher) Reload(root string) {
@@ -426,7 +435,7 @@ func (m *Matcher) Ignored(relPosix string, isDir bool) bool {
 		sliceIsDir := depth < len(segs) || isDir
 		seg := segs[depth-1]
 		if sliceIsDir {
-			if _, ok := m.pruned[seg]; ok {
+			if _, ok := m.pruned[seg]; ok && !(seg == "dist" && m.explicitDist != "" && strings.Join(segs[:depth], "/") == m.explicitDist) {
 				return true
 			}
 			if !m.includeHidden && strings.HasPrefix(seg, ".") && seg != ".agents" {

@@ -53,8 +53,9 @@ type FileRecord struct {
 }
 
 type WalkOptions struct {
-	Timeout time.Duration
-	MaxDirs int
+	Timeout      time.Duration
+	MaxDirs      int
+	ExplicitDist string
 }
 
 type WalkResult struct {
@@ -246,6 +247,9 @@ func walkWorkspaceFilesCtxInternal(ctx context.Context, root pathutil.Abs, inclu
 	rootStr := string(absRoot)
 	matcher := ignore.Load(rootStr, ignore.ProfileWalk)
 	matcher.SetIncludeHidden(includeHidden)
+	if opts.ExplicitDist != "" {
+		matcher.IncludeDist(opts.ExplicitDist)
+	}
 
 	var ignoreFiles map[string]FileStamp
 	if collectIgnore {
