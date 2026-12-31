@@ -281,9 +281,7 @@ func ResolveSessionWorkspace(q Q, sessionIDs []string, opts SessionWorkspaceOpti
 }
 
 type activeRecord struct {
-	cid        identity.ConvID
 	cwd        string
-	ts         int64
 	isSubagent bool
 }
 
@@ -430,9 +428,7 @@ func collectActiveWorkspaceRecords(q Q, ttlMs, nowMs int64) []activeRecord {
 			(acc.wlParentConvID != "" && acc.wlParentConvID != cid)
 
 		out = append(out, activeRecord{
-			cid:        cid,
 			cwd:        effectiveCwd,
-			ts:         effectiveTs,
 			isSubagent: isSubagent,
 		})
 	}
@@ -466,53 +462,42 @@ func ResolveUniqueActiveWorkspace(q Q, opts ActiveWorkspaceOptions) ActiveWorksp
 		TmpDir:           opts.TmpDir,
 	}
 
-	type dirEntry struct {
-		cr pathutil.ConfirmedRoot
+	type dirGroup struct {
+		seen  map[string]bool
+		roots []pathutil.ConfirmedRoot
 	}
-	primarySeen := make(map[string]bool)
-	var primaryDirs []dirEntry
-	subagentSeen := make(map[string]bool)
-	var subagentDirs []dirEntry
+	primary := dirGroup{seen: make(map[string]bool)}
+	subagent := dirGroup{seen: make(map[string]bool)}
 
 	for _, rec := range records {
 		cr, valid := normalizeSafeSessionWorkspaceDir(rec.cwd, normOpts)
 		if !valid {
 			continue
 		}
-		key := pathutil.Key(cr.Real())
+		group := &primary
 		if rec.isSubagent {
-			if !subagentSeen[key] {
-				subagentSeen[key] = true
-				subagentDirs = append(subagentDirs, dirEntry{cr: cr})
-			}
-		} else {
-			if !primarySeen[key] {
-				primarySeen[key] = true
-				primaryDirs = append(primaryDirs, dirEntry{cr: cr})
-			}
+			group = &subagent
+		}
+		key := pathutil.Key(cr.Real())
+		if !group.seen[key] {
+			group.seen[key] = true
+			group.roots = append(group.roots, cr)
 		}
 	}
 
-	chosen := primaryDirs
+	chosen := primary.roots
 	if len(chosen) == 0 {
-		chosen = subagentDirs
+		chosen = subagent.roots
+	}
+	if len(chosen) == 0 {
+		return ActiveWorkspaceResult{Status: ActiveWorkspaceNone}
+	}
+	dirs := make([]string, len(chosen))
+	for i, cr := range chosen {
+		dirs[i] = string(cr.Logical())
 	}
 	if len(chosen) == 1 {
-		return ActiveWorkspaceResult{
-			Status: ActiveWorkspaceUnique,
-			Root:   chosen[0].cr,
-			Dirs:   []string{string(chosen[0].cr.Logical())},
-		}
+		return ActiveWorkspaceResult{Status: ActiveWorkspaceUnique, Root: chosen[0], Dirs: dirs}
 	}
-	if len(chosen) > 1 {
-		dirs := make([]string, len(chosen))
-		for i, e := range chosen {
-			dirs[i] = string(e.cr.Logical())
-		}
-		return ActiveWorkspaceResult{
-			Status: ActiveWorkspaceAmbiguous,
-			Dirs:   dirs,
-		}
-	}
-	return ActiveWorkspaceResult{Status: ActiveWorkspaceNone}
+	return ActiveWorkspaceResult{Status: ActiveWorkspaceAmbiguous, Dirs: dirs}
 }
