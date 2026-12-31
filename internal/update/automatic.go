@@ -5,7 +5,7 @@ import (
 	"runtime"
 )
 
-func platformAsset() string {
+func PlatformAsset() string {
 	name := "agy-dart-" + runtime.GOOS + "-" + runtime.GOARCH
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -22,11 +22,7 @@ func (c *Coordinator) TryAutomatic(ctx context.Context, enabled func() bool) boo
 		return false
 	}
 	rel, err := c.Check(ctx, SourceAuto)
-	if err != nil || !rel.SignatureVerified || !rel.SingleBinary || !rel.HasUpdate || rel.AssetName != platformAsset() {
-		return false
-	}
-	next, err := ParseSemVer(rel.Version)
-	if err != nil || next.Major != cur.Major || len(next.Pre) > 0 || ctx.Err() != nil || !enabled() {
+	if err != nil || !rel.SignatureVerified || !rel.HasUpdate || ctx.Err() != nil || !enabled() {
 		return false
 	}
 	return c.Apply(ctx, rel) == nil

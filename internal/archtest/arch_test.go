@@ -68,6 +68,7 @@ var pkgLayer = map[string]int{
 	"agy-dart/internal/devtools":     5,
 	"agy-dart/internal/islandwin":    5,
 	"agy-dart/cmd/agy-dart":          6,
+	"agy-dart/cmd/agy-dart-upgrade":  6,
 	"agy-dart/cmd/agy-dart-shim":     6,
 	"agy-dart/cmd/gen-ui-types":      6,
 	"agy-dart/internal/archtest":     6,

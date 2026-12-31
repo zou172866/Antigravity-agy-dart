@@ -22,8 +22,9 @@ import (
 
 const (
 	Repo                   = "zou172866/Antigravity-agy-dart"
-	LatestManifestRawURL   = "https://raw.githubusercontent.com/" + Repo + "/main/latest.json"
-	LatestManifestJsdelivr = "https://cdn.jsdelivr.net/gh/" + Repo + "@main/latest.json"
+	manifestPath           = "go-updates/" + runtime.GOOS + "-" + runtime.GOARCH + "/latest.json"
+	LatestManifestRawURL   = "https://raw.githubusercontent.com/" + Repo + "/main/" + manifestPath
+	LatestManifestJsdelivr = "https://cdn.jsdelivr.net/gh/" + Repo + "@main/" + manifestPath
 	DefaultPublicKeyPEM    = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAvNHsUNkBkPc5D7eJcphxEOnR4PV/5n6kvmcZHIz8utc=\n-----END PUBLIC KEY-----"
 	MaxManifestBytes       = 64 * 1024
 )
@@ -75,6 +76,11 @@ type State struct {
 
 type FetchFunc func(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error)
 
+// InstallFunc receives a verified release for the current platform.
+type InstallFunc func(exe string, payload []byte) error
+
+func WithInstaller(fn InstallFunc) Option { return func(c *Coordinator) { c.install = fn } }
+
 type Option func(*Coordinator)
 
 func WithCurrentVersion(v string) Option   { return func(c *Coordinator) { c.currentVersion = v } }
@@ -94,6 +100,7 @@ type Coordinator struct {
 	publicKeyPEM     string
 	lang             string
 	fetchFn          FetchFunc
+	install          InstallFunc
 	db               *store.DB
 	nowFn            func() time.Time
 	requireSignature bool
@@ -204,32 +211,9 @@ func (c *Coordinator) doCheck(ctx context.Context, source Source) (Release, erro
 			lastErr = err
 			continue
 		}
-		if _, err := ParseSemVer(rel.Version); err != nil {
+		if err := c.validateRelease(&rel); err != nil {
 			lastErr = err
 			continue
-		}
-		if _, err := ValidateAssetURL(rel.AssetURL); err != nil {
-			lastErr = err
-			continue
-		}
-		if strings.TrimSpace(rel.ReleaseURL) != "" {
-			if _, err := ValidateReleaseURL(rel.ReleaseURL); err != nil {
-				lastErr = err
-				continue
-			}
-		}
-		if rel.Signature != "" || c.requireSignature {
-			if err := VerifyManifestSignature(rel, c.publicKeyPEM, ManifestKeyID); err != nil {
-				lastErr = err
-				continue
-			}
-			rel.SignatureVerified = true
-		}
-
-		curVer, err := ParseSemVer(c.currentVersion)
-		if err == nil {
-			relVer, _ := ParseSemVer(rel.Version)
-			rel.HasUpdate = relVer.Compare(curVer) > 0
 		}
 
 		c.mu.Lock()
@@ -290,10 +274,7 @@ func (c *Coordinator) Apply(ctx context.Context, release Release) error {
 	return err
 }
 
-func (c *Coordinator) doApply(ctx context.Context, release Release) error {
-	if _, err := ParseSemVer(release.Version); err != nil {
-		return err
-	}
+func (c *Coordinator) validateRelease(release *Release) error {
 	if _, err := ValidateAssetURL(release.AssetURL); err != nil {
 		return err
 	}
@@ -303,11 +284,36 @@ func (c *Coordinator) doApply(ctx context.Context, release Release) error {
 		}
 	}
 	if release.Signature != "" || c.requireSignature {
-		if err := VerifyManifestSignature(release, c.publicKeyPEM, ManifestKeyID); err != nil {
+		if err := VerifyManifestSignature(*release, c.publicKeyPEM, ManifestKeyID); err != nil {
 			return err
 		}
+		release.SignatureVerified = true
 	}
+	if !release.SingleBinary {
+		return ErrNonSingleBinaryRelease
+	}
+	current, err := ParseSemVer(c.currentVersion)
+	if err != nil {
+		return err
+	}
+	next, err := ParseSemVer(release.Version)
+	if err != nil {
+		return err
+	}
+	if next.Major != current.Major || len(next.Pre) != 0 || release.AssetName != PlatformAsset() {
+		return errors.New("update: incompatible platform or version")
+	}
+	release.HasUpdate = next.Compare(current) > 0
+	return nil
+}
 
+func (c *Coordinator) doApply(ctx context.Context, release Release) error {
+	if err := c.validateRelease(&release); err != nil {
+		return err
+	}
+	if !release.HasUpdate {
+		return ErrNoUpdate
+	}
 	candidates := BuildDownloadCandidates(release.AssetURL, SourceAuto, c.lang)
 	if len(candidates) == 0 {
 		return ErrDisallowedURL
@@ -337,30 +343,25 @@ func (c *Coordinator) doApply(ctx context.Context, release Release) error {
 		return dlErr
 	}
 
-	if !release.SingleBinary {
-		return ErrNonSingleBinaryRelease
-	}
 	if c.executablePath == "" {
 		return errors.New("update: executablePath is required for single-binary update")
 	}
 
-	if !isGzipStream(payload) {
-		return SwapBinary(c.executablePath, payload, runtime.GOOS == "windows")
+	if isGzipStream(payload) {
+		files, err := ExtractTarGz(payload, DefaultMaxUncompressedBytes)
+		if err != nil {
+			return err
+		}
+		var ok bool
+		payload, ok = findSingleBinaryInArchive(files, c.executablePath)
+		if !ok {
+			return ErrUnsafeArchive
+		}
 	}
-
-	files, err := ExtractTarGz(payload, DefaultMaxUncompressedBytes)
-	if err != nil {
-		return err
+	if c.install != nil {
+		return c.install(c.executablePath, payload)
 	}
-	if len(files) == 0 {
-		return ErrUnsafeArchive
-	}
-
-	binBytes, ok := findSingleBinaryInArchive(files, c.executablePath)
-	if !ok {
-		return ErrUnsafeArchive
-	}
-	return SwapBinary(c.executablePath, binBytes, runtime.GOOS == "windows")
+	return SwapBinary(c.executablePath, payload, runtime.GOOS == "windows")
 }
 
 func SwapBinary(exePath string, newBytes []byte, windowsMode bool) error {

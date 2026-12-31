@@ -104,9 +104,10 @@ func runWithEnv(args []string, io proc.Stdio, env config.Env) int {
 			browser = "browser"
 		}
 		return sidecar.Main(context.Background(), io, env, sidecar.Options{
-			Popout:  cmd.Popout,
-			Pin:     cmd.Pin,
-			Browser: browser,
+			Installer: installer.ApplyPanelUpdate,
+			Popout:    cmd.Popout,
+			Pin:       cmd.Pin,
+			Browser:   browser,
 		})
 	case cli.RoleIsland:
 		return islandwin.Main(cmd.RawArgs[1:], io, env)

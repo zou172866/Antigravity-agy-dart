@@ -83,9 +83,14 @@ for (const os of ['darwin', 'linux', 'windows']) {
     }
     if (local) verifyInstall(dest)
     record(name)
+    if (!native && !windows) {
+      const helper = name.replace('agy-dart-', 'agy-dart-upgrade-')
+      build('agy-dart-upgrade', join(out, helper))
+      record(helper)
+    }
   }
 }
-assert.equal(checksums.length, native ? 1 : windows ? 2 : 6)
+assert.equal(checksums.length, native ? 1 : windows ? 2 : 12)
 for (const name of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
   copyFileSync(name, join(out, name))
   record(name)

@@ -526,6 +526,9 @@ func (s *Service) handleUpdate(ctx context.Context, _ *http.Request, data map[st
 	if err != nil {
 		return nil, err
 	}
+	if requested := strField(data, "version"); requested != "" && requested != rel.Version {
+		return nil, badRequest("update target changed; check for updates again")
+	}
 	if err := s.deps.Update.Apply(ctx, rel); err != nil {
 		return nil, err
 	}

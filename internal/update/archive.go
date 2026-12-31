@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	DefaultMaxDownloadBytes     = 16 << 20
+	DefaultMaxDownloadBytes     = 48 << 20
 	DefaultMaxUncompressedBytes = 48 << 20
 	MaxArchiveEntries           = 4096
 	ManifestSignatureAlg        = "ed25519"

@@ -410,7 +410,7 @@ func TestWatchdogCamelCaseAndSetTTLKeepalive(t *testing.T) {
 
 func TestVersionEndpointCamelCase(t *testing.T) {
 	const tok = "version-camel-token-123"
-	relJSON := `{"version":"99.0.0","tag":"v99.0.0","assetName":"agy-dart-99.0.0.tar.gz","assetUrl":"https://github.com/zou172866/Antigravity-agy-dart/releases/download/v99.0.0/agy-dart-99.0.0.tar.gz","assetSha256":"` + strings.Repeat("a", 64) + `"}`
+	relJSON := `{"version":"1.1.0","tag":"v1.1.0","singleBinary":true,"assetName":"` + update.PlatformAsset() + `","assetUrl":"https://github.com/zou172866/Antigravity-agy-dart/releases/download/v1.1.0/` + update.PlatformAsset() + `","assetSha256":"` + strings.Repeat("a", 64) + `"}`
 	coord := update.NewCoordinator(
 		update.WithCurrentVersion("1.0.0"),
 		update.WithRequireSignature(false),
@@ -466,11 +466,11 @@ func TestVersionEndpointCamelCase(t *testing.T) {
 	if err := json.Unmarshal(recFresh.Body.Bytes(), &freshBody); err != nil {
 		t.Fatal(err)
 	}
-	if freshBody["status"] != "update" || freshBody["latestVersion"] != "99.0.0" || freshBody["currentVersion"] != "1.0.0" {
+	if freshBody["status"] != "update" || freshBody["latestVersion"] != "1.1.0" || freshBody["currentVersion"] != "1.0.0" {
 		t.Fatalf("unexpected /api/version fresh body: %v", freshBody)
 	}
 	freshState := freshBody["state"].(map[string]any)
-	if freshState["latestVersion"] != "99.0.0" || freshState["status"] != "checked" {
+	if freshState["latestVersion"] != "1.1.0" || freshState["status"] != "checked" {
 		t.Fatalf("unexpected fresh state: %v", freshState)
 	}
 }

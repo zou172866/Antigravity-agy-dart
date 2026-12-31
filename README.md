@@ -53,7 +53,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_checks
 
 Each release is a **single pure-Go download** (`CGO_ENABLED=0`) with SQLite FTS5 (Porter + Trigram). The installer places a lightweight MCP launcher beside the main executable so conversations can share a local background process. Building from source requires **Go 1.27.1+**. The installed plugin does not require Node.js.
 
-> **Go v2.0.6 is the stable release** for Windows, macOS and Linux on x64 / ARM64. Standard global and project installs managed by a 1.x panel that reads the `main` update manifest (v1.14.0 onward) can still upgrade automatically via v1.22.18 → Go v2.0.1, or install v2.0.6 directly with the commands below. [Downloads, migration and rollback](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6)
+> **Go v2.0.7 is the stable release** for Windows, macOS and Linux on x64 / ARM64. Standard global and project installs managed by a 1.x panel that reads the `main` update manifest (v1.14.0 onward) can still upgrade automatically via v1.22.18 → Go v2.0.1, or install v2.0.7 directly with the commands below. [Downloads, migration and rollback](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.7)
 >
 > Back up the plugin and `~/.agy-dart` first. Quit the host before using the commands below. They replace the global copy and may sync existing GEMINI_HOME and T3 profiles. To try it in a single project, download the binary and run `install --project` in that directory.
 
@@ -64,13 +64,13 @@ Run the installer again to deploy the launcher. Antigravity keeps separate `fast
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.6/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.7/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.6/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.7/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -78,13 +78,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0
 Send this to Antigravity:
 
 ```text
-Download the binary for this system from https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6, verify it against SHA256SUMS.txt, run install --project only in this project and check the installed manifest version.
+Download the binary for this system from https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.7, verify it against SHA256SUMS.txt, run install --project only in this project and check the installed manifest version.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v2.0.6 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v2.0.7 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell
@@ -256,9 +256,11 @@ Default `fast-eager` mode loads the 4 high-frequency `agy-dart_fast` tools upfro
 
 ## How to Update
 
+The built-in dashboards in Go v2.0.5 and v2.0.6 still read the legacy feed. Download the matching `agy-dart-upgrade-*` helper from [v2.0.7](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.7). Run it in a terminal for a global install or add `--project` from the project root. Check the target path, open the printed local address and choose **Check Update** and **Update Now**. Restart the host. Future updates can use the built-in dashboard.
+
 Before updating the Go plugin, back up the plugin directory and `~/.agy-dart`, then quit the host. For a global installation, rerun the [one-line installer](#how-to-install). For a single project, use the new binary to run `install --project` from the project root. For other tools, keep the original [`--target` option](#using-with-other-ai-tools-cli). Restart the host after updating.
 
-- **Manual updates from 1.x** · If you only check for updates, select **Check Update** and **Update Now**. If you get v1.22.18 first, restart Antigravity and repeat for Go. Keep the panel open while it downloads and verifies the binary, then restart Antigravity. Reopen the panel to retry a failed download. For versions before v1.14.0, custom paths, secondary copies or panels that cannot read the `main` manifest, [install Go manually](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6).
+- **Manual updates from 1.x** · If you only check for updates, select **Check Update** and **Update Now**. If you get v1.22.18 first, restart Antigravity and repeat for Go. Keep the panel open while it downloads and verifies the binary, then restart Antigravity. Reopen the panel to retry a failed download. For versions before v1.14.0, custom paths, secondary copies or panels that cannot read the `main` manifest, [install Go manually](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.7).
 - **Rollback** · Turn off automatic installation first to prevent another upgrade. Then uninstall Go and reinstall [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17).
 
 ## Settings
@@ -323,7 +325,7 @@ Repo-local configs (`.agy-dart/config.json` or `.agents/agy-dart.json`) are stri
 
 ## Changelog
 
-[v2.0.6 release notes](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6) · Shared MCP processes reduce memory use across conversations. Update downloads respect proxy settings on redirects. Manual checks now confirm when the installed version is current.
+[v2.0.7 release notes](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.7) · A compatibility dashboard for older Go installations and signed platform updates that deploy the shared MCP launcher.
 
 See [CHANGELOG.md](./CHANGELOG.md) for full release history (Chinese: [CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)).
 

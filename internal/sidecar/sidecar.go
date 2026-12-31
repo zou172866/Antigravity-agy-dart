@@ -32,12 +32,13 @@ import (
 )
 
 type Options struct {
-	Popout  bool
-	Pin     bool
-	Browser string
-	Host    string
-	Port    int
-	FocusFn watchdog.FocusFunc
+	Installer update.InstallFunc
+	Popout    bool
+	Pin       bool
+	Browser   string
+	Host      string
+	Port      int
+	FocusFn   watchdog.FocusFunc
 
 	desktopNotifier notify.Desktop
 	remoteNotifier  notify.Remote
@@ -98,6 +99,7 @@ func Main(ctx context.Context, stdio proc.Stdio, env config.Env, opts Options) i
 	wd := watchdog.New(buildWatchdogDeps(env, cfgProv, db, hostClient, opts))
 	updOpts := []update.Option{
 		update.WithCurrentVersion(buildinfo.Version),
+		update.WithInstaller(opts.Installer),
 		update.WithStore(db),
 		update.WithRequireSignature(true),
 	}

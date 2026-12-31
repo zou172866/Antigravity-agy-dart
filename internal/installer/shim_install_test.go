@@ -4,13 +4,74 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"agy-dart/internal/coexist"
+	"agy-dart/internal/config"
 	"agy-dart/internal/pathutil"
 )
+
+func TestPanelUpdateDeploysBundledShim(t *testing.T) {
+	// Exercise the actual installer with a small embedded launcher fixture.
+	dir := t.TempDir()
+	src := filepath.Join(dir, "launcher")
+	if err := os.WriteFile(src, []byte("bundled launcher"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	doc, _ := json.Marshal(map[string]map[string]string{"Replace": {"shim.embed": src}})
+	if err := os.WriteFile(overlay, doc, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, binaryFileName())
+	if out, err := exec.Command("go", "build", "-overlay="+overlay, "-o", bin, "../../cmd/agy-dart").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	payload, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, old := testEnvAndSourceBin(t)
+	for k, v := range env.Vars {
+		t.Setenv(k, v)
+	}
+	t.Setenv("GEMINI_HOME", filepath.Join(env.Home(), ".gemini"))
+	opts := Options{SourceBinary: old, NoSyncHosts: true, ToolLoading: ToolLoadingLazy, Mode: ModeNoReadHook}
+	if _, err := Install(t.Context(), env, opts); err != nil {
+		t.Fatal(err)
+	}
+	l, err := ResolveLayout(config.OSEnv(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := persistGlobalModeCutoff(env, ModeStrict8k); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyPanelUpdate(string(l.PluginBin), payload); err != nil {
+		t.Fatal(err)
+	}
+	shim := filepath.Join(filepath.Dir(string(l.PluginBin)), shimBinaryFileName())
+	if data, err := os.ReadFile(shim); err != nil || string(data) != "bundled launcher" {
+		t.Fatalf("launcher: %v", err)
+	}
+	file := filepath.Join(string(l.PluginRoot), "mcp_config.json")
+	want, _ := BuildAgyMCPConfigJSON(shim, ToolLoadingLazy)
+	if data, err := os.ReadFile(file); err != nil || string(data) != string(want) {
+		t.Fatalf("MCP entries: %v, %s", err, data)
+	}
+	if cutoff, _ := readGlobalCutoff(env); cutoff != 8192 {
+		t.Fatalf("changed cutoff: %d", cutoff)
+	}
+	if err := os.WriteFile(file, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PanelVersion(l); err == nil {
+		t.Fatal("accepted modified MCP configuration")
+	}
+}
 
 func TestInstallerDeploysShimAndSupportsUnifiedTopology(t *testing.T) {
 	ctx := context.Background()

@@ -111,11 +111,11 @@ func newContractHarness(t *testing.T, mode Mode, withOptionalDeps bool) *contrac
 			t.Fatal(err)
 		}
 		relJSON := fmt.Sprintf(
-			`{"version":"99.0.0","tag":"v99.0.0","assetName":"agy-dart.exe","assetUrl":"https://github.com/zou172866/Antigravity-agy-dart/releases/download/v99.0.0/agy-dart.exe","assetSha256":%q,"singleBinary":true}`,
-			shaHex,
+			`{"version":"2.0.6","tag":"v2.0.6","assetName":%q,"assetUrl":"https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.6/%s","assetSha256":%q,"singleBinary":true}`,
+			update.PlatformAsset(), update.PlatformAsset(), shaHex,
 		)
 		upd = update.NewCoordinator(
-			update.WithCurrentVersion("1.2.3"),
+			update.WithCurrentVersion("2.0.5"),
 			update.WithExecutablePath(exePath),
 			update.WithStore(db),
 			update.WithRequireSignature(false),
@@ -435,6 +435,9 @@ func TestAPIContractCharacterizationAllRoutes(t *testing.T) {
 		"ok", "alwaysOnTop", "alwaysOnTopSupported", "popoutUrl", "windowTitle", "showQuota", "hostOnly", "autoLaunch", "prefsSeq", "focusSeq",
 	})
 	checkRoute("POST", "/api/auto-update", `{"enabled":true,"source":"auto"}`, []string{"ok", "enabled"})
+	if code, _, _ := h.doJSON(t, ModeStandalone, "POST", "/api/update", `{"version":"2.0.7"}`); code != 400 || h.restarted {
+		t.Fatalf("changed update target: status=%d restarted=%v", code, h.restarted)
+	}
 	updateObj := checkRoute("POST", "/api/update", `{"source":"auto"}`, []string{"ok", "updated", "version"})
 	if updateObj["updated"] != true || !h.restarted {
 		t.Fatalf("expected /api/update to apply and trigger restart: obj=%v restarted=%v", updateObj, h.restarted)

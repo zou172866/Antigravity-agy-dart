@@ -286,7 +286,7 @@ func TestCoordinatorSingleFlightCheckAndBusyApply(t *testing.T) {
 	rel := Release{
 		Version:        "2.0.1",
 		Tag:            "v2.0.1",
-		AssetName:      "agy-dart-2.0.1.tar.gz",
+		AssetName:      PlatformAsset(),
 		AssetURL:       "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.1/agy-dart-2.0.1.tar.gz",
 		AssetSHA256:    hexSum,
 		SignatureAlg:   ManifestSignatureAlg,
