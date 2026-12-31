@@ -1125,16 +1125,6 @@ func orDefault(s, def string) string {
 	return def
 }
 
-func max64(vals ...int64) int64 {
-	var m int64
-	for _, v := range vals {
-		if v > m {
-			m = v
-		}
-	}
-	return m
-}
-
 func (s SlowCall) String() string {
 	return fmt.Sprintf("%s(%s)", s.ActiveTool, s.ID)
 }
