@@ -581,7 +581,7 @@ func (d Deps) indexDirectory(
 			fields = append(fields, stablejson.Field{Key: "truncatedByBytes", Value: true})
 		}
 		if truncatedByMaxFiles || truncatedByBytes {
-			if oversized := topOversizedDirs(dirStats, maxOversizedDirsOut); len(oversized) > 0 {
+			if oversized := topOversizedDirs(dirStats); len(oversized) > 0 {
 				fields = append(fields, stablejson.Field{Key: "oversizedDirs", Value: oversized})
 			}
 		}
@@ -1355,7 +1355,7 @@ func (d Deps) jitIndexTargets(
 	}
 
 	if anyDirTruncated {
-		oversized = topOversizedDirs(dirStats, maxOversizedDirsOut)
+		oversized = topOversizedDirs(dirStats)
 	}
 	return sourceIDs, oversized, indexedFresh, nil
 }
@@ -1496,14 +1496,7 @@ func clampScanDepth(depthArg *int) int {
 	if depthArg == nil {
 		return defaultScanDepth
 	}
-	d := *depthArg
-	if d < 0 {
-		return 0
-	}
-	if d > maxIndexDepth {
-		return maxIndexDepth
-	}
-	return d
+	return max(0, min(*depthArg, maxIndexDepth))
 }
 
 func recordDirStat(stats map[string]*dirOversizeEntry, relPosix string, size int64) {
@@ -1520,8 +1513,8 @@ func recordDirStat(stats map[string]*dirOversizeEntry, relPosix string, size int
 	ent.Bytes += size
 }
 
-func topOversizedDirs(stats map[string]*dirOversizeEntry, limit int) []dirOversizeEntry {
-	if len(stats) == 0 || limit <= 0 {
+func topOversizedDirs(stats map[string]*dirOversizeEntry) []dirOversizeEntry {
+	if len(stats) == 0 {
 		return nil
 	}
 	out := make([]dirOversizeEntry, 0, len(stats))
@@ -1537,10 +1530,7 @@ func topOversizedDirs(stats map[string]*dirOversizeEntry, limit int) []dirOversi
 		}
 		return out[i].Dir < out[j].Dir
 	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out
+	return out[:min(len(out), maxOversizedDirsOut)]
 }
 
 func isUnsafeBroadDir(realDir pathutil.Abs, home string) bool {
