@@ -612,20 +612,18 @@ var rhTranscriptCandidates = [][]string{
 	{"transcript_full.jsonl"},
 }
 
-func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Abs, includeDefault bool) []struct {
+type rhTranscriptLocation struct {
 	path      pathutil.Abs
 	location  int
 	isCompact bool
-} {
+}
+
+func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Abs, includeDefault bool) []rhTranscriptLocation {
 	dir, ok := handoff.ResolveConversationBrainDir(convID, extraRoots, includeDefault)
 	if !ok {
 		return nil
 	}
-	var out []struct {
-		path      pathutil.Abs
-		location  int
-		isCompact bool
-	}
+	var out []rhTranscriptLocation
 	for idx, segs := range rhTranscriptCandidates {
 		cand, err := pathutil.Resolve(string(dir.RealConvDir), filepath.Join(segs...))
 		if err != nil || !pathutil.Contains(dir.RealConvDir, cand) {
@@ -640,11 +638,7 @@ func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Ab
 			continue
 		}
 		isCompact := filepath.Base(string(realCand)) == "transcript.jsonl"
-		out = append(out, struct {
-			path      pathutil.Abs
-			location  int
-			isCompact bool
-		}{path: realCand, location: idx, isCompact: isCompact})
+		out = append(out, rhTranscriptLocation{path: realCand, location: idx, isCompact: isCompact})
 	}
 	return out
 }
