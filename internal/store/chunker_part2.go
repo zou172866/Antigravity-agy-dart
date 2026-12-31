@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+
+	"agy-dart/internal/utf8cap"
 )
 
 func chunkJSONContent(normalized string, lines []string, maxBytes int) []Chunk {
@@ -510,11 +512,7 @@ func chunkLogLines(lines []string, maxBytes int) []Chunk {
 	curScope := ""
 
 	triggerScope := func(line string) string {
-		s := strings.TrimSpace(line)
-		if len(s) > 80 {
-			s = s[:80]
-		}
-		return s
+		return utf8cap.Truncate(strings.TrimSpace(line), 80)
 	}
 
 	flush := func(endLine int) {
@@ -650,11 +648,7 @@ func chunkProseLines(lines []string, maxBytes int) []Chunk {
 		trimmed := strings.TrimSpace(line)
 		if topic == "" && trimmed != "" && len(lines) > 1 {
 			// Only set topic scope if document will be split or has multiple paragraphs
-			t := trimmed
-			if len(t) > 80 {
-				t = t[:80]
-			}
-			topic = t
+			topic = utf8cap.Truncate(trimmed, 80)
 		}
 		if curBytes+lb > maxBytes && trimmed == "" && len(cur) > 0 {
 			flush(lineNum - 1)
