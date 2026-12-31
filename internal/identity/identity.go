@@ -120,6 +120,11 @@ func ExtractBag(raw map[string]any) Bag {
 	b.ParentConversationID = firstStrFromBags(bags, "parentConversationId", "parent_conversation_id")
 	b.ParentSessionID = firstStrFromBags(bags, "parentSessionId", "parent_session_id")
 
+	candidateKeys := []string{
+		"role", "agentRole", "agent_role", "agentType", "agent_type",
+		"agentName", "agent_name", "swarmRole", "swarm_role",
+		"sessionType", "session_type", "sessionKind", "session_kind",
+	}
 	for _, bag := range bags {
 		if bag == nil {
 			continue
@@ -157,17 +162,6 @@ func ExtractBag(raw map[string]any) Bag {
 		}
 		if d, ok := parseDepth(bag["nesting_depth"]); ok && d > b.NestingDepth {
 			b.NestingDepth = d
-		}
-	}
-
-	candidateKeys := []string{
-		"role", "agentRole", "agent_role", "agentType", "agent_type",
-		"agentName", "agent_name", "swarmRole", "swarm_role",
-		"sessionType", "session_type", "sessionKind", "session_kind",
-	}
-	for _, bag := range bags {
-		if bag == nil {
-			continue
 		}
 		for _, k := range candidateKeys {
 			if s, ok := bag[k].(string); ok && strings.TrimSpace(s) != "" {
@@ -307,31 +301,9 @@ func anyStrictBoolTrue(m map[string]any, keys ...string) bool {
 
 func anyTruthyFlag(m map[string]any, keys ...string) bool {
 	for _, k := range keys {
-		v, exists := m[k]
-		if !exists || v == nil {
-			continue
-		}
-		switch tv := v.(type) {
-		case bool:
-			if tv {
-				return true
-			}
-		case int:
-			if tv == 1 {
-				return true
-			}
-		case int64:
-			if tv == 1 {
-				return true
-			}
-		case float64:
-			if tv == 1 {
-				return true
-			}
-		case string:
-			if tv == "true" {
-				return true
-			}
+		switch m[k] {
+		case true, 1, int64(1), float64(1), "true":
+			return true
 		}
 	}
 	return false
