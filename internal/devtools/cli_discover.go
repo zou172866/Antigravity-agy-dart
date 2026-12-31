@@ -208,24 +208,7 @@ func AuditCLIDiscover(_ context.Context, env config.Env, opts CLIAuditOptions) C
 	}
 	cfg := config.Load(env)
 
-	safeDays := opts.Days
-	if safeDays < 1 {
-		safeDays = DefaultDiscoverDays
-	} else if safeDays > 365 {
-		safeDays = 365
-	}
-	safeRecent := opts.Recent
-	if safeRecent < 1 {
-		safeRecent = DefaultDiscoverRecent
-	} else if safeRecent > 200 {
-		safeRecent = 200
-	}
-	safeBudgetMs := opts.MaxBudgetMs
-	if safeBudgetMs < 100 {
-		safeBudgetMs = DefaultDiscoverMaxBudgetMs
-	} else if safeBudgetMs > 10000 {
-		safeBudgetMs = 10000
-	}
+	safeDays, safeRecent, safeBudgetMs := auditScanLimits(opts.Days, opts.Recent, opts.MaxBudgetMs)
 	deadline := start.Add(time.Duration(safeBudgetMs) * time.Millisecond)
 
 	nowMs := opts.NowMs
@@ -245,12 +228,8 @@ func AuditCLIDiscover(_ context.Context, env config.Env, opts CLIAuditOptions) C
 	}
 
 	roots := resolveRetroBrainRoots(env, opts.BrainRoots)
-	extraBuf := 0
-	if resolvedWorkspace != "" {
-		extraBuf = safeRecent
-	}
 	candidates, totalDiscovered, budgetTruncated := discoverTranscriptsWithSubpaths(
-		roots, windowStartMs, safeRecent, deadline, extraBuf, discoverPreferredSubpaths,
+		roots, windowStartMs, safeRecent, deadline, resolvedWorkspace != "", discoverPreferredSubpaths,
 	)
 
 	summary := CLIDiscoverSummary{

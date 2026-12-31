@@ -1022,22 +1022,20 @@ type retroTranscriptCandidate struct {
 	convID   string
 	filePath string
 	mtimeMs  int64
-	size     int64
-	root     string
 }
 
-func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredSubpaths [][]string) (filePath string, mtimeMs int64, size int64, ok bool) {
+func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredSubpaths [][]string) (filePath string, mtimeMs int64, ok bool) {
 	if identity.SanitizeConvID(convID) == "" {
-		return "", 0, 0, false
+		return "", 0, false
 	}
 	convDir := filepath.Join(realRoot, convID)
 	lst, err := os.Lstat(convDir)
 	if err != nil || lst.Mode()&os.ModeSymlink != 0 || !lst.IsDir() {
-		return "", 0, 0, false
+		return "", 0, false
 	}
 	realConvDir, err := resolveCanonicalLocal(convDir)
 	if err != nil || isUNCPath(realConvDir) || !isStrictPathInside(realConvDir, realRoot) {
-		return "", 0, 0, false
+		return "", 0, false
 	}
 	for _, segs := range preferredSubpaths {
 		cand := filepath.Join(append([]string{realConvDir}, segs...)...)
@@ -1053,16 +1051,25 @@ func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredS
 		if sErr != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 			continue
 		}
-		return realCand, st.ModTime().UnixMilli(), st.Size(), true
+		return realCand, st.ModTime().UnixMilli(), true
 	}
-	return "", 0, 0, false
+	return "", 0, false
 }
 
-func discoverRetroTranscripts(brainRoots []string, windowStartMs int64, recent int, deadline time.Time, extraBuffer int) ([]retroTranscriptCandidate, int, bool) {
-	return discoverTranscriptsWithSubpaths(brainRoots, windowStartMs, recent, deadline, extraBuffer, retroPreferredSubpaths)
+func auditScanLimits(days, recent, budgetMs int) (int, int, int) {
+	if days < 1 {
+		days = DefaultRetroDays
+	}
+	if recent < 1 {
+		recent = DefaultRetroRecent
+	}
+	if budgetMs < 100 {
+		budgetMs = DefaultRetroMaxBudgetMs
+	}
+	return min(days, 365), min(recent, 200), min(budgetMs, 10000)
 }
 
-func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, recent int, deadline time.Time, extraBuffer int, preferredSubpaths [][]string) ([]retroTranscriptCandidate, int, bool) {
+func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, recent int, deadline time.Time, filterByWorkspace bool, preferredSubpaths [][]string) ([]retroTranscriptCandidate, int, bool) {
 	var candidates []retroTranscriptCandidate
 	seenConvIDs := make(map[string]struct{})
 	const mtimeSlackMs = int64(120000)
@@ -1097,7 +1104,7 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 			if _, dup := seenConvIDs[name]; dup {
 				continue
 			}
-			fp, mtimeMs, size, found := findSafeTranscriptInConvDirWithSubpaths(realRoot, name, preferredSubpaths)
+			fp, mtimeMs, found := findSafeTranscriptInConvDirWithSubpaths(realRoot, name, preferredSubpaths)
 			if !found {
 				continue
 			}
@@ -1109,8 +1116,6 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 				convID:   name,
 				filePath: fp,
 				mtimeMs:  mtimeMs,
-				size:     size,
-				root:     realRoot,
 			})
 		}
 	}
@@ -1123,11 +1128,11 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 	})
 
 	totalDiscovered := len(candidates)
-	limit := recent + extraBuffer
-	if limit < 1 {
-		limit = 1
+	// Scan extra candidates when unrelated workspaces can be filtered out.
+	if filterByWorkspace {
+		recent *= 2
 	}
-	if len(candidates) > limit {
+	if limit := max(1, recent); len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
 	return candidates, totalDiscovered, budgetHit

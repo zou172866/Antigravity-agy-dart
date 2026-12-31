@@ -267,24 +267,7 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 	}
 	snap := config.Load(env)
 
-	safeDays := opts.Days
-	if safeDays < 1 {
-		safeDays = DefaultRetroDays
-	} else if safeDays > 365 {
-		safeDays = 365
-	}
-	safeRecent := opts.Recent
-	if safeRecent < 1 {
-		safeRecent = DefaultRetroRecent
-	} else if safeRecent > 200 {
-		safeRecent = 200
-	}
-	safeBudgetMs := opts.MaxBudgetMs
-	if safeBudgetMs < 100 {
-		safeBudgetMs = DefaultRetroMaxBudgetMs
-	} else if safeBudgetMs > 10000 {
-		safeBudgetMs = 10000
-	}
+	safeDays, safeRecent, safeBudgetMs := auditScanLimits(opts.Days, opts.Recent, opts.MaxBudgetMs)
 	deadline := start.Add(time.Duration(safeBudgetMs) * time.Millisecond)
 
 	nowMs := opts.NowMs
@@ -306,11 +289,9 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 	}
 
 	roots := resolveRetroBrainRoots(env, opts.BrainRoots)
-	extraBuf := 0
-	if workspaceFilterKey != "" {
-		extraBuf = safeRecent
-	}
-	candidates, totalDiscovered, budgetHit := discoverRetroTranscripts(roots, windowStartMs, safeRecent, deadline, extraBuf)
+	candidates, totalDiscovered, budgetHit := discoverTranscriptsWithSubpaths(
+		roots, windowStartMs, safeRecent, deadline, workspaceFilterKey != "", retroPreferredSubpaths,
+	)
 
 	projectAreaCounts := make(map[string]int)
 	modelStats := make(map[string]*RetroModelStat)
