@@ -339,10 +339,6 @@ func clampIntPtr(p *int, def, minV, maxV int) int {
 	return v
 }
 
-func fitSectionsWaterFill(sections []string, maxChars int, budget utf8cap.Budget, sep string) string {
-	return fitSectionsWaterFillCustom(sections, nil, maxChars, budget, sep)
-}
-
 func normalizeCacheKey(p string) string {
 	cleaned := filepath.Clean(p)
 	slashed := filepath.ToSlash(cleaned)
