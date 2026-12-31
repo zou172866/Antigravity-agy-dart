@@ -1,79 +1,55 @@
 <div align="center">
 
-**简体中文** · [English](README.md)
+**简体中文** · [English](README.md)　|　[安装](#怎么安装) · [更新](#怎么更新) · [社群](#社群交流与定制合作)
 
-<img src="assets/logo.svg" alt="agy-dart logo" width="80" />
+<h1><img src="assets/hero.zh-CN.webp" alt="agy-dart · 找得准，读得少。把上下文留给代码。小机器人手中的靶盘上，一支飞镖正中靶心。" width="100%" /></h1>
 
-# agy-dart
+**查一条报错，何必让 AI 读完上万行日志？**<br />
+agy-dart 在本地筛选日志，按需读取相关代码，把更多上下文留给分析和修复。
 
-**Google Antigravity 插件 — 省 token · 优化缓存命中 · 按需保缓存 · 盯紧后台偷烧 · 抢救崩掉的会话**
+**选择工具**　[Antigravity](#怎么安装) · [Codex](#在其他-ai-工具里使用cli-命令行) · [Claude Code](#在其他-ai-工具里使用cli-命令行) · [DeepSeek Harness](#在其他-ai-工具里使用cli-命令行)
 
-零额外依赖 · 装好自动在后台工作 · 自带右侧面板
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Go 1.27.1+ 纯 Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
-[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
-[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
-[![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
-[![Sponsor](https://img.shields.io/badge/Sponsor-❤_赞助支持-ec4899.svg)](#赞助与支持)
-[![QQ 群](https://img.shields.io/badge/QQ交流群-1131633447-12B7F5.svg)](#社群交流与定制合作)
-[![WeChat](https://img.shields.io/badge/微信交流_&_定制-zhijianzhizou-07c160.svg)](#社群交流与定制合作)
-
-[怎么安装](#怎么安装) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [更新日志](#更新日志) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
+[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![加入 Telegram 交流群](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
+如果它帮你找到了关键线索，欢迎点亮右上角的 **Star**。
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.zh-CN.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.zh-CN.svg" />
-    <img alt="agy-dart 架构示意图" src="assets/architecture-dark.zh-CN.svg" width="860" />
-  </picture>
-</p>
+## 隔着 6 万行重复日志，两条警告都在
 
-<p align="center">
-  <img alt="开启 agy-dart 前后对比" src="assets/demo-comparison.zh-CN.svg" width="860" />
-</p>
+在[这组 1.x 模拟构建测试](https://github.com/zou172866/Antigravity-agy-dart/blob/6e1d2aa69976d49b6df8445d20c0abbc8e4da302/tests/v1.6-fast-hardening.test.mjs#L1145-L1170)中，`agy-dart_fast` 的 `run_checks` 把 6 万行相同的构建信息缩成了 **1 行**，同时保留了首尾两条警告和完成状态。
 
----
+```text
+warning: EARLY_CODEC_FALLBACK
+compiled asset manifest
+warning: LATE_SCHEMA_MISMATCH
+audit finished
+```
 
-## 这个插件能帮你干什么？
+横幅中的 **354 字节** 来自 1.x 测试。在 Windows 上用 [Go 版](https://github.com/zou172866/Antigravity-agy-dart/tree/e9239e94a2e8157b9a39ea7507c7b8496e34b308)处理同一份 **1,440,075 字节** 的日志，完整 MCP 回复为 **425 字节**，含 JSON-RPC 封装和原文检索编号。这里比较的是一次调用的字节数，整段对话的 Token 用量和费用还取决于模型和任务。
 
-`agy-dart` 是专为 **Google Antigravity** 打造的省额度、保缓存与会话护航插件（也支持通过 `--target` 装到 DeepSeek Harness、Claude Code 和 Codex）。
+<details>
+<summary>在本地复现这组测试</summary>
 
-装好后在后台自动生效，**不用背新命令，平时照常打字聊天就行**：
+在空目录中将以下内容保存为 `check.cjs`。本例用 Node.js 生成模拟日志，Go 插件本身无需 Node.js。
 
-### 1. 合并零碎操作，少跑冤枉轮次
-AI 要搜好几个关键词时一次同时搜完，要改多个文件时一次改完并顺手跑测试，不用把整段聊天记录反复发好几轮。
+```js
+console.log("warning: EARLY_CODEC_FALLBACK");
+process.stdout.write("compiled asset manifest\n".repeat(60000));
+console.log("warning: LATE_SCHEMA_MISMATCH");
+console.log("audit finished");
+```
 
-### 2. 挡住刷屏废话，大文件先看目录
-跑一次测试吐出 3000 行日志，插件只挑关键报错给 AI（比如第 42 行失败，其余 199 个通过），完整原文存本地随时可查。遇到几千行的大代码文件，先免费递上带行号的目录，AI 只挑要改的那几十行去读。
+确认 `agy-dart` 和 `node` 都在 PATH 中，在同一目录用 PowerShell 或 Bash 运行以下命令。检查回复是否包含上面的四行。耗时和检索编号的长度会影响实际字节数。
 
-### 3. 看清缓存状态，按需自动续温
-插件会尽量保持每次请求的开头内容稳定，并减少短时间内反复重读没改过的文件；不过实际缓存命中率仍会受 Antigravity 本身和云端服务影响（如果你用了动态换节点的代理，命中率飘忽时可以先固定单一节点对比排查）。自动续温和缓存快到期时的桌面提醒默认关闭；打开后每段对话默认最多自动续 1 次，发新消息重新计数，次数和间隔都可在面板里调。
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_checks","arguments":{"commands":["node check.cjs"]}}}' | agy-dart mcp fast
+```
 
-### 4. 右侧监控面板与崩溃/卡死抢救
-右侧面板一眼看清：上下文还剩多少、缓存还剩几分钟过期、一共挡掉了多少废话。多开项目窗口时，哪个后台窗口快满或一直转圈不出字，右下角弹窗直接标明项目名和对话标题，点一下就能切过去；万一对话真卡死或快爆上限，点一下面板把当前进度打包，贴到新对话就能接着干。
-
-### 5. 揪出后台“偷烧额度”（安全审查监测）
-Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度烧干甚至触发 429 报错。插件会自动盯着本地运行日志（重启软件也不丢账本）：平时没事就安静收成一行不打扰；一旦发现后台正在反复重审或接近额度红线，面板会自动展开用大白话告诉你现在怎么做，点一下「整理进度，换新对话」就能及时换窗止损。
-
-### 其他贴心小功能
-1. **压缩对话（`/compact`）后不断片**：后台自动记着改过哪些文件、最近测试过没过、存了哪些资料，压缩完 AI 直接接着往下做。
-2. **长文档与网页存本地按需搜**：几万字的开发文档或网页按章节存进本机，用到哪段按关键词搜哪段，不硬塞进对话。
-3. **大日志和大表格先在本地筛完再汇报**：几十 MB 的日志、CSV 或几万行 JSON，AI 先在本地受限脚本执行器（以当前系统用户身份运行，采用环境变量白名单并过滤凭据、封顶输出）跑几行脚本做统计（比如筛出报错最多的 5 个接口），只把结论带回对话；大 JSON 还会自动挑出报错的异常条。
-4. **新对话自动附带项目目录**：刚开对话时自动给 AI 一份精简目录、常用脚本和核心文件清单，不用每次从头摸黑找文件。
-5. **死循环及时喊停**：AI 连续出现「改代码 → 报错 → 改回去 → 又报错」或原地打转时，在界面弹一条只给你看的提示（不占模型上下文）。
-6. **密钥打码与敏感文件防护**：日志和网页里的 API Key、口令自动打码；可挡住 AI 误读 `.env` 等敏感文件，并防止陌生仓库的 Git 配置偷偷执行外部命令。
-7. **把单次返回压在 8.8 KB 内**：Antigravity 单次工具返回超过约 10 KB 会转存临时文件、害 AI 多跑一轮去读；插件把返回稳在 8.8 KB 内，还会把简短命令省下的字数匀给真正报错的长堆栈。
-8. **面板看账本、聊天内联卡片**：右侧面板可看上下文都花在读文件、终端还是子助手上，查看最近 15 轮缓存命中走势，调 `ctx_stats` / `ctx_doctor` 还能直接在聊天里看交互式诊断卡片（Antigravity `v2.35.1+` 支持一键点进右侧面板）。
-9. **和各类 Skill 放心叠加，还能做缓存与额度体检**：你装的各类 Skill 照常管流程，插件在底层负责防盲读、压日志和保缓存，互不打架；跑 `agy-dart audit cache --no-live` 或 `agy-dart audit quota` 即可查缓存配置与额度状态。
-
-> Antigravity 官方更新很勤，点一下右上角 **Star** 方便随时跟进兼容更新。
-
----
+</details>
 
 ## 怎么安装
+
+[各工具功能对比](#支持的-ai-编程工具) · [设置](#设置调节) · [更新日志](#更新日志) · [赞助与支持](#赞助与支持)
 
 每个平台只需下载**一个纯 Go 程序**（`CGO_ENABLED=0`），内置 SQLite FTS5（Porter + Trigram）搜索引擎。安装器会把轻量启动器放在主程序旁边，让多个对话共享后台进程。运行时无需 Node.js，从源码编译需要 **Go 1.27.1+**。
 
@@ -134,7 +110,138 @@ go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
 
 **压缩后核对检查结果**　提交代码不会清除检查失败。即使最新测试通过，也请查看 `ctx_resume` 的 `unresolvedFailures`。重跑时保持原工作目录、文件、分片、配置和测试名大小写。长命令会显示首尾，两个省略号之间是简短标识，重跑请使用工具回执中的原命令。旧版截断的筛选条件如果无法通过原会话核实，失败记录会保留。旧版曾误判通过的检查需要重新运行。
 
----
+## 在其他 AI 工具里使用（CLI 命令行）
+
+**Codex 独立插件** · [下载 GTP-dart 0.1.0 经典灵动岛版（ZIP）](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) · [安装与使用](gtp-dart/README.md#安装-codex-插件)
+
+GTP-dart 使用独立的 `gtp_dart` 服务。要在 Codex 里使用上面演示的 `run_checks`，请选下方的 `--target codex`。
+
+从[安装说明](#怎么安装)下载或编译 Go 版，按目标工具选一条安装命令。若 `agy-dart` 不在 PATH 中，请把命令开头的 `agy-dart` 换成程序的完整路径。安装器会在 `~/.agy-dart/` 保存还原清单，供卸载时恢复配置。
+
+```bash
+agy-dart install                        # 装到 Antigravity（默认）
+agy-dart install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
+agy-dart install --target claude        # 装到 Claude Code
+agy-dart install --target codex         # 装到 Codex
+agy-dart install --bin-shim             # 可选在 ~/.local/bin 创建 PATH 快捷入口（可用 --bin-shim-dir <目录> 覆盖）
+agy-dart uninstall --bin-shim           # 卸载插件并一并移除带 agy-dart 标记的 PATH 快捷入口
+```
+
+<details>
+<summary>MCP 配置、命令行工具与诊断命令</summary>
+
+```bash
+agy-dart mcp <fast|context|unified> --profile <full|readonly|minimal> --tools <列表> --schema-compat <standard|minimal>
+# 环境变量兜底：AGY_DART_TOOLS、AGY_DART_SCHEMA_COMPAT
+# 同时指定 --profile 与 --tools 时会按 --profile 校验（如 readonly 下会拒绝可写工具）。
+# --schema-compat minimal 会从 tools/list 移除范围约束与 additionalProperties 关键字。
+
+agy-dart mcp-config --host <generic|claude|codex|cursor|agy> --server <unified|fast|context> [--profile ...] [--tools ...] [--schema-compat ...] [--rules|--rules-only]
+```
+
+Swarm/子代理直调 CLI 与顺手的命令行小工具：
+
+```bash
+agy-dart swarm-brief                    # 输出 <1 KB 的子代理/Worker CLI 速查表
+agy-dart search <pattern> [--type text|regex|glob|symbol|git] [--path <目录>] [--glob <g>]
+agy-dart slice <文件:起始行-结束行> [--outline <文件>]
+agy-dart edit --path <文件> --old <原文本> --new <新文本> [--diff] [--dry-run] [--verify <命令>]
+agy-dart check "<命令1>" ["<命令2>"] [--fail-fast]
+# 以上 4 个直调子命令均支持 --json、--json-b64、--from-file/--file、--stdin、--cwd 与 --sandbox-tmp。
+
+agy-dart dashboard                      # 在浏览器里单独打开监控面板
+agy-dart audit cache --no-live          # 检查 Prompt Cache 配置与工作区状态
+agy-dart audit quota                    # 查看额度池状态
+agy-dart audit memory                   # 检查记忆库索引与主题文件
+agy-dart audit harness --workspace .    # 0-LLM 静态体检旧模型冗余提示词、悬空复查与强制派工反模式
+agy-dart audit retro --workspace .      # 跨会话双向复盘（消融精简候选与可沉淀 Skill 轨迹）
+agy-dart audit prefix-budget --json     # 估算首轮前缀占用与工具 Schema 指纹
+agy-dart benchmark cache --local        # 扫描本地历史对话测算缓存命中率
+agy-dart outline <文件>                 # 查看大文件的函数/类目录（带行号）
+```
+
+</details>
+
+## 支持的 AI 编程工具
+
+| 工具 | 接入方式 | 主要功能 |
+| :--- | :--- | :--- |
+| [**Google Antigravity**](#怎么安装) | 原生插件 | 5 个生命周期钩子、12 个 MCP 工具、实时面板、灵动岛、额度监测和会话交接 |
+| [**OpenAI Codex**](gtp-dart/README.md) | [GTP-dart 独立插件](gtp-dart/README.md#安装-codex-插件) 或 [命令行](#在其他-ai-工具里使用cli-命令行) | 独立插件提供本地日志检索、按线程保存的检查点和可选的 Windows 只读灵动岛 |
+| [**Claude Code**](#在其他-ai-工具里使用cli-命令行) | `--target claude` | 接入 `fast` 和 `context` 两个 MCP 服务，卸载时可还原配置 |
+| [**DeepSeek Harness**](#在其他-ai-工具里使用cli-命令行) | `--target dsh` | 按会话检索，也可选择只安装 MCP 服务 |
+
+## 这个插件能帮你干什么？
+
+以 **Antigravity** 为例，装好后照常聊天就行。
+
+- **少读重复内容。** 一次搜多个关键词，读大文件时先看目录和行号。日志太长就先看关键报错，需要细节时再检索本地索引。
+- **看清缓存还剩多久。** 右侧面板和灵动岛会显示上下文用量、缓存倒计时和额度。自动续温默认关闭，可以按需开启。
+- **换对话也能接着干。** 执行 `/compact` 后可以回查改过的文件和没解决的测试失败。对话卡住时，从面板复制交接信息，贴到新对话继续。
+- **查出后台耗额的原因。** 插件会从本地日志识别反复审查长对话的情况，拦下空闲唤醒，同时保留新消息和任务完成通知。
+
+<details>
+<summary>查看批量操作、缓存续温、额度监测和会话恢复的细节</summary>
+
+### 1. 合并零碎操作，少跑冤枉轮次
+AI 要搜好几个关键词时一次同时搜完，要改多个文件时一次改完并顺手跑测试，不用把整段聊天记录反复发好几轮。
+
+### 2. 挡住刷屏废话，大文件先看目录
+跑一次测试吐出 3000 行日志，插件只挑关键报错给 AI（比如第 42 行失败，其余 199 个通过），完整原文存本地随时可查。遇到几千行的大代码文件，先免费递上带行号的目录，AI 只挑要改的那几十行去读。
+
+### 3. 看清缓存状态，按需自动续温
+插件会尽量保持每次请求的开头内容稳定，并减少短时间内反复重读没改过的文件；不过实际缓存命中率仍会受 Antigravity 本身和云端服务影响（如果你用了动态换节点的代理，命中率飘忽时可以先固定单一节点对比排查）。自动续温和缓存快到期时的桌面提醒默认关闭；打开后每段对话默认最多自动续 1 次，发新消息重新计数，次数和间隔都可在面板里调。
+
+### 4. 右侧监控面板与崩溃/卡死抢救
+右侧面板一眼看清：上下文还剩多少、缓存还剩几分钟过期、一共挡掉了多少废话。多开项目窗口时，哪个后台窗口快满或一直转圈不出字，右下角弹窗直接标明项目名和对话标题，点一下就能切过去；万一对话真卡死或快爆上限，点一下面板把当前进度打包，贴到新对话就能接着干。
+
+### 5. 揪出后台“偷烧额度”（安全审查监测）
+Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度烧干甚至触发 429 报错。插件会自动盯着本地运行日志（重启软件也不丢账本）：平时没事就安静收成一行不打扰；一旦发现后台正在反复重审或接近额度红线，面板会自动展开用大白话告诉你现在怎么做，点一下「整理进度，换新对话」就能及时换窗止损。
+
+### 其他贴心小功能
+1. **压缩对话（`/compact`）后不断片**：后台自动记着改过哪些文件、最近测试过没过、存了哪些资料，压缩完 AI 直接接着往下做。
+2. **长文档与网页存本地按需搜**：几万字的开发文档或网页按章节存进本机，用到哪段按关键词搜哪段，不硬塞进对话。
+3. **大日志和大表格先在本地筛完再汇报**：几十 MB 的日志、CSV 或几万行 JSON，AI 先在本地受限脚本执行器（以当前系统用户身份运行，采用环境变量白名单并过滤凭据、封顶输出）跑几行脚本做统计（比如筛出报错最多的 5 个接口），只把结论带回对话；大 JSON 还会自动挑出报错的异常条。
+4. **新对话自动附带项目目录**：刚开对话时自动给 AI 一份精简目录、常用脚本和核心文件清单，不用每次从头摸黑找文件。
+5. **死循环及时喊停**：AI 连续出现「改代码 → 报错 → 改回去 → 又报错」或原地打转时，在界面弹一条只给你看的提示（不占模型上下文）。
+6. **密钥打码与敏感文件防护**：日志和网页里的 API Key、口令自动打码；可挡住 AI 误读 `.env` 等敏感文件，并防止陌生仓库的 Git 配置偷偷执行外部命令。
+7. **把单次返回压在 8.8 KB 内**：Antigravity 单次工具返回超过约 10 KB 会转存临时文件、害 AI 多跑一轮去读；插件把返回稳在 8.8 KB 内，还会把简短命令省下的字数匀给真正报错的长堆栈。
+8. **面板看账本、聊天内联卡片**：右侧面板可看上下文都花在读文件、终端还是子助手上，查看最近 15 轮缓存命中走势，调 `ctx_stats` / `ctx_doctor` 还能直接在聊天里看交互式诊断卡片（Antigravity `v2.35.1+` 支持一键点进右侧面板）。
+9. **和各类 Skill 放心叠加，还能做缓存与额度体检**：你装的各类 Skill 照常管流程，插件在底层负责防盲读、压日志和保缓存，互不打架；跑 `agy-dart audit cache --no-live` 或 `agy-dart audit quota` 即可查缓存配置与额度状态。
+
+</details>
+
+<details>
+<summary>查看 Antigravity 插件架构和工程检查</summary>
+
+[![CI](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml/badge.svg?branch=next%2Fgo-v2)](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-98F5FF.svg)](LICENSE)
+[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
+[![Go 1.27.1+ 纯 Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.zh-CN.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.zh-CN.svg" />
+    <img alt="agy-dart 架构示意图" src="assets/architecture-dark.zh-CN.svg" width="860" />
+  </picture>
+</p>
+
+<p align="center">
+  <img alt="开启 agy-dart 前后对比" src="assets/demo-comparison.zh-CN.svg" width="860" />
+</p>
+
+[审阅简报](AI_REVIEW_BRIEF.md) · [安全说明](SECURITY.md) · [开源致谢](THIRD_PARTY_NOTICES.md)
+
+</details>
+
+## 怎么更新
+
+更新 Go 版前，请备份插件目录和 `~/.agy-dart`，然后退出宿主。全局安装可重跑[一行安装命令](#怎么安装)。单项目安装请用新版程序在项目根目录运行 `install --project`。其他工具请保留原来的 [`--target` 参数](#在其他-ai-工具里使用cli-命令行)。更新后重启宿主。
+
+- **从 1.x 手动更新**　如果只检查更新，可在面板点「检查更新」→「立即更新」。若先装到了 v1.22.18，重启 Antigravity 后再操作一次即可升级到 Go 版。下载和校验期间请保持面板开启，安装完成后重启 Antigravity。下载失败时可重新打开面板重试。早于 v1.14.0 的版本、自定义目录、同步副本，以及无法读取 `main` 分支更新清单的面板，请[手动安装 Go 版](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6)。
+- **回退到 1.x**　请先关闭自动安装，以免再次自动升级。然后卸载 Go 版，重新安装 [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17)。
 
 ## 设置调节
 
@@ -143,8 +250,6 @@ go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
 - **自动续温（默认关闭）**：需要时给当前对话打开「自动续温」，也可以随时点倒计时旁的 **「续温 1×」** 手动续一次；想统一设默认次数和间隔，点「全局续温」（支持 **动态估算**、**固定 4 / 9 / 15 分钟** 或 **自定义 1–60 分钟**）。关掉当前窗口的自动续温后，快过期和次数用完都不会再弹窗。
   > 说明：每次续温都会让模型回一个 `OK` 并消耗一点输入额度；如果缓存其实已经过期，会重新处理一遍整段历史。
 - **桌面弹窗提醒（默认关闭）**：缓存临期、任务卡死、后台偷烧额度（**偷烧弹窗提醒**）的桌面弹窗全默认关闭，按需在面板里单独打开。
-- **从 1.x 手动更新**　如果只检查更新，可在面板点「检查更新」→「立即更新」。若先装到了 v1.22.18，重启 Antigravity 后再操作一次即可升级到 Go 版。下载和校验期间请保持面板开启，安装完成后重启 Antigravity。下载失败时可重新打开面板重试。早于 v1.14.0 的版本、自定义目录、同步副本，以及无法读取 `main` 分支更新清单的面板，请[手动安装 Go 版](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6)。
-- **回退到 1.x**　请先关闭自动安装，以免再次自动升级。然后卸载 Go 版，重新安装 [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17)。
 - **其他开关**：暂停保护、清理旧记录、调整文件读取大小上限，都可以在面板里直接改。
 - **高推理思考烧额提醒（`~/.agy-dart/config.json` / `AGY_DART_*`）**：开启可选内联横幅 `cacheWatchInlineAlerts` 后，当高推理模型的思考 Token 与成本占比双达标时，`PreInvocation` 会单次触发零前缀污染提示（`thinkingBurnAlert` 默认 `true`，环境变量 `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`；`thinkingBurnMinTokens` 默认 `30000`，`AGY_DART_THINKING_BURN_MIN_TOKENS`；`thinkingBurnMinCostSharePct` 默认 `60`，`AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`）。
 - **悬浮小窗形态与浏览器兜底（Windows 内置 / macOS 原生 `NSPanel` 灵动岛与浏览器兜底）**：`auto` 模式下 Windows x64 与 ARM64 直接打开 **`agy-dart.exe` 内置的无边框灵动岛**（`agy-dart island` 子命令，纯 Go 实现的 Win32 + Direct2D + DirectWrite，无需下载、不弹控制台窗口；进程无法启动时改用系统伴侣浏览器），平时收起成极简胶囊、悬停或点击平滑展开同心圆角卡片，内置横向玻璃温度计进度条与 16 套同步配色：8 套色板 × 浅色/深色；macOS 默认拉起零依赖原生 `NSPanel + WKWebView` 灵动岛（`popout-island-mac.js`，内置胶囊收起 ↔ 展开卡片、动态置顶、仅 Antigravity 内显示、原生剪贴板、SSE 实时双语/16 套配色与美漫切角同步、`flock` 单实例锁、父进程防孤儿与早崩自动回退）；Linux、原生启动失败或手动指定浏览器时自动无缝回退至 Edge / Chrome / Brave / Chromium `--app=` 或 **Firefox**（独立配置档 `~/.agy-dart/popout-profile/firefox`）。Windows 同时支持注册表 `App Paths` 识别非 C 盘浏览器及 `popoutBrowserPath` 自定义路径；`popoutBrowser` / `AGY_DART_POPOUT_BROWSER` 可选值：`auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default`（命令行支持 `agy-dart popout --browser`）。
@@ -204,53 +309,6 @@ Go 版默认把记忆保存在工作区的 `.agy-dart/memory`。打开对应会�
 
 完整版本更新记录见 [CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（英文版：[CHANGELOG.md](./CHANGELOG.md)）。
 
-## 在其他 AI 工具里使用（CLI 命令行）
-
-`agy-dart` 默认装到 Antigravity，也可以加上 `--target` 装到其他工具（安装时会自动记一份还原清单在 `~/.agy-dart/` 里，以后卸载能干净恢复原样，不会弄乱你原来的配置）：
-
-```bash
-agy-dart install                        # 装到 Antigravity（默认）
-agy-dart install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
-agy-dart install --target claude        # 装到 Claude Code
-agy-dart install --target codex         # 装到 Codex
-agy-dart install --bin-shim             # 可选在 ~/.local/bin 创建 PATH 快捷入口（可用 --bin-shim-dir <目录> 覆盖）
-agy-dart uninstall --bin-shim           # 卸载插件并一并移除带 agy-dart 标记的 PATH 快捷入口
-```
-
-便携式 MCP 工具过滤、Schema 兼容与配置导出：
-
-```bash
-agy-dart mcp <fast|context|unified> --profile <full|readonly|minimal> --tools <列表> --schema-compat <standard|minimal>
-# 环境变量兜底：AGY_DART_TOOLS、AGY_DART_SCHEMA_COMPAT
-# 同时指定 --profile 与 --tools 时会按 --profile 校验（如 readonly 下会拒绝可写工具）。
-# --schema-compat minimal 会从 tools/list 移除范围约束与 additionalProperties 关键字。
-
-agy-dart mcp-config --host <generic|claude|codex|cursor|agy> --server <unified|fast|context> [--profile ...] [--tools ...] [--schema-compat ...] [--rules|--rules-only]
-```
-
-Swarm/子代理直调 CLI 与顺手的命令行小工具：
-
-```bash
-agy-dart swarm-brief                    # 输出 <1 KB 的子代理/Worker CLI 速查表
-agy-dart search <pattern> [--type text|regex|glob|symbol|git] [--path <目录>] [--glob <g>]
-agy-dart slice <文件:起始行-结束行> [--outline <文件>]
-agy-dart edit --path <文件> --old <原文本> --new <新文本> [--diff] [--dry-run] [--verify <命令>]
-agy-dart check "<命令1>" ["<命令2>"] [--fail-fast]
-# 以上 4 个直调子命令均支持 --json、--json-b64、--from-file/--file、--stdin、--cwd 与 --sandbox-tmp。
-
-agy-dart dashboard                      # 在浏览器里单独打开监控面板
-agy-dart audit cache --no-live          # 检查 Prompt Cache 配置与工作区状态
-agy-dart audit quota                    # 查看额度池状态
-agy-dart audit memory                   # 检查记忆库索引与主题文件
-agy-dart audit harness --workspace .    # 0-LLM 静态体检旧模型冗余提示词、悬空复查与强制派工反模式
-agy-dart audit retro --workspace .      # 跨会话双向复盘（消融精简候选与可沉淀 Skill 轨迹）
-agy-dart audit prefix-budget --json     # 估算首轮前缀占用与工具 Schema 指纹
-agy-dart benchmark cache --local        # 扫描本地历史对话测算缓存命中率
-agy-dart outline <文件>                 # 查看大文件的函数/类目录（带行号）
-```
-
----
-
 <details>
 <summary><strong>开发者本地自检（改插件源码后用）</strong></summary>
 
@@ -302,7 +360,8 @@ CGO_ENABLED=0 go build -ldflags="-s -w" ./cmd/agy-dart
 
 ## 社群交流与定制合作
 
-- **开发者交流群（QQ 群 / 微信群）**：
+- **开发者交流群**
+  - [**加入 Telegram 交流群**](https://t.me/+dAuPPgKky0FmMDg1)，讨论安装问题，分享节省上下文的技巧。
   - **QQ 交流群**：**`1131633447`**（直接搜群号加入「AI 编程省流与 Agent 实战交流群」）；
   - **微信交流群**：添加作者微信 **`zhijianzhizou`**（请备注 `Antigravity` 或 `agy` 邀你入群），第一时间获取额度优化技巧、多智能体工作流实战经验与版本更新动态。
   <!-- 后续导出固定群二维码或公众号二维码后可在此展示：<img src=".github/assets/wechat-group.png" width="200" alt="微信交流群" /> -->

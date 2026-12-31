@@ -1,79 +1,55 @@
 <div align="center">
 
-[简体中文](README.zh-CN.md) · **English**
+**English** · [简体中文](README.zh-CN.md)　|　[Install](#how-to-install) · [Changelog](CHANGELOG.md)
 
-<img src="assets/logo.svg" alt="agy-dart logo" width="80" />
+<h1><img src="assets/hero.webp" alt="agy-dart · Find the right lines. Save context for code. A robot holds a target with a dart in the bullseye." width="100%" /></h1>
 
-# agy-dart
+**Why make your AI read thousands of log lines to find one error?**<br />
+agy-dart filters logs locally and reads code by line range, leaving your AI coding agent more context for the fix.
 
-**Google Antigravity plugin — Save tokens · Improve cache hits · Keep cache warm on demand · Catch silent background quota burn · Rescue stalled chats**
+**Install for**　[Antigravity](#how-to-install) · [Codex](#openai-codex) · [Claude Code](#using-with-other-ai-tools-cli) · [DeepSeek Harness](#using-with-other-ai-tools-cli)
 
-Zero extra dependencies · Works automatically in the background · Built-in right-sidebar dashboard
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Go 1.27.1+ Pure Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
-[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
-[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
-[![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive)
-[![Sponsor](https://img.shields.io/badge/Sponsor-❤_Support-ec4899.svg)](#sponsors--support)
-[![QQ Group](https://img.shields.io/badge/QQ_Group-1131633447-12B7F5.svg)](#community--custom-workflows)
-[![Contact](https://img.shields.io/badge/Custom_MCP_&_Consulting-mr.prj%40qq.com-07c160.svg)](#community--custom-workflows)
-
-[How to Install](#how-to-install) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd) · [Changelog](#changelog) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![Join our Telegram group](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
+If agy-dart helped you spot a clue, give it a **Star**.
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="agy-dart architecture" src="assets/architecture-dark.svg" width="860" />
-  </picture>
-</p>
+## Two warnings, 60,000 lines apart
 
-<p align="center">
-  <img alt="Before vs With agy-dart comparison" src="assets/demo-comparison.svg" width="860" />
-</p>
+In [this synthetic build test from 1.x](https://github.com/zou172866/Antigravity-agy-dart/blob/6e1d2aa69976d49b6df8445d20c0abbc8e4da302/tests/v1.6-fast-hardening.test.mjs#L1145-L1170), `run_checks` from `agy-dart_fast` returns **a single copy** of the repeated build message. Your agent still sees the early codec warning, the late schema warning and the final status.
 
----
+```text
+warning: EARLY_CODEC_FALLBACK
+compiled asset manifest
+warning: LATE_SCHEMA_MISMATCH
+audit finished
+```
 
-## What does this plugin do?
+The **354 bytes** in the banner come from the 1.x test. On Windows, the [Go version](https://github.com/zou172866/Antigravity-agy-dart/tree/e9239e94a2e8157b9a39ea7507c7b8496e34b308) processed the same **1,440,075 bytes** of logs and returned **425 bytes**, including the JSON-RPC envelope and an ID for retrieving the original log. These figures cover one tool call. Token usage and cost for a whole conversation depend on the model and task.
 
-`agy-dart` is a token-saving, cache-watching, and session-rescue plugin built for **Google Antigravity** (also supports DeepSeek Harness, Claude Code, and Codex via `--target`).
+<details>
+<summary>Run the example locally</summary>
 
-Once installed, it runs quietly in the background — **no new commands to memorize, just chat and code as usual**:
+Save the following as `check.cjs` in an empty directory. This example uses Node.js to generate the test log. The Go plugin runs without Node.js.
 
-### 1. Combine small steps into fewer turns
-When the AI needs to search several terms, it runs them in one batch; when it edits multiple files, it edits them together and runs checks in the same step instead of resending your entire chat history turn after turn.
+```js
+console.log("warning: EARLY_CODEC_FALLBACK");
+process.stdout.write("compiled asset manifest\n".repeat(60000));
+console.log("warning: LATE_SCHEMA_MISMATCH");
+console.log("audit finished");
+```
 
-### 2. Block noisy output & read large files smartly
-If a test run dumps 3,000 lines of logs, the plugin passes only the key failure lines to the AI (e.g., line 42 failed, the other 199 passed) and keeps the full log locally for lookup. On huge code files, it hands over a line-numbered outline first so the AI reads only the lines it needs.
+With `agy-dart` and `node` on your PATH, run this in the same directory in PowerShell or Bash. Look for the four lines above in the reply. Timing and archive ID lengths can change the exact byte count.
 
-### 3. Monitor cache & keep it warm on demand
-The plugin keeps the controllable start of each request steady and cuts down repeated reads of unchanged files; actual cache hit rates still depend on how Antigravity builds requests and how the backend caches them (if you use a dynamic rotating proxy, pinning a single exit node is a useful controlled check). Automatic warming and expiry desktop alerts start off; once enabled, the default limit is 1 warm-up per chat until your next message, and both the count and interval can be changed in the panel.
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_checks","arguments":{"commands":["node check.cjs"]}}}' | agy-dart mcp fast
+```
 
-### 4. Right-sidebar dashboard & crash/hang rescue
-See at a glance how much context space is left, how many minutes until cache expiry, and how much noise has been blocked. With multiple project windows open, if a background chat runs low on context or gets stuck spinning with zero output, a desktop alert names that project and chat — click it to jump right there. If a chat stalls or hits the limit, copy a progress summary in one click and continue in a fresh chat.
-
-### 5. Catch silent background quota burn (Safety Monitor)
-Antigravity can occasionally re-review long chats in the background and quietly burn through your 5-hour quota or trigger 429 errors. The plugin watches local logs automatically (and keeps history even if a restart wipes the log): when everything is calm it stays collapsed to one quiet line; if a burn burst or quota cliff hits, the panel expands in plain language and gives you a one-click **Pack Progress & New Chat** button to stop the bleed.
-
-### Other built-in features
-1. **Keep your place after `/compact`**: Tracks modified files, latest test/build status, and saved reference IDs in the background so the AI picks right back up after compacting.
-2. **Local search for long docs & web pages**: Saves multi-thousand-word docs or web pages locally by section and pulls only matching snippets by keyword.
-3. **Filter huge logs & tables locally first**: On multi-MB logs, CSVs, or huge JSON dumps, the AI runs a quick local script to summarize (e.g., top 5 failing endpoints) and brings only the answer into chat; big JSON blobs automatically surface error rows.
-4. **Workspace map on new chats**: Gives the AI a compact folder layout, script list, and core-file overview as soon as a new chat starts.
-5. **Loop warnings**: Shows a UI-only note (never injected into model context) when the AI gets stuck in `edit → fail → revert → fail` cycles.
-6. **Secret masking & sensitive-file protection**: Masks API keys and tokens in logs or web pages, blocks accidental reads of `.env` files when configured, and stops untrusted Git configs from running external commands.
-7. **Keep tool replies under 8.8 KB**: Antigravity spills tool replies above ~10 KB into a temp file that costs an extra read turn; the plugin stays inside 8.8 KB and shifts leftover space from short passing checks to real error stack traces.
-8. **Usage breakdown & inline diagnostic cards**: Inspect how much context goes to file reads, terminal output, or subagents, view 15-turn cache trends, see interactive inline cards when running `ctx_stats` / `ctx_doctor` (with one-click jump pills to open the side panel on Antigravity `v2.35.1+`), or replay past chats via CLI to estimate cache hits and warming cost.
-9. **Plays nicely with your Skills + Cache & Quota Audits**: Your Skills handle workflows while `agy-dart` quietly guards file reads, trims logs, and watches cache underneath; run `agy-dart audit cache --no-live` or `agy-dart audit quota` to inspect cache status and quota pools.
-
-> Antigravity updates frequently — click **Star** at the top right to follow compatibility updates.
-
----
+</details>
 
 ## How to Install
+
+[Compare agents](#supported-agents) · [MCP tools](#mcp-tools--permissions) · [Settings](#settings) · [Updates](#how-to-update) · [Sponsors](#sponsors--support) · [Community](#community--custom-workflows)
 
 Each release is a **single pure-Go download** (`CGO_ENABLED=0`) with SQLite FTS5 (Porter + Trigram). The installer places a lightweight MCP launcher beside the main executable so conversations can share a local background process. Building from source requires **Go 1.27.1+**. The installed plugin does not require Node.js.
 
@@ -134,7 +110,156 @@ Saved document indexes and usage history live locally in `~/.agy-dart/context.db
 
 **Checking results after compaction.** A Git commit leaves failures open. In `ctx_resume`, check `unresolvedFailures` even if the latest test passed. Rerun failures in the same directory with the original file, shard, configuration and case-sensitive test name. Long commands show both ends and a short identifier between ellipses. Use the original command from the tool receipt to rerun. If an older clipped selector cannot be verified against the conversation, its failure stays open. Rerun any checks a previous version may have incorrectly marked as passed.
 
----
+### OpenAI Codex
+
+The standalone [GTP-dart plugin](gtp-dart/README.md#english) has its own MCP server. To use `run_checks` in Codex, choose the [`--target codex` command](#using-with-other-ai-tools-cli) below.
+
+[Download GTP-dart 0.1.0 with the classic Windows island (ZIP)](https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/main/gtp-dart/GTP-dart-0.1.0-classic-island.zip) · [SHA-256](gtp-dart/GTP-dart-0.1.0-classic-island.zip.sha256)
+
+## Using with Other AI Tools (CLI)
+
+[Download or build the Go binary](#how-to-install), then choose one install command for your tool. If `agy-dart` is outside your PATH, use the full path to the executable. The installer saves a restore record in `~/.agy-dart/` for uninstall.
+
+```bash
+agy-dart install                        # Install for Antigravity (default)
+agy-dart install --target dsh           # Install for DeepSeek Harness (optional --profile <name> or --mcp-only)
+agy-dart install --target claude        # Install for Claude Code
+agy-dart install --target codex         # Install for Codex
+agy-dart install --bin-shim             # Opt-in PATH shim in ~/.local/bin (override with --bin-shim-dir <dir>)
+agy-dart uninstall --bin-shim           # Uninstall the plugin and also remove agy-dart-managed PATH shims
+```
+
+<details>
+<summary>MCP configuration, CLI tools and diagnostics</summary>
+
+```bash
+agy-dart mcp <fast|context|unified> --profile <full|readonly|minimal> --tools <list> --schema-compat <standard|minimal>
+# Env fallbacks: AGY_DART_TOOLS, AGY_DART_SCHEMA_COMPAT
+# When both --profile and --tools are set, --tools is validated against --profile (disallowed mutating tools fail under readonly).
+# --schema-compat minimal strips JSON Schema range/additionalProperties keywords from tools/list.
+
+agy-dart mcp-config --host <generic|claude|codex|cursor|agy> --server <unified|fast|context> [--profile ...] [--tools ...] [--schema-compat ...] [--rules|--rules-only]
+```
+
+Direct Swarm/Subagent CLI & handy utilities:
+
+```bash
+agy-dart swarm-brief                    # Print <1 KB worker/subagent CLI cheat sheet
+agy-dart search <pattern> [--type text|regex|glob|symbol|git] [--path <dir>] [--glob <g>]
+agy-dart slice <file:start-end> [--outline <file>]
+agy-dart edit --path <file> --old <target> --new <repl> [--diff] [--dry-run] [--verify <cmd>]
+agy-dart check "<cmd1>" ["<cmd2>"] [--fail-fast]
+# All 4 direct CLI commands also accept --json, --json-b64, --from-file/--file, --stdin, --cwd, and --sandbox-tmp.
+
+agy-dart dashboard                      # Open the live dashboard standalone in a browser
+agy-dart audit cache --no-live          # Audit Prompt Cache config and workspace assets
+agy-dart audit quota                    # Check quota pool status
+agy-dart audit memory                   # Audit memory bank index and topics
+agy-dart audit harness --workspace .    # Static ablation audit for outdated prompt/hook scaffolding
+agy-dart audit retro --workspace .      # Bidirectional retro audit (ablation + skill candidates)
+agy-dart audit prefix-budget --json     # Inspect Turn-0 prefix budget & SHA-256 tool fingerprints
+agy-dart benchmark cache --local        # Replay recent local transcripts for cache hit metrics
+agy-dart outline <file>                 # Print a file's function/class map with line numbers
+```
+
+</details>
+
+## Supported Agents
+
+| Agent | Integration | What you get |
+| :--- | :--- | :--- |
+| [**Google Antigravity**](#how-to-install) | Native plugin | 5 hooks, 12 MCP tools, a live dashboard, a floating Dynamic Island, quota monitoring and session recovery |
+| [**OpenAI Codex**](#openai-codex) | [GTP-dart](gtp-dart/README.md) or [CLI](#using-with-other-ai-tools-cli) | The standalone plugin adds local log search, thread-specific checkpoints and an optional read-only Windows display |
+| [**Claude Code**](#using-with-other-ai-tools-cli) | `--target claude` | The `fast` and `context` MCP servers, with restore records for uninstall |
+| [**DeepSeek Harness**](#using-with-other-ai-tools-cli) | `--target dsh` | Session-aware search and optional MCP-only installation |
+
+## What It Solves
+
+In **Antigravity**, you can keep working in the same chat while agy-dart handles the following tasks.
+
+- **Read less output.** Batch searches, read specific line ranges and check several edits together. Search indexed logs locally when you need more detail.
+- **Watch the cache.** The side panel shows the expiry countdown and the last 15 turns of cache activity. Automatic keepalive is opt-in.
+- **Pick up after a break.** Review changed files and unresolved checks after `/compact`, or copy a handoff into a new chat if the current one stalls.
+- **Track quota use.** Spot repeated background reviews in local logs and block empty idle notifications while letting task results through.
+
+<details>
+<summary>How the Antigravity plugin works</summary>
+
+### 1. Combine small steps into fewer turns
+When the AI needs to search several terms, it runs them in one batch; when it edits multiple files, it edits them together and runs checks in the same step instead of resending your entire chat history turn after turn.
+
+### 2. Block noisy output & read large files smartly
+If a test run dumps 3,000 lines of logs, the plugin passes only the key failure lines to the AI (e.g., line 42 failed, the other 199 passed) and keeps the full log locally for lookup. On huge code files, it hands over a line-numbered outline first so the AI reads only the lines it needs.
+
+### 3. Monitor cache & keep it warm on demand
+The plugin keeps the controllable start of each request steady and cuts down repeated reads of unchanged files; actual cache hit rates still depend on how Antigravity builds requests and how the backend caches them (if you use a dynamic rotating proxy, pinning a single exit node is a useful controlled check). Automatic warming and expiry desktop alerts start off; once enabled, the default limit is 1 warm-up per chat until your next message, and both the count and interval can be changed in the panel.
+
+### 4. Right-sidebar dashboard & crash/hang rescue
+See at a glance how much context space is left, how many minutes until cache expiry, and how much noise has been blocked. With multiple project windows open, if a background chat runs low on context or gets stuck spinning with zero output, a desktop alert names that project and chat — click it to jump right there. If a chat stalls or hits the limit, copy a progress summary in one click and continue in a fresh chat.
+
+### 5. Catch silent background quota burn (Safety Monitor)
+Antigravity can occasionally re-review long chats in the background and quietly burn through your 5-hour quota or trigger 429 errors. The plugin watches local logs automatically (and keeps history even if a restart wipes the log): when everything is calm it stays collapsed to one quiet line; if a burn burst or quota cliff hits, the panel expands in plain language and gives you a one-click **Pack Progress & New Chat** button to stop the bleed.
+
+### Other built-in features
+1. **Keep your place after `/compact`**: Tracks modified files, latest test/build status, and saved reference IDs in the background so the AI picks right back up after compacting.
+2. **Local search for long docs & web pages**: Saves multi-thousand-word docs or web pages locally by section and pulls only matching snippets by keyword.
+3. **Filter huge logs & tables locally first**: On multi-MB logs, CSVs, or huge JSON dumps, the AI runs a quick local script to summarize (e.g., top 5 failing endpoints) and brings only the answer into chat; big JSON blobs automatically surface error rows.
+4. **Workspace map on new chats**: Gives the AI a compact folder layout, script list, and core-file overview as soon as a new chat starts.
+5. **Loop warnings**: Shows a UI-only note (never injected into model context) when the AI gets stuck in `edit → fail → revert → fail` cycles.
+6. **Secret masking & sensitive-file protection**: Masks API keys and tokens in logs or web pages, blocks accidental reads of `.env` files when configured, and stops untrusted Git configs from running external commands.
+7. **Keep tool replies under 8.8 KB**: Antigravity spills tool replies above ~10 KB into a temp file that costs an extra read turn; the plugin stays inside 8.8 KB and shifts leftover space from short passing checks to real error stack traces.
+8. **Usage breakdown & inline diagnostic cards**: Inspect how much context goes to file reads, terminal output, or subagents, view 15-turn cache trends, see interactive inline cards when running `ctx_stats` / `ctx_doctor` (with one-click jump pills to open the side panel on Antigravity `v2.35.1+`), or replay past chats via CLI to estimate cache hits and warming cost.
+9. **Plays nicely with your Skills + Cache & Quota Audits**: Your Skills handle workflows while `agy-dart` quietly guards file reads, trims logs, and watches cache underneath; run `agy-dart audit cache --no-live` or `agy-dart audit quota` to inspect cache status and quota pools.
+
+</details>
+
+<details>
+<summary>Architecture and engineering checks</summary>
+
+[![CI](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml/badge.svg?branch=next%2Fgo-v2)](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-98F5FF.svg)](LICENSE)
+[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
+[![Go 1.27.1+ Pure Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
+    <img alt="agy-dart architecture" src="assets/architecture-dark.svg" width="860" />
+  </picture>
+</p>
+
+<p align="center">
+  <img alt="Before vs With agy-dart comparison" src="assets/demo-comparison.svg" width="860" />
+</p>
+
+[Engineering brief](AI_REVIEW_BRIEF.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+</details>
+
+## MCP Tools & Permissions
+
+Default `fast-eager` mode loads the 4 high-frequency `agy-dart_fast` tools upfront and lazy-loads the 8 `agy-dart_context` tools on demand.
+
+| Server | Tool | Purpose |
+| :--- | :--- | :--- |
+| **`agy-dart_fast`** | `batch_search` | Batch text, regex, symbol, related, glob and Git searches in one bounded response |
+| **`agy-dart_fast`** | `apply_edits` | Apply edits across files and optionally run a verification command |
+| **`agy-dart_fast`** | `read_slices` | Read bounded line ranges or line-numbered code outlines without dumping whole files |
+| **`agy-dart_fast`** | `run_checks` | Run short local checks/tests with smart noise trimming and error preservation |
+| **`agy-dart_context`** | `ctx_execute` | Run short local scripts with a filtered environment to summarize huge logs, JSON, or CSVs before returning to chat |
+| **`agy-dart_context`** | `ctx_index` / `ctx_search` | Index long docs, logs, or URLs (with SSRF DNS pinning & secret redaction) into SQLite FTS5 and retrieve matching snippets |
+| **`agy-dart_context`** | `ctx_batch` | Combine multiple local index/search/stats lookups into one call |
+| **`agy-dart_context`** | `ctx_resume` | Restore post-compaction checkpoints, modified files, unresolved failures, and user constraints |
+| **`agy-dart_context`** | `ctx_stats` / `ctx_doctor` / `ctx_purge` | Inspect token/cache breakdown, diagnose install health, or purge local session indexes |
+
+## How to Update
+
+Before updating the Go plugin, back up the plugin directory and `~/.agy-dart`, then quit the host. For a global installation, rerun the [one-line installer](#how-to-install). For a single project, use the new binary to run `install --project` from the project root. For other tools, keep the original [`--target` option](#using-with-other-ai-tools-cli). Restart the host after updating.
+
+- **Manual updates from 1.x** · If you only check for updates, select **Check Update** and **Update Now**. If you get v1.22.18 first, restart Antigravity and repeat for Go. Keep the panel open while it downloads and verifies the binary, then restart Antigravity. Reopen the panel to retry a failed download. For versions before v1.14.0, custom paths, secondary copies or panels that cannot read the `main` manifest, [install Go manually](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6).
+- **Rollback** · Turn off automatic installation first to prevent another upgrade. Then uninstall Go and reinstall [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17).
 
 ## Settings
 
@@ -143,8 +268,6 @@ Everyday switches live right in the **agy-dart Context** side panel:
 - **Auto-Keepalive (off by default)**: Turn it on for the current chat in the panel, or click **Warm 1×** next to the countdown anytime for a single manual ping. Use **Global Warm** to set the default count and schedule (**Auto**, **Fixed 4 / 9 / 15 min**, or **Custom 1–60 min**). Turning warming off for a chat also silences its expiry and limit alerts.
   > Note: Each warm-up asks the model for a short `OK` reply and uses input tokens (or the full conversation if the cache already expired).
 - **Desktop alerts (off by default)**: Cache expiry, stalled-chat alerts, and background quota burn alerts (**Burn Alert: OFF/ON**) all start off and can be toggled individually.
-- **Manual updates from 1.x** · If you only check for updates, select **Check Update** and **Update Now**. If you get v1.22.18 first, restart Antigravity and repeat for Go. Keep the panel open while it downloads and verifies the binary, then restart Antigravity. Reopen the panel to retry a failed download. For versions before v1.14.0, custom paths, secondary copies or panels that cannot read the `main` manifest, [install Go manually](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.6).
-- **Rollback** · Turn off automatic installation first to prevent another upgrade. Then uninstall Go and reinstall [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17).
 - **Other panel controls**: Pause protection, clear old local data, and adjust file-size limits directly in the panel.
 - **Thinking-token burn alert (`~/.agy-dart/config.json` / `AGY_DART_*`)**: When opt-in `cacheWatchInlineAlerts` is enabled, `PreInvocation` emits a single-shot zero-prefix-pollution notice if a high-reasoning model's thinking tokens and cost share exceed thresholds (`thinkingBurnAlert`: `true` via `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`, `thinkingBurnMinTokens`: `30000` via `AGY_DART_THINKING_BURN_MIN_TOKENS`, `thinkingBurnMinCostSharePct`: `60` via `AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`).
 - **Mini companion window (`popoutBrowser`, Windows & macOS Native Dynamic Island + browser fallback)**: In `auto` mode, Windows x64 and ARM64 open the frameless Dynamic Island built into `agy-dart.exe` itself (`agy-dart island`: pure-Go Win32 + Direct2D + DirectWrite, nothing to download, no console window; a companion browser opens instead if the process cannot be started), featuring a hovering pill ↔ concentric rounded card with a horizontal context thermometer gauge and 16 synced themes — 8 palettes × Light/Dark; macOS launches a zero-dependency native `NSPanel + WKWebView` Dynamic Island (`popout-island-mac.js`) with collapsed-capsule ↔ expanded-card morphing, live always-on-top & Antigravity-only visibility (`hostOnly`), native `NSPasteboard` copy, live SSE 16-theme/comic-HUD/language sync, `flock` single-instance locking, parent-PID orphan cleanup, and early-crash fallback; Linux, native launch failures, or explicit browser modes fall back smoothly to Edge / Chrome / Brave / Chromium `--app=` or **Firefox** (isolated profile at `~/.agy-dart/popout-profile/firefox`). On Windows, it also queries `App Paths` in the registry to detect browsers installed on custom drives (D:/E:/etc.), and portable/custom executables can be configured via `"popoutBrowserPath"` in `~/.agy-dart/config.json` or `AGY_DART_POPOUT_BROWSER_PATH`. Values for `popoutBrowser` / `AGY_DART_POPOUT_BROWSER`: `auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default` (or `agy-dart popout --browser`).
@@ -204,53 +327,6 @@ Repo-local configs (`.agy-dart/config.json` or `.agents/agy-dart.json`) are stri
 
 See [CHANGELOG.md](./CHANGELOG.md) for full release history (Chinese: [CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)).
 
-## Using with Other AI Tools (CLI)
-
-`agy-dart` installs for Antigravity by default and can also target other coding tools (saving a restore record in `~/.agy-dart/` so uninstalling cleanly puts your original config back):
-
-```bash
-agy-dart install                        # Install for Antigravity (default)
-agy-dart install --target dsh           # Install for DeepSeek Harness (optional --profile <name> or --mcp-only)
-agy-dart install --target claude        # Install for Claude Code
-agy-dart install --target codex         # Install for Codex
-agy-dart install --bin-shim             # Opt-in PATH shim in ~/.local/bin (override with --bin-shim-dir <dir>)
-agy-dart uninstall --bin-shim           # Uninstall the plugin and also remove agy-dart-managed PATH shims
-```
-
-Portable MCP server & config options:
-
-```bash
-agy-dart mcp <fast|context|unified> --profile <full|readonly|minimal> --tools <list> --schema-compat <standard|minimal>
-# Env fallbacks: AGY_DART_TOOLS, AGY_DART_SCHEMA_COMPAT
-# When both --profile and --tools are set, --tools is validated against --profile (disallowed mutating tools fail under readonly).
-# --schema-compat minimal strips JSON Schema range/additionalProperties keywords from tools/list.
-
-agy-dart mcp-config --host <generic|claude|codex|cursor|agy> --server <unified|fast|context> [--profile ...] [--tools ...] [--schema-compat ...] [--rules|--rules-only]
-```
-
-Direct Swarm/Subagent CLI & handy utilities:
-
-```bash
-agy-dart swarm-brief                    # Print <1 KB worker/subagent CLI cheat sheet
-agy-dart search <pattern> [--type text|regex|glob|symbol|git] [--path <dir>] [--glob <g>]
-agy-dart slice <file:start-end> [--outline <file>]
-agy-dart edit --path <file> --old <target> --new <repl> [--diff] [--dry-run] [--verify <cmd>]
-agy-dart check "<cmd1>" ["<cmd2>"] [--fail-fast]
-# All 4 direct CLI commands also accept --json, --json-b64, --from-file/--file, --stdin, --cwd, and --sandbox-tmp.
-
-agy-dart dashboard                      # Open the live dashboard standalone in a browser
-agy-dart audit cache --no-live          # Audit Prompt Cache config and workspace assets
-agy-dart audit quota                    # Check quota pool status
-agy-dart audit memory                   # Audit memory bank index and topics
-agy-dart audit harness --workspace .    # Static ablation audit for outdated prompt/hook scaffolding
-agy-dart audit retro --workspace .      # Bidirectional retro audit (ablation + skill candidates)
-agy-dart audit prefix-budget --json     # Inspect Turn-0 prefix budget & SHA-256 tool fingerprints
-agy-dart benchmark cache --local        # Replay recent local transcripts for cache hit metrics
-agy-dart outline <file>                 # Print a file's function/class map with line numbers
-```
-
----
-
 <details>
 <summary><strong>Developer Local Checks (for contributors)</strong></summary>
 
@@ -301,6 +377,8 @@ While `agy-dart` protects your **token budget, KV cache, and 5-hour quota**, its
 
 ## Community & Custom Workflows
 
+- [**Join the agy-dart group on Telegram**](https://t.me/+dAuPPgKky0FmMDg1) to ask about setup and share tips for saving context.
+- Open a [GitHub issue](https://github.com/zou172866/Antigravity-agy-dart/issues) for bugs, compatibility reports or benchmarks.
 - **Developer Community (QQ Group & WeChat)**:
   - **QQ Group**: **`1131633447`** (direct join for AI coding efficiency & Agent workflow discussions);
   - **WeChat Group**: Add WeChat **`zhijianzhizou`** (note `Antigravity` or `agy`) for quota-saving tips, multi-agent setups, and release updates.
