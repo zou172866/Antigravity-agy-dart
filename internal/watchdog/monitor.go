@@ -171,7 +171,6 @@ type Monitor struct {
 	readTailFn    func(path pathutil.Abs, maxBytes int64) (transcript.Tail, error)
 	nowWallMs     func() int64
 	nowMono       func() time.Duration
-	monoOrigin    time.Time
 	staleLeaseMs  int64
 	orphanTurn0Ms int64
 
@@ -208,9 +207,9 @@ func New(deps Deps) *Monitor {
 	if nowWall == nil {
 		nowWall = func() int64 { return time.Now().UnixMilli() }
 	}
-	origin := time.Now()
 	nowMono := deps.NowMono
 	if nowMono == nil {
+		origin := time.Now()
 		nowMono = func() time.Duration { return time.Since(origin) }
 	}
 	staleMs := deps.StaleLeaseMs
@@ -227,7 +226,6 @@ func New(deps Deps) *Monitor {
 		readTailFn:      readTailFn,
 		nowWallMs:       nowWall,
 		nowMono:         nowMono,
-		monoOrigin:      origin,
 		staleLeaseMs:    staleMs,
 		orphanTurn0Ms:   orphanMs,
 		convMem:         make(map[identity.ConvID]*convMemState),
