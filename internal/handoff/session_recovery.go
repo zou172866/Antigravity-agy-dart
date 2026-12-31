@@ -216,14 +216,6 @@ type agedProbeProof struct {
 	Before   int64
 }
 
-func parseJSONStepMap(raw json.RawMessage) (map[string]any, bool) {
-	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return nil, false
-	}
-	return m, true
-}
-
 func stepBelongsToConv(m map[string]any, convID string) bool {
 	if isSubagentStepMap(m) {
 		return false
@@ -588,12 +580,6 @@ func VisibleCheckpoint(q store.Q, convID identity.ConvID, cp store.SessionCheckp
 	slotCopy.UnresolvedCount = len(remaining)
 	cpCopy.LastTest = &slotCopy
 	return cpCopy
-}
-
-// ExtractNativePlan uses the same receipt handling as automatic recovery.
-func ExtractNativePlan(txPath pathutil.Abs, convID string) (tasks []string, partial bool, found bool) {
-	data := reconcileMirroredTranscripts(txPath, "", convID)
-	return data.plan.tasks, data.plan.partial || data.incomplete, data.plan.found || data.incomplete
 }
 
 type planHistory struct {
