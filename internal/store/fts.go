@@ -2,6 +2,7 @@ package store
 
 import (
 	"agy-dart/internal/lazyre"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -383,27 +384,12 @@ func (db *DB) IndexContent(in IndexInput) (SourceRef, error) {
 }
 
 func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
-	sid := string(in.SessionID)
-	if sid == "" {
-		sid = "default"
-	}
-	wt := strings.TrimSpace(in.Worktree)
-	if wt == "" {
-		wt = "."
-	}
+	sid := cmp.Or(string(in.SessionID), "default")
+	wt := cmp.Or(strings.TrimSpace(in.Worktree), ".")
 	normWt := normalizeWorktreeForMatch(wt)
-	ag := in.Agent
-	if ag == "" {
-		ag = "antigravity"
-	}
-	kind := in.Kind
-	if kind == "" {
-		kind = "content"
-	}
-	lbl := in.Label
-	if lbl == "" {
-		lbl = "untitled"
-	}
+	ag := cmp.Or(in.Agent, "antigravity")
+	kind := cmp.Or(in.Kind, "content")
+	lbl := cmp.Or(in.Label, "untitled")
 
 	h := sha256.New()
 	_, _ = io.WriteString(h, in.Content)
@@ -718,10 +704,7 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 	if scope != "all" && scope != "worktree" {
 		scope = "session"
 	}
-	sid := strings.TrimSpace(string(s.SessionID))
-	if sid == "" {
-		sid = "default"
-	}
+	sid := normSessionID(s.SessionID)
 	isAnon := sid == "default" || strings.HasPrefix(sid, "workspace:")
 	wt := strings.TrimSpace(s.Worktree)
 	wtNorm := normalizeWorktreeForMatch(wt)
@@ -1417,10 +1400,7 @@ func (q Q) ChunkWindow(req ChunkWindowQuery) (*ChunkWindowResult, error) {
 	if scope != "all" && scope != "worktree" {
 		scope = "session"
 	}
-	effSid := strings.TrimSpace(string(req.SessionID))
-	if effSid == "" {
-		effSid = "default"
-	}
+	effSid := normSessionID(req.SessionID)
 	effWtNorm := normalizeWorktreeForMatch(req.Worktree)
 	sameWorkspace := q.matchesWorktree(src.worktree, effWtNorm)
 	memSids := computeWorkspaceMemorySessionIDs(req.Worktree)
@@ -1527,10 +1507,7 @@ func (q Q) RecentSourcesSince(sessionID identity.SessionID, limit int, since int
 	if limit <= 0 {
 		limit = 5
 	}
-	sid := strings.TrimSpace(string(sessionID))
-	if sid == "" {
-		sid = "default"
-	}
+	sid := normSessionID(sessionID)
 	var rows *sql.Rows
 	var err error
 	if since > 0 {
@@ -1597,40 +1574,23 @@ func (q Q) ClaimReplyStats(owner identity.ConvID, realDir, tool, text string, no
 
 func (q Q) RecordEvent(e Event) (int64, error) {
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
-	sid := string(e.SessionID)
-	if sid == "" {
-		sid = "default"
-	}
-	wt := e.Worktree
-	if wt == "" {
-		wt = "."
-	}
-	ag := e.Agent
-	if ag == "" {
-		ag = "antigravity"
-	}
-	kind := e.Kind
-	if kind == "" {
-		kind = "tool"
-	}
+	sid := cmp.Or(string(e.SessionID), "default")
+	wt := cmp.Or(e.Worktree, ".")
+	ag := cmp.Or(e.Agent, "antigravity")
+	kind := cmp.Or(e.Kind, "tool")
 	okInt := 0
 	if e.OK {
 		okInt = 1
 	}
-	var exitCode sql.NullInt64
+	var exitCode int64
 	if e.ExitCode != nil {
-		exitCode = sql.NullInt64{Int64: int64(*e.ExitCode), Valid: true}
-	} else if e.OK {
-		exitCode = sql.NullInt64{Int64: 0, Valid: true}
-	} else {
-		exitCode = sql.NullInt64{Int64: 1, Valid: true}
+		exitCode = int64(*e.ExitCode)
+	} else if !e.OK {
+		exitCode = 1
 	}
 
 	nullStr := func(s string) sql.NullString {
-		if s == "" {
-			return sql.NullString{}
-		}
-		return sql.NullString{String: s, Valid: true}
+		return sql.NullString{String: s, Valid: s != ""}
 	}
 
 	outBytes := e.ReturnedBytes
@@ -1697,10 +1657,7 @@ func (q Q) RecentEventsSince(sessionID identity.SessionID, limit int, since int6
 	if limit <= 0 {
 		limit = 5
 	}
-	sid := strings.TrimSpace(string(sessionID))
-	if sid == "" {
-		sid = "default"
-	}
+	sid := normSessionID(sessionID)
 	var rows *sql.Rows
 	var err error
 	const cols = `seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code,
