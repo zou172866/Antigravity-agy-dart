@@ -565,21 +565,9 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 		sourceHint = " partial output, not indexed"
 	}
 
-	reserveFooter := 240
-	if l := 160 + len(r.ID) + len(sourceHint); l > reserveFooter {
-		reserveFooter = l
-	}
-	jsonCrushThreshold := maxBytes - 300
-	if jsonCrushThreshold < 512 {
-		jsonCrushThreshold = 512
-	}
-	crushBudget := maxBytes - reserveFooter
-	if crushBudget < 256 {
-		crushBudget = 256
-	}
-	if crushBudget > maxBytes {
-		crushBudget = maxBytes
-	}
+	reserveFooter := max(240, 160+len(r.ID)+len(sourceHint))
+	jsonCrushThreshold := max(512, maxBytes-300)
+	crushBudget := min(maxBytes, max(256, maxBytes-reserveFooter))
 
 	opts := &FilterOptions{
 		Command:  inOpts.Command,
@@ -655,20 +643,10 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 			reserve = 200
 		}
 		reserve += len(r.ID) + len(strings.Join(notes, ", ")) + len(sourceHint)
-		if reserve < reserveFooter {
-			reserve = reserveFooter
-		}
-		avail := maxBytes - reserve
-		if avail < 0 {
-			return 0
-		}
-		return avail
+		return max(0, maxBytes-max(reserve, reserveFooter))
 	}
 	buildFooter := func(filteredBytes int, notes []string, isTruncated bool) string {
-		saved := rawBytes - filteredBytes
-		if saved < 0 {
-			saved = 0
-		}
+		saved := max(0, rawBytes-filteredBytes)
 		pct := 0
 		if rawBytes > 0 {
 			pct = int(math.Round(float64(saved) * 100.0 / float64(rawBytes)))
@@ -711,12 +689,8 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 				if withinBudget {
 					candFooter := buildFooter(len(candBody), candNotes, false)
 					candFinal := fitBodyWithFooter(candBody, candFooter, utf8cap.Budget(maxBytes), keepTail)
-					p0Saved := rawBytes - len(diagSource)
-					if p0Saved < 0 {
-						p0Saved = 0
-					}
 					var baseline string
-					if !inOpts.PartialOutput && len(opts.Notes) == 0 && p0Saved < 256 {
+					if !inOpts.PartialOutput && len(opts.Notes) == 0 && rawBytes-len(diagSource) < 256 {
 						baseline = fitBudget(diagSource, utf8cap.Budget(maxBytes))
 					} else {
 						p0Footer := buildFooter(len(diagSource), opts.Notes, false)
@@ -744,12 +718,10 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 
 	bodyBudget := computeBodyBudgetFor(opts.Notes)
 
-	templateFolded := false
 	skipTemplateFold := diagGrouped || r.ID == "git-diff" || r.ID == "git-status"
 	if !crushedJSON && !skipTemplateFold && len(filtered) > bodyBudget && !checkFilteredJSON() {
 		if tpl := CollapseRepetitiveLogTemplates(filtered); tpl.Folded {
 			filtered = tpl.Text
-			templateFolded = true
 			truncated = true
 			opts.Notes = append(opts.Notes, "template-folded")
 			bodyBudget = computeBodyBudgetFor(opts.Notes)
@@ -771,16 +743,7 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 			failureBudget := bodyBudget
 			if len(directives) > 0 {
 				filtered = StripTapDirectiveBlocks(filtered)
-				tapReserve := bodyBudget - 450
-				if fifth := bodyBudget / 5; fifth < tapReserve {
-					tapReserve = fifth
-				}
-				if directiveBytes+1 < tapReserve {
-					tapReserve = directiveBytes + 1
-				}
-				if tapReserve < 0 {
-					tapReserve = 0
-				}
+				tapReserve := max(0, min(bodyBudget-450, bodyBudget/5, directiveBytes+1))
 				failureBudget = bodyBudget - tapReserve
 			}
 			if anchored, ok := CompactFailureWithErrorAnchors(filtered, failureBudget); ok {
@@ -832,16 +795,12 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 	}
 
 	filteredBytes := len(filtered)
-	savedBytes := rawBytes - filteredBytes
-	if savedBytes < 0 {
-		savedBytes = 0
-	}
-	wasFiltered := inOpts.PartialOutput || truncated || crushedJSON || templateFolded || diagGrouped || savedBytes >= 256 || len(opts.Notes) > 0
-	if wasFiltered {
+	footerRequired := inOpts.PartialOutput || truncated || crushedJSON || diagGrouped || len(opts.Notes) > 0
+	if footerRequired || rawBytes-filteredBytes >= 256 {
 		footer := buildFooter(filteredBytes, opts.Notes, truncated)
 		preserveTail := keepTail || (!r.Custom && !crushedJSON)
 		withFooter := fitBodyWithFooter(filtered, footer, utf8cap.Budget(maxBytes), preserveTail)
-		if exitCode == 0 && !inOpts.PartialOutput && !truncated && !crushedJSON && !templateFolded && !diagGrouped && len(opts.Notes) == 0 && cleanedBytes <= maxBytes && utf8cap.EscapedLen(cleaned) <= maxBytes {
+		if exitCode == 0 && !footerRequired && cleanedBytes <= maxBytes && utf8cap.EscapedLen(cleaned) <= maxBytes {
 			baseline := fitBudget(cleaned, utf8cap.Budget(maxBytes))
 			if len(withFooter) >= len(baseline) {
 				return baseline
