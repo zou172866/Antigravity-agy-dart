@@ -123,6 +123,7 @@ agy-dart install                        # 装到 Antigravity（默认）
 agy-dart install --target dsh           # 装到 DeepSeek Harness（可选 --profile <名称> 或 --mcp-only）
 agy-dart install --target claude        # 装到 Claude Code
 agy-dart install --target codex         # 装到 Codex
+agy-dart install --target opencode      # 装到 OpenCode V2（加 --mcp-only 可跳过插件）
 agy-dart install --bin-shim             # 可选在 ~/.local/bin 创建 PATH 快捷入口（可用 --bin-shim-dir <目录> 覆盖）
 agy-dart uninstall --bin-shim           # 卸载插件并一并移除带 agy-dart 标记的 PATH 快捷入口
 ```
@@ -170,6 +171,7 @@ agy-dart outline <文件>                 # 查看大文件的函数/类目录�
 | [**OpenAI Codex**](gtp-dart/README.md) | [GTP-dart 独立插件](gtp-dart/README.md#安装-codex-插件) 或 [命令行](#在其他-ai-工具里使用cli-命令行) | 独立插件提供本地日志检索、按线程保存的检查点和可选的 Windows 只读灵动岛 |
 | [**Claude Code**](#在其他-ai-工具里使用cli-命令行) | `--target claude` | 接入 `fast` 和 `context` 两个 MCP 服务，卸载时可还原配置 |
 | [**DeepSeek Harness**](#在其他-ai-工具里使用cli-命令行) | `--target dsh` | 按会话检索，也可选择只安装 MCP 服务 |
+| [**OpenCode**](#在其他-ai-工具里使用cli-命令行) | `--target opencode` | 提供 MCP 工具，配套插件支持按会话检索和精简命令输出 |
 
 ## 这个插件能帮你干什么？
 
@@ -185,6 +187,8 @@ agy-dart outline <文件>                 # 查看大文件的函数/类目录�
 
 ### 1. 合并零碎操作，少跑冤枉轮次
 AI 要搜好几个关键词时一次同时搜完，要改多个文件时一次改完并顺手跑测试，不用把整段聊天记录反复发好几轮。
+
+在单个文件里搜文本或正则时，把 `path` 设为文件路径。如果 `batch_search` 返回 `[Resume]`，把后面的游标填入 `queries[i].cursor` 就能接着查。文件改过后要重新搜索。明确指定 `dist/**/*.js` 也能搜到构建产物，项目自己的忽略规则仍然生效。
 
 ### 2. 挡住刷屏废话，大文件先看目录
 跑一次测试吐出 3000 行日志，插件只挑关键报错给 AI（比如第 42 行失败，其余 199 个通过），完整原文存本地随时可查。遇到几千行的大代码文件，先免费递上带行号的目录，AI 只挑要改的那几十行去读。
@@ -252,6 +256,7 @@ Go v2.0.5 和 v2.0.6 的内置面板仍读取旧版清单。请从 [v2.0.7 发�
   > 说明：每次续温都会让模型回一个 `OK` 并消耗一点输入额度；如果缓存其实已经过期，会重新处理一遍整段历史。
 - **桌面弹窗提醒（默认关闭）**：缓存临期、任务卡死、后台偷烧额度（**偷烧弹窗提醒**）的桌面弹窗全默认关闭，按需在面板里单独打开。
 - **其他开关**：暂停保护、清理旧记录、调整文件读取大小上限，都可以在面板里直接改。
+- **后台任务日志。** 开启 `stallWatchdog` 后，打开的面板每 10 秒最多检查一次当前对话的日志大小和修改时间。日志仍在变化且达到 5 MiB 时显示提醒，连续两次变化且达到 10 MiB 时升级提醒。可在 `~/.agy-dart/config.json` 里调整 `watchdogTaskLogWarnBytes` 和 `watchdogTaskLogCriticalBytes`，两项都设为 0 就会关闭这项检查。
 - **高推理思考烧额提醒（`~/.agy-dart/config.json` / `AGY_DART_*`）**：开启可选内联横幅 `cacheWatchInlineAlerts` 后，当高推理模型的思考 Token 与成本占比双达标时，`PreInvocation` 会单次触发零前缀污染提示（`thinkingBurnAlert` 默认 `true`，环境变量 `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`；`thinkingBurnMinTokens` 默认 `30000`，`AGY_DART_THINKING_BURN_MIN_TOKENS`；`thinkingBurnMinCostSharePct` 默认 `60`，`AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`）。
 - **悬浮小窗形态与浏览器兜底（Windows 内置 / macOS 原生 `NSPanel` 灵动岛与浏览器兜底）**：`auto` 模式下 Windows x64 与 ARM64 直接打开 **`agy-dart.exe` 内置的无边框灵动岛**（`agy-dart island` 子命令，纯 Go 实现的 Win32 + Direct2D + DirectWrite，无需下载、不弹控制台窗口；进程无法启动时改用系统伴侣浏览器），平时收起成极简胶囊、悬停或点击平滑展开同心圆角卡片，内置横向玻璃温度计进度条与 16 套同步配色：8 套色板 × 浅色/深色；macOS 默认拉起零依赖原生 `NSPanel + WKWebView` 灵动岛（`popout-island-mac.js`，内置胶囊收起 ↔ 展开卡片、动态置顶、仅 Antigravity 内显示、原生剪贴板、SSE 实时双语/16 套配色与美漫切角同步、`flock` 单实例锁、父进程防孤儿与早崩自动回退）；Linux、原生启动失败或手动指定浏览器时自动无缝回退至 Edge / Chrome / Brave / Chromium `--app=` 或 **Firefox**（独立配置档 `~/.agy-dart/popout-profile/firefox`）。Windows 同时支持注册表 `App Paths` 识别非 C 盘浏览器及 `popoutBrowserPath` 自定义路径；`popoutBrowser` / `AGY_DART_POPOUT_BROWSER` 可选值：`auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default`（命令行支持 `agy-dart popout --browser`）。
 

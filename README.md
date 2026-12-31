@@ -125,6 +125,7 @@ agy-dart install                        # Install for Antigravity (default)
 agy-dart install --target dsh           # Install for DeepSeek Harness (optional --profile <name> or --mcp-only)
 agy-dart install --target claude        # Install for Claude Code
 agy-dart install --target codex         # Install for Codex
+agy-dart install --target opencode      # OpenCode V2 (add --mcp-only to skip the plugin)
 agy-dart install --bin-shim             # Opt-in PATH shim in ~/.local/bin (override with --bin-shim-dir <dir>)
 agy-dart uninstall --bin-shim           # Uninstall the plugin and also remove agy-dart-managed PATH shims
 ```
@@ -172,6 +173,7 @@ agy-dart outline <file>                 # Print a file's function/class map with
 | [**OpenAI Codex**](#openai-codex) | [GTP-dart](gtp-dart/README.md) or [CLI](#using-with-other-ai-tools-cli) | The standalone plugin adds local log search, thread-specific checkpoints and an optional read-only Windows display |
 | [**Claude Code**](#using-with-other-ai-tools-cli) | `--target claude` | The `fast` and `context` MCP servers, with restore records for uninstall |
 | [**DeepSeek Harness**](#using-with-other-ai-tools-cli) | `--target dsh` | Session-aware search and optional MCP-only installation |
+| [**OpenCode**](#using-with-other-ai-tools-cli) | `--target opencode` | MCP tools and a plugin for session-aware search and command output filtering |
 
 ## What It Solves
 
@@ -187,6 +189,8 @@ In **Antigravity**, you can keep working in the same chat while agy-dart handles
 
 ### 1. Combine small steps into fewer turns
 When the AI needs to search several terms, it runs them in one batch; when it edits multiple files, it edits them together and runs checks in the same step instead of resending your entire chat history turn after turn.
+
+For a single-file text or regex search, set `path` to the file. If `batch_search` returns a `[Resume]` cursor, copy it into `queries[i].cursor` to continue. Restart the search if the file changes. An explicit glob such as `dist/**/*.js` includes generated files unless project ignore rules exclude them.
 
 ### 2. Block noisy output & read large files smartly
 If a test run dumps 3,000 lines of logs, the plugin passes only the key failure lines to the AI (e.g., line 42 failed, the other 199 passed) and keeps the full log locally for lookup. On huge code files, it hands over a line-numbered outline first so the AI reads only the lines it needs.
@@ -270,6 +274,7 @@ Everyday switches live right in the **agy-dart Context** side panel:
   > Note: Each warm-up asks the model for a short `OK` reply and uses input tokens (or the full conversation if the cache already expired).
 - **Desktop alerts (off by default)**: Cache expiry, stalled-chat alerts, and background quota burn alerts (**Burn Alert: OFF/ON**) all start off and can be toggled individually.
 - **Other panel controls**: Pause protection, clear old local data, and adjust file-size limits directly in the panel.
+- **Task logs.** With `stallWatchdog` enabled, the open panel checks the selected chat's log sizes and modification times at most once every 10 seconds. It warns when a changing log reaches 5 MiB and escalates at 10 MiB after two consecutive changes. Set `watchdogTaskLogWarnBytes` and `watchdogTaskLogCriticalBytes` in `~/.agy-dart/config.json` to adjust the thresholds. Set both to zero to disable these checks.
 - **Thinking-token burn alert (`~/.agy-dart/config.json` / `AGY_DART_*`)**: When opt-in `cacheWatchInlineAlerts` is enabled, `PreInvocation` emits a single-shot zero-prefix-pollution notice if a high-reasoning model's thinking tokens and cost share exceed thresholds (`thinkingBurnAlert`: `true` via `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`, `thinkingBurnMinTokens`: `30000` via `AGY_DART_THINKING_BURN_MIN_TOKENS`, `thinkingBurnMinCostSharePct`: `60` via `AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`).
 - **Mini companion window (`popoutBrowser`, Windows & macOS Native Dynamic Island + browser fallback)**: In `auto` mode, Windows x64 and ARM64 open the frameless Dynamic Island built into `agy-dart.exe` itself (`agy-dart island`: pure-Go Win32 + Direct2D + DirectWrite, nothing to download, no console window; a companion browser opens instead if the process cannot be started), featuring a hovering pill ↔ concentric rounded card with a horizontal context thermometer gauge and 16 synced themes — 8 palettes × Light/Dark; macOS launches a zero-dependency native `NSPanel + WKWebView` Dynamic Island (`popout-island-mac.js`) with collapsed-capsule ↔ expanded-card morphing, live always-on-top & Antigravity-only visibility (`hostOnly`), native `NSPasteboard` copy, live SSE 16-theme/comic-HUD/language sync, `flock` single-instance locking, parent-PID orphan cleanup, and early-crash fallback; Linux, native launch failures, or explicit browser modes fall back smoothly to Edge / Chrome / Brave / Chromium `--app=` or **Firefox** (isolated profile at `~/.agy-dart/popout-profile/firefox`). On Windows, it also queries `App Paths` in the registry to detect browsers installed on custom drives (D:/E:/etc.), and portable/custom executables can be configured via `"popoutBrowserPath"` in `~/.agy-dart/config.json` or `AGY_DART_POPOUT_BROWSER_PATH`. Values for `popoutBrowser` / `AGY_DART_POPOUT_BROWSER`: `auto` / `island` / `firefox` / `edge` / `chrome` / `brave` / `chromium` / `default` (or `agy-dart popout --browser`).
 
