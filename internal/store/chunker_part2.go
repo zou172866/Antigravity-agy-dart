@@ -288,218 +288,121 @@ func chunkJSONArrayItems(arr []json.RawMessage, lineCount, maxBytes int) []Chunk
 	return chunks
 }
 
+// lineChunker emits consecutive ranges without copying the input line slice.
+type lineChunker struct {
+	lines  []string
+	chunks []Chunk
+	start  int
+	size   int // Includes one newline per line for the split thresholds.
+}
+
+// end is exclusive in lines and the one-based last line in the result.
+func (c *lineChunker) flush(end int, scope string) {
+	if end == c.start {
+		return
+	}
+	c.chunks = append(c.chunks, Chunk{
+		Scope:     scope,
+		Body:      strings.Join(c.lines[c.start:end], "\n"),
+		StartLine: c.start + 1,
+		EndLine:   end,
+	})
+	c.start = end
+	c.size = 0
+}
+
 func chunkJSONLLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	for idx, line := range lines {
-		lineNum := idx + 1
-		lb := len(line) + 1
-		if curBytes+lb > maxBytes && len(cur) > 0 {
-			chunks = append(chunks, Chunk{
-				Scope:     fmt.Sprintf("records %d-%d", curStart, lineNum-1),
-				Body:      strings.Join(cur, "\n"),
-				StartLine: curStart,
-				EndLine:   lineNum - 1,
-			})
-			cur = []string{line}
-			curStart = lineNum
-			curBytes = lb
-		} else {
-			if len(cur) == 0 {
-				curStart = lineNum
-			}
-			cur = append(cur, line)
-			curBytes += lb
+	c := lineChunker{lines: lines}
+	flush := func(end int) {
+		c.flush(end, fmt.Sprintf("records %d-%d", c.start+1, end))
+	}
+	for i, line := range lines {
+		size := len(line) + 1
+		if i > c.start && c.size+size > maxBytes {
+			flush(i)
 		}
+		c.size += size
 	}
-	if len(cur) > 0 {
-		chunks = append(chunks, Chunk{
-			Scope:     fmt.Sprintf("records %d-%d", curStart, len(lines)),
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   len(lines),
-		})
+	if c.start < len(lines) {
+		flush(len(lines))
 	}
-	return chunks
+	return c.chunks
 }
 
 func chunkYAMLLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
-		if strings.HasPrefix(line, "---") && len(cur) > 0 {
-			flush(lineNum - 1)
-			curStart = lineNum
-			curScope = ""
+	c := lineChunker{lines: lines}
+	scope := ""
+	for i, line := range lines {
+		if strings.HasPrefix(line, "---") && i > c.start {
+			c.flush(i, scope)
+			scope = ""
 		} else if m := yamlTopKeyRE.FindStringSubmatch(line); len(m) >= 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum - 1)
-				curStart = lineNum
+			if c.size >= maxBytes/2 {
+				c.flush(i, scope)
 			}
-			curScope = "key: " + m[1]
+			scope = "key: " + m[1]
 		}
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
+		c.size += len(line) + 1
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkTOMLINILines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	scope := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if m := tomlSectionHeaderRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 {
-				flush(lineNum - 1)
-			}
-			curStart = lineNum
-			curScope = "[" + m[1] + "]"
+			c.flush(i, scope)
+			scope = "[" + m[1] + "]"
 		}
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-		if trimmed == "" && curBytes >= maxBytes {
-			flush(lineNum)
-			curStart = lineNum + 1
+		c.size += len(line) + 1
+		if trimmed == "" && c.size >= maxBytes {
+			c.flush(i+1, scope)
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkHTMLXMLLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	scope := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if m := htmlOpenTagRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum - 1)
-				curStart = lineNum
+			if c.size >= maxBytes/2 {
+				c.flush(i, scope)
 			}
-			curScope = "<" + strings.ToLower(m[1]) + ">"
+			scope = "<" + strings.ToLower(m[1]) + ">"
 		}
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-		if htmlCloseTagRE.MatchString(trimmed) && curBytes >= maxBytes/2 {
-			flush(lineNum)
-			curStart = lineNum + 1
-			curScope = ""
+		c.size += len(line) + 1
+		if htmlCloseTagRE.MatchString(trimmed) && c.size >= maxBytes/2 {
+			c.flush(i+1, scope)
+			scope = ""
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkCSSLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	scope := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasSuffix(trimmed, "{") && len(cur) == 0 {
-			curScope = strings.TrimSpace(strings.TrimSuffix(trimmed, "{"))
+		if i == c.start && strings.HasSuffix(trimmed, "{") {
+			scope = strings.TrimSpace(strings.TrimSuffix(trimmed, "{"))
 		}
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-		if trimmed == "}" && curBytes >= maxBytes/2 {
-			flush(lineNum)
-			curStart = lineNum + 1
-			curScope = ""
+		c.size += len(line) + 1
+		if trimmed == "}" && c.size >= maxBytes/2 {
+			c.flush(i+1, scope)
+			scope = ""
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkLogLines(lines []string, maxBytes int) []Chunk {
@@ -567,59 +470,27 @@ func chunkLogLines(lines []string, maxBytes int) []Chunk {
 }
 
 func chunkDiffLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
+	c := lineChunker{lines: lines}
+	scope := ""
 	inHeader := false
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
-		if strings.HasPrefix(line, "diff --git ") {
-			flush(lineNum - 1)
-			curStart = lineNum
-			curScope = strings.TrimSpace(line)
+	for i, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") || (!inHeader && strings.HasPrefix(line, "--- a/")) {
+			c.flush(i, scope)
+			scope = strings.TrimSpace(line)
 			inHeader = true
-		} else if strings.HasPrefix(line, "--- a/") {
-			if !inHeader {
-				flush(lineNum - 1)
-				curStart = lineNum
-				curScope = strings.TrimSpace(line)
-				inHeader = true
-			}
 		} else if strings.HasPrefix(line, "@@ ") {
 			inHeader = false
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum - 1)
-				curStart = lineNum
+			if c.size >= maxBytes/2 {
+				c.flush(i, scope)
 			}
-			if curScope == "" || !strings.HasPrefix(curScope, "diff --git ") || len(cur) == 0 {
-				curScope = strings.TrimSpace(line)
+			if i == c.start || !strings.HasPrefix(scope, "diff --git ") {
+				scope = strings.TrimSpace(line)
 			}
 		}
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
+		c.size += len(line) + 1
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkProseLines(lines []string, maxBytes int) []Chunk {
