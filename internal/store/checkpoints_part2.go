@@ -152,7 +152,7 @@ func extractCompoundPassIdentitiesWithCwd(kind, name, cmd, cwdKey string) []chec
 	return ids
 }
 
-func extractCompoundFailUnresolved(kind string, slot VerificationSlot, cmd, cwd, baseWorktree, nowIso string) []UnresolvedFailure {
+func extractCompoundFailUnresolved(slot VerificationSlot, cmd, cwd, baseWorktree, nowIso string) []UnresolvedFailure {
 	trimmed := strings.TrimSpace(cmd)
 	clauses, hasOr := checkid.SplitShellClauses(trimmed)
 	if hasOr || len(clauses) <= 1 {

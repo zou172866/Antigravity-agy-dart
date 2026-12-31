@@ -565,64 +565,51 @@ func (q Q) recordVerificationSlot(sess identity.SessionID, v Verification, headC
 	} else if outcome == "fail" {
 		remainingPrior := filterUnresolved(existingFailures)
 		var newFailures []UnresolvedFailure
-		if len(v.FailedCommands) > 0 {
-			for _, fc := range v.FailedCommands {
-				fCmd := strings.TrimSpace(fc.Command)
-				fName := strings.TrimSpace(fc.Name)
-				fKind := checkid.ClassifyCheckKind(fName, fCmd)
-				fCwd := fc.Cwd
-				if fCwd == "" {
-					fCwd = effBase
-				}
-				fEffCwd := checkid.ResolveCommandCwd(fCmd, fCwd, v.Worktree)
-				fCwdKey := checkid.CheckDirectoryKey(fEffCwd, v.Worktree)
-				fID := ExtractCheckIdentityWithCwd(fKind, fName, fCmd, fCwdKey)
-				var fcExit *int
-				if fc.ExitCode != nil {
-					exitVal := *fc.ExitCode
-					fcExit = &exitVal
-				} else if !isBatch && len(v.FailedCommands) == 1 {
-					fcExit = slot.ExitCode
-				}
-				fcExcerpt := ""
-				if trimmedExcerpt := strings.TrimSpace(fc.FailureExcerpt); trimmedExcerpt != "" {
-					fcExcerpt = redactAndTruncate(trimmedExcerpt, 500)
-				} else if !isBatch && len(v.FailedCommands) == 1 {
-					fcExcerpt = slot.FailureExcerpt
-				}
-				ufSummary := slot.Summary
-				if fcExcerpt != "" && isBatch {
-					ufSummary = ""
-				}
-				fileScope := ""
-				if len(fCmd) >= 137 {
-					fileScope = checkid.CheckFileScope(fID)
-				}
-				itemSlot := VerificationSlot{
-					Name:           redactAndTruncate(fName, 60),
-					ExitCode:       fcExit,
-					FailureExcerpt: fcExcerpt,
-					SourceID:       slot.SourceID,
-				}
-				if v.RuleID != "run_checks" || !strings.ContainsAny(fCmd, "\r\n") {
-					if compoundFails := extractCompoundFailUnresolved(fKind, itemSlot, fCmd, fCwd, v.Worktree, nowIso); len(compoundFails) > 1 {
-						newFailures = append(newFailures, compoundFails...)
-						continue
-					}
-				}
-				newFailures = append(newFailures, UnresolvedFailure{
-					Kind:           fKind,
-					Name:           redactAndTruncate(fName, 60),
-					Command:        redactAndPreviewCmd(fCmd, 140, fID.CheckKey),
-					CheckKey:       fID.CheckKey,
-					ExitCode:       fcExit,
-					Summary:        ufSummary,
-					FailureExcerpt: fcExcerpt,
-					SourceID:       slot.SourceID,
-					FileScope:      fileScope,
-					At:             nowIso,
-				})
+		for _, fc := range v.FailedCommands {
+			fCmd := strings.TrimSpace(fc.Command)
+			fCwd := fc.Cwd
+			if fCwd == "" {
+				fCwd = effBase
 			}
+			var fcExit *int
+			if fc.ExitCode != nil {
+				exitVal := *fc.ExitCode
+				fcExit = &exitVal
+			}
+			fcExcerpt := redactAndTruncate(strings.TrimSpace(fc.FailureExcerpt), 500)
+			if v.RuleID != "run_checks" || !strings.ContainsAny(fCmd, "\r\n") {
+				itemSlot := VerificationSlot{ExitCode: fcExit, FailureExcerpt: fcExcerpt, SourceID: slot.SourceID}
+				if compoundFails := extractCompoundFailUnresolved(itemSlot, fCmd, fCwd, v.Worktree, nowIso); len(compoundFails) > 1 {
+					newFailures = append(newFailures, compoundFails...)
+					continue
+				}
+			}
+
+			fName := strings.TrimSpace(fc.Name)
+			fKind := checkid.ClassifyCheckKind(fName, fCmd)
+			fEffCwd := checkid.ResolveCommandCwd(fCmd, fCwd, v.Worktree)
+			fCwdKey := checkid.CheckDirectoryKey(fEffCwd, v.Worktree)
+			fID := ExtractCheckIdentityWithCwd(fKind, fName, fCmd, fCwdKey)
+			ufSummary := slot.Summary
+			if fcExcerpt != "" {
+				ufSummary = ""
+			}
+			fileScope := ""
+			if len(fCmd) >= 137 {
+				fileScope = checkid.CheckFileScope(fID)
+			}
+			newFailures = append(newFailures, UnresolvedFailure{
+				Kind:           fKind,
+				Name:           redactAndTruncate(fName, 60),
+				Command:        redactAndPreviewCmd(fCmd, 140, fID.CheckKey),
+				CheckKey:       fID.CheckKey,
+				ExitCode:       fcExit,
+				Summary:        ufSummary,
+				FailureExcerpt: fcExcerpt,
+				SourceID:       slot.SourceID,
+				FileScope:      fileScope,
+				At:             nowIso,
+			})
 		}
 		if v.MissingDetails {
 			if len(batchKeys) == 0 && len(batchIds) > 0 {
@@ -728,7 +715,7 @@ func (q Q) recordVerificationSlot(sess identity.SessionID, v Verification, headC
 				})
 			}
 		} else if len(v.FailedCommands) == 0 {
-			if compoundFails := extractCompoundFailUnresolved(kindName, slot, v.Command, v.Cwd, v.Worktree, nowIso); len(compoundFails) > 1 {
+			if compoundFails := extractCompoundFailUnresolved(slot, v.Command, v.Cwd, v.Worktree, nowIso); len(compoundFails) > 1 {
 				newFailures = append(newFailures, compoundFails...)
 			} else {
 				fullSingleCmd := strings.TrimSpace(v.Command)
