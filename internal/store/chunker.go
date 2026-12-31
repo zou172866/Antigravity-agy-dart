@@ -1202,180 +1202,94 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 }
 
 func chunkRubyLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
 	var stack []string
-
-	flush := func(endLine int, sc string) {
-		if len(cur) == 0 {
-			return
-		}
-		if sc == "" && len(stack) > 0 {
-			sc = strings.Join(stack, " > ")
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     sc,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if m := rubyClassModRE.FindStringSubmatch(trimmed); len(m) == 2 {
 			stack = append(stack, m[1])
 		} else if m := rubyDefRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum-1, "")
+			if c.size >= maxBytes/2 {
+				c.flush(i, strings.Join(stack, " > "))
 			}
 			stack = append(stack, "def "+m[1])
 		}
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
+		c.size += len(line) + 1
 		if trimmed == "end" && len(stack) > 0 {
-			closing := strings.Join(stack, " > ")
-			stack = stack[:len(stack)-1]
-			if len(stack) <= 1 && curBytes >= maxBytes/4 {
-				flush(lineNum, closing)
-				curStart = lineNum + 1
+			if len(stack) <= 2 && c.size >= maxBytes/4 {
+				c.flush(i+1, strings.Join(stack, " > "))
 			}
-		} else if trimmed == "" && curBytes >= maxBytes {
-			flush(lineNum, "")
-			curStart = lineNum + 1
+			stack = stack[:len(stack)-1]
+		} else if trimmed == "" && c.size >= maxBytes {
+			c.flush(i+1, strings.Join(stack, " > "))
 		}
 	}
-	flush(len(lines), "")
-	return chunks
+	c.flush(len(lines), strings.Join(stack, " > "))
+	return c.chunks
 }
 
 func chunkShellLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	scope := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-
-		if m := shellFnRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/4 {
-				flush(lineNum - 1)
+		fn := shellFnRE.FindStringSubmatch(trimmed)
+		if fn == nil {
+			fn = shellFnKwRE.FindStringSubmatch(trimmed)
+		}
+		if len(fn) == 2 {
+			if c.size >= maxBytes/4 {
+				c.flush(i, scope)
 			}
-			curScope = "function " + m[1]
-		} else if m := shellFnKwRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/4 {
-				flush(lineNum - 1)
-			}
-			curScope = "function " + m[1]
+			scope = "function " + fn[1]
 		} else if m := dockerfileStageRE.FindStringSubmatch(trimmed); len(m) >= 2 {
-			if len(cur) > 0 {
-				flush(lineNum - 1)
-			}
+			c.flush(i, scope)
 			if len(m) >= 3 && m[2] != "" {
-				curScope = "FROM " + m[1] + " AS " + m[2]
+				scope = "FROM " + m[1] + " AS " + m[2]
 			} else {
-				curScope = "FROM " + m[1]
+				scope = "FROM " + m[1]
 			}
 		} else if makefileTargetRE.MatchString(trimmed) && !strings.HasPrefix(line, "\t") {
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum - 1)
+			if c.size >= maxBytes/2 {
+				c.flush(i, scope)
 			}
 			target := strings.TrimSuffix(strings.Fields(trimmed)[0], ":")
-			curScope = "target " + target
+			scope = "target " + target
 		}
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
-		if trimmed == "}" || (trimmed == "" && curBytes >= maxBytes) {
-			flush(lineNum)
-			curStart = lineNum + 1
-			curScope = ""
+		c.size += len(line) + 1
+		if trimmed == "}" || (trimmed == "" && c.size >= maxBytes) {
+			c.flush(i+1, scope)
+			scope = ""
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkSQLLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curStmt := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curStmt,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-		curStmt = ""
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	stmt := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-
-		if curStmt == "" && trimmed != "" && !strings.HasPrefix(trimmed, "--") && !strings.HasPrefix(trimmed, "/*") {
+		if stmt == "" && trimmed != "" && !strings.HasPrefix(trimmed, "--") && !strings.HasPrefix(trimmed, "/*") {
 			if m := sqlStmtRE.FindStringSubmatch(trimmed); len(m) >= 2 {
-				stmt := strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))
+				stmt = strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))
 				if len(m) >= 3 && m[2] != "" {
 					stmt += " " + m[2]
 				}
-				curStmt = stmt
 			}
 		}
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
+		c.size += len(line) + 1
 		if strings.HasSuffix(trimmed, ";") || strings.EqualFold(trimmed, "GO") {
-			if curStmt != "" || curBytes >= maxBytes/2 {
-				flush(lineNum)
-				curStart = lineNum + 1
+			if stmt != "" || c.size >= maxBytes/2 {
+				c.flush(i+1, stmt)
+				stmt = ""
 			}
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), stmt)
+	return c.chunks
 }
