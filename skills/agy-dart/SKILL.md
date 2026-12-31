@@ -11,7 +11,7 @@ In Antigravity, pass `cwd` + `toolSummary` on exposed `mcp_agy-dart_fast_*` tool
 
 | Tool | Common arguments |
 | --- | --- |
-| `batch_search` | `queries: [{type, pattern, ...}]` (`text`/`regex`/`glob`/`fuzzy`/read-only `git`); options: `outputMode` (`content`/`files_with_matches`/`count`), `multiline`, `fileType`, `sortBy: "mtime"`, `path`, `glob`, `maxResults`, `contextLines` (confirm edit context in one call, avoiding a search-then-read round-trip). |
+| `batch_search` | `queries: [{type, pattern, ...}]` (`text`/`regex`/`glob`/`fuzzy`/read-only `git`); options: `outputMode` (`content`/`files_with_matches`/`count`), `multiline`, `fileType`, `sortBy: "mtime"`, `path`, `glob`, `maxResults`, `contextLines`. For single-file text or regex line searches, copy the `[Resume]` cursor to `queries[i].cursor` until exhausted. Keep the query unchanged except for page size. If the file changes, restart without the cursor. |
 | `read_slices` | `outlines` (10-20 files/batch: symbols/patch hunks); 1-based `slices: [{path, ranges: [[s, e]]}]` or `lineRanges: ["file:s-e"]`. |
 | `apply_edits` | `edits: [{path, hunks: [{target, replacement}]}]` or `create`; `dryRun` (preview), `verify` (post-write check), `bestEffort` (only if partial commits OK). |
 | `run_checks` | `commands: [{name, command, cwd?, timeoutSec?}]`; `>60s`/async (`WaitMsBeforeAsync <= 2000`, `IsDaemon: true`) -> native `run_command` + `manage_task`. |

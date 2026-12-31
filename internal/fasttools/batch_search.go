@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -32,18 +33,19 @@ type batchSearchArgs struct {
 }
 
 type searchQueryArg struct {
-	Type          string `json:"type"`
-	Pattern       string `json:"pattern"`
-	Path          string `json:"path"`
-	Glob          string `json:"glob"`
-	CaseSensitive bool   `json:"caseSensitive"`
-	FileType      string `json:"fileType"`
-	Multiline     bool   `json:"multiline"`
-	Enclosing     bool   `json:"enclosing"`
-	OutputMode    string `json:"outputMode"`
-	SortBy        string `json:"sortBy"`
-	ContextLines  *int   `json:"contextLines"`
-	MaxResults    *int   `json:"maxResults"`
+	Type          string  `json:"type"`
+	Pattern       string  `json:"pattern"`
+	Path          string  `json:"path"`
+	Cursor        *string `json:"cursor,omitempty"`
+	Glob          string  `json:"glob"`
+	CaseSensitive bool    `json:"caseSensitive"`
+	FileType      string  `json:"fileType"`
+	Multiline     bool    `json:"multiline"`
+	Enclosing     bool    `json:"enclosing"`
+	OutputMode    string  `json:"outputMode"`
+	SortBy        string  `json:"sortBy"`
+	ContextLines  *int    `json:"contextLines"`
+	MaxResults    *int    `json:"maxResults"`
 }
 
 func (q searchQueryArg) toDomain(denySensitive bool) (search.Query, error) {
@@ -137,8 +139,21 @@ func runBatchSearch(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 			t = "text"
 		}
 		typeSet[t] = struct{}{}
-		if t == "git" || t == "fuzzy" || t == "related" || strings.EqualFold(strings.TrimSpace(q.SortBy), "mtime") {
+		// Dist and large named files aren't tracked by the normal index.
+		// A cursor must always be checked against the current file revision.
+		if t == "git" || t == "fuzzy" || t == "related" || strings.EqualFold(strings.TrimSpace(q.SortBy), "mtime") ||
+			q.Cursor != nil {
 			bypassCache = true
+		}
+		if !bypassCache && (q.Path != "" || q.Glob != "" || t == "glob") {
+			dq, _ := q.toDomain(denySensitive)
+			bypassCache = dq.ExplicitDist(string(root.Logical())) != ""
+			if !bypassCache && q.Path != "" && (t == "text" || t == "regex") {
+				if sp, err := root.ResolveSafe(strings.TrimSpace(q.Path)); err == nil {
+					info, statErr := os.Stat(string(sp.Real()))
+					bypassCache = statErr != nil || !info.IsDir()
+				}
+			}
 		}
 		if len(summaryParts) < 3 {
 			summaryParts = append(summaryParts, t+":"+utf8cap.Truncate(q.Pattern, 32))
@@ -229,6 +244,22 @@ func runBatchSearch(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 			}
 
 			dq, qErr := arg.toDomain(denySensitive)
+			if qErr == nil && arg.Cursor != nil && (*arg.Cursor == "" || arg.Enclosing) {
+				qErr = search.ErrStaleCursor
+			}
+			if qErr == nil && !arg.Enclosing {
+				cursor := ""
+				if arg.Cursor != nil {
+					cursor = *arg.Cursor
+				}
+				var page *search.FilePage
+				page, qErr = search.PageFile(searchCtx, root, dq, cursor)
+				if qErr == nil && page != nil {
+					sec := renderFilePage(header, page)
+					sections[idx], customFits[idx] = sec.text, sec.customFit
+					return
+				}
+			}
 			if qErr != nil {
 				errorCount.Add(1)
 				sections[idx] = header + "\n" + formatQueryErrorLine(qErr)
@@ -307,6 +338,58 @@ func runBatchSearch(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 		}
 		return mcp.Payload{Text: text, IsError: errs >= len(args.Queries)}
 	})
+}
+
+func renderFilePage(header string, page *search.FilePage) renderedSmartSection {
+	if len(page.Lines) == 0 {
+		return renderedSmartSection{text: header + "\n(no matches)"}
+	}
+	prefix := header + "\n" + page.File
+	var body strings.Builder
+	body.WriteString(prefix)
+	var ends, costs []int
+	cost := utf8cap.EscapedLen(prefix)
+	rowPrefix := func(line search.LineMatch) string {
+		sep := "-"
+		if line.IsMatch {
+			sep = ":"
+		}
+		return fmt.Sprintf("\n  %d%s ", line.LineNumber, sep)
+	}
+	for _, line := range page.Lines {
+		row := rowPrefix(line) + line.Text
+		body.WriteString(row)
+		cost += utf8cap.EscapedLen(row)
+		ends = append(ends, body.Len())
+		costs = append(costs, cost)
+	}
+	const resume = "\n[Resume] cursor="
+	footer := func(n int) string {
+		if cursor := page.CursorAfter(n); cursor != "" {
+			return resume + cursor
+		}
+		return ""
+	}
+	text := body.String()
+	return renderedSmartSection{text: text + footer(len(page.Lines)), customFit: func(budget int) string {
+		// The unfitted page did not fit. Reserve the continuation before
+		// choosing the last complete row to send to the caller.
+		limit := budget - utf8cap.EscapedLen(resume) - len(page.CursorWithinFirst(0))
+		n := sort.SearchInts(costs, limit+1)
+		if n > 0 {
+			return text[:ends[n-1]] + footer(n)
+		}
+		if limit < 48 {
+			return utf8cap.TruncateEscaped("Retry query separately with larger maxChars", utf8cap.Budget(budget))
+		}
+		first := page.Lines[0]
+		head := utf8cap.TruncateEscaped(prefix, utf8cap.Budget(limit/2)) + rowPrefix(first)
+		part := utf8cap.TruncateEscaped(first.Text, utf8cap.Budget(limit-utf8cap.EscapedLen(head)))
+		if part == first.Text {
+			return head + part + footer(1)
+		}
+		return head + part + resume + page.CursorWithinFirst(len(part))
+	}}
 }
 
 // A complete snapshot includes the root. A nil result disables cold caching.

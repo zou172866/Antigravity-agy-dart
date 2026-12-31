@@ -814,6 +814,32 @@ func buildContextLineMatches(data []byte, locs [][]int, perFileCap, contextLines
 	return lines, count, len(locs) != 0
 }
 
+// ExplicitDist selects only a literal directory prefix, never a wildcard or
+// a negative glob. The shared index intentionally excludes generated files.
+func (q Query) ExplicitDist(root string) string {
+	rel, _ := normalizeSubPath(root, q.SubPath)
+	patterns := []string{rel, q.Glob}
+	if q.Kind == KindGlob {
+		patterns = append(patterns, q.Pattern)
+	}
+	for _, raw := range patterns {
+		name := strings.TrimPrefix(filepath.ToSlash(raw), "./")
+		if !strings.Contains(name, "dist") || strings.HasPrefix(name, "!") {
+			continue
+		}
+		parts := strings.Split(name, "/")
+		for i, part := range parts {
+			if strings.ContainsAny(part, "*?[{") {
+				break
+			}
+			if part == "dist" {
+				return strings.Join(parts[:i+1], "/")
+			}
+		}
+	}
+	return ""
+}
+
 func Run(ctx context.Context, ws *index.Workspace, root pathutil.Abs, q Query) (Result, error) {
 	if q.Kind == KindGit {
 		args := q.GitArgs
@@ -839,6 +865,9 @@ func Run(ctx context.Context, ws *index.Workspace, root pathutil.Abs, q Query) (
 		return Result{}, fmt.Errorf("related query is handled at the fasttools layer")
 	}
 	if ws != nil {
+		if q.ExplicitDist(string(ws.Root())) != "" {
+			return ColdSearchCtx(ctx, string(ws.Root()), q)
+		}
 		return RunIndexed(ws, q)
 	}
 	return ColdSearchCtx(ctx, string(root), q)
@@ -980,7 +1009,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 	contextLines := clampContext(q.ContextLines)
 	noise := resolveNoiseExcludeFlags(q, targetsFile)
 
-	walkRes, err := index.WalkWorkspaceFilesCtx(ctx, pathutil.Abs(absRoot), false, index.WalkOptions{})
+	walkRes, err := index.WalkWorkspaceFilesCtx(ctx, pathutil.Abs(absRoot), false, index.WalkOptions{ExplicitDist: q.ExplicitDist(absRoot)})
 	if err != nil {
 		return Result{}, err
 	}

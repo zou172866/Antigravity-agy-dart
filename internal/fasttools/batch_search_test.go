@@ -3,16 +3,210 @@ package fasttools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"agy-dart/internal/index"
 	"agy-dart/internal/mcp"
+	"agy-dart/internal/pathutil"
 	"agy-dart/internal/utf8cap"
 	"agy-dart/internal/workspace"
 )
+
+func TestBatchSearchFileContinuation(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sample.txt")
+	var data strings.Builder
+	for i := 1; i <= 14; i++ {
+		fmt.Fprintf(&data, "hit-%02d %s\r\n", i, strings.Repeat("界", 48))
+		data.WriteString(strings.Repeat("filler\n", 30000))
+	}
+	if err := os.WriteFile(file, []byte(data.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	page := func(pattern, cursor string, max int) mcp.Payload {
+		t.Helper()
+		query := map[string]any{"type": "regex", "pattern": pattern, "path": "sample.txt", "maxResults": max}
+		if cursor != "" {
+			query["cursor"] = cursor
+		}
+		args, _ := json.Marshal(map[string]any{"cwd": dir, "queries": []any{query}, "maxChars": 600})
+		// No index or in-memory cache shared between requests.
+		d := Deps{Workspace: workspace.NewResolver(nil, nil)}
+		return runBatchSearch(context.Background(), d, mcp.Call{Args: args}).Fit(600)
+	}
+	re := regexp.MustCompile(`cursor=([\w-]+)`)
+	hit := regexp.MustCompile(`hit-\d\d`)
+	var cursor, first string
+	want := 1
+	for n := 0; n < 14; n++ {
+		limit := 10
+		if n == 0 {
+			limit = 1
+		}
+		p := page("^hit-", cursor, limit)
+		got := hit.FindAllString(p.Text, -1)
+		if p.IsError || len(got) == 0 || len(got) > limit || utf8cap.EscapedLen(p.Text) > 600 {
+			t.Fatal(p.Text)
+		}
+		for _, s := range got {
+			if s != fmt.Sprintf("hit-%02d", want) {
+				t.Fatalf("expected %d: %s", want, p.Text)
+			}
+			want++
+		}
+		m := re.FindStringSubmatch(p.Text)
+		if m == nil {
+			break
+		}
+		cursor = m[1]
+		if n == 0 {
+			first = cursor
+		}
+	}
+	if want != 15 || first == "" {
+		t.Fatalf("stopped before hit %d", want)
+	}
+	if got := page("other", first, 3); !got.IsError || !strings.Contains(got.Text, "Restart") {
+		t.Fatalf("accepted different query: %s", got.Text)
+	}
+	rewritePreservingMtime(t, file, strings.Replace(data.String(), "hit-02", "hit-99", 1))
+	if got := page("^hit-", first, 3); !got.IsError || !strings.Contains(got.Text, "Restart") {
+		t.Fatalf("accepted stale cursor: %s", got.Text)
+	}
+	// An oversized first line must not advance the cursor past its unseen tail.
+	if err := os.WriteFile(file, []byte(strings.Repeat("界", 240)+"hit-99\r\nhit-10\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := page("hit-", "", 10)
+	m := re.FindStringSubmatch(p.Text)
+	if m == nil {
+		t.Fatalf("missing continuation: %s", p.Text)
+	}
+	last := page("hit-", m[1], 10)
+	if last.IsError || !strings.Contains(last.Text, "hit-99\n  2: hit-10") {
+		t.Fatalf("skipped tail: %s", last.Text)
+	}
+}
+
+func TestBatchSearchContextContinuation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "test.txt"), []byte("begin\r\nX1\r\nY\r\nX2\r\nY\r\nend"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := Deps{Workspace: workspace.NewResolver(nil, nil)}
+	query := map[string]any{"type": "regex", "path": "test.txt", "pattern": "X[0-9]\\nY", "multiline": true, "maxResults": 1, "contextLines": 2}
+	call := func() string {
+		args, _ := json.Marshal(map[string]any{"cwd": dir, "queries": []any{query}})
+		return runBatchSearch(context.Background(), d, mcp.Call{Args: args}).Fit(8500).Text
+	}
+	first := call()
+	_, cursor, ok := strings.Cut(first, "[Resume] cursor=")
+	if !ok || !strings.Contains(first, "1- begin\n  2: X1") || strings.Contains(first, "X2") {
+		t.Fatal(first)
+	}
+	query["cursor"] = cursor
+	last := call()
+	if !strings.Contains(last, "4: X2\n  5- Y\n  6- end") || strings.Contains(last, "X1") || strings.Contains(last, "[Resume]") {
+		t.Fatal(last)
+	}
+}
+
+func TestBatchSearchContinuationSharedBudget(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "both.txt"), []byte(strings.Repeat("alpha beta "+strings.Repeat("界", 12)+"\r\n", 12)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := Deps{Workspace: workspace.NewResolver(nil, nil)}
+	queries := []map[string]any{{"type": "text", "pattern": "alpha", "path": "both.txt"}, {"type": "text", "pattern": "beta", "path": "both.txt"}}
+	next := 1
+	for i := 0; i < 12; i++ {
+		args, _ := json.Marshal(map[string]any{"cwd": dir, "queries": queries, "maxChars": 600})
+		p := runBatchSearch(context.Background(), d, mcp.Call{Args: args}).Fit(600)
+		sections := strings.Split(p.Text, "\n\n")
+		if len(sections) != 2 || p.IsError || utf8cap.EscapedLen(p.Text) > 600 {
+			t.Fatal(p.Text)
+		}
+		n := 0
+		for j, section := range sections {
+			body, token, more := strings.Cut(section, "[Resume] cursor=")
+			n = strings.Count(body, ": alpha beta")
+			if n == 0 || !strings.Contains(body, fmt.Sprintf("  %d: alpha beta", next)) {
+				t.Fatal(section)
+			}
+			if more {
+				queries[j]["cursor"] = token
+			} else if next+n != 13 {
+				t.Fatal(section)
+			}
+		}
+		next += n
+		if next == 13 {
+			return
+		}
+	}
+	t.Fatalf("stopped at %d", next)
+}
+
+func TestBatchSearchExplicitDist(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "dist"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "dist", "bundle.js")
+	if err := os.WriteFile(file, []byte("DIST_V1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, pool := range []*index.Pool{nil, index.NewPool(1, index.DefaultFullBudgetBytes)} {
+		if pool != nil {
+			t.Cleanup(pool.Close)
+			if _, err := pool.GetOrBuild(pathutil.Abs(dir)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := Deps{Workspace: workspace.NewResolver(nil, nil), Pool: pool, Cache: NewSearchCache()}
+		lookup := func(path, glob string) string {
+			args, _ := json.Marshal(map[string]any{"cwd": dir, "queries": []any{map[string]any{"type": "text", "pattern": "DIST_V", "path": path, "glob": glob}}})
+			return runBatchSearch(context.Background(), d, mcp.Call{Args: args}).Fit(8500).Text
+		}
+		if got := lookup("", "**/*.js"); strings.Contains(got, "DIST_V1") {
+			t.Fatal(got)
+		}
+		if got := lookup("", "dist/**/*.js"); !strings.Contains(got, "DIST_V1") {
+			t.Fatal(got)
+		}
+		if err := os.WriteFile(file, []byte("DIST_V2"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := lookup("", "dist/**/*.js"); !strings.Contains(got, "DIST_V2") {
+			t.Fatal(got)
+		}
+		if got := lookup("dist/bundle.js", ""); !strings.Contains(got, "DIST_V2") {
+			t.Fatal(got)
+		}
+		for rel, pattern := range map[string]string{".antigravityignore": "dist/", "dist/.gitignore": "bundle.js", "dist/.antigravityignore": "*.js"} {
+			ignore := filepath.Join(dir, rel)
+			if err := os.WriteFile(ignore, []byte(pattern+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []string{lookup("dist/bundle.js", ""), lookup("", "dist/**/*.js")} {
+				if strings.Contains(got, "DIST_V2") {
+					t.Fatal(got)
+				}
+			}
+			if err := os.Remove(ignore); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(file, []byte("DIST_V1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestBatchSearchColdCachePostReadStatRace(t *testing.T) {
 	t.Run("external_write_between_cold_read_and_fit", func(t *testing.T) {
