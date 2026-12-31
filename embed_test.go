@@ -12,7 +12,7 @@ import (
 )
 
 func TestBundleMatchesTrackedFiles(t *testing.T) {
-	cmd := exec.Command("git", "ls-files", "skills", "rules", "dsh/plugin.mjs", "plugin.json", "assets/logo.svg")
+	cmd := exec.Command("git", "ls-files", "skills", "rules", "dsh/plugin.mjs", "opencode/agy-dart.js", "plugin.json", "assets/logo.svg")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git ls-files: %v", err)
