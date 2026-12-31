@@ -167,46 +167,11 @@ func parseMarkdownFence(line string) (marker, rest string, ok bool) {
 }
 
 func isMarkdownContent(text, label string) bool {
-	ext, base := extractLabelExtAndBase(label)
-	if mdExtRE.MatchString(ext) {
-		return true
-	}
-	if _, ok := nonMDExtMap[ext]; ok {
-		return false
-	}
-	if _, ok := nonMDBaseMap[base]; ok {
-		return false
-	}
-	if strings.HasPrefix(base, "dockerfile.") || strings.HasPrefix(base, "makefile.") {
-		return false
-	}
-
 	normalized := strings.TrimPrefix(strings.ReplaceAll(text, "\r\n", "\n"), "\xef\xbb\xbf")
-	lines := strings.Split(normalized, "\n")
-	return isMarkdownLines(lines)
-}
-
-func isMarkdownContentWithLines(lines []string, label string) bool {
-	ext, base := extractLabelExtAndBase(label)
-	if mdExtRE.MatchString(ext) {
-		return true
-	}
-	if _, ok := nonMDExtMap[ext]; ok {
-		return false
-	}
-	if _, ok := nonMDBaseMap[base]; ok {
-		return false
-	}
-	if strings.HasPrefix(base, "dockerfile.") || strings.HasPrefix(base, "makefile.") {
-		return false
-	}
-	return isMarkdownLines(lines)
+	return detectContentFormat(normalized, strings.Split(normalized, "\n"), label, nil) == fmtMarkdown
 }
 
 func isMarkdownLines(lines []string) bool {
-	if len(lines) == 0 {
-		return false
-	}
 	lineAt := func(idx int) string {
 		if idx == 0 {
 			return strings.TrimPrefix(lines[0], "\xef\xbb\xbf")
@@ -337,31 +302,17 @@ func isMarkdownLines(lines []string) bool {
 		}
 	}
 
-	if hasTabRecipe && hasYamlHeader {
-		return false
-	}
-	if kvSignals >= 2 {
-		return false
-	}
-	if headings >= 2 {
-		return true
-	}
-	if headings >= 1 && (hasCompleteFence || mdSignals >= 2) {
-		return true
-	}
-	return false
+	return headings >= 2 || (headings == 1 && (hasCompleteFence || mdSignals >= 2))
 }
 
 func detectContentFormat(text string, lines []string, label string, isMarkdown *bool) contentFormat {
-	if isMarkdown != nil {
-		if *isMarkdown {
-			return fmtMarkdown
-		}
-	} else if isMarkdownContentWithLines(lines, label) {
+	if isMarkdown != nil && *isMarkdown {
 		return fmtMarkdown
 	}
-
 	ext, base := extractLabelExtAndBase(label)
+	if isMarkdown == nil && mdExtRE.MatchString(ext) {
+		return fmtMarkdown
+	}
 	if f, ok := nonMDExtMap[ext]; ok {
 		return f
 	}
@@ -372,7 +323,10 @@ func detectContentFormat(text string, lines []string, label string, isMarkdown *
 		return fmtShell
 	}
 
-	// Content-based heuristics when label gives no extension.
+	// Content-based heuristics when the label gives no recognized format.
+	if isMarkdown == nil && isMarkdownLines(lines) {
+		return fmtMarkdown
+	}
 	head := text
 	if len(head) > 2048 {
 		head = head[:2048]
@@ -382,10 +336,7 @@ func detectContentFormat(text string, lines []string, label string, isMarkdown *
 		return fmtProse
 	}
 
-	firstLine := trimmedHead
-	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
-		firstLine = firstLine[:nl]
-	}
+	firstLine, _, _ := strings.Cut(trimmedHead, "\n")
 	if strings.HasPrefix(firstLine, "#!") {
 		fl := strings.ToLower(firstLine)
 		switch {
@@ -402,9 +353,10 @@ func detectContentFormat(text string, lines []string, label string, isMarkdown *
 	if strings.HasPrefix(trimmedHead, "diff --git ") || strings.HasPrefix(trimmedHead, "--- a/") {
 		return fmtDiff
 	}
-	if strings.HasPrefix(strings.ToLower(trimmedHead), "<!doctype html") ||
-		strings.HasPrefix(strings.ToLower(trimmedHead), "<html") ||
-		strings.HasPrefix(strings.ToLower(trimmedHead), "<?xml") {
+	lowerHead := strings.ToLower(trimmedHead)
+	if strings.HasPrefix(lowerHead, "<!doctype html") ||
+		strings.HasPrefix(lowerHead, "<html") ||
+		strings.HasPrefix(lowerHead, "<?xml") {
 		return fmtHTMLXML
 	}
 	if logEntryStartRE.MatchString(trimmedHead) {
