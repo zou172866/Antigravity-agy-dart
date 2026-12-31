@@ -350,7 +350,7 @@ func visitCustomRuleLayers(cmd string, opts MatchOptions, visit func(rules []Rul
 	for _, dir := range searchDirs {
 		absFile := filepath.Join(dir, ".agy-dart", "filters.json")
 		searchedFiles[NormalizeFilterPathKey(absFile)] = true
-		projRules, _, _ := loadFilterRulesCached(absFile)
+		projRules, _ := loadFilterRulesCached(absFile)
 		for _, r := range projRules {
 			projectIDs[r.RawID] = true
 			projAll = append(projAll, r)
@@ -363,7 +363,7 @@ func visitCustomRuleLayers(cmd string, opts MatchOptions, visit func(rules []Rul
 	if !opts.ExcludeGlobal {
 		globalPath := GlobalFilterRulesPath(opts.Env, opts.GlobalFiltersPath)
 		if globalPath != "" && !searchedFiles[NormalizeFilterPathKey(globalPath)] {
-			globalRules, _, _ := loadFilterRulesCached(globalPath)
+			globalRules, _ := loadFilterRulesCached(globalPath)
 			var unshadowed []Rule
 			for _, r := range globalRules {
 				if !projectIDs[r.RawID] {
@@ -974,9 +974,21 @@ func GlobalFilterRulesPath(env config.Env, explicitPath string) string {
 type parsedFilterFile struct {
 	exists   bool
 	fileErr  string
-	stat     os.FileInfo
 	rules    []Rule
 	rejected []Rejection
+}
+
+func filterFileError(st os.FileInfo) string {
+	if !st.Mode().IsRegular() {
+		return "not_a_file"
+	}
+	if st.Size() <= 0 {
+		return "empty_file"
+	}
+	if st.Size() > maxProjectRulesBytes {
+		return "file_too_large"
+	}
+	return ""
 }
 
 func parseFilterFile(absPath string) parsedFilterFile {
@@ -990,29 +1002,23 @@ func parseFilterFile(absPath string) parsedFilterFile {
 		}
 		return parsedFilterFile{exists: false, fileErr: "stat_error"}
 	}
-	if !st.Mode().IsRegular() {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "not_a_file"}
-	}
-	if st.Size() <= 0 {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "empty_file"}
-	}
-	if st.Size() > maxProjectRulesBytes {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "file_too_large"}
+	if reason := filterFileError(st); reason != "" {
+		return parsedFilterFile{exists: true, fileErr: reason}
 	}
 	data, err := os.ReadFile(absPath)
 	if err != nil {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "read_error"}
+		return parsedFilterFile{exists: true, fileErr: "read_error"}
 	}
 	raw := strings.TrimPrefix(string(data), "\uFEFF")
 	var doc projectFiltersFile
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "invalid_json"}
+		return parsedFilterFile{exists: true, fileErr: "invalid_json"}
 	}
 	if doc.Rules == nil {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "invalid_schema"}
+		return parsedFilterFile{exists: true, fileErr: "invalid_schema"}
 	}
 	if len(doc.Rules) > maxProjectRulesCount {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "too_many_rules"}
+		return parsedFilterFile{exists: true, fileErr: "too_many_rules"}
 	}
 
 	var rules []Rule
@@ -1084,7 +1090,6 @@ func parseFilterFile(absPath string) parsedFilterFile {
 	}
 	return parsedFilterFile{
 		exists:   true,
-		stat:     st,
 		rules:    rules,
 		rejected: rejected,
 	}
@@ -1103,36 +1108,25 @@ func deleteCacheKeyLocked(key string) {
 	}
 }
 
-func loadFilterRulesCached(absPath string) ([]Rule, []Rejection, string) {
+func loadFilterRulesCached(absPath string) ([]Rule, []Rejection) {
 	if strings.TrimSpace(absPath) == "" {
-		return nil, nil, ""
+		return nil, nil
 	}
 	cacheKey := NormalizeFilterPathKey(absPath)
 
+	invalidate := func() {
+		rulesCacheMu.Lock()
+		deleteCacheKeyLocked(cacheKey)
+		rulesCacheMu.Unlock()
+	}
 	st, err := os.Stat(absPath)
 	if err != nil {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, nil, ""
+		invalidate()
+		return nil, nil
 	}
-	if !st.Mode().IsRegular() {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: "not_a_file"}}, "not_a_file"
-	}
-	if st.Size() <= 0 {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: "empty_file"}}, "empty_file"
-	}
-	if st.Size() > maxProjectRulesBytes {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: "file_too_large"}}, "file_too_large"
+	if reason := filterFileError(st); reason != "" {
+		invalidate()
+		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: reason}}
 	}
 
 	mtimeNs := st.ModTime().UnixNano()
@@ -1142,26 +1136,22 @@ func loadFilterRulesCached(absPath string) ([]Rule, []Rejection, string) {
 		rCopy := append([]Rule(nil), ent.rules...)
 		rejCopy := append([]Rejection(nil), ent.rejected...)
 		rulesCacheMu.Unlock()
-		return rCopy, rejCopy, ""
+		return rCopy, rejCopy
 	}
 	rulesCacheMu.Unlock()
 
 	parsed := parseFilterFile(absPath)
 	if parsed.fileErr != "" {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
+		invalidate()
 		field := "file"
 		if parsed.fileErr == "invalid_schema" || parsed.fileErr == "too_many_rules" {
 			field = "rules"
 		}
-		return nil, []Rejection{{ID: "<file>", Field: field, Reason: parsed.fileErr}}, parsed.fileErr
+		return nil, []Rejection{{ID: "<file>", Field: field, Reason: parsed.fileErr}}
 	}
 
 	rulesCacheMu.Lock()
-	if _, exists := rulesCache[cacheKey]; exists {
-		deleteCacheKeyLocked(cacheKey)
-	}
+	deleteCacheKeyLocked(cacheKey)
 	for len(rulesCacheOrder) >= maxRulesCacheEntries {
 		oldest := rulesCacheOrder[0]
 		rulesCacheOrder = rulesCacheOrder[1:]
@@ -1176,7 +1166,7 @@ func loadFilterRulesCached(absPath string) ([]Rule, []Rejection, string) {
 	rulesCacheOrder = append(rulesCacheOrder, cacheKey)
 	rulesCacheMu.Unlock()
 
-	return parsed.rules, parsed.rejected, ""
+	return parsed.rules, parsed.rejected
 }
 
 func inspectFilterFile(absPath string) FilterFileDiagnostics {
@@ -1224,17 +1214,11 @@ func LoadProject(root pathutil.Abs) (rules []Rule, rejected []Rejection) {
 		return nil, nil
 	}
 	absPath := filepath.Join(string(root), ".agy-dart", "filters.json")
-	rules, rejected, _ = loadFilterRulesCached(absPath)
-	return rules, rejected
+	return loadFilterRulesCached(absPath)
 }
 
 func LoadGlobal(env config.Env, explicitPath string) (rules []Rule, rejected []Rejection) {
-	absPath := GlobalFilterRulesPath(env, explicitPath)
-	if absPath == "" {
-		return nil, nil
-	}
-	rules, rejected, _ = loadFilterRulesCached(absPath)
-	return rules, rejected
+	return loadFilterRulesCached(GlobalFilterRulesPath(env, explicitPath))
 }
 
 func classifyRegexErr(err error) string {
