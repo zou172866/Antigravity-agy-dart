@@ -29,18 +29,6 @@ func isPyIdentPart(ch byte) bool {
 	return isPyIdentStart(ch) || (ch >= '0' && ch <= '9')
 }
 
-func isPyFStringPrefix(line string, quoteIdx int) bool {
-	k := quoteIdx - 1
-	for k >= 0 && ((line[k] >= 'a' && line[k] <= 'z') || (line[k] >= 'A' && line[k] <= 'Z')) {
-		k--
-	}
-	if k >= 0 && ((line[k] >= '0' && line[k] <= '9') || line[k] == '_') {
-		return false
-	}
-	p := strings.ToLower(line[k+1 : quoteIdx])
-	return p == "f" || p == "fr" || p == "rf"
-}
-
 func extractPythonStringLiteral(expr string) (string, bool) {
 	s := strings.TrimSpace(expr)
 	idx := 0
