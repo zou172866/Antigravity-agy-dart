@@ -314,9 +314,6 @@ func ClassifyTool(name string, args ToolArgs) ToolClass {
 func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolClass {
 	effectiveName := strings.TrimSpace(name)
 	effectiveArgs := args
-	if effectiveArgs == nil {
-		effectiveArgs = ToolArgs{}
-	}
 
 	rawBare := ExtractBareToolName(effectiveName)
 	wasCallMcpTool := rawBare == "call_mcp_tool"
@@ -374,14 +371,7 @@ func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolC
 	isSwarmBg := strings.EqualFold(bare, "swarm") && swarmBgActionRE.MatchString(action)
 	if isSwarmBg || subagentToolRE.MatchString(bare) || subagentSuffixRE.MatchString(bare) {
 		desc := argStr(effectiveArgs, "TaskId", "taskId", "Prompt", "prompt", "description", "workflow", "name", "code", "Action", "action")
-		outName := bare
-		if outName == "" {
-			outName = effectiveName
-		}
-		if outName == "" {
-			outName = "subagent"
-		}
-		return makeToolClass(outName, "subagent", true, flattenText(desc, 140))
+		return makeToolClass(bare, "subagent", true, flattenText(desc, 140))
 	}
 
 	if bare == "apply_edits" {
@@ -1001,9 +991,6 @@ func unwrapQuoted(s string) string {
 
 func parseArgsObj(vals ...any) ToolArgs {
 	for _, v := range vals {
-		if v == nil {
-			continue
-		}
 		if m, ok := v.(ToolArgs); ok && m != nil {
 			return m
 		}
@@ -1022,12 +1009,9 @@ func parseArgsObj(vals ...any) ToolArgs {
 
 func argStr(args ToolArgs, keys ...string) string {
 	for _, k := range keys {
-		if v, ok := args[k]; ok && v != nil {
-			if s, ok := v.(string); ok {
-				if t := strings.TrimSpace(s); t != "" {
-					return t
-				}
-			}
+		s, _ := args[k].(string)
+		if t := strings.TrimSpace(s); t != "" {
+			return t
 		}
 	}
 	return ""
@@ -1044,11 +1028,7 @@ func argBool(args ToolArgs, keys ...string) bool {
 
 func argInt(args ToolArgs, keys ...string) (int, bool) {
 	for _, k := range keys {
-		v, exists := args[k]
-		if !exists || v == nil {
-			continue
-		}
-		switch tv := v.(type) {
+		switch tv := args[k].(type) {
 		case int:
 			return tv, true
 		case int64:
@@ -1104,14 +1084,7 @@ func flattenText(raw string, maxBytes int) string {
 	b.Grow(len(raw))
 	prevSpace := false
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			if !prevSpace {
-				b.WriteByte(' ')
-				prevSpace = true
-			}
-			continue
-		}
-		if r == ' ' {
+		if r <= ' ' || r == 0x7f {
 			if !prevSpace {
 				b.WriteByte(' ')
 				prevSpace = true
