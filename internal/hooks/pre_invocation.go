@@ -472,21 +472,6 @@ func envLookupFunc(env config.Env) func(string) (string, bool) {
 	return os.LookupEnv
 }
 
-func envBrainRootsAndDefault(env config.Env, inferred []pathutil.Abs) ([]pathutil.Abs, bool, func(string) (string, bool)) {
-	lookup := envLookupFunc(env)
-	roots := inferred
-	if envRoots, ok := lookup("AGY_DART_TEST_BRAIN_ROOTS"); ok && strings.TrimSpace(envRoots) != "" {
-		for _, part := range strings.Split(envRoots, string(filepath.ListSeparator)) {
-			if tr := strings.TrimSpace(part); tr != "" {
-				roots = append(roots, pathutil.Abs(tr))
-			}
-		}
-	}
-	dis, ok := lookup("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS")
-	includeDefault := !(ok && dis == "1")
-	return roots, includeDefault, lookup
-}
-
 func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, maxBytes, inlineMaxTokens int, snapshotHashes map[string]string, env config.Env) string {
 	if maxBytes < 400 {
 		maxBytes = defaultAnchorMaxBytes
