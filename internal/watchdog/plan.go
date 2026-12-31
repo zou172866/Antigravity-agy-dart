@@ -346,9 +346,6 @@ func decideKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, me
 		convMax = obs.KeepaliveConv.MaxCount
 	}
 
-	cfgExplicit := in.Config.SourceOf("ttlKeepalive") != config.SourceDefault ||
-		in.Config.SourceOf("ttlKeepaliveMaxCount") != config.SourceDefault
-
 	globalMax := 0
 	globalExplicit := in.GlobalKeepaliveSet
 	if in.GlobalKeepaliveSet && in.GlobalKeepaliveMax != nil {
@@ -363,7 +360,7 @@ func decideKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, me
 		GlobalMaxExplicit: globalExplicit,
 		ConfigEnabled:     in.Config.TTLKeepalive,
 		ConfigMaxCount:    in.Config.TTLKeepaliveMaxCount,
-		ConfigExplicit:    cfgExplicit,
+		ConfigExplicit:    keepaliveConfigured(&in.Config),
 	})
 
 	var kaState keepalive.State

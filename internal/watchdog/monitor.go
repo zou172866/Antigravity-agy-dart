@@ -249,7 +249,7 @@ func (m *Monitor) Run(ctx context.Context) {
 
 	m.Tick(ctx)
 	for {
-		pollMs := m.pollIntervalMs()
+		pollMs := pollIntervalMs(m.currentConfig().WatchdogPollMs)
 		timer := time.NewTimer(time.Duration(pollMs) * time.Millisecond)
 		select {
 		case <-ctx.Done():
@@ -261,16 +261,23 @@ func (m *Monitor) Run(ctx context.Context) {
 	}
 }
 
-func (m *Monitor) pollIntervalMs() int64 {
-	var cfg config.Snapshot
-	if m.deps.Config != nil {
-		cfg = m.deps.Config.Current()
+func (m *Monitor) currentConfig() config.Snapshot {
+	if m.deps.Config == nil {
+		return config.Snapshot{}
 	}
-	ms := int64(cfg.WatchdogPollMs)
+	return m.deps.Config.Current()
+}
+
+func pollIntervalMs(ms int) int64 {
 	if ms < 1_000 {
-		ms = 5_000
+		return 5_000
 	}
-	return ms
+	return int64(ms)
+}
+
+func keepaliveConfigured(cfg *config.Snapshot) bool {
+	return cfg.SourceOf("ttlKeepalive") != config.SourceDefault ||
+		cfg.SourceOf("ttlKeepaliveMaxCount") != config.SourceDefault
 }
 
 func clampGlobalKeepaliveMax(v int) int {
@@ -314,10 +321,7 @@ func (m *Monitor) resolveGlobalKeepaliveMax(cfg config.Snapshot) (int, bool) {
 }
 
 func (m *Monitor) Snapshot() Status {
-	var cfg config.Snapshot
-	if m.deps.Config != nil {
-		cfg = m.deps.Config.Current()
-	}
+	cfg := m.currentConfig()
 	globalMax, _ := m.resolveGlobalKeepaliveMax(cfg)
 
 	m.mu.RLock()
@@ -343,10 +347,7 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 	if targetConv.IsDefaultOrEmpty() {
 		targetConv = identity.ConvID("__unbound__")
 	}
-	var cfg config.Snapshot
-	if m.deps.Config != nil {
-		cfg = m.deps.Config.Current()
-	}
+	cfg := m.currentConfig()
 
 	var convEnabled *bool
 	var convMax *int
@@ -388,12 +389,6 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 
 	globalMax, globalExplicit := m.resolveGlobalKeepaliveMax(cfg)
 
-	cfgExplicit := false
-	if m.deps.Config != nil {
-		cfgExplicit = cfg.SourceOf("ttlKeepalive") != config.SourceDefault ||
-			cfg.SourceOf("ttlKeepaliveMaxCount") != config.SourceDefault
-	}
-
 	policy := keepalive.Resolve(keepalive.Sources{
 		IsSubagent:        isSubagent,
 		ConvEnabled:       convEnabled,
@@ -402,7 +397,7 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 		GlobalMaxExplicit: globalExplicit,
 		ConfigEnabled:     cfg.TTLKeepalive,
 		ConfigMaxCount:    cfg.TTLKeepaliveMaxCount,
-		ConfigExplicit:    cfgExplicit,
+		ConfigExplicit:    keepaliveConfigured(&cfg),
 	})
 
 	intervalSec := cfg.TTLKeepaliveIntervalSec
@@ -425,16 +420,10 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 	m.tickMu.Lock()
 	defer m.tickMu.Unlock()
 
-	var cfg config.Snapshot
-	if m.deps.Config != nil {
-		cfg = m.deps.Config.Current()
-	}
+	cfg := m.currentConfig()
 	nowWall := m.nowWallMs()
 	nowMono := m.nowMono()
-	pollMs := int64(cfg.WatchdogPollMs)
-	if pollMs < 1_000 {
-		pollMs = 5_000
-	}
+	pollMs := pollIntervalMs(cfg.WatchdogPollMs)
 
 	m.mu.Lock()
 	driftMs := m.clock.Step(nowWall, nowMono, pollMs, m.hasPoller.Load())
@@ -648,8 +637,7 @@ func (m *Monitor) observe(
 	globalKASet bool,
 	nowWall int64,
 ) map[identity.ConvID]convObservation {
-	cfgExplicit := cfg.SourceOf("ttlKeepalive") != config.SourceDefault ||
-		cfg.SourceOf("ttlKeepaliveMaxCount") != config.SourceDefault
+	cfgExplicit := keepaliveConfigured(&cfg)
 
 	out := make(map[identity.ConvID]convObservation, len(leases))
 	for _, row := range leases {
