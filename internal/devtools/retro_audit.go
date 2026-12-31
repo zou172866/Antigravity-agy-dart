@@ -775,40 +775,28 @@ func normalizeRetroErrorSignature(rawLine string) string {
 	return strings.TrimSpace(utf8cap.Truncate(clean, 120))
 }
 
-func stepExitCode(step map[string]any) (int, bool) {
+func stepExitCode(step map[string]any) int {
 	for _, k := range []string{"exitCode", "exit_code"} {
-		v, ok := step[k]
-		if !ok || v == nil {
-			continue
-		}
-		switch x := v.(type) {
+		switch x := step[k].(type) {
 		case float64:
-			return int(x), true
+			return int(x)
 		case int:
-			return x, true
+			return x
 		case json.Number:
 			if n, err := x.Int64(); err == nil {
-				return int(n), true
+				return int(n)
 			}
 		case string:
 			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
-				return n, true
+				return n
 			}
 		}
 	}
-	return 0, false
+	return 0
 }
 
-type retroStepErrorInfo struct {
-	signatures        []string
-	isReadGuardDenial bool
-}
-
-func extractRetroErrorInfo(step map[string]any) retroStepErrorInfo {
-	if !isRetroToolResultOrErrorStep(step) {
-		return retroStepErrorInfo{}
-	}
-	exitCode, _ := stepExitCode(step)
+func retroResultError(step map[string]any) (signature string, isReadGuardDenial bool) {
+	exitCode := stepExitCode(step)
 	var parts []string
 	if s, ok := step["error"].(string); ok && strings.TrimSpace(s) != "" {
 		parts = append(parts, s)
@@ -822,27 +810,23 @@ func extractRetroErrorInfo(step map[string]any) retroStepErrorInfo {
 	}
 	combined := strings.TrimSpace(strings.Join(parts, "\n"))
 	if combined == "" && exitCode <= 0 {
-		return retroStepErrorInfo{}
+		return "", false
 	}
 	if exitCode <= 0 && retroReadOnlyToolOutputRE.MatchString(combined) &&
 		!strings.HasPrefix(strings.ToLower(combined), "encountered error") &&
 		!strings.HasPrefix(strings.ToLower(combined), "tool call denied") {
-		return retroStepErrorInfo{}
+		return "", false
 	}
 
 	isReadGuard := retroReadGuardDenialRE.MatchString(combined) && exitCode <= 0
-	rawLines := splitLinesCRLF(combined)
-	var lines []string
-	for _, l := range rawLines {
-		if t := strings.TrimSpace(l); t != "" {
-			lines = append(lines, t)
-		}
-	}
-	primarySig := ""
-	genericExitSig := ""
-	for _, line := range lines {
-		if retroPassingOrSourceRE.MatchString(line) {
+	var genericExitSig, fallback string
+	for raw := range strings.Lines(combined) {
+		line := strings.TrimSpace(raw)
+		if line == "" || retroPassingOrSourceRE.MatchString(line) {
 			continue
+		}
+		if fallback == "" && len(line) >= 6 {
+			fallback = line
 		}
 		if retroGenericExitFailRE.MatchString(line) {
 			if genericExitSig == "" {
@@ -851,32 +835,21 @@ func extractRetroErrorInfo(step map[string]any) retroStepErrorInfo {
 			continue
 		}
 		if retroSpecificErrorLineRE.MatchString(line) {
-			sig := normalizeRetroErrorSignature(line)
-			if len(sig) >= 6 {
-				primarySig = sig
-				break
+			if sig := normalizeRetroErrorSignature(line); len(sig) >= 6 {
+				return sig, isReadGuard
 			}
 		}
-	}
-	if primarySig != "" {
-		return retroStepErrorInfo{signatures: []string{primarySig}, isReadGuardDenial: isReadGuard}
 	}
 	if genericExitSig != "" {
-		return retroStepErrorInfo{signatures: []string{genericExitSig}, isReadGuardDenial: isReadGuard}
+		return genericExitSig, isReadGuard
 	}
-	if exitCode > 0 {
-		fallback := fmt.Sprintf("exit code %d", exitCode)
-		for _, l := range lines {
-			if len(l) >= 6 && !retroPassingOrSourceRE.MatchString(l) {
-				fallback = l
-				break
-			}
-		}
-		if sig := normalizeRetroErrorSignature(fallback); sig != "" {
-			return retroStepErrorInfo{signatures: []string{sig}, isReadGuardDenial: isReadGuard}
-		}
+	if exitCode <= 0 {
+		return "", false
 	}
-	return retroStepErrorInfo{}
+	if fallback == "" {
+		fallback = fmt.Sprintf("exit code %d", exitCode)
+	}
+	return normalizeRetroErrorSignature(fallback), isReadGuard
 }
 
 type retroWorkspaceInfo struct {

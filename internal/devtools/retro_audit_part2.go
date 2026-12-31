@@ -451,24 +451,24 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 			}
 
 			// 3. Tool results / check failures
-			errInfo := extractRetroErrorInfo(step)
-			if len(errInfo.signatures) > 0 {
-				for _, sig := range errInfo.signatures {
-					rec := errorMap[sig]
-					if rec == nil {
-						rec = &errAcc{signature: sig, sessions: make(map[string]struct{})}
-						errorMap[sig] = rec
-					}
-					rec.count++
-					rec.sessions[cand.convID] = struct{}{}
+			if !isRetroToolResultOrErrorStep(step) {
+				continue
+			}
+			if sig, isReadGuard := retroResultError(step); sig != "" {
+				rec := errorMap[sig]
+				if rec == nil {
+					rec = &errAcc{signature: sig, sessions: make(map[string]struct{})}
+					errorMap[sig] = rec
 				}
-				if !errInfo.isReadGuardDenial {
+				rec.count++
+				rec.sessions[cand.convID] = struct{}{}
+				if !isReadGuard {
 					sessionFailedChecks++
 					for f := range recentEditedInSession {
 						sessionFileFails[f]++
 					}
 				}
-			} else if isRetroToolResultOrErrorStep(step) {
+			} else {
 				resText := extractRetroStepText(firstNonNil(step["tool_result"], step["output"], step["content"]))
 				if retroPassResultRE.MatchString(resText) {
 					clear(recentEditedInSession)
