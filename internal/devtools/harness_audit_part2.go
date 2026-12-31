@@ -39,6 +39,48 @@ func discoverHarnessArtifacts(workspaceDir, configDir, homeDir string, workspace
 		}
 	}
 
+	addSkills := func(dir, scope, rootGuard string) {
+		for _, skill := range listHarnessSkillMarkdowns(dir, 40) {
+			addArtifact(harnessArtifact{
+				kind:          "skill",
+				scope:         scope,
+				filePath:      skill.filePath,
+				hasReferences: skill.hasReferences,
+			}, rootGuard)
+		}
+	}
+
+	addHooks := func(root, scope, rootGuard string, dirs ...string) {
+		manifest := filepath.Join(root, "hooks.json")
+		if !isRegularFilePath(manifest) {
+			return
+		}
+		for _, script := range extractHookScriptsFromHooksJSON(manifest, root) {
+			if hookCount >= maxHarnessHookFiles {
+				return
+			}
+			addArtifact(harnessArtifact{kind: "hook", scope: scope, filePath: script}, rootGuard)
+		}
+		for _, rel := range dirs {
+			dir := filepath.Join(root, rel)
+			if !isDirectoryPath(dir) {
+				continue
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, ent := range entries {
+				if hookCount >= maxHarnessHookFiles {
+					return
+				}
+				if !ent.IsDir() && harnessHookScriptExtRE.MatchString(ent.Name()) {
+					addArtifact(harnessArtifact{kind: "hook", scope: scope, filePath: filepath.Join(dir, ent.Name())}, rootGuard)
+				}
+			}
+		}
+	}
+
 	// 1. Workspace rules, skills, hooks
 	if workspaceDir != "" && isDirectoryPath(workspaceDir) {
 		for _, rel := range []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", filepath.Join(".gemini", "GEMINI.md")} {
@@ -61,45 +103,10 @@ func discoverHarnessArtifacts(workspaceDir, configDir, homeDir string, workspace
 			filepath.Join(workspaceDir, ".agent", "skills"),
 			filepath.Join(workspaceDir, "skills"),
 		} {
-			for _, s := range listHarnessSkillMarkdowns(skillsRoot, 40) {
-				addArtifact(harnessArtifact{
-					kind:          "skill",
-					scope:         "workspace",
-					filePath:      s.filePath,
-					skillName:     s.skillName,
-					hasReferences: s.hasReferences,
-				}, workspaceDir)
-			}
+			addSkills(skillsRoot, "workspace", workspaceDir)
 		}
 
-		wsHooksJSON := filepath.Join(workspaceDir, "hooks.json")
-		if isRegularFilePath(wsHooksJSON) {
-			for _, sp := range extractHookScriptsFromHooksJSON(wsHooksJSON, workspaceDir) {
-				if hookCount >= maxHarnessHookFiles {
-					break
-				}
-				addArtifact(harnessArtifact{kind: "hook", scope: "workspace", filePath: sp}, workspaceDir)
-			}
-			hooksDir := filepath.Join(workspaceDir, "hooks")
-			for _, candDir := range []string{hooksDir, filepath.Join(hooksDir, "lib")} {
-				if !isDirectoryPath(candDir) {
-					continue
-				}
-				entries, err := os.ReadDir(candDir)
-				if err != nil {
-					continue
-				}
-				sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-				for _, ent := range entries {
-					if hookCount >= maxHarnessHookFiles {
-						break
-					}
-					if !ent.IsDir() && harnessHookScriptExtRE.MatchString(ent.Name()) {
-						addArtifact(harnessArtifact{kind: "hook", scope: "workspace", filePath: filepath.Join(candDir, ent.Name())}, workspaceDir)
-					}
-				}
-			}
-		}
+		addHooks(workspaceDir, "workspace", workspaceDir, "hooks", "hooks/lib")
 	}
 
 	// 2. Global config & installed plugins (skipped in workspaceOnly mode)
@@ -110,26 +117,10 @@ func discoverHarnessArtifacts(workspaceDir, configDir, homeDir string, workspace
 		for _, f := range listHarnessMarkdownsInDir(filepath.Join(configDir, "rules"), 20) {
 			addArtifact(harnessArtifact{kind: "rule", scope: "global", filePath: f}, "")
 		}
-		for _, s := range listHarnessSkillMarkdowns(filepath.Join(configDir, "skills"), 40) {
-			addArtifact(harnessArtifact{
-				kind:          "skill",
-				scope:         "global",
-				filePath:      s.filePath,
-				skillName:     s.skillName,
-				hasReferences: s.hasReferences,
-			}, "")
-		}
+		addSkills(filepath.Join(configDir, "skills"), "global", "")
 
 		if parentHome := resolveHomeRootFromConfigDir(configDir); parentHome != "" {
-			for _, s := range listHarnessSkillMarkdowns(filepath.Join(parentHome, ".agents", "skills"), 40) {
-				addArtifact(harnessArtifact{
-					kind:          "skill",
-					scope:         "global",
-					filePath:      s.filePath,
-					skillName:     s.skillName,
-					hasReferences: s.hasReferences,
-				}, "")
-			}
+			addSkills(filepath.Join(parentHome, ".agents", "skills"), "global", "")
 		} else if homeDir != "" {
 			stdCfg, _ := filepath.Abs(filepath.Join(homeDir, ".gemini", "config"))
 			absCfg, _ := filepath.Abs(configDir)
@@ -138,55 +129,16 @@ func discoverHarnessArtifacts(workspaceDir, configDir, homeDir string, workspace
 				same = strings.EqualFold(absCfg, stdCfg)
 			}
 			if same {
-				for _, s := range listHarnessSkillMarkdowns(filepath.Join(homeDir, ".agents", "skills"), 40) {
-					addArtifact(harnessArtifact{
-						kind:          "skill",
-						scope:         "global",
-						filePath:      s.filePath,
-						skillName:     s.skillName,
-						hasReferences: s.hasReferences,
-					}, "")
-				}
+				addSkills(filepath.Join(homeDir, ".agents", "skills"), "global", "")
 			}
 		}
 
-		for _, plugin := range discoverHarnessActivePlugins(configDir) {
-			for _, f := range listHarnessMarkdownsInDir(filepath.Join(plugin.root, "rules"), 20) {
-				addArtifact(harnessArtifact{kind: "rule", scope: "plugin", filePath: f, pluginName: plugin.name}, "")
+		for _, root := range discoverHarnessActivePlugins(configDir) {
+			for _, f := range listHarnessMarkdownsInDir(filepath.Join(root, "rules"), 20) {
+				addArtifact(harnessArtifact{kind: "rule", scope: "plugin", filePath: f}, "")
 			}
-			for _, s := range listHarnessSkillMarkdowns(filepath.Join(plugin.root, "skills"), 40) {
-				addArtifact(harnessArtifact{
-					kind:          "skill",
-					scope:         "plugin",
-					filePath:      s.filePath,
-					skillName:     s.skillName,
-					hasReferences: s.hasReferences,
-					pluginName:    plugin.name,
-				}, "")
-			}
-			pHooks := filepath.Join(plugin.root, "hooks.json")
-			if isRegularFilePath(pHooks) {
-				for _, sp := range extractHookScriptsFromHooksJSON(pHooks, plugin.root) {
-					if hookCount >= maxHarnessHookFiles {
-						break
-					}
-					addArtifact(harnessArtifact{kind: "hook", scope: "plugin", filePath: sp, pluginName: plugin.name}, "")
-				}
-				pHooksLib := filepath.Join(plugin.root, "hooks", "lib")
-				if isDirectoryPath(pHooksLib) {
-					if entries, err := os.ReadDir(pHooksLib); err == nil {
-						sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-						for _, ent := range entries {
-							if hookCount >= maxHarnessHookFiles {
-								break
-							}
-							if !ent.IsDir() && harnessHookScriptExtRE.MatchString(ent.Name()) {
-								addArtifact(harnessArtifact{kind: "hook", scope: "plugin", filePath: filepath.Join(pHooksLib, ent.Name()), pluginName: plugin.name}, "")
-							}
-						}
-					}
-				}
-			}
+			addSkills(filepath.Join(root, "skills"), "plugin", "")
+			addHooks(root, "plugin", "", "hooks/lib")
 		}
 	}
 
