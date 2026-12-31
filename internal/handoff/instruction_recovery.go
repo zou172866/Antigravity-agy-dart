@@ -50,10 +50,7 @@ func BuildInstructionSource(sessionID, cwdKey string, rules []string, incomplete
 
 	var chunks []InstructionChunk
 	for idx, rule := range rules {
-		parts := splitInstructionChunks(rule, instructionChunkMaxBytes)
-		if len(parts) == 0 {
-			continue
-		}
+		parts := splitInstructionChunks(rule)
 		for pIdx, part := range parts {
 			title := fmt.Sprintf("User instruction %d", idx+1)
 			if incomplete {
@@ -80,14 +77,11 @@ func BuildInstructionSource(sessionID, cwdKey string, rules []string, incomplete
 	}
 }
 
-func splitInstructionChunks(s string, maxBytes int) []string {
-	if maxBytes <= 0 {
-		maxBytes = instructionChunkMaxBytes
-	}
+func splitInstructionChunks(s string) []string {
 	var out []string
 	rem := s
-	for len(rem) > maxBytes {
-		part := utf8cap.Truncate(rem, maxBytes)
+	for len(rem) > instructionChunkMaxBytes {
+		part := utf8cap.Truncate(rem, instructionChunkMaxBytes)
 		if part == "" {
 			break
 		}
@@ -175,20 +169,9 @@ func InstructionWindow(src UserInstructionSource, ord, contextChunks int) (store
 	if len(src.Chunks) == 0 || ord < 0 || ord >= len(src.Chunks) {
 		return store.ChunkWindowResult{}, false
 	}
-	if contextChunks < 0 {
-		contextChunks = 0
-	}
-	if contextChunks > 3 {
-		contextChunks = 3
-	}
-	start := ord - contextChunks
-	if start < 0 {
-		start = 0
-	}
-	end := ord + contextChunks
-	if end >= len(src.Chunks) {
-		end = len(src.Chunks) - 1
-	}
+	around := min(max(contextChunks, 0), 3)
+	start := max(0, ord-around)
+	end := min(len(src.Chunks)-1, ord+around)
 
 	chunks := make([]store.Chunk, 0, end-start+1)
 	for i := start; i <= end; i++ {
