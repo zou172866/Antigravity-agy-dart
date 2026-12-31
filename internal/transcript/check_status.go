@@ -166,10 +166,8 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 	}
 
 	type checkSlot struct {
-		rec    TranscriptCheckRecord
-		rawCmd string
-		cwdKey string
-		id     checkid.Identity
+		rec TranscriptCheckRecord
+		id  checkid.Identity
 	}
 	type pendingBgCheck struct {
 		cmdStr          string
@@ -315,7 +313,7 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 				Seq:        seq,
 				At:         at,
 			}
-			latestSlot = &checkSlot{rec: rec, rawCmd: cleanCmd, cwdKey: cwdKey, id: id}
+			latestSlot = &checkSlot{rec: rec, id: id}
 			return
 		}
 
@@ -365,7 +363,7 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 			if opts.OnCheckFailure != nil {
 				opts.OnCheckFailure(rec, receipt)
 			}
-			slot := &checkSlot{rec: rec, rawCmd: cleanCmd, cwdKey: cwdKey, id: id}
+			slot := &checkSlot{rec: rec, id: id}
 			slots[slotKey] = slot
 			latestSlot = slot
 			return
@@ -390,7 +388,7 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 			Seq:        seq,
 			At:         at,
 		}
-		slot := &checkSlot{rec: rec, rawCmd: cleanCmd, cwdKey: cwdKey, id: id}
+		slot := &checkSlot{rec: rec, id: id}
 		slots[slotKey] = slot
 		if !(latestSlot != nil && latestSlot.rec.Outcome == "fail" && latestSlot.rec.StepIndex == stepIdx && stepIdx >= 0) &&
 			!(latestSlot != nil && latestSlot.rec.EditEpoch > recEpoch) {
@@ -433,9 +431,9 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 		}
 	}
 
-	buildRunCheckSpecs := func(args map[string]any, callCwd string) ([]checkid.RunCheckCommandSpec, map[string]bool) {
+	buildRunCheckSpecs := func(args map[string]any, callCwd string) []checkid.RunCheckCommandSpec {
 		if args == nil {
-			return nil, nil
+			return nil
 		}
 		var rawCmds []any
 		switch rc := args["commands"].(type) {
@@ -448,7 +446,6 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 			rawCmds = rawCmds[:12]
 		}
 		specs := make([]checkid.RunCheckCommandSpec, 0, len(rawCmds))
-		distinctDirs := make(map[string]bool)
 		for idx, item := range rawCmds {
 			var name, cmd, subCwd string
 			switch v := item.(type) {
@@ -467,15 +464,13 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 			}
 			cDir := resolveDir(callCwd, subCwd)
 			effCwd := checkid.ResolveCommandCwd(cmd, cDir, opts.WorkspaceCwd)
-			ck := checkid.CheckDirectoryKey(effCwd, opts.WorkspaceCwd)
-			distinctDirs[ck] = true
 			specs = append(specs, checkid.RunCheckCommandSpec{
 				Name:    name,
 				Command: cmd,
-				CwdKey:  ck,
+				CwdKey:  checkid.CheckDirectoryKey(effCwd, opts.WorkspaceCwd),
 			})
 		}
-		return specs, distinctDirs
+		return specs
 	}
 
 	defaultCwdKey := checkid.CheckDirectoryKey(opts.WorkspaceCwd, "")
@@ -591,7 +586,7 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 			var specs []checkid.RunCheckCommandSpec
 			cwdKey := defaultCwdKey
 			if isRunChecks {
-				specs, _ = buildRunCheckSpecs(args, callBaseCwd)
+				specs = buildRunCheckSpecs(args, callBaseCwd)
 				if len(specs) > 0 && specs[0].CwdKey != "" {
 					cwdKey = specs[0].CwdKey
 				}
