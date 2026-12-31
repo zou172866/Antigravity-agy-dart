@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -181,23 +182,17 @@ func SplitLines(s string) []string {
 
 // segments returns independent copies of the requested line ranges.
 func segments(lines []string, ranges []Range) []Segment {
-	segs := make([]Segment, 0, len(ranges))
-	for _, r := range ranges {
-		s := r.Start
-		e := r.End
-		if s < 1 {
-			s = 1
-		}
+	segs := make([]Segment, len(ranges))
+	for i, r := range ranges {
+		s, e := max(1, r.Start), r.End
 		if e <= 0 || e > len(lines) {
 			e = len(lines)
 		}
-		if s > e || s > len(lines) {
-			segs = append(segs, Segment{Start: s, End: s, Lines: []string{}})
+		if s > e {
+			segs[i] = Segment{Start: s, End: s, Lines: []string{}}
 			continue
 		}
-		segLines := make([]string, e-s+1)
-		copy(segLines, lines[s-1:e])
-		segs = append(segs, Segment{Start: s, End: e, Lines: segLines})
+		segs[i] = Segment{Start: s, End: e, Lines: slices.Clone(lines[s-1 : e])}
 	}
 	return segs
 }
