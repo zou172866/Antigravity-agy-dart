@@ -1,0 +1,12 @@
+{
+  "version": "2.0.7",
+  "tag": "v2.0.7",
+  "assetName": "agy-dart-windows-amd64.exe",
+  "assetUrl": "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.7/agy-dart-windows-amd64.exe",
+  "assetSha256": "9b021ba0c27ef2569bdce2bc1ab23991db86885f52a1d19dc1ca838d1afce70c",
+  "signatureAlg": "ed25519",
+  "signatureKeyId": "v1",
+  "signature": "OCjANI9DBJU67uKIwF8iJdOei0PrvAmV/CtBN8DC9U6/mENJVu+koC/g/NmoQvu45/cvTWOMpOQ3S5j1zge9AA==",
+  "releaseUrl": "https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.7",
+  "singleBinary": true
+}
