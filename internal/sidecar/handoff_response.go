@@ -2,6 +2,7 @@ package sidecar
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"agy-dart/internal/handoff"
@@ -54,6 +55,7 @@ func buildHandoffAnchors(
 		if slot == nil {
 			return
 		}
+		failures := slot.UnresolvedFailures
 		totalUnresolved := effectiveUnresolvedCount(slot)
 		if slot.OK {
 			a.PassingChecks = append(a.PassingChecks, handoff.PromptCheck{
@@ -65,68 +67,36 @@ func buildHandoffAnchors(
 			if totalUnresolved == 0 {
 				return
 			}
-			omitted := max(0, totalUnresolved-len(slot.UnresolvedFailures))
-			if len(slot.UnresolvedFailures) > 0 {
-				badge := formatUnresolvedAnchorBadge(totalUnresolved, omitted)
-				for i, f := range slot.UnresolvedFailures {
-					fk := f.Kind
-					if fk == "" {
-						fk = kind
-					}
-					firstErr := firstNonEmptyLine(f.FailureExcerpt)
-					summary := f.Summary
-					if i == 0 {
-						firstErr, summary = attachAnchorBadge(firstErr, summary, badge)
-					}
-					a.FailingChecks = append(a.FailingChecks, handoff.PromptCheck{
-						Kind:           fk,
-						Command:        f.Command,
-						FirstErrorLine: firstErr,
-						Summary:        summary,
-						SourceID:       f.SourceID,
-					})
+			if len(failures) == 0 {
+				srcID := slot.SourceID
+				if slot.PreviousFailure != nil && slot.PreviousFailure.SourceID != "" {
+					srcID = slot.PreviousFailure.SourceID
 				}
+				a.FailingChecks = append(a.FailingChecks, handoff.PromptCheck{
+					Kind:     kind,
+					Summary:  fmt.Sprintf("%d unresolved failure(s) omitted; recover via ctx_resume", totalUnresolved),
+					SourceID: srcID,
+				})
 				return
 			}
-			srcID := slot.SourceID
-			if slot.PreviousFailure != nil && slot.PreviousFailure.SourceID != "" {
-				srcID = slot.PreviousFailure.SourceID
-			}
-			a.FailingChecks = append(a.FailingChecks, handoff.PromptCheck{
-				Kind:     kind,
-				Summary:  fmt.Sprintf("%d unresolved failure(s) omitted; recover via ctx_resume", totalUnresolved),
-				SourceID: srcID,
-			})
-			return
 		}
 
-		slotInFailures := false
-		for _, f := range slot.UnresolvedFailures {
-			if slotMatchesFailure(slot, f) {
-				slotInFailures = true
-				break
-			}
+		showCurrentFailure := !slot.OK && !slices.ContainsFunc(failures, func(f store.UnresolvedFailure) bool {
+			return slotMatchesFailure(slot, f)
+		})
+		shown := len(failures)
+		if showCurrentFailure {
+			shown++
 		}
-		shownCount := 1
-		if len(slot.UnresolvedFailures) > 0 {
-			shownCount = len(slot.UnresolvedFailures)
-			if !slotInFailures {
-				shownCount++
-			}
-		}
-		effectiveTotal := max(totalUnresolved, shownCount)
-		omitted := max(0, effectiveTotal-shownCount)
+		total := max(totalUnresolved, shown)
 		badge := ""
-		if effectiveTotal > 1 || omitted > 0 {
-			badge = formatUnresolvedAnchorBadge(effectiveTotal, omitted)
+		// A passing check still needs to call out even one unresolved failure.
+		if slot.OK || total > 1 {
+			badge = formatUnresolvedAnchorBadge(total, total-shown)
 		}
-		badged := false
 		pushFail := func(fk, cmd, excerpt, summary, srcID string) {
-			firstErr := firstNonEmptyLine(excerpt)
-			if !badged && badge != "" {
-				firstErr, summary = attachAnchorBadge(firstErr, summary, badge)
-				badged = true
-			}
+			firstErr, summary := attachAnchorBadge(firstNonEmptyLine(excerpt), summary, badge)
+			badge = ""
 			a.FailingChecks = append(a.FailingChecks, handoff.PromptCheck{
 				Kind:           fk,
 				Command:        cmd,
@@ -136,10 +106,10 @@ func buildHandoffAnchors(
 			})
 		}
 
-		if len(slot.UnresolvedFailures) == 0 || !slotInFailures {
+		if showCurrentFailure {
 			pushFail(kind, slot.Command, slot.FailureExcerpt, slot.Summary, slot.SourceID)
 		}
-		for _, f := range slot.UnresolvedFailures {
+		for _, f := range failures {
 			fk := f.Kind
 			if fk == "" {
 				fk = kind
