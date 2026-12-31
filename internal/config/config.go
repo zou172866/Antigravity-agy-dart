@@ -456,12 +456,14 @@ func boolPtrVal(raw any, isEnv bool) (any, bool) {
 	return &b, true
 }
 
+// Empty and non-string inputs match none of the named options.
+func enumValue(raw any) string {
+	s, _ := raw.(string)
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func parseReadGuardMode(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "soft", "2-strike", "warn", "balanced":
 		return "soft", true
 	case "strict", "hard", "deny", "block":
@@ -473,11 +475,7 @@ func parseReadGuardMode(raw any, _ bool) (any, bool) {
 }
 
 func parseGuardLevel(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "deny", "block", "strict":
 		return "deny", true
 	case "warn", "1", "true", "remind":
@@ -489,23 +487,15 @@ func parseGuardLevel(raw any, _ bool) (any, bool) {
 }
 
 func parseIdleWakeupGuard(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch mode := enumValue(raw); mode {
 	case "block", "observe", "off":
-		return strings.ToLower(s.(string)), true
+		return mode, true
 	}
 	return nil, false
 }
 
 func parseToolLoading(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "fast-eager", "fast_eager", "fasteager", "hybrid", "default":
 		return "fast-eager", true
 	case "lazy", "on-demand", "ondemand":
@@ -544,11 +534,7 @@ func parseKeepaliveInterval(raw any, _ bool) (any, bool) {
 }
 
 func parseRemoteChannel(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	l := strings.ToLower(s.(string))
+	l := enumValue(raw)
 	if l == "lark" {
 		return "feishu", true
 	}
@@ -587,11 +573,7 @@ func parseRemoteEvents(raw any, _ bool) (any, bool) {
 }
 
 func parsePopoutBrowser(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "auto":
 		return "auto", true
 	case "island", "native", "wpf", "wpf-island":
@@ -628,11 +610,7 @@ func parsePopoutBrowserPath(raw any, _ bool) (any, bool) {
 }
 
 func parseUILang(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	l := strings.ToLower(s.(string))
+	l := enumValue(raw)
 	if l == "zh" || l == "cn" || strings.HasPrefix(l, "zh-") || strings.HasPrefix(l, "zh_") {
 		return "zh", true
 	}
