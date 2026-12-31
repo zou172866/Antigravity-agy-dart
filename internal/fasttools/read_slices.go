@@ -134,6 +134,7 @@ type cachedOutline struct {
 
 type cachedSlice struct {
 	encoding string
+	text     string // Lines, when requested, are slices of this same decoded text.
 	lines    []string
 }
 
@@ -173,12 +174,12 @@ func putOutlineL1(key string, stamp outlineStamp, lineCount int, encoding string
 	outlineL1.put(key, stamp, cachedOutline{lineCount, encoding, syms}, cost)
 }
 
-func putSliceL1(key string, stamp index.FileStamp, encoding string, lines []string, textBytes int) {
-	if textBytes > maxSliceCacheFileB {
+func putSliceL1(key string, stamp index.FileStamp, encoding, text string, lines []string) {
+	if len(text) > maxSliceCacheFileB {
 		return
 	}
-	cost := textBytes + cap(lines)*int(unsafe.Sizeof(""))
-	sliceL1.put(key, stamp, cachedSlice{encoding, lines}, cost)
+	cost := len(text) + cap(lines)*int(unsafe.Sizeof(""))
+	sliceL1.put(key, stamp, cachedSlice{encoding, text, lines}, cost)
 }
 
 func invalidateFileL1(absPath string) {
@@ -485,11 +486,24 @@ func outlineOneFile(d Deps, root pathutil.ConfirmedRoot, ws *index.Workspace, ra
 		}
 	}
 
-	if !cached {
-		res.data, res.encoding, err = loadOutlineSourceText(ws, sp)
-		if err != nil {
-			return singleOutlineResult{relPath: rel, preview: fmt.Sprintf("## Outline: %s\nERROR: %v", rel, err)}
+	if !cached || mode == "skeleton" {
+		if hit := sliceL1.get(ck, res.stamp); hit != nil {
+			res.data, res.encoding = []byte(hit.text), hit.encoding
+		} else {
+			res.data, res.encoding, err = loadOutlineSourceText(ws, sp)
+			if err != nil {
+				label := "Outline"
+				if cached {
+					label = "Skeleton"
+				}
+				return singleOutlineResult{relPath: rel, safePath: sp, preview: fmt.Sprintf("## %s: %s\nERROR: %v", label, rel, err)}
+			}
+			if len(res.data) <= maxSliceCacheFileB {
+				putSliceL1(ck, res.stamp, res.encoding, string(res.data), nil)
+			}
 		}
+	}
+	if !cached {
 		res.symbols = outline.Symbols(rel, res.data, 0)
 		res.lineCount = countLinesSlice(res.data)
 		putOutlineL1(ck, stamp, res.lineCount, res.encoding, res.symbols)
@@ -501,11 +515,6 @@ func outlineOneFile(d Deps, root pathutil.ConfirmedRoot, ws *index.Workspace, ra
 			if err == nil {
 				_, _ = db.PutOutline(sp.Real(), stat, res.lineCount, raw, 512)
 			}
-		}
-	} else if mode == "skeleton" {
-		res.data, _, err = loadOutlineSourceText(ws, sp)
-		if err != nil {
-			return singleOutlineResult{relPath: rel, safePath: sp, preview: fmt.Sprintf("## Skeleton: %s\nERROR: %v", rel, err)}
 		}
 	}
 	res.ok = true
@@ -546,11 +555,15 @@ func loadSliceLines(ws *index.Workspace, sp pathutil.SafePath, key string, stamp
 	if stamp.Size > slice.MaxFileBytes {
 		return nil, "", slice.ErrTooLarge
 	}
+	var text string
 	if hit := sliceL1.get(key, stamp); hit != nil {
-		return hit.lines, hit.encoding, nil
-	}
-	text := string(data)
-	if data == nil {
+		if hit.lines != nil {
+			return hit.lines, hit.encoding, nil
+		}
+		text, enc = hit.text, hit.encoding
+	} else if data != nil {
+		text = string(data)
+	} else {
 		var err error
 		text, enc, _, err = slice.ReadText(ws, sp, denySensitive)
 		if err != nil {
@@ -558,7 +571,7 @@ func loadSliceLines(ws *index.Workspace, sp pathutil.SafePath, key string, stamp
 		}
 	}
 	lines := slice.SplitLines(text)
-	putSliceL1(key, stamp, enc, lines, len(text))
+	putSliceL1(key, stamp, enc, text, lines)
 	return lines, enc, nil
 }
 

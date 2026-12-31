@@ -96,6 +96,45 @@ func rewritePreservingMtime(t *testing.T, path, text string) {
 	}
 }
 
+func TestOutlineAndSliceShareDecodedSource(t *testing.T) {
+	ws := t.TempDir()
+	d, _ := testDepsWithStore(t, ws)
+	read := findTool(t, d, "read_slices")
+	for _, first := range []string{"outlines", "lineRanges"} {
+		name := first + ".js"
+		p := filepath.Join(ws, name)
+		const src = "function probe() {\r\n  return 1;\r\n}\r\n"
+		if err := os.WriteFile(p, []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := normalizeCacheKey(real)
+		defer invalidateFileL1(real)
+		order := []string{"outlines", "lineRanges"}
+		if first == "lineRanges" {
+			order[0], order[1] = order[1], order[0]
+		}
+		for _, field := range order {
+			target := name
+			if field == "lineRanges" {
+				target += ":1-2"
+			}
+			args, _ := json.Marshal(map[string]any{"cwd": ws, field: []string{target}})
+			got := read.Call(context.Background(), mcp.Call{Args: args}).Fit(defaultInlineCap)
+			if got.IsError || !strings.Contains(got.Text, "probe") {
+				t.Fatalf("%s: %s", field, got.Text)
+			}
+			stamp, err := index.ReadStamp(p)
+			if hit := sliceL1.get(key, stamp); err != nil || hit == nil || hit.text != src {
+				t.Fatalf("%s did not cache the shared text: %v", field, err)
+			}
+		}
+	}
+}
+
 func TestSliceL1BudgetIncludesLineStorage(t *testing.T) {
 	dir := t.TempDir()
 	stamp := index.FileStamp{Size: maxSliceCacheFileB}
@@ -103,7 +142,7 @@ func TestSliceL1BudgetIncludesLineStorage(t *testing.T) {
 	for _, name := range []string{"a", "b", "c", "d"} {
 		key := normalizeCacheKey(filepath.Join(dir, name))
 		defer invalidateFileL1(key)
-		putSliceL1(key, stamp, "utf-8", make([]string, maxSliceCacheFileB/2), maxSliceCacheFileB)
+		putSliceL1(key, stamp, "utf-8", strings.Repeat("x\n", maxSliceCacheFileB/2), make([]string, maxSliceCacheFileB/2))
 		// Each outline has just one top-level symbol. Its children count too.
 		putOutlineL1(key, outlineStamp{stamp, name}, 20000, "utf-8", []outline.Symbol{{Children: make([]outline.Symbol, 20000)}})
 	}
