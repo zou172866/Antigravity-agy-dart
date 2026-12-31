@@ -215,11 +215,6 @@ func collectIgnoreFiles(root string, matcher *ignore.Matcher) map[string]FileSta
 	return out
 }
 
-func WalkWorkspaceFiles(root pathutil.Abs, includeHidden bool) ([]string, *ignore.Matcher, error) {
-	res, err := WalkWorkspaceFilesCtx(context.Background(), root, includeHidden, WalkOptions{})
-	return res.Files, res.Matcher, err
-}
-
 func WalkWorkspaceFilesCtx(ctx context.Context, root pathutil.Abs, includeHidden bool, opts WalkOptions) (WalkResult, error) {
 	res, _, err := walkWorkspaceFilesCtxInternal(ctx, root, includeHidden, opts, false)
 	return res, err
