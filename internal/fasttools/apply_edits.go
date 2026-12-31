@@ -495,13 +495,7 @@ func runApplyEditsVerify(
 	}
 
 	reqTimeoutSec := clampIntPtr(spec.TimeoutSec, clampIntPtr(topTimeoutSec, 60, 1, defaultCallBudgetS), 1, defaultCallBudgetS)
-	timeout := time.Duration(reqTimeoutSec) * time.Second
-	if remaining < timeout {
-		timeout = remaining
-	}
-	if timeout < 100*time.Millisecond {
-		timeout = 100 * time.Millisecond
-	}
+	timeout := min(time.Duration(reqTimeoutSec)*time.Second, remaining)
 
 	maxVerifyChars := clampIntPtr(maxVerifyCharsPtr, 4000, 300, 7500)
 
@@ -515,31 +509,27 @@ func runApplyEditsVerify(
 	var spawnMsg string
 	status := "PASS"
 	outcome := "pass"
-	failed := false
 	if out.TimedOut {
 		status = "TIMEOUT"
 		outcome = "timeout"
-		failed = true
 	} else if isSpawnErr {
 		status = "ERROR (spawn)"
 		spawnMsg = fmt.Sprintf("spawn error: %v", execErr)
 		outcome = "fail"
-		failed = true
 	} else if !out.OK || out.ExitCode != 0 {
 		status = fmt.Sprintf("FAIL (%s)", filters.FormatExitFailureLabel(out.ExitCode, out.Signal))
 		outcome = "fail"
-		failed = true
 	}
 
+	passed := outcome == "pass"
 	redactedCombined, redactedArchive, partialArchive, _ := prepareCheckOutput(out, spawnMsg)
+	usePassFormat := out.ExitCode == 0 && !out.TimedOut && !isSpawnErr
 	var body string
 	truncated := partialArchive
-	if out.ExitCode == 0 && !out.TimedOut && !isSpawnErr {
+	if usePassFormat {
 		var passTrunc bool
 		body, passTrunc = formatPassingCheckOutput(spec.Command, redactedCombined, out.ExitCode, maxVerifyChars, maxVerifyChars)
-		if passTrunc {
-			truncated = true
-		}
+		truncated = truncated || passTrunc
 	} else if redactedCombined != "" {
 		var compTrunc bool
 		body, compTrunc = formatCompactFailure(redactedCombined, maxVerifyChars, maxVerifyChars)
@@ -559,7 +549,7 @@ func runApplyEditsVerify(
 			diagSuffix = "\n" + watchHint
 			body = strings.TrimRight(body, "\n") + diagSuffix
 		}
-	} else if failed {
+	} else if !passed {
 		if crashNote := filters.CrashDiagnosticNote(out.ExitCode, out.Signal); crashNote != "" {
 			diagSuffix = "\n" + crashNote
 			body = strings.TrimRight(body, "\n") + diagSuffix
@@ -567,7 +557,6 @@ func runApplyEditsVerify(
 	}
 
 	exitCode := out.ExitCode
-	passed := outcome == "pass"
 	d.recordVerification(sessID, store.Verification{
 		Kind:           inferVerifyKind(spec.Command),
 		Command:        spec.Command,
@@ -586,20 +575,18 @@ func runApplyEditsVerify(
 	if out.Truncated {
 		truncNotice = "[middle process output omitted]\n"
 	}
-	prefix := fmt.Sprintf("Verify [%s in %dms] `%s`:\n%s", status, out.Elapsed.Milliseconds(), cmdEcho, truncNotice)
+	heading := fmt.Sprintf("Verify [%s in %dms] `%s`:\n", status, out.Elapsed.Milliseconds(), cmdEcho)
+	prefix := heading + truncNotice
 	section := prefix + body
-	fullArchive := fmt.Sprintf("Verify [%s in %dms] `%s`:\n%s", status, out.Elapsed.Milliseconds(), cmdEcho, redactedArchive)
+	fullArchive := heading + redactedArchive
 	fitSection := func(alloc int) string {
 		rem := alloc - utf8cap.EscapedLen(prefix) - utf8cap.EscapedLen(diagSuffix)
 		if rem <= 0 {
 			return utf8cap.TruncateEscaped(prefix, utf8cap.Budget(alloc))
 		}
-		charLim := maxVerifyChars
-		if rem < charLim {
-			charLim = rem
-		}
+		charLim := min(maxVerifyChars, rem)
 		var fitted string
-		if out.ExitCode == 0 && !out.TimedOut && !isSpawnErr {
+		if usePassFormat {
 			fitted, _ = formatPassingCheckOutput(spec.Command, redactedCombined, out.ExitCode, rem, charLim)
 		} else {
 			fitted = fitCompactFailure(redactedCombined, charLim, rem)
@@ -609,8 +596,7 @@ func runApplyEditsVerify(
 			fitted = "(no output)"
 		}
 		if len(fitted) > rem || utf8cap.EscapedLen(fitted) > rem {
-			keepTail := !(out.ExitCode == 0 && !out.TimedOut && !isSpawnErr)
-			fitted = fitToolText(fitted, charLim, rem, keepTail, false)
+			fitted = fitToolText(fitted, charLim, rem, !usePassFormat, false)
 		}
 		return prefix + strings.TrimRight(fitted, "\n") + diagSuffix
 	}
@@ -622,7 +608,7 @@ func runApplyEditsVerify(
 		verifyRel:      verifyRel,
 		truncated:      truncated,
 		partialArchive: partialArchive,
-		failed:         failed,
+		failed:         !passed,
 		timedOut:       out.TimedOut,
 	}, nil
 }
