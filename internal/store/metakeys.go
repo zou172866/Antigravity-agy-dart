@@ -600,10 +600,6 @@ func KeyIslandAutoLaunch() MetaKey[string] {
 	return raw("island_auto_launch")
 }
 
-func KeyKeepaliveColdTrip(profileID string) MetaKey[int64] {
-	return int64Str("keepalive_cold_trip:" + profileID)
-}
-
 func KeyPendingJump() MetaKey[PendingJump] {
 	return jsonOf[PendingJump]("watchdog:pending_jump")
 }
