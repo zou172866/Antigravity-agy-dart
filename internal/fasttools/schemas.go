@@ -148,6 +148,10 @@ func batchSearchSchema() mcp.Schema {
 			"properties": fullProps,
 			"required":   req,
 		}),
+		FullDescription: "Search the live workspace or Git history with 1-20 concurrent queries.\n" +
+			"Use this to locate code across files. Use read_slices for known paths and ranges or ctx_search for indexed documents and logs.\n" +
+			"Mix text, regex, glob, fuzzy, git, symbol and related queries. Use enclosing to show surrounding blocks for text, regex or symbol content matches. If a single-file text or regex content search returns a [Resume] cursor, repeat that query with the cursor and leave enclosing off.\n" +
+			"Results appear in query order. Each section contains matches or an error. Successful results survive individual query failures. The batch reports an error if all queries fail. Sections share maxChars, redistributing unused space before trimming long results.",
 		Annotations: mustJSON(map[string]any{
 			"title":           "Concurrent Workspace & Read-Only Git Search",
 			"readOnlyHint":    true,
@@ -267,6 +271,10 @@ func applyEditsSchema() mcp.Schema {
 			"properties": fullProps,
 			"required":   req,
 		}),
+		FullDescription: "Modify or create workspace files in one batch and optionally run a shell command after writing.\n" +
+			"Use dryRun to validate without writing or running verify. Use run_checks for verification alone.\n" +
+			"Supply either create or nonempty hunks per path. Only create supports overwrite. Each target must be unique in its range unless replaceAll is true. Writes are atomic by default. With bestEffort, valid files may be written even if others fail.\n" +
+			"Returns a Markdown receipt. Set diff to include patch previews if space permits. The verify command can have side effects. It may be skipped after file errors, rollback or budget exhaustion. A failed check does not roll back committed edits. maxVerifyChars caps check output at 7,500 characters.",
 		Annotations: mustJSON(map[string]any{
 			"title":           "Atomic Multi-File Edits & Verification",
 			"readOnlyHint":    false,
@@ -367,6 +375,10 @@ func readSlicesSchema() mcp.Schema {
 			"type":       "object",
 			"properties": fullProps,
 		}),
+		FullDescription: "Read outlines, symbol bodies and line ranges from known workspace files.\n" +
+			"Use this to inspect specific code before editing. Use batch_search to find unknown paths or ctx_search for indexed documents.\n" +
+			"Supply at least one selector. You can mix outlines (up to 40 paths), symbols (up to 30 entries such as 'main.go::main'), structured slices and shorthand lineRanges. The last two share a limit of 30 entries. 'main.go:1-5,12-14' reads two inclusive ranges starting at lines 1 and 12. Set mode to skeleton for signatures without bodies in outlines.\n" +
+			"Returns file sections with previews or errors. Sections share maxChars, so request fewer files if a preview is cut short.",
 		Annotations: mustJSON(map[string]any{
 			"title":           "Read File Symbol Outlines & Line Ranges",
 			"readOnlyHint":    true,
@@ -458,6 +470,10 @@ func runChecksSchema() mcp.Schema {
 			"properties": fullProps,
 			"required":   req,
 		}),
+		FullDescription: "Run 1-12 shell commands to check a workspace. Commands can modify files or external state.\n" +
+			"Use this for independent tests, lint and type checks. Use ctx_batch for sequential steps with indexed logs or ctx_execute for custom output filtering.\n" +
+			"Each command may override cwd and timeoutSec. The default concurrency is 4, or 1 with failFast enabled. On the first failure, error or timeout, failFast skips pending checks and requests cancellation of running siblings.\n" +
+			"Returns pass counts, elapsed time and per-command results, distinguishing failures, timeouts, skips and cancellations. Set outputMode to compact for error highlights or full for more detail. Both modes share maxChars across commands and may truncate long output.",
 		Annotations: mustJSON(map[string]any{
 			"title":           "Run Concurrent Shell Verification Checks",
 			"readOnlyHint":    false,

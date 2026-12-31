@@ -540,24 +540,21 @@ func TestCompactFastToolsSchemaBudgetAndDescriptions(t *testing.T) {
 	if err := json.Unmarshal(compactEnv.Result.Tools, &compactTools); err != nil {
 		t.Fatalf("unmarshal compact tools array: %v", err)
 	}
-	descByName := make(map[string]string, len(compactTools))
+	wantCompact := map[string]string{
+		"apply_edits":  "Atomic edits+verify (cwd; bestEffort, diff; verify<=7500)",
+		"batch_search": "Batch text/regex/symbol/related/glob/git search (cwd; <=8800)",
+		"read_slices":  "Outline/skeleton files, symbols, or lineRanges 'p:1-5' (cwd; <=8800)",
+		"run_checks":   "Run shell checks concurrently (cwd; failFast, compact/full; <=8800)",
+	}
 	for _, tool := range compactTools {
-		descByName[tool.Name] = tool.Description
+		if want := wantCompact[tool.Name]; tool.Description != want {
+			t.Errorf("compact %s description = %q, want %q", tool.Name, tool.Description, want)
+		}
 		schemaStr := string(tool.InputSchema)
 		for _, redundant := range []string{`"minItems"`, `"maxItems"`, `"minimum"`, `"maximum"`, `"toolSummary"`} {
 			if strings.Contains(schemaStr, redundant) {
 				t.Fatalf("compact %s inputSchema still contains redundant key %s", tool.Name, redundant)
 			}
-		}
-	}
-	for _, want := range []string{"symbol", "related"} {
-		if !strings.Contains(descByName["batch_search"], want) {
-			t.Fatalf("batch_search compact description %q missing %q", descByName["batch_search"], want)
-		}
-	}
-	for _, want := range []string{"skeleton", "symbols"} {
-		if !strings.Contains(descByName["read_slices"], want) {
-			t.Fatalf("read_slices compact description %q missing %q", descByName["read_slices"], want)
 		}
 	}
 
@@ -567,6 +564,7 @@ func TestCompactFastToolsSchemaBudgetAndDescriptions(t *testing.T) {
 		Result struct {
 			Tools []struct {
 				Name        string          `json:"name"`
+				Description string          `json:"description"`
 				Annotations json.RawMessage `json:"annotations"`
 				InputSchema struct {
 					Properties map[string]map[string]any `json:"properties"`
@@ -580,7 +578,20 @@ func TestCompactFastToolsSchemaBudgetAndDescriptions(t *testing.T) {
 	if len(fullEnv.Result.Tools) != 4 {
 		t.Fatalf("full tools count = %d, want 4", len(fullEnv.Result.Tools))
 	}
+	// Full descriptions guide tool selection and explain interactions beyond the field schema.
+	wantGuidance := map[string][]string{
+		"apply_edits":  {"run_checks", "dryRun", "bestEffort", "verify", "roll back"},
+		"batch_search": {"read_slices", "ctx_search", "cursor", "enclosing", "maxChars"},
+		"read_slices":  {"batch_search", "slices", "lineRanges", "symbols", "maxChars"},
+		"run_checks":   {"ctx_batch", "ctx_execute", "failFast", "concurrency", "maxChars"},
+	}
 	for _, tool := range fullEnv.Result.Tools {
+		for _, want := range wantGuidance[tool.Name] {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("full %s description %q missing %q", tool.Name, tool.Description, want)
+				break
+			}
+		}
 		if len(tool.Annotations) == 0 {
 			t.Fatalf("full %s missing annotations", tool.Name)
 		}

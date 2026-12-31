@@ -35,9 +35,10 @@ var supportedProtocolVersions = map[string]bool{
 }
 
 type Schema struct {
-	Compact     json.RawMessage
-	Full        json.RawMessage
-	Annotations json.RawMessage
+	Compact         json.RawMessage
+	Full            json.RawMessage
+	FullDescription string // Optional replacement for Tool.Description in the full profile.
+	Annotations     json.RawMessage
 }
 
 type UIResource struct {
@@ -843,8 +844,12 @@ func (s *Server) handleToolsList(sess *Session, id json.RawMessage) frame {
 			"name":        t.Name,
 			"inputSchema": schemaObj,
 		}
-		if t.Description != "" {
-			def["description"] = t.Description
+		description := t.Description
+		if s.opts.Profile == Full && t.Schema.FullDescription != "" {
+			description = t.Schema.FullDescription
+		}
+		if description != "" {
+			def["description"] = description
 		}
 		if s.opts.Profile == Full && len(t.Schema.Annotations) > 0 {
 			var ann any
