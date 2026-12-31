@@ -39,7 +39,6 @@ type checkCommandArg struct {
 }
 
 type normalizedCheck struct {
-	index   int
 	name    string
 	command string
 	dir     pathutil.Abs
@@ -143,7 +142,6 @@ func runChecksOutcome(ctx context.Context, d Deps, c mcp.Call) (mcp.Reply, bool)
 		}
 		tSec := clampIntPtr(item.TimeoutSec, defaultTimeoutSec, 1, defaultCallBudgetS)
 		specs = append(specs, normalizedCheck{
-			index:   i,
 			name:    name,
 			command: cmd,
 			dir:     dir,
@@ -158,13 +156,9 @@ func runChecksOutcome(ctx context.Context, d Deps, c mcp.Call) (mcp.Reply, bool)
 	runCtx, cancelFailFast := context.WithCancel(ctx)
 	defer cancelFailFast()
 
-	workerCount := concurrency
-	if workerCount > len(specs) {
-		workerCount = len(specs)
-	}
 	var nextIdx atomic.Int32
 	var wg sync.WaitGroup
-	for w := 0; w < workerCount; w++ {
+	for range min(concurrency, len(specs)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -188,13 +182,7 @@ func runChecksOutcome(ctx context.Context, d Deps, c mcp.Call) (mcp.Reply, bool)
 					outcomes[idx] = checkOutcome{spec: nc, skippedForBudget: true}
 					continue
 				}
-				effTimeout := nc.timeout
-				if remaining < effTimeout {
-					effTimeout = remaining
-				}
-				if effTimeout < 100*time.Millisecond {
-					effTimeout = 100 * time.Millisecond
-				}
+				effTimeout := min(nc.timeout, remaining)
 
 				out, execErr := sandbox.ShellExecWithEnv(runCtx, nc.command, nc.dir, effTimeout, checkEnv)
 				cancelled := args.FailFast && !out.TimedOut && ctx.Err() == nil && errors.Is(execErr, context.Canceled)
