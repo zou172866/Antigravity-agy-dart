@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -223,7 +224,8 @@ func TestIssue41NetROIHighZeroTriggerRecommendsLazy(t *testing.T) {
 	if rep.RecommendedToolLoading != "lazy" {
 		t.Fatalf("RecommendedToolLoading=%q, want lazy", rep.RecommendedToolLoading)
 	}
-	if rep.Recommendation == "" || !strings.Contains(rep.Recommendation, "90.0%") || !strings.Contains(rep.Recommendation, "tool-loading lazy") || !strings.Contains(rep.Recommendation, "706") {
+	savings := fmt.Sprintf("~%d tokens/window", DefaultStandingTaxTokens-DefaultLazyStandingTaxTokens)
+	if !strings.Contains(rep.Recommendation, "90.0%") || !strings.Contains(rep.Recommendation, "tool-loading lazy") || !strings.Contains(rep.Recommendation, savings) {
 		t.Fatalf("unexpected recommendation: %q", rep.Recommendation)
 	}
 
@@ -327,8 +329,9 @@ func TestIssue41NetROIWithOptionsToolLoadingRates(t *testing.T) {
 	if eagerRep.RecommendedToolLoading != "lazy" {
 		t.Fatalf("expected eager high zero-trigger to recommend lazy, got %+v", eagerRep)
 	}
-	if !strings.Contains(eagerRep.Recommendation, "1367") || !strings.Contains(eagerRep.Recommendation, "1788 -> 421") {
-		t.Fatalf("expected eager recommendation to reflect 1788 -> 421 savings (1367), got %q", eagerRep.Recommendation)
+	hint := fmt.Sprintf("~%d tokens/window (%d -> %d)", DefaultEagerStandingTaxTokens-DefaultLazyStandingTaxTokens, DefaultEagerStandingTaxTokens, DefaultLazyStandingTaxTokens)
+	if !strings.Contains(eagerRep.Recommendation, hint) {
+		t.Fatalf("expected eager recommendation to reflect %s, got %q", hint, eagerRep.Recommendation)
 	}
 
 	hotDB := openTestDB(t)

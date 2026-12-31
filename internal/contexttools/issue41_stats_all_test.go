@@ -1,6 +1,7 @@
 package contexttools
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,10 +280,11 @@ func TestIssue41CtxStatsUsesMCPConfigAndExplicitToolLoading(t *testing.T) {
 	parsedEager, _, _ := pcEager.callTool("ctx_stats", map[string]any{"cwd": hEager.wsDir, "sessionId": "all"}, nil)
 	netEager := parsedEager["netRoi"].(map[string]any)
 	if netEager["currentToolLoading"] != "eager" || int64(netEager["standingTaxTokensPerSession"].(float64)) != store.DefaultEagerStandingTaxTokens {
-		t.Fatalf("expected eager mode and tax 1788, got %+v", netEager)
+		t.Fatalf("expected eager mode and tax %d, got %+v", store.DefaultEagerStandingTaxTokens, netEager)
 	}
-	if eRec, _ := netEager["recommendation"].(string); !strings.Contains(eRec, "1788 -> 421") {
-		t.Fatalf("expected eager savings hint 1788 -> 421, got %q", eRec)
+	hint := fmt.Sprintf("%d -> %d", store.DefaultEagerStandingTaxTokens, store.DefaultLazyStandingTaxTokens)
+	if eRec, _ := netEager["recommendation"].(string); !strings.Contains(eRec, hint) {
+		t.Fatalf("expected eager savings hint %s, got %q", hint, eRec)
 	}
 
 	hOverride := newTestHarness(t, mcp.Compact, map[string]string{
