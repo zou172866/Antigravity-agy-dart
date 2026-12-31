@@ -180,7 +180,7 @@ func ComputeTiming(l lease.Lease, effectiveTTLSec int, nowMs int64) Timing {
 		return Timing{
 			Valid:           false,
 			IdleAnchorTs:    anchor,
-			EffectiveTTLSec: maxInt(0, effectiveTTLSec),
+			EffectiveTTLSec: max(0, effectiveTTLSec),
 		}
 	}
 	originTs := ResolveCacheOriginTs(l, anchor)
@@ -203,15 +203,7 @@ func EffectiveMinRemainSec(minRemainSec, deliveryCompSec, effectiveTriggerLeadSe
 		return 0
 	}
 	safeDelivery := clampInt(deliveryCompSec, 0, 20)
-	safeLead := maxInt(0, effectiveTriggerLeadSec)
-	v := baseMin + safeDelivery
-	if halfLead := safeLead / 2; halfLead < v {
-		v = halfLead
-	}
-	if safeDelivery > v {
-		return safeDelivery
-	}
-	return v
+	return clampInt(effectiveTriggerLeadSec/2, safeDelivery, baseMin+safeDelivery)
 }
 
 func IsPendingAckActive(st State, nowMs int64) bool {
@@ -266,23 +258,20 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 	var effectiveTriggerLeadSec int
 	var fixedTriggerAtSec int
 	if isFixed {
-		fixedMaxWindow := int(math.Round(float64(in.IntervalSec) * 1.5))
-		if in.IntervalSec+120 > fixedMaxWindow {
-			fixedMaxWindow = in.IntervalSec + 120
-		}
+		fixedMaxWindow := max(int(math.Round(float64(in.IntervalSec)*1.5)), in.IntervalSec+120)
 		if timing.IdleSec > fixedMaxWindow {
 			return Decision{Kind: Skip, Reason: "expired", Timing: timing}
 		}
-		fixedTriggerAtSec = maxInt(30, in.IntervalSec-deliveryCompSec)
+		fixedTriggerAtSec = max(30, in.IntervalSec-deliveryCompSec)
 	} else {
-		effectiveLeadSec := minInt(leadSec, maxInt(5, in.EffectiveTTLSec/2))
-		if !(in.EffectiveTTLSec > effectiveLeadSec) {
+		effectiveLeadSec := clampInt(in.EffectiveTTLSec/2, 5, leadSec)
+		if in.EffectiveTTLSec <= effectiveLeadSec {
 			return Decision{Kind: Skip, Reason: "ttl_too_short", Timing: timing}
 		}
 		if timing.RemSec <= 0 {
 			return Decision{Kind: Skip, Reason: "expired", Timing: timing}
 		}
-		effectiveTriggerLeadSec = minInt(maxInt(5, (in.EffectiveTTLSec*3)/4), effectiveLeadSec+deliveryCompSec)
+		effectiveTriggerLeadSec = clampInt(in.EffectiveTTLSec*3/4, 5, effectiveLeadSec+deliveryCompSec)
 	}
 
 	if st.LastIdleAnchorTs == timing.IdleAnchorTs {
@@ -313,10 +302,7 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 	if in.Manual {
 		cooldownMs = ManualCooldownMs
 	}
-	lastCooldownTs := st.LastSentTs
-	if st.LastAttemptTs > lastCooldownTs {
-		lastCooldownTs = st.LastAttemptTs
-	}
+	lastCooldownTs := max(st.LastSentTs, st.LastAttemptTs)
 	if lastCooldownTs > 0 && nowMs-lastCooldownTs < cooldownMs {
 		return Decision{Kind: Skip, Reason: "cooldown", Timing: timing}
 	}
@@ -332,25 +318,5 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 }
 
 func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return min(max(v, lo), hi)
 }
