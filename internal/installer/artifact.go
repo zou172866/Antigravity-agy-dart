@@ -23,11 +23,12 @@ import (
 type TargetName string
 
 const (
-	TargetAgy    TargetName = "agy"
-	TargetClaude TargetName = "claude"
-	TargetCodex  TargetName = "codex"
-	TargetDSH    TargetName = "dsh"
-	TargetAll    TargetName = "all"
+	TargetAgy      TargetName = "agy"
+	TargetClaude   TargetName = "claude"
+	TargetCodex    TargetName = "codex"
+	TargetDSH      TargetName = "dsh"
+	TargetOpenCode TargetName = "opencode"
+	TargetAll      TargetName = "all"
 )
 
 type ReadMode string
@@ -89,6 +90,8 @@ func (Binary) isArtifact()                  {}
 func (b Binary) artifactPath() pathutil.Abs { return b.Dst }
 
 type JSONEntry struct {
+	// JSONC editors round-trip comments and whitespace instead of re-marshalling the document.
+	edit         func(raw []byte, rec JournalEntry, remove bool) ([]byte, *BlockUndo, error)
 	previous     *JSONEntry // exact previous managed entry, never arbitrary user settings
 	Path         pathutil.Abs
 	Pointer      []string
@@ -534,8 +537,8 @@ func diffWithScope(desired []Artifact, owned *Journal, readFile func(pathutil.Ab
 				}
 			}
 		}
-		allVerified := exists
-		if exists {
+		allVerified := exists && entries[0].edit == nil
+		if allVerified {
 			for _, e := range entries {
 				ok, verr := verifyJSONEntry(before, e)
 				if verr != nil || !ok || (e.IsArray && e.previous != nil) {
@@ -547,7 +550,14 @@ func diffWithScope(desired []Artifact, owned *Journal, readFile func(pathutil.Ab
 		if allVerified {
 			continue
 		}
-		after, aerr := applyJSONEntries(before, entries)
+		var after []byte
+		var undo *BlockUndo
+		var aerr error
+		if edit := entries[0].edit; edit != nil {
+			after, undo, aerr = edit(before, owned.Files[k], false)
+		} else {
+			after, aerr = applyJSONEntries(before, entries)
+		}
 		if aerr != nil {
 			return nil, fmt.Errorf("patch %s: %w", p, aerr)
 		}
@@ -563,12 +573,13 @@ func diffWithScope(desired []Artifact, owned *Journal, readFile func(pathutil.Ab
 			}
 		}
 		changes = append(changes, Change{
-			Path:     p,
-			Kind:     kind,
-			Before:   before,
-			After:    after,
-			Mode:     0o600,
-			OwnedNew: ownedNew,
+			Path:      p,
+			Kind:      kind,
+			Before:    before,
+			After:     after,
+			Mode:      0o600,
+			OwnedNew:  ownedNew,
+			BlockUndo: undo,
 		})
 	}
 

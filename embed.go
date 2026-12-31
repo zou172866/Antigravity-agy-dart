@@ -15,7 +15,7 @@ var dashboard embed.FS
 //go:embed context/ui/diagnostics.html
 var diagnostics []byte
 
-//go:embed all:skills all:rules dsh/plugin.mjs plugin.json assets/logo.svg
+//go:embed all:skills all:rules dsh/plugin.mjs opencode/agy-dart.js plugin.json assets/logo.svg
 var bundle embed.FS
 
 var diagnosticsAppInfoRe = sync.OnceValue(func() *regexp.Regexp {

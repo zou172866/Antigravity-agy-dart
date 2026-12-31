@@ -202,6 +202,7 @@ func allTargets() []Target {
 		claudeTarget{},
 		codexTarget{},
 		dshTarget{},
+		openCodeTarget{},
 	}
 }
 
@@ -290,7 +291,7 @@ func resolveSelectedTargets(l Layout, raw []TargetName, detectOnlyForAll bool) (
 		}
 		t, ok := targetByName(name)
 		if !ok {
-			return nil, fmt.Errorf("unknown target %q (expected agy, claude, codex, dsh, or all)", name)
+			return nil, fmt.Errorf("unknown target %q (expected agy, claude, codex, dsh, opencode, or all)", name)
 		}
 		if !seen[t.Name()] {
 			seen[t.Name()] = true
@@ -346,6 +347,8 @@ func pathInTargetScope(l Layout, name TargetName, p pathutil.Abs) bool {
 			return true
 		}
 		return isWithinRoot(p, l.Runtime)
+	case TargetOpenCode:
+		return isWithinRoot(p, l.Runtime) || (l.Home != "" && isWithinRoot(p, openCodeDir(l)))
 	default:
 		return false
 	}
@@ -615,7 +618,12 @@ func uninstallTarget(ctx context.Context, l Layout, t Target, opts Options) (int
 			}
 			return 0, rerr
 		}
-		after, err := removeJSONEntries(before, entries)
+		var after []byte
+		if edit := entries[0].edit; edit != nil {
+			after, _, err = edit(before, j.Files[k], true)
+		} else {
+			after, err = removeJSONEntries(before, entries)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -797,7 +805,7 @@ func journalReferencesRuntime(jPath, runtimeRoot pathutil.Abs) bool {
 }
 
 func cleanupSharedRuntimeIfUnused(l Layout) {
-	for _, host := range []TargetName{TargetClaude, TargetCodex, TargetDSH} {
+	for _, host := range []TargetName{TargetClaude, TargetCodex, TargetDSH, TargetOpenCode} {
 		if _, err := os.Stat(string(journalPathFor(l, host))); err == nil {
 			return
 		}
