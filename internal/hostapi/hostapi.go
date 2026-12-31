@@ -111,7 +111,7 @@ func New(opts Options) Conversations {
 	}
 	return &client{
 		opts:       opts,
-		lru:        newMetaLRU(64),
+		lru:        newMetaLRU(),
 		summaryLRU: newSummaryLRU(summaryCacheMaxEntries),
 		backoff:    newEndpointBackoff(),
 	}

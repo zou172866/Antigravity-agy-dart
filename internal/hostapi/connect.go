@@ -36,9 +36,10 @@ var (
 	ErrUnsupportedAPI = errors.New("hostapi: conversation service unsupported")
 )
 
+const metaCacheMaxEntries = 64
+
 type metaLRU struct {
 	mu    sync.Mutex
-	cap   int
 	items map[identity.ConvID]*list.Element
 	order *list.List
 }
@@ -48,13 +49,9 @@ type lruEntry struct {
 	val ConversationMeta
 }
 
-func newMetaLRU(capacity int) *metaLRU {
-	if capacity <= 0 {
-		capacity = 64
-	}
+func newMetaLRU() *metaLRU {
 	return &metaLRU{
-		cap:   capacity,
-		items: make(map[identity.ConvID]*list.Element, capacity),
+		items: make(map[identity.ConvID]*list.Element, metaCacheMaxEntries),
 		order: list.New(),
 	}
 }
@@ -77,21 +74,12 @@ func (l *metaLRU) put(k identity.ConvID, v ConversationMeta) {
 		l.order.MoveToFront(el)
 		return
 	}
-	if l.order.Len() >= l.cap {
-		back := l.order.Back()
-		if back != nil {
-			ent := l.order.Remove(back).(lruEntry)
-			delete(l.items, ent.key)
-		}
+	if l.order.Len() >= metaCacheMaxEntries {
+		ent := l.order.Remove(l.order.Back()).(lruEntry)
+		delete(l.items, ent.key)
 	}
 	el := l.order.PushFront(lruEntry{key: k, val: v})
 	l.items[k] = el
-}
-
-func (l *metaLRU) len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.order.Len()
 }
 
 type endpointBackoff struct {
