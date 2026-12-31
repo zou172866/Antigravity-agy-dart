@@ -9,7 +9,7 @@ agy-dart filters logs locally and reads code by line range, leaving your AI codi
 
 **Install for**　[Antigravity](#how-to-install) · [Codex](#openai-codex) · [Claude Code](#using-with-other-ai-tools-cli) · [DeepSeek Harness](#using-with-other-ai-tools-cli)
 
-[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![Join our Telegram group](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
+[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart) [![Join our Telegram group](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
 If agy-dart helped you spot a clue, give it a **Star**.
 
 </div>
@@ -218,7 +218,6 @@ Antigravity can occasionally re-review long chats in the background and quietly 
 
 [![CI](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml/badge.svg?branch=next%2Fgo-v2)](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-98F5FF.svg)](LICENSE)
-[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 [![Go 1.27.1+ Pure Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
 

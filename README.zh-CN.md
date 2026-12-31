@@ -9,7 +9,7 @@ agy-dart 在本地筛选日志，按需读取相关代码，把更多上下文�
 
 **选择工具**　[Antigravity](#怎么安装) · [Codex](#在其他-ai-工具里使用cli-命令行) · [Claude Code](#在其他-ai-工具里使用cli-命令行) · [DeepSeek Harness](#在其他-ai-工具里使用cli-命令行)
 
-[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![加入 Telegram 交流群](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
+[![GitHub Stars](https://img.shields.io/github/stars/zou172866/Antigravity-agy-dart?style=flat&label=Stars&labelColor=141414&color=FFC900)](https://github.com/zou172866/Antigravity-agy-dart/stargazers) [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-dart.json)](https://github.com/zou172866/repo-traffic-archive) [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart) [![加入 Telegram 交流群](https://img.shields.io/badge/Telegram-087FB9?logo=telegram&logoColor=white)](https://t.me/+dAuPPgKky0FmMDg1)<br />
 如果它帮你找到了关键线索，欢迎点亮右上角的 **Star**。
 
 </div>
@@ -216,7 +216,6 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 [![CI](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml/badge.svg?branch=next%2Fgo-v2)](https://github.com/zou172866/Antigravity-agy-dart/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-98F5FF.svg)](LICENSE)
-[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-dart)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-818cf8.svg)](SECURITY.md)
 [![Go 1.27.1+ 纯 Go](https://img.shields.io/badge/Go-1.27.1%2B_Pure_Go-00ADD8.svg)](go.mod)
 
