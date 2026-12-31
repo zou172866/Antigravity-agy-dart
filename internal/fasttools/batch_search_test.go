@@ -106,8 +106,8 @@ func TestBatchSearchContextContinuation(t *testing.T) {
 		return runBatchSearch(context.Background(), d, mcp.Call{Args: args}).Fit(8500).Text
 	}
 	first := call()
-	_, cursor, ok := strings.Cut(first, "[Resume] cursor=")
-	if !ok || !strings.Contains(first, "1- begin\n  2: X1") || strings.Contains(first, "X2") {
+	body, cursor, ok := strings.Cut(first, "[Resume] cursor=")
+	if !ok || !strings.Contains(body, "1- begin\n  2: X1") || strings.Contains(body, "X2") {
 		t.Fatal(first)
 	}
 	query["cursor"] = cursor
