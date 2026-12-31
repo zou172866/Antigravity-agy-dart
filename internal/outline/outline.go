@@ -4,6 +4,7 @@ import (
 	"agy-dart/internal/ignore"
 	"agy-dart/internal/lazyre"
 	"bytes"
+	"cmp"
 	"fmt"
 	"go/token"
 	"path"
@@ -986,10 +987,7 @@ func extractJavaKotlin(lines []string) []Symbol {
 			var children []Symbol
 			for j := i + 1; j < end-1; j++ {
 				if fm := jkFunRE.FindStringSubmatch(lines[j]); fm != nil {
-					name := fm[1]
-					if name == "" {
-						name = fm[2]
-					}
+					name := cmp.Or(fm[1], fm[2])
 					if name == "" || jsControlKW[name] {
 						continue
 					}

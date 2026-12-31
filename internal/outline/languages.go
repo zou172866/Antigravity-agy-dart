@@ -3,6 +3,7 @@ package outline
 import (
 	"agy-dart/internal/lazyre"
 	"agy-dart/internal/utf8cap"
+	"cmp"
 	"strings"
 )
 
@@ -1239,10 +1240,7 @@ func extractGraphQL(lines []string) []Symbol {
 			continue
 		}
 		if m := gqlOpRE.FindStringSubmatch(tc); m != nil {
-			name := m[2]
-			if name == "" {
-				name = m[1]
-			}
+			name := cmp.Or(m[2], m[1])
 			syms = append(syms, Symbol{Kind: m[1], Name: name, StartLine: i + 1, EndLine: findGraphQLDefEnd(lines, i, true)})
 		}
 	}
@@ -1454,24 +1452,15 @@ func extractTerraform(lines []string) []Symbol {
 			continue
 		}
 		if m := hclTwoLabelRE.FindStringSubmatch(tc); m != nil {
-			tn := m[2]
-			if tn == "" {
-				tn = m[3]
-			}
-			ln := m[4]
-			if ln == "" {
-				ln = m[5]
-			}
+			tn := cmp.Or(m[2], m[3])
+			ln := cmp.Or(m[4], m[5])
 			if tn != "" && ln != "" {
 				syms = append(syms, Symbol{Kind: m[1], Name: tn + "." + ln, StartLine: i + 1, EndLine: findHCLEndLine(lines, i, false)})
 				continue
 			}
 		}
 		if m := hclOneLabelRE.FindStringSubmatch(tc); m != nil {
-			lbl := m[2]
-			if lbl == "" {
-				lbl = m[3]
-			}
+			lbl := cmp.Or(m[2], m[3])
 			if lbl != "" {
 				syms = append(syms, Symbol{Kind: m[1], Name: lbl, StartLine: i + 1, EndLine: findHCLEndLine(lines, i, false)})
 				continue
@@ -1548,13 +1537,7 @@ func findDockerfileHeredocDelims(instr string) []struct {
 			}
 			end := min(len(instr), c+130)
 			if hm := dfHeredocRE.FindStringSubmatch(instr[c+2 : end]); hm != nil {
-				delim := hm[2]
-				if delim == "" {
-					delim = hm[3]
-				}
-				if delim == "" {
-					delim = hm[4]
-				}
+				delim := cmp.Or(hm[2], hm[3], hm[4])
 				if delim != "" {
 					out = append(out, struct {
 						delim    string

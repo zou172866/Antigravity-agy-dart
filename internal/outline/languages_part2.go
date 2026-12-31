@@ -3,6 +3,7 @@ package outline
 import (
 	"agy-dart/internal/lazyre"
 	"agy-dart/internal/utf8cap"
+	"cmp"
 	"fmt"
 	"regexp"
 	"sort"
@@ -103,13 +104,7 @@ func scanShellLine(line string, st *shellScanState) (code string, oB, cB, oP, cP
 			}
 			end := min(len(line), i+128)
 			if hm := shellHeredocRE.FindStringSubmatch(line[i:end]); hm != nil {
-				delim := hm[2]
-				if delim == "" {
-					delim = hm[3]
-				}
-				if delim == "" {
-					delim = hm[4]
-				}
+				delim := cmp.Or(hm[2], hm[3], hm[4])
 				if delim != "" {
 					st.heredocs = append(st.heredocs, struct {
 						delim    string
@@ -181,10 +176,7 @@ func extractShell(lines []string) []Symbol {
 			continue
 		}
 		if m := shellSameFnRE.FindStringSubmatch(code); m != nil {
-			fnName := m[1]
-			if fnName == "" {
-				fnName = m[2]
-			}
+			fnName := cmp.Or(m[1], m[2])
 			if fnName != "" && !shellReserved[fnName] {
 				syms = append(syms, Symbol{
 					Kind:      "function",
@@ -196,10 +188,7 @@ func extractShell(lines []string) []Symbol {
 			}
 		}
 		if m := shellHeaderFnRE.FindStringSubmatch(code); m != nil {
-			fnName := m[1]
-			if fnName == "" {
-				fnName = m[2]
-			}
+			fnName := cmp.Or(m[1], m[2])
 			if fnName != "" && !shellReserved[fnName] {
 				for k := i + 1; k < len(lines) && k < i+5; k++ {
 					nt := strings.TrimSpace(lines[k])
@@ -1542,10 +1531,7 @@ func extractSwift(lines []string) []Symbol {
 				}
 				cCode := stripSwiftAttrs(lines[j])
 				if fm := swiftFuncRE.FindStringSubmatch(cCode); fm != nil {
-					name := fm[1]
-					if name == "" {
-						name = fm[2]
-					}
+					name := cmp.Or(fm[1], fm[2])
 					fEnd := findBraceEnd(lines, j)
 					if !hasBraceSoon(lines, j) {
 						fEnd = j + 1
@@ -1584,10 +1570,7 @@ func extractSwift(lines []string) []Symbol {
 			continue
 		}
 		if m := swiftFuncRE.FindStringSubmatch(code); m != nil {
-			name := m[1]
-			if name == "" {
-				name = m[2]
-			}
+			name := cmp.Or(m[1], m[2])
 			end := findBraceEnd(lines, i)
 			if !hasBraceSoon(lines, i) {
 				end = i + 1
