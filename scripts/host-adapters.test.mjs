@@ -17,6 +17,12 @@ test('macOS island distinguishes a protected parent from a missing one', () => {
   assert.equal(host.isParentAlive(123), true)
   errno = 3 // ESRCH
   assert.equal(host.isParentAlive(123), false)
+  const unsupported = {
+    ObjC: { import() {}, bindFunction(name) { if (name === '__error') throw new Error('unavailable') } },
+    $: { kill: () => -1 }
+  }
+  vm.runInNewContext(script.slice(0, script.indexOf('function isAntigravityHostApp(')), unsupported)
+  assert.equal(unsupported.isParentAlive(123), true, 'unknown errno cannot prove the parent exited')
 })
 
 test('DSH recovers direct user restrictions before fitting a long checkpoint and can reopen them', async () => {

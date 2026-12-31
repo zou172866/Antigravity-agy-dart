@@ -678,7 +678,7 @@ func isNonCodeWorkspace(dir string, proj []string, oversized []oversizedRuleFile
 // When worktrees dominate the listing, show each project before its variants.
 // Only group names whose base actually exists (tool-dev vs toolbox).
 func spreadProjectDirs(dirs []string) []string {
-	if len(dirs) <= layoutMaxItems {
+	if len(dirs) <= layoutMaxItems && len(strings.Join(dirs, ", ")) <= layoutMaxLineLen-len(layoutLabel) {
 		return dirs
 	}
 	counts := make(map[string]int, len(dirs))

@@ -570,6 +570,15 @@ func TestLayoutSharesLimitedSpaceAcrossSiblingProjects(t *testing.T) {
 		len(layoutLabel+got) > layoutMaxLineLen || !strings.Contains(got, " more)") {
 		t.Fatalf("siblings crowded out distinct projects: %s", got)
 	}
+	dir = t.TempDir()
+	add("app")
+	add("zoo")
+	for i := 0; i < 6; i++ {
+		add("app-" + strings.Repeat("x", 25) + string(rune('a'+i)))
+	}
+	if got := topLevelLayout(dir); !strings.HasPrefix(got, "app/, zoo/") {
+		t.Fatalf("long sibling names crowded out a project: %s", got)
+	}
 }
 
 func TestSessionStartCodeWorkspaceCompactSnapshot(t *testing.T) {

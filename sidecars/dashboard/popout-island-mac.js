@@ -306,7 +306,7 @@ function isParentAlive(parentPid) {
   try {
     if ($.kill(parentPid, 0) === 0) return true;
     // Darwin EPERM means the process exists. Only ESRCH confirms its exit.
-    return _errnoBound && $.__error()[0] !== 3;
+    return !_errnoBound || $.__error()[0] !== 3;
   } catch (e) {
     return true;
   }

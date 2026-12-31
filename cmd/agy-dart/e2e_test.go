@@ -379,7 +379,8 @@ func TestE2EBinary(t *testing.T) {
 			t.Skip("host adapter tests require Node")
 		}
 		tmp := t.TempDir()
-		cmd := exec.Command(node, "--test", filepath.Join(repoRoot, "scripts", "host-adapters.test.mjs"))
+		cmd := exec.Command(node, "--test", filepath.Join(repoRoot, "scripts", "host-adapters.test.mjs"),
+			filepath.Join(repoRoot, "opencode", "agy-dart.test.mjs"))
 		cmd.Dir = tmp
 		cmd.Env = isolatedEnv(tmp, filepath.Join(tmp, "context.db"), filepath.Join(tmp, "config.json"), "AGY_DART_BIN="+bin)
 		if out, err := cmd.CombinedOutput(); err != nil {
