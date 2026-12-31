@@ -223,8 +223,9 @@ func removeDSHBlock(raw []byte, undo *BlockUndo) ([]byte, error) {
 		return nil, err
 	}
 	endIdx := strings.Index(s[startIdx:], managedBlockEnd) + startIdx
-	// A valid sequence nested inside a user mapping is not our top-level block.
-	if !found || offset != startIdx || s[endIdx-1] != '\n' || !strings.HasPrefix(strings.TrimLeft(string(body), "\r\n"), "-") {
+	// The opener and sequence must be top-level. DSH may indent the closing
+	// comment, whose line extractBlockBody already checks for stray text.
+	if !found || offset != startIdx || !strings.HasPrefix(strings.TrimLeft(string(body), "\r\n"), "-") {
 		return nil, errors.New("conflicting agy-dart DSH patch block")
 	}
 	if err := assertDSHYAMLArrayOrEmpty(s); err != nil {

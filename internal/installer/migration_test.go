@@ -63,7 +63,8 @@ func TestMigrateNodeHost(t *testing.T) {
 				body := dshBlockBody(node, rt, false)
 				body = strings.Replace(body, "'mcp', 'fast'", yamlStr(filepath.Join(rt, "fast", "mcp-server.mjs")), 1)
 				body = strings.Replace(body, "'mcp', 'context'", yamlStr(filepath.Join(rt, "context", "server.js")), 1)
-				content = "- id: KEEP_CUSTOM\n" + managedBlockStart + "\n" + body + "\n" + managedBlockEnd + "\n"
+				// DSH re-serializes the closing comment with the insert list's indentation.
+				content = "- id: KEEP_CUSTOM\n" + managedBlockStart + "\n" + body + "\n  " + managedBlockEnd + "\n"
 				undo["dedicated"] = true
 				undo["mcpOnly"] = false
 			case TargetCodex:
