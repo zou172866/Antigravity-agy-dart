@@ -10,8 +10,38 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Only revisions of the same PR share a group. Keep every push for release checks.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # PR merge commit and both parents
+      - name: Test CI path selection
+        run: node --test scripts/ci-scope.test.mjs
+      - name: Identify documentation-only pull requests
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
+      - name: Check documentation diff
+        if: steps.scope.outputs.docs_only == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff --check "$BASE_SHA" HEAD
+
   verify-go:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +59,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Check gofmt
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           unformatted=$(gofmt -l cmd internal embed.go embed_test.go .agents/skills)
@@ -43,7 +74,10 @@ jobs:
         run: |
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go vet ./.agents/skills/verify-agy-dart/scripts/desktope2e/...
-          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go vet ./...
+
+      - name: Run go vet for Windows ARM64
+        if: runner.os == 'Linux'
+        run: GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go vet ./...
 
       - name: Run Go tests with race detector (Linux/macOS)
         if: runner.os != 'Windows'
@@ -117,6 +151,9 @@ jobs:
           retention-days: 14
 
   package-beta:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -132,6 +169,9 @@ jobs:
           if-no-files-found: error
 
   verify-island-win:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    timeout-minutes: 15
     runs-on: windows-latest
 
     steps:
@@ -278,6 +318,9 @@ jobs:
           }
 
   verify-island-mac:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    timeout-minutes: 10
     runs-on: macos-15-intel
 
     steps:
@@ -363,6 +406,9 @@ jobs:
           echo "Smoke (c) passed: duplicate flock exited with code 11 and first exited with code 0"
 
   verify-ui:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    timeout-minutes: 10
     runs-on: ubuntu-latest
 
     steps:
