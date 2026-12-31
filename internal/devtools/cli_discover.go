@@ -746,10 +746,8 @@ func evaluatePairedDiscoverResult(step map[string]any, pairingMode string, preCh
 		return pairedDiscoverOutcome{category: "missed", observedBytes: int64(len(parsed.body))}
 	}
 	if pairingMode == "id" {
-		if rawText == "" {
-			if !hasExit && status == "" {
-				return pairedDiscoverOutcome{category: "insufficient", reason: "empty_unconfirmed_result"}
-			}
+		if rawText == "" && !hasExit && status == "" {
+			return pairedDiscoverOutcome{category: "insufficient", reason: "empty_unconfirmed_result"}
 		}
 		return pairedDiscoverOutcome{category: "missed", observedBytes: int64(len(rawText))}
 	}
@@ -760,7 +758,6 @@ type parsedHarnessBody struct {
 	hasHeaderExit      bool
 	headerExitCode     int
 	hasHarnessBoundary bool
-	isNoOutput         bool
 	isBackgroundLaunch bool
 	isTruncatedOrSpill bool
 	bodyStart          int
@@ -769,76 +766,46 @@ type parsedHarnessBody struct {
 
 func parseDiscoverHarnessBody(rawText string) parsedHarnessBody {
 	var res parsedHarnessBody
-	if rawText == "" {
-		return res
-	}
-	pos := 0
-	n := len(rawText)
-	sawAnyHeader := false
-	for lineIdx := 0; pos < n && lineIdx < 16; lineIdx++ {
-		lineEnd := strings.IndexByte(rawText[pos:], '\n')
-		var line string
-		nextPos := n
-		if lineEnd >= 0 {
-			line = rawText[pos : pos+lineEnd]
-			nextPos = pos + lineEnd + 1
-		} else {
-			line = rawText[pos:]
-		}
-		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
-
-		if trimmed == "" {
-			if sawAnyHeader {
-				pos = nextPos
-				continue
-			}
+	remaining := rawText
+	for lineIdx := 0; remaining != "" && lineIdx < 16; lineIdx++ {
+		line, rest, _ := strings.Cut(remaining, "\n")
+		remaining = rest
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" && lineIdx == 0 {
 			break
 		}
-		if discoverHeaderMetaRE.MatchString(trimmed) {
-			sawAnyHeader = true
-			pos = nextPos
+		if trimmed == "" || discoverHeaderMetaRE.MatchString(trimmed) {
 			continue
 		}
 		if discoverBgLaunchLineRE.MatchString(trimmed) {
 			res.isBackgroundLaunch = true
 			return res
 		}
-		if strings.HasPrefix(strings.ToLower(trimmed), "the tool's output was truncated due to being too long.") ||
-			strings.HasPrefix(strings.ToLower(trimmed), "here is a preview with the middle of the output truncated:") {
-			sawAnyHeader = true
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "the tool's output was truncated due to being too long.") ||
+			strings.HasPrefix(lower, "here is a preview with the middle of the output truncated:") {
 			res.isTruncatedOrSpill = true
-			pos = nextPos
 			continue
 		}
 		if m := discoverHeaderExitRE.FindStringSubmatch(trimmed); len(m) == 2 {
 			if code, err := strconv.Atoi(m[1]); err == nil {
 				res.hasHeaderExit = true
 				res.headerExitCode = code
-				sawAnyHeader = true
-				pos = nextPos
 				continue
 			}
 		}
 		if discoverHeaderNoOutRE.MatchString(trimmed) {
-			rest := strings.TrimSpace(rawText[nextPos:])
-			if rest == "" {
-				res.hasHarnessBoundary = true
-				res.isNoOutput = true
-				res.bodyStart = nextPos
-				res.body = ""
-				return res
+			if strings.TrimSpace(rest) != "" {
+				break
 			}
+		} else if discoverHeaderOutLabelRE.MatchString(trimmed) {
+			res.body = rest
+		} else {
 			break
 		}
-		if discoverHeaderOutLabelRE.MatchString(trimmed) {
-			res.hasHarnessBoundary = true
-			res.bodyStart = nextPos
-			if nextPos <= n {
-				res.body = rawText[nextPos:]
-			}
-			return res
-		}
-		break
+		res.hasHarnessBoundary = true
+		res.bodyStart = len(rawText) - len(rest)
+		return res
 	}
 	return res
 }
