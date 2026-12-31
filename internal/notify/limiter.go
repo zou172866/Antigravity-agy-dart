@@ -131,15 +131,6 @@ func (l *Limiter) Status() CircuitStatus {
 	}
 }
 
-func (l *Limiter) ResetCircuit() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.consecutiveFailures = 0
-	l.circuitOpenUntil = time.Time{}
-	l.halfOpenProbeActive = false
-	l.lastError = ""
-}
-
 func (l *Limiter) pruneBurstLocked(now time.Time) {
 	cutoff := now.Add(-GlobalBurstWindow)
 	kept := l.burstTS[:0]
