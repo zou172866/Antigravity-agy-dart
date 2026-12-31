@@ -425,13 +425,7 @@ func NeedsDirectoryEvidence(batchKeys []string, batchCommands []BatchCommandRef)
 		suffixes[i] = suf
 		counts[suf]++
 	}
-	repeated := make(map[string]bool)
-	for suf, n := range counts {
-		if n > 1 {
-			repeated[suf] = true
-		}
-	}
-	if len(repeated) == 0 {
+	if len(counts) == len(batchKeys) {
 		return false
 	}
 	type unmatchedEntry struct {
@@ -448,26 +442,20 @@ func NeedsDirectoryEvidence(batchKeys []string, batchCommands []BatchCommandRef)
 			kind = ClassifyVerificationKind(c.Name + " " + c.Command)
 		}
 		key := ExtractCheckIdentity(kind, c.Name, c.Command).CheckKey
-		matched := false
-		for i, suf := range suffixes {
-			if suf == key {
-				suffixes = append(suffixes[:i], suffixes[i+1:]...)
-				matched = true
-				break
-			}
+		if i := slices.Index(suffixes, key); i >= 0 {
+			suffixes = slices.Delete(suffixes, i, i+1)
+			continue
 		}
-		if !matched {
-			prior := ExtractCheckIdentityWithOptions(kind, c.Name, c.Command, ExtractOptions{LegacyScope: true}).CheckKey
-			if prior != key {
-				unmatched = append(unmatched, unmatchedEntry{
-					prior:   prior,
-					clipped: len(c.Command) >= 117,
-				})
-			}
+		prior := ExtractCheckIdentityWithOptions(kind, c.Name, c.Command, ExtractOptions{LegacyScope: true}).CheckKey
+		if prior != key {
+			unmatched = append(unmatched, unmatchedEntry{
+				prior:   prior,
+				clipped: len(c.Command) >= 117,
+			})
 		}
 	}
 	for _, key := range suffixes {
-		if !repeated[key] {
+		if counts[key] < 2 {
 			continue
 		}
 		for _, u := range unmatched {
