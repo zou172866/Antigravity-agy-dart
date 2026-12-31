@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -235,19 +236,16 @@ func uniqueSorted(in []string) []string {
 
 func cloneMapWithout(base map[string]bool, omit ...string) map[string]bool {
 	out := make(map[string]bool, len(base))
-	for k, v := range base {
-		if !slices.Contains(omit, k) {
-			out[k] = v
-		}
+	maps.Copy(out, base)
+	for _, k := range omit {
+		delete(out, k)
 	}
 	return out
 }
 
 func cloneMapWith(base map[string]bool, add ...string) map[string]bool {
 	out := make(map[string]bool, len(base)+len(add))
-	for k, v := range base {
-		out[k] = v
-	}
+	maps.Copy(out, base)
 	for _, k := range add {
 		out[k] = true
 	}
@@ -1022,7 +1020,8 @@ func ExtractCheckIdentityWithOptions(kind, name, cmd string, opts ExtractOptions
 			}
 			switch head {
 			case "vitest":
-				cfg.filterValueFlags = cloneMapWith(cloneMapWithout(defaultFilterValueFlags, "--run"), "--exclude")
+				cfg.filterValueFlags = cloneMapWithout(defaultFilterValueFlags, "--run")
+				cfg.filterValueFlags["--exclude"] = true
 			case "pytest":
 				cfg.filterValueFlags = cloneMapWith(defaultFilterValueFlags, "--deselect", "--ignore")
 				cfg.narrowingBoolFlags = cloneMapWith(defaultNarrowingBoolFlags, "--collect-only")
