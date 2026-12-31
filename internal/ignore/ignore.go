@@ -74,14 +74,9 @@ var ripgrepPrunedList = []string{
 }
 
 func Pruned(p Profile) map[string]struct{} {
-	var src []string
-	switch p {
-	case ProfileSnapshot:
-		src = walkPrunedList
-	case ProfileRipgrep:
+	src := walkPrunedList
+	if p == ProfileRipgrep {
 		src = ripgrepPrunedList
-	default:
-		src = walkPrunedList
 	}
 	out := make(map[string]struct{}, len(src))
 	for _, d := range src {
@@ -92,12 +87,7 @@ func Pruned(p Profile) map[string]struct{} {
 
 func IsIgnoreFile(relPosix string) bool {
 	base := path.Base(strings.ReplaceAll(relPosix, "\\", "/"))
-	for _, name := range ignoreFileNames {
-		if base == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ignoreFileNames, base)
 }
 
 type rule struct {
@@ -110,7 +100,6 @@ type rule struct {
 type Matcher struct {
 	mu              sync.RWMutex
 	root            string
-	profile         Profile
 	pruned          map[string]struct{}
 	caseInsensitive bool
 	includeHidden   bool
@@ -122,7 +111,6 @@ type Matcher struct {
 
 func Load(root string, p Profile) *Matcher {
 	m := &Matcher{
-		profile:         p,
 		pruned:          Pruned(p),
 		caseInsensitive: runtime.GOOS == "windows",
 		dirRules:        make(map[string][]rule),
@@ -654,12 +642,7 @@ func MatchesFileType(relPosix, fileType string) bool {
 	ft := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(fileType), "."))
 	ext := strings.ToLower(path.Ext(relPosix))
 	if list, ok := fileTypeExts[ft]; ok {
-		for _, e := range list {
-			if ext == e {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(list, ext)
 	}
 	if (ft == "make" || ft == "makefile") && IsMakefile(relPosix) {
 		return true
