@@ -5,7 +5,7 @@ import type {
   WatchdogSessionStatus,
 } from '../../generated/api-contract';
 import { t, type I18nKey, type Locale } from '../../shared/i18n';
-import { fmtSec } from '../format';
+import { fmtSec, formatBytes } from '../format';
 import {
   ALL_REMOTE_NOTIFY_EVENTS,
   type DashboardState,
@@ -114,6 +114,9 @@ export function WatchdogBand({ state, store }: WatchdogBandProps): JSX.Element {
     state.stats?.sessionId ||
     '';
   const cur = guardEnabled ? pickCurrentSession(sessions, activeConvId) : null;
+  const log = guardEnabled && activeConvId && wd?.taskLogAlert?.conversationId === activeConvId
+    ? wd.taskLogAlert
+    : null;
   const curExtra = cur as (WatchdogSessionStatus & OptionalWatchdogSessionFields) | null;
 
   const isIdle = !cur || cur.phase === 'IDLE';
@@ -296,6 +299,22 @@ export function WatchdogBand({ state, store }: WatchdogBandProps): JSX.Element {
           </span>
         )}
       </div>
+
+      {log && (
+        <div
+          id="wd-task-log"
+          role="status"
+          class={`wd-rescue-box ${log.severity === 'critical' ? 'is-stalled' : ''}`}
+        >
+          <div class="wd-cause-title">
+            {t(locale, log.state === 'growing' ? 'wdLogGrowing' : 'wdLogRewritten', {
+              file: log.fileName,
+              size: formatBytes(log.sizeBytes),
+            })}
+          </div>
+          <span class="wd-status-hint">{t(locale, 'wdLogHint')}</span>
+        </div>
+      )}
 
       {guardEnabled && !isIdle && stalledSec > 0 && (
         <div id="wd-timer-row" class="kv-ttl-box">

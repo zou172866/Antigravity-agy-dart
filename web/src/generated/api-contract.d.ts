@@ -781,6 +781,14 @@ export interface StorageHealth {
   lastVacuumTs: number;
 }
 
+export interface TaskLogAlert {
+  conversationId: string;
+  fileName: string;
+  sizeBytes: number;
+  state: string;
+  severity: string;
+}
+
 export interface ToggleActiveRequest {
   scope?: SearchScope;
   conversationId?: string;
@@ -1001,6 +1009,7 @@ export interface WatchdogKeepaliveResponse {
 }
 
 export interface WatchdogResponse {
+  taskLogAlert?: TaskLogAlert | null;
   ok: boolean;
   enabled: boolean;
   lastTickTs?: number | null;

@@ -180,6 +180,13 @@ function createMockBackend(recorded: CallRecord[], stats?: Partial<DBStats>): Fe
         return jsonResp({
           ok: true,
           enabled: true,
+          taskLogAlert: {
+            conversationId: (parsedBody as { sessionId?: string })?.sessionId,
+            fileName: 'task-42.log',
+            sizeBytes: 12 * 1024 * 1024,
+            state: 'growing',
+            severity: 'critical',
+          },
           sessions: [
             {
               conversationId: 'sess-p2-1',
@@ -758,6 +765,22 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     expect(kpi.textContent).toContain(rate);
     expect(kpi.title).toContain(badge);
     expect(document.querySelector('.kv-synth-note')?.textContent).toContain(totalRawBytes ? rate : badge);
+  });
+
+  it('shows a background log alert only for the requested conversation', async () => {
+    localStorage.setItem(LANG_STORAGE_KEY, 'zh');
+    const { store } = setupHarness();
+    await flushUi();
+    expect(document.getElementById('wd-task-log')).toBeNull();
+    await store.refreshAll();
+    await flushUi();
+    const alert = document.getElementById('wd-task-log');
+    expect(alert?.textContent).toContain('task-42.log');
+    expect(alert?.textContent).toContain('12.00 MB');
+    expect(alert?.classList.contains('is-stalled')).toBe(true);
+    await store.toggleWatchdogGuard();
+    await flushUi();
+    expect(document.getElementById('wd-task-log')).toBeNull();
   });
 
   it('wires Band 2 Stall Watchdog actions and Remote Push Alerts save/test', async () => {
