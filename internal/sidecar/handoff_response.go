@@ -221,12 +221,8 @@ func formatCompactUnresolved(count int, failures []store.UnresolvedFailure, isEn
 }
 
 func firstNonEmptyLine(s string) string {
-	for _, ln := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
-		if tr := strings.TrimSpace(ln); tr != "" {
-			return tr
-		}
-	}
-	return ""
+	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	return strings.TrimSpace(line)
 }
 
 func flattenCompactRunes(s string, maxRunes int) string {
@@ -237,9 +233,6 @@ func flattenCompactRunes(s string, maxRunes int) string {
 	runes := []rune(flat)
 	if len(runes) <= maxRunes {
 		return flat
-	}
-	if maxRunes == 1 {
-		return "…"
 	}
 	return string(runes[:maxRunes-1]) + "…"
 }
