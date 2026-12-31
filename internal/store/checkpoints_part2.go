@@ -234,7 +234,6 @@ func extractBatchCheckIdentities(commands []BatchCheckItem, passing bool, baseWo
 				if !seenKey[id.CheckKey] {
 					seenKey[id.CheckKey] = true
 					identities = append(identities, id)
-					batchKeys = append(batchKeys, id.CheckKey)
 				}
 			}
 			continue
