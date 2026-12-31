@@ -650,6 +650,7 @@ func formatCompactFailure(text string, maxChars, maxBytes int) (string, bool) {
 		return "", text != ""
 	}
 	fits := fitsToolBudget(text, maxChars, maxBytes)
+	anchorBudget := min(maxChars, maxBytes)
 	if filters.HasTapDirective(text) {
 		var directives []string
 		norm := text
@@ -666,9 +667,10 @@ func formatCompactFailure(text string, maxChars, maxBytes int) (string, bool) {
 			directiveText := strings.Join(directives, "\n")
 			const marker = "\n... [TAP details omitted]"
 
+			// The leading newline costs two escaped bytes and one character.
 			if fits {
-				tapBytes := utf8cap.EscapedLen("\n" + directiveText)
-				tapChars := utf8.RuneCountInString("\n" + directiveText)
+				tapBytes := utf8cap.EscapedLen(directiveText) + 2
+				tapChars := utf8.RuneCountInString(directiveText) + 1
 				if remBytes, remChars := maxBytes-tapBytes, maxChars-tapChars; remBytes > 0 && remChars > 0 {
 					if dg := filters.GroupDiagnostics(failures, filters.DiagGroupBudget{
 						TriggerBytes: maxBytes,
@@ -689,10 +691,10 @@ func formatCompactFailure(text string, maxChars, maxBytes int) (string, bool) {
 			tapReserveBytes := 0
 			tapReserveChars := 0
 			if maxBytes > 450 {
-				tapReserveBytes = min(utf8cap.EscapedLen("\n"+directiveText), min(maxBytes/5, maxBytes-450))
+				tapReserveBytes = min(utf8cap.EscapedLen(directiveText)+2, maxBytes/5, maxBytes-450)
 			}
 			if maxChars > 450 {
-				tapReserveChars = min(utf8.RuneCountInString("\n"+directiveText), min(maxChars/5, maxChars-450))
+				tapReserveChars = min(utf8.RuneCountInString(directiveText)+1, maxChars/5, maxChars-450)
 			}
 			diagBytes := maxBytes - tapReserveBytes
 			diagChars := maxChars - tapReserveChars
@@ -707,27 +709,24 @@ func formatCompactFailure(text string, maxChars, maxBytes int) (string, bool) {
 				}
 			}
 			if !grouped && !fitsToolBudget(failures+marker, maxChars, maxBytes) {
-				anchorBudget := maxBytes
-				if maxChars < anchorBudget {
-					anchorBudget = maxChars
-				}
 				if compacted, _ := filters.CompactFailureWithErrorAnchors(failures, anchorBudget); compacted != "" {
 					primary = compacted
 				}
 			}
 			if primary != "" {
-				if fitsToolBudget(primary+"\n"+directiveText, maxChars, maxBytes) {
-					return primary + "\n" + directiveText, true
-				}
-				if !fitsToolBudget(primary+marker, maxChars, maxBytes) {
-					return fitToolText(primary, maxChars, maxBytes, true, false), true
+				if all := primary + "\n" + directiveText; fitsToolBudget(all, maxChars, maxBytes) {
+					return all, true
 				}
 				result := primary + marker
+				if !fitsToolBudget(result, maxChars, maxBytes) {
+					return fitToolText(primary, maxChars, maxBytes, true, false), true
+				}
 				for _, line := range directives {
-					if !fitsToolBudget(result+"\n"+line, maxChars, maxBytes) {
+					next := result + "\n" + line
+					if !fitsToolBudget(next, maxChars, maxBytes) {
 						break
 					}
-					result += "\n" + line
+					result = next
 				}
 				return result, true
 			}
@@ -745,10 +744,6 @@ func formatCompactFailure(text string, maxChars, maxBytes int) (string, bool) {
 		return text, false
 	}
 
-	anchorBudget := maxBytes
-	if maxChars < anchorBudget {
-		anchorBudget = maxChars
-	}
 	if compacted, _ := filters.CompactFailureWithErrorAnchors(text, anchorBudget); compacted != "" && fitsToolBudget(compacted, maxChars, maxBytes) {
 		return compacted, true
 	}
