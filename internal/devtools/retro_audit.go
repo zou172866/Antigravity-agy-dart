@@ -457,15 +457,54 @@ func extractRetroStepText(v any) string {
 }
 
 type retroToolCall struct {
-	name string
 	bare string
 	args map[string]any
 }
 
-func extractRetroToolCalls(step map[string]any) []retroToolCall {
-	if step == nil {
-		return nil
+// Discovery preserves shell quoting and retro accepts looser wrappers.
+// Only the inner tool name needs the caller's decoder.
+func parseAuditToolCall(call map[string]any, decodeName func(any) string) (string, map[string]any, bool) {
+	name, _ := call["name"].(string)
+	name = strings.TrimSpace(name)
+	var raw any
+	if name == "" {
+		fn, _ := call["function"].(map[string]any)
+		name, _ = fn["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return "", nil, false
+		}
+		if v, ok := fn["arguments"]; ok {
+			raw = v
+		} else {
+			raw = fn["args"]
+		}
+	} else if v, ok := call["args"]; ok {
+		raw = v
+	} else if v, ok := call["arguments"]; ok {
+		raw = v
+	} else {
+		raw = call["input"]
 	}
+
+	args := parseMaybeJSONMap(raw)
+	if name == "call_mcp_tool" {
+		if inner := decodeName(firstNonNil(args["ToolName"], args["toolName"], args["tool_name"])); inner != "" {
+			name = inner
+			args = parseMaybeJSONMap(firstNonNil(args["Arguments"], args["arguments"]))
+		}
+	}
+	bare := strings.ToLower(name)
+	for {
+		prefix := retroToolPrefixRE.FindString(bare)
+		if prefix == "" {
+			return bare, args, true
+		}
+		bare = bare[len(prefix):]
+	}
+}
+
+func extractRetroToolCalls(step map[string]any) []retroToolCall {
 	raw, ok := step["tool_calls"].([]any)
 	if !ok {
 		raw, _ = step["toolCalls"].([]any)
@@ -476,51 +515,11 @@ func extractRetroToolCalls(step map[string]any) []retroToolCall {
 	out := make([]retroToolCall, 0, len(raw))
 	for _, item := range raw {
 		call, _ := item.(map[string]any)
-		if call == nil {
+		bare, args, ok := parseAuditToolCall(call, unquoteArg)
+		if !ok {
 			continue
 		}
-		name, _ := call["name"].(string)
-		name = strings.TrimSpace(name)
-		var argsVal any
-		if v, exists := call["args"]; exists {
-			argsVal = v
-		} else if v, exists := call["arguments"]; exists {
-			argsVal = v
-		} else {
-			argsVal = call["input"]
-		}
-		args := parseMaybeJSONMap(argsVal)
-		if name == "" {
-			if fn, ok := call["function"].(map[string]any); ok {
-				if fnName, ok := fn["name"].(string); ok {
-					name = strings.TrimSpace(fnName)
-				}
-				if v, exists := fn["arguments"]; exists {
-					args = parseMaybeJSONMap(v)
-				} else {
-					args = parseMaybeJSONMap(fn["args"])
-				}
-			}
-		}
-		if name == "" {
-			continue
-		}
-		if name == "call_mcp_tool" {
-			innerName := unquoteArg(firstNonNil(args["ToolName"], args["toolName"], args["tool_name"]))
-			if innerName != "" {
-				name = innerName
-				args = parseMaybeJSONMap(firstNonNil(args["Arguments"], args["arguments"]))
-			}
-		}
-		bare := strings.ToLower(name)
-		for {
-			next := retroToolPrefixRE.ReplaceAllString(bare, "")
-			if next == bare {
-				break
-			}
-			bare = next
-		}
-		out = append(out, retroToolCall{name: name, bare: bare, args: args})
+		out = append(out, retroToolCall{bare: bare, args: args})
 	}
 	return out
 }

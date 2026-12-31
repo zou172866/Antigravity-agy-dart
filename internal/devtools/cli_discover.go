@@ -150,7 +150,6 @@ type discoverLine struct {
 }
 
 type discoverParsedCall struct {
-	bare       string
 	isShell    bool
 	cmd        string
 	cwd        string
@@ -1005,46 +1004,9 @@ func extractDiscoverCalls(step map[string]any) []discoverParsedCall {
 	out := make([]discoverParsedCall, 0, len(raw))
 	for _, item := range raw {
 		cm, _ := item.(map[string]any)
-		if cm == nil {
+		bare, args, ok := parseAuditToolCall(cm, decodeDiscoverCommandArg)
+		if !ok {
 			continue
-		}
-		name := strings.TrimSpace(discoverStrField(cm, "name"))
-		var argsVal any
-		if v, exists := cm["args"]; exists {
-			argsVal = v
-		} else if v, exists := cm["arguments"]; exists {
-			argsVal = v
-		} else {
-			argsVal = cm["input"]
-		}
-		args := parseMaybeJSONMap(argsVal)
-		if name == "" {
-			if fn, ok := cm["function"].(map[string]any); ok {
-				name = strings.TrimSpace(discoverStrField(fn, "name"))
-				if v, exists := fn["arguments"]; exists {
-					args = parseMaybeJSONMap(v)
-				} else {
-					args = parseMaybeJSONMap(fn["args"])
-				}
-			}
-		}
-		if name == "" {
-			continue
-		}
-		if name == "call_mcp_tool" {
-			innerName := decodeDiscoverCommandArg(firstNonNil(args["ToolName"], args["toolName"], args["tool_name"]))
-			if innerName != "" {
-				name = innerName
-				args = parseMaybeJSONMap(firstNonNil(args["Arguments"], args["arguments"]))
-			}
-		}
-		bare := strings.ToLower(name)
-		for {
-			next := retroToolPrefixRE.ReplaceAllString(bare, "")
-			if next == bare {
-				break
-			}
-			bare = next
 		}
 		callID, idConflict := extractDiscoverCallID(cm)
 		isShell := discoverShellTools[bare]
@@ -1055,7 +1017,6 @@ func extractDiscoverCalls(step map[string]any) []discoverParsedCall {
 			cwd = decodeDiscoverCommandArg(firstNonNil(args["Cwd"], args["cwd"]))
 		}
 		out = append(out, discoverParsedCall{
-			bare:       bare,
 			isShell:    isShell,
 			cmd:        cmd,
 			cwd:        cwd,
