@@ -344,11 +344,7 @@ func fitBuildOutputEndsWithChars(text string, maxBytes, maxChars int) string {
 		return text
 	}
 	marker := "\n... [middle build output omitted] ...\n"
-	limit := maxBytes
-	if maxChars < limit {
-		limit = maxChars
-	}
-	if limit < 240 {
+	if min(maxBytes, maxChars) < 240 {
 		marker = "..."
 	}
 	markerRunes := utf8.RuneCountInString(marker)

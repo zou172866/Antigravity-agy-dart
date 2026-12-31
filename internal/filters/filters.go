@@ -19,6 +19,7 @@ import (
 
 const (
 	MaxFilteredOutputBytes = 7900
+	middleOutputMarker     = "\n... [middle output omitted] ...\n"
 	maxProjectRulesBytes   = 64 * 1024
 	maxProjectRulesCount   = 20
 	maxRulesCacheEntries   = 32
@@ -787,7 +788,7 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 		} else if (r.ID == "build-lint" || r.ID == "gradle") && !crushedJSON {
 			filtered = fitBuildOutputEnds(filtered, bodyBudget)
 		} else if !r.Custom && !crushedJSON {
-			filtered = TruncateHeadTailUTF8(filtered, bodyBudget, "\n... [middle output omitted] ...\n")
+			filtered = TruncateHeadTailUTF8(filtered, bodyBudget, middleOutputMarker)
 		} else {
 			filtered = utf8cap.Truncate(filtered, bodyBudget)
 		}
@@ -829,28 +830,17 @@ func fitBodyWithFooter(body, footer string, b utf8cap.Budget, keepTail bool) str
 
 	remEsc := limit - footerEsc
 	remRaw := limit - footerRaw
-	target := remRaw
-	if remEsc < target {
-		target = remEsc
-	}
-	cur := body
-	marker := "\n... [middle output omitted] ...\n"
+	target := min(remRaw, remEsc)
+	var cur string
 	for iter := 0; iter < 6 && target > 0; iter++ {
 		if keepTail {
-			cur = TruncateHeadTailUTF8(body, target, marker)
+			cur = TruncateHeadTailUTF8(body, target, middleOutputMarker)
 		} else {
 			cur = utf8cap.Truncate(body, target)
 		}
-		curEsc := utf8cap.EscapedLen(cur)
-		if len(cur)+footerRaw <= limit && curEsc+footerEsc <= limit {
-			return cur + footer
-		}
-		over := curEsc - remEsc
-		if rawOver := len(cur) - remRaw; rawOver > over {
-			over = rawOver
-		}
+		over := max(len(cur)-remRaw, utf8cap.EscapedLen(cur)-remEsc)
 		if over <= 0 {
-			over = 16
+			return cur + footer
 		}
 		target -= over + 16
 	}
