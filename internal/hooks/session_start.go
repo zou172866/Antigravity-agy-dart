@@ -675,6 +675,43 @@ func isNonCodeWorkspace(dir string, proj []string, oversized []oversizedRuleFile
 	return true
 }
 
+// When worktrees dominate the listing, show each project before its variants.
+// Only group names whose base actually exists (tool-dev vs toolbox).
+func spreadProjectDirs(dirs []string) []string {
+	if len(dirs) <= layoutMaxItems {
+		return dirs
+	}
+	counts := make(map[string]int, len(dirs))
+	for _, name := range dirs {
+		counts[strings.TrimSuffix(name, "/")] = 0
+	}
+	var rounds [layoutMaxItems][]string
+	for _, name := range dirs {
+		round := 0
+		for i, ch := range name {
+			if ch != '-' && ch != '_' && ch != '.' {
+				continue
+			}
+			if n, exists := counts[name[:i]]; exists {
+				round = n + 1
+				counts[name[:i]] = round
+				break
+			}
+		}
+		if round < len(rounds) && len(rounds[round]) < layoutMaxItems {
+			rounds[round] = append(rounds[round], name)
+		}
+	}
+	out := dirs[:0]
+	for _, group := range rounds {
+		out = append(out, group...)
+		if len(out) >= layoutMaxItems {
+			break
+		}
+	}
+	return out
+}
+
 func topLevelLayout(dir string) string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -698,7 +735,7 @@ func topLevelLayout(dir string) string {
 	}
 	// ReadDir already sorts files. Adding a slash can change directory order.
 	sort.Strings(dirs)
-	all := append(dirs, files...)
+	all := append(spreadProjectDirs(dirs), files...)
 	const budget = layoutMaxLineLen - len(layoutLabel)
 	const sep = ", "
 	n := min(total, layoutMaxItems)

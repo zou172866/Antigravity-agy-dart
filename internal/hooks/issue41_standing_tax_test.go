@@ -548,6 +548,30 @@ func TestSessionStartNonCodeWorkspaceNoOpAndSignals(t *testing.T) {
 	}
 }
 
+func TestLayoutSharesLimitedSpaceAcrossSiblingProjects(t *testing.T) {
+	dir := t.TempDir()
+	add := func(name string) {
+		t.Helper()
+		if err := os.Mkdir(filepath.Join(dir, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"tool", "tool-dev", "toolbox", "util", "util.fix", "web"} {
+		add(name)
+	}
+	if got := topLevelLayout(dir); got != "tool-dev/, tool/, toolbox/, util.fix/, util/, web/" {
+		t.Fatalf("small layout changed: %s", got)
+	}
+	for i := 0; i < 24; i++ {
+		add("tool-task-" + string(rune('a'+i)))
+	}
+	got := topLevelLayout(dir)
+	if !strings.HasPrefix(got, "tool/, toolbox/, util/, web/, tool-dev/, util.fix/") ||
+		len(layoutLabel+got) > layoutMaxLineLen || !strings.Contains(got, " more)") {
+		t.Fatalf("siblings crowded out distinct projects: %s", got)
+	}
+}
+
 func TestSessionStartCodeWorkspaceCompactSnapshot(t *testing.T) {
 	ws := t.TempDir()
 	for _, d := range []string{"assets", "cmd", "internal", "native", "rules", "scripts", "sidecars", "skills", "web"} {
