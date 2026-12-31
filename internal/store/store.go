@@ -70,7 +70,6 @@ type DB struct {
 
 type Tx struct {
 	Q
-	conn *sql.Conn
 }
 
 func (db *DB) Close() error {
@@ -162,7 +161,6 @@ func (db *DB) runImmediateOnce(ctx context.Context, fn func(*Tx) error) error {
 			path: db.path,
 			diag: db.diag,
 		},
-		conn: conn,
 	}
 
 	if err := fn(tx); err != nil {
