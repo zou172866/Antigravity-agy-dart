@@ -335,12 +335,10 @@ func applyHunksInMemory(norm string, hunks []Hunk, displayPath string) (string, 
 			pos = absIdx + max(1, len(normTarget))
 		}
 
-		if len(foundOffsets) == 0 {
-			if !h.ReplaceAll && (h.StartLine > 0 || h.EndLine > 0) {
-				if shiftOff, shiftLabel, _, shiftOK := findUniqueGlobalAutoShift(norm, normTarget, lineStarts, h.StartLine, h.EndLine); shiftOK {
-					foundOffsets = []int{shiftOff}
-					shiftedHunks = append(shiftedHunks, shiftLabel)
-				}
+		if len(foundOffsets) == 0 && !h.ReplaceAll && (h.StartLine > 0 || h.EndLine > 0) {
+			if shiftOff, shiftLabel, shiftOK := findUniqueGlobalAutoShift(norm, normTarget, lineStarts, h.StartLine, h.EndLine); shiftOK {
+				foundOffsets = []int{shiftOff}
+				shiftedHunks = append(shiftedHunks, shiftLabel)
 			}
 		}
 

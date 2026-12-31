@@ -38,34 +38,14 @@ func computeDriftDistance(reqStart, reqEnd, matchStart, matchEnd int) int {
 // findUniqueGlobalAutoShift recovers a hunk whose target missed its requested
 // startLine..endLine window ONLY when there is a single globally unique,
 // non-overlapping match in the file within maxAutoShiftLines lines of the window.
-func findUniqueGlobalAutoShift(norm, normTarget string, lineStarts []int, startLine, endLine int) (offset int, shiftLabel string, drift int, ok bool) {
+func findUniqueGlobalAutoShift(norm, normTarget string, lineStarts []int, startLine, endLine int) (offset int, shiftLabel string, ok bool) {
 	if normTarget == "" {
-		return 0, "", 0, false
+		return 0, "", false
 	}
-	var matches []int
-	pos := 0
-	for pos <= len(norm)-len(normTarget) {
-		relIdx := strings.Index(norm[pos:], normTarget)
-		if relIdx < 0 {
-			break
-		}
-		absIdx := pos + relIdx
-		matches = append(matches, absIdx)
-		if len(matches) > 1 {
-			return 0, "", 0, false
-		}
-		pos = absIdx + len(normTarget)
-	}
-	if len(matches) != 1 {
-		return 0, "", 0, false
-	}
-
-	off := matches[0]
-	// Reject overlapping self-match inside norm (e.g. target="aa" in "aaa").
-	if len(normTarget) > 1 && off+1 <= len(norm)-len(normTarget) {
-		if strings.Index(norm[off+1:], normTarget) >= 0 {
-			return 0, "", 0, false
-		}
+	off := strings.Index(norm, normTarget)
+	// Start one byte later to catch overlapping matches like "aa" in "aaa".
+	if off < 0 || strings.Contains(norm[off+1:], normTarget) {
+		return 0, "", false
 	}
 
 	reqStart := max(1, startLine)
@@ -74,17 +54,16 @@ func findUniqueGlobalAutoShift(norm, normTarget string, lineStarts []int, startL
 		reqEnd = len(lineStarts)
 	}
 	matchStart := offsetToLine(lineStarts, off)
-	matchEnd := offsetToLine(lineStarts, max(off, off+len(normTarget)-1))
-	drift = computeDriftDistance(reqStart, reqEnd, matchStart, matchEnd)
-	if drift > maxAutoShiftLines {
-		return 0, "", drift, false
+	matchEnd := offsetToLine(lineStarts, off+len(normTarget)-1)
+	if computeDriftDistance(reqStart, reqEnd, matchStart, matchEnd) > maxAutoShiftLines {
+		return 0, "", false
 	}
 
 	label := fmt.Sprintf("L%s->L%s",
 		formatLineSpanLabel(reqStart, reqEnd),
 		formatLineSpanLabel(matchStart, matchEnd),
 	)
-	return off, label, drift, true
+	return off, label, true
 }
 
 func splitLinesPreserve(s string) []string {
