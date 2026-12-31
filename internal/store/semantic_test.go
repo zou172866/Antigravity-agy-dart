@@ -115,6 +115,20 @@ func TestIsMarkdownContentRejectsCodeAndConfigComments(t *testing.T) {
 	}
 }
 
+func TestPendingLinesBelongToNextChunk(t *testing.T) {
+	for label, text := range map[string]string{
+		"a.go": "package example\n// Run the task.\nfunc Run() {}",
+		"a.ts": "const version = 'initial';\n// Run the task.\nexport function run() {}",
+		"a.rs": "const VERSION: u32 = 123;\n#[inline]\nfn run() {}",
+		"a.py": "import dataclasses\n@dataclasses.dataclass\nclass Task: pass",
+	} {
+		chunks := ChunkContentDetailed(text, 64, label, nil)
+		if len(chunks) != 2 || chunks[0].EndLine != 1 || chunks[1].StartLine != 2 || chunks[0].Body+"\n"+chunks[1].Body != text {
+			t.Errorf("%s: pending lines overlap or moved: %+v", label, chunks)
+		}
+	}
+}
+
 func TestSemanticChunkerMultiLanguageAndChunkMeta(t *testing.T) {
 	goCode := `package demo
 
