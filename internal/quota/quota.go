@@ -268,17 +268,11 @@ func WithCacheStore(cs CacheStore) Option   { return func(f *Fetcher) { f.cacheS
 func WithClock(fn func() time.Time) Option  { return func(f *Fetcher) { f.nowFn = fn } }
 func WithEnv(env []string) Option           { return func(f *Fetcher) { f.baseEnv = env } }
 func WithEnabled(enabled bool) Option       { return func(f *Fetcher) { f.enabled = enabled } }
-func WithAutoCooldown(d time.Duration) Option {
-	return func(f *Fetcher) { f.autoCooldown = d }
-}
 func WithManualCooldown(d time.Duration) Option {
 	return func(f *Fetcher) { f.manualCooldown = d }
 }
 func WithErrorBackoff(d time.Duration) Option {
 	return func(f *Fetcher) { f.errorBackoff = d }
-}
-func WithMaxErrorBackoff(d time.Duration) Option {
-	return func(f *Fetcher) { f.maxErrorBackoff = d }
 }
 func WithUnavailableBackoff(d time.Duration) Option {
 	return func(f *Fetcher) { f.unavailableBackoff = d }
@@ -479,31 +473,16 @@ func (f *Fetcher) requiredGapLocked() int64 {
 	case "not_installed", "unavailable":
 		return f.unavailableBackoff.Milliseconds()
 	case "error":
-		errExp := f.consecutiveErrors - 1
-		if errExp < 0 {
-			errExp = 0
-		} else if errExp > 5 {
-			errExp = 5
-		}
-		gap := f.errorBackoff.Milliseconds() << errExp
+		baseMs := f.errorBackoff.Milliseconds()
+		unavailableMs := f.unavailableBackoff.Milliseconds()
+		errExp := min(max(f.consecutiveErrors-1, 0), 5)
+		gap := baseMs << errExp
 		if f.consecutiveTimeouts >= 2 {
-			timeoutFloor := f.errorBackoff.Milliseconds() * 8
-			if unavailMs := f.unavailableBackoff.Milliseconds(); unavailMs > timeoutFloor {
-				timeoutFloor = unavailMs
-			}
-			if timeoutFloor > gap {
-				gap = timeoutFloor
-			}
+			gap = max(gap, baseMs*8, unavailableMs)
 		}
-		capMs := f.maxErrorBackoff.Milliseconds()
-		if errCap := f.errorBackoff.Milliseconds() * 16; errCap > capMs {
-			capMs = errCap
-		}
-		if unavailMs := f.unavailableBackoff.Milliseconds(); unavailMs > capMs {
-			capMs = unavailMs
-		}
-		if capMs > 0 && gap > capMs {
-			gap = capMs
+		capMs := max(f.maxErrorBackoff.Milliseconds(), baseMs*16, unavailableMs)
+		if capMs > 0 {
+			return min(gap, capMs)
 		}
 		return gap
 	default:
