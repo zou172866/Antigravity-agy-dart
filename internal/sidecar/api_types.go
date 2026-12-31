@@ -606,6 +606,7 @@ type HandoffResponse struct {
 }
 
 type WatchdogResponse struct {
+	TaskLogAlert               *TaskLogAlert            `json:"taskLogAlert,omitempty"`
 	OK                         bool                     `json:"ok"`
 	Enabled                    bool                     `json:"enabled"`
 	LastTickTs                 *int64                   `json:"lastTickTs,omitempty"`

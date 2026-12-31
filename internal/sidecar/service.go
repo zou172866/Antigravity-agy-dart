@@ -53,6 +53,7 @@ type Service struct {
 	deps      ServiceDeps
 	stream    *IslandStreamHub
 	follow    islandFollow
+	taskLogs  taskLogMonitor
 	startedTs int64
 }
 
@@ -754,7 +755,12 @@ func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[st
 	lastTick := snap.LastTickTs
 	busy := snap.KeepaliveBusy
 	globalMax := snap.GlobalKeepaliveMax
+	var alert *TaskLogAlert
+	if scope, id, err := resolveSessionScope(data); err == nil && scope == "conversation" && snap.WatchdogEnabled {
+		alert = s.taskLogs.check(s.deps.Env, string(id), s.loadConfigSnapshot(""), time.Now())
+	}
 	return WatchdogResponse{
+		TaskLogAlert:               alert,
 		OK:                         true,
 		Enabled:                    snap.WatchdogEnabled,
 		LastTickTs:                 &lastTick,

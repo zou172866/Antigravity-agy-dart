@@ -488,7 +488,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     });
     const doctorReq = api.request('/api/doctor');
     const cacheDiagReq = api.request('/api/cache-diag', sessionId ? { sessionId } : undefined);
-    const watchdogReq = api.request('/api/watchdog');
+    const watchdogReq = api.request('/api/watchdog', sessionId && state.watchdogGuardOverride !== false ? { sessionId } : undefined);
     const resumeReq = api.request('/api/resume', {
       scope,
       ...(sessionId ? { sessionId } : {}),

@@ -192,6 +192,8 @@ type Snapshot struct {
 	AllowPrivateURLs                bool
 	StallWatchdog                   bool
 	WatchdogPollMs                  int
+	WatchdogTaskLogWarnBytes        int
+	WatchdogTaskLogCriticalBytes    int
 	WatchdogSuspectRatio            float64
 	WatchdogLlmLowSec               int
 	WatchdogLlmHighSec              int
@@ -858,6 +860,8 @@ var keys = []keySpec{
 
 	{name: "stallWatchdog", envKey: "AGY_DART_STALL_WATCHDOG", disableKey: "AGY_DART_DISABLE_STALL_WATCHDOG", defaultVal: true, parse: parseBoolVal, apply: func(s *Snapshot, v any) { s.StallWatchdog = v.(bool) }},
 	{name: "watchdogPollMs", envKey: "AGY_DART_WATCHDOG_POLL_MS", defaultVal: 5000, parse: posInt(1000, 60000), apply: func(s *Snapshot, v any) { s.WatchdogPollMs = v.(int) }},
+	{name: "watchdogTaskLogWarnBytes", envKey: "AGY_DART_WATCHDOG_TASK_LOG_WARN_BYTES", defaultVal: 5 << 20, parse: nonNegInt(0, 2<<30), apply: func(s *Snapshot, v any) { s.WatchdogTaskLogWarnBytes = v.(int) }},
+	{name: "watchdogTaskLogCriticalBytes", envKey: "AGY_DART_WATCHDOG_TASK_LOG_CRITICAL_BYTES", defaultVal: 10 << 20, parse: nonNegInt(0, 2<<30), apply: func(s *Snapshot, v any) { s.WatchdogTaskLogCriticalBytes = v.(int) }},
 	{name: "watchdogSuspectRatio", envKey: "AGY_DART_WATCHDOG_SUSPECT_RATIO", defaultVal: 0.6, parse: ratioClamped(0.25, 0.95, false), apply: func(s *Snapshot, v any) { s.WatchdogSuspectRatio = v.(float64) }},
 	{name: "watchdogLlmLowSec", envKey: "AGY_DART_WATCHDOG_LLM_LOW_SEC", defaultVal: 120, parse: posInt(15, 3600), apply: func(s *Snapshot, v any) { s.WatchdogLlmLowSec = v.(int) }},
 	{name: "watchdogLlmHighSec", envKey: "AGY_DART_WATCHDOG_LLM_HIGH_SEC", defaultVal: 240, parse: posInt(30, 7200), apply: func(s *Snapshot, v any) { s.WatchdogLlmHighSec = v.(int) }},
