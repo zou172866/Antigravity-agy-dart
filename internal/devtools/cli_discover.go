@@ -323,25 +323,6 @@ func AuditCLIDiscover(_ context.Context, env config.Env, opts CLIAuditOptions) C
 	}
 }
 
-func retroWorkspaceMatches(wsInfo retroWorkspaceInfo, resolvedWorkspace string) bool {
-	for _, p := range wsInfo.explicitRaw {
-		if isPathInsideOrEqual(p, resolvedWorkspace) {
-			return true
-		}
-	}
-	for _, p := range wsInfo.toolCwdRaw {
-		if isPathInsideOrEqual(p, resolvedWorkspace) {
-			return true
-		}
-	}
-	for _, p := range wsInfo.touchedPaths {
-		if isPathInsideOrEqual(p, resolvedWorkspace) {
-			return true
-		}
-	}
-	return false
-}
-
 func readDiscoverTranscriptLinesBounded(filePath string, maxBytes int64, deadline time.Time) ([]discoverLine, bool, bool) {
 	rawLines, tailTruncated := readAuditTranscriptLines(filePath, maxBytes)
 	if rawLines == nil {

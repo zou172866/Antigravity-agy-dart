@@ -354,33 +354,8 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 		areaLabel := shortRetroWorkspaceLabel(wsInfo.primary)
 		projectAreaCounts[areaLabel]++
 
-		if workspaceFilterKey != "" {
-			matchesWs := false
-			for _, p := range wsInfo.explicitRaw {
-				if isPathInsideOrEqual(p, resolvedWorkspace) {
-					matchesWs = true
-					break
-				}
-			}
-			if !matchesWs {
-				for _, p := range wsInfo.toolCwdRaw {
-					if isPathInsideOrEqual(p, resolvedWorkspace) {
-						matchesWs = true
-						break
-					}
-				}
-			}
-			if !matchesWs {
-				for _, p := range wsInfo.touchedPaths {
-					if isPathInsideOrEqual(p, resolvedWorkspace) {
-						matchesWs = true
-						break
-					}
-				}
-			}
-			if !matchesWs {
-				continue
-			}
+		if workspaceFilterKey != "" && !retroWorkspaceMatches(wsInfo, resolvedWorkspace) {
+			continue
 		}
 
 		sessionsMatched++

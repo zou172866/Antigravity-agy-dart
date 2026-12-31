@@ -886,6 +886,17 @@ type retroWorkspaceInfo struct {
 	touchedPaths []string
 }
 
+func retroWorkspaceMatches(wsInfo retroWorkspaceInfo, resolvedWorkspace string) bool {
+	for _, paths := range [][]string{wsInfo.explicitRaw, wsInfo.toolCwdRaw, wsInfo.touchedPaths} {
+		for _, p := range paths {
+			if isPathInsideOrEqual(p, resolvedWorkspace) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func inferRetroSessionWorkspaces(steps []map[string]any) retroWorkspaceInfo {
 	type weightedWS struct {
 		raw    string
