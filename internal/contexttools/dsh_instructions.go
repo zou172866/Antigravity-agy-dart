@@ -11,6 +11,7 @@ import (
 	"agy-dart/internal/security"
 	"agy-dart/internal/stablejson"
 	"agy-dart/internal/store"
+	"agy-dart/internal/utf8cap"
 )
 
 // DSHInstructions processes only the host's bounded stdin snapshot. Never look
@@ -39,19 +40,24 @@ func DSHInstructions(in io.Reader, out io.Writer) {
 		if payload["sessionId"] != args.SessionID || payload["userConstraints"] != nil || (len(rec.Rules) == 0 && !src.Incomplete) {
 			return
 		}
-		// Reuse the normal checkpoint fitter, including its failure and task priorities.
-		if cp := payload["sessionCheckpoint"]; cp != nil {
-			var typed store.SessionCheckpoint
-			if json.Unmarshal([]byte(marshalNoEscape(cp)), &typed) != nil {
-				return
-			}
-			payload["sessionCheckpoint"] = &typed
-		}
 		var fields stablejson.Ordered
 		for _, k := range slices.Sorted(maps.Keys(payload)) {
 			fields = append(fields, stablejson.Field{Key: k, Value: payload[k]})
 		}
 		fields = appendInstructions(fields, src, rec.Rules, src.Incomplete)
+		// Preserve host-specific fields unless the checkpoint actually needs fitting.
+		if raw, err := fields.MarshalJSON(); err == nil && utf8cap.EscapedLen(string(raw)) <= budget {
+			out.Write(raw)
+			return
+		}
+		if cp := payload["sessionCheckpoint"]; cp != nil {
+			var typed store.SessionCheckpoint
+			if json.Unmarshal([]byte(marshalNoEscape(cp)), &typed) != nil {
+				return
+			}
+			setField(&fields, "sessionCheckpoint", &typed)
+			setField(&fields, "wireTruncated", true)
+		}
 		io.WriteString(out, newShedReply(fields).Fit(budget).Text)
 		return
 	}

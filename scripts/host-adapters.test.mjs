@@ -45,6 +45,10 @@ test('DSH recovers direct user restrictions before fitting a long checkpoint and
     return JSON.parse(result.content[0].text)
   }
   const checkpoint = { modifiedFiles: Array.from({ length: 40 }, (_, i) => 'src/' + 'x'.repeat(192) + i) }
+  const small = { modifiedFiles: ['a.go'], futureDetails: 'preserve host fields' }
+  const short = [{ type: 'text', text: JSON.stringify({ sessionId: 'self', sessionCheckpoint: small }) }]
+  const merged = await run('ctx_resume', {}, () => ({ content: short, value: { content: short } }))
+  assert.deepEqual(merged.sessionCheckpoint, small)
   const content = [{ type: 'text', text: JSON.stringify({ sessionId: 'self', sessionCheckpoint: checkpoint }) }]
   const saved = await run('ctx_resume', {}, () => ({ content, value: { content } }))
   assert.equal(saved.userConstraintCount, 8)
