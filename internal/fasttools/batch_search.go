@@ -344,7 +344,7 @@ func renderFilePage(header string, page *search.FilePage) renderedSmartSection {
 	if len(page.Lines) == 0 {
 		return renderedSmartSection{text: header + "\n(no matches)"}
 	}
-	prefix := header + "\n" + page.File
+	prefix := header + "\n" + formatSmartFileHeader(page.File, page.Encoding)
 	var body strings.Builder
 	body.WriteString(prefix)
 	var ends, costs []int

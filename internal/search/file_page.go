@@ -29,6 +29,7 @@ var ErrStaleCursor = errors.New("Invalid or stale cursor. Restart this single-fi
 // Keep a restart point for each hit so the caller advances only past delivered rows.
 type FilePage struct {
 	File       string
+	Encoding   string
 	Lines      []LineMatch
 	More       bool
 	scope      [32]byte
@@ -69,6 +70,9 @@ func PageFile(ctx context.Context, root pathutil.ConfirmedRoot, q Query, cursor 
 	}
 	if q.SubPath == "" || (q.Kind != KindText && q.Kind != KindRegex) || q.Output != OutputContent {
 		return nil, fallback
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	sp, err := root.ResolveSafe(strings.TrimSpace(q.SubPath))
 	if err != nil {
@@ -129,14 +133,22 @@ func PageFile(ctx context.Context, root pathutil.ConfirmedRoot, q Query, cursor 
 		if err != nil {
 			return nil, err
 		}
-		if !utf8.Valid(data) || utf8cap.IsLikelyBinary(data) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		decoded, err := utf8cap.DecodeText(data)
+		if err != nil {
 			return nil, fallback
 		}
-		page.contextRows(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), q, match, offset, lineNo, limit)
+		page.Encoding = decoded.Encoding
+		page.contextRows(decoded.Data, q, match, offset, lineNo, limit)
 	} else if err := page.scanLines(ctx, f, match, offset, lineNo, limit); err != nil {
 		if errors.Is(err, utf8cap.ErrUnsupportedEncoding) {
 			return nil, fallback
 		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if after, err := index.ReadStamp(name); err != nil || after != stamp {
@@ -158,15 +170,17 @@ func PageFile(ctx context.Context, root pathutil.ConfirmedRoot, q Query, cursor 
 func (p *FilePage) contextRows(data []byte, q Query, m compiledMatcher, offset int64, lineNo, limit int) {
 	p.firstStart = offset
 	rows, _, _ := matchContentLines(data, q, m, int(offset)+limit+1, q.ContextLines)
+	through := 0
 	for _, line := range rows {
 		if line.LineNumber <= lineNo {
 			continue
 		}
+		if limit == 0 && (line.IsMatch || line.LineNumber > through) {
+			p.More = true
+			break
+		}
 		if line.IsMatch {
-			if limit == 0 {
-				p.More = true
-				break
-			}
+			through = line.LineNumber + q.ContextLines
 			limit--
 			offset++
 		}
@@ -199,7 +213,15 @@ func (page *FilePage) scanLines(ctx context.Context, f *os.File, match compiledM
 		if lineNo == 1 {
 			line = bytes.TrimPrefix(line, []byte("\xef\xbb\xbf"))
 		}
-		if !utf8.Valid(line) || utf8cap.IsLikelyBinary(line) {
+		if !utf8.Valid(line) {
+			// An ASCII first page may precede GB18030 text. Keep the
+			// scanner's raw file offsets, even when the decoded size differs.
+			decoded, err := utf8cap.DecodeText(line)
+			if err != nil || decoded.Encoding != "gb18030" {
+				return utf8cap.ErrUnsupportedEncoding
+			}
+			line, page.Encoding = decoded.Data, decoded.Encoding
+		} else if utf8cap.IsLikelyBinary(line) {
 			return utf8cap.ErrUnsupportedEncoding
 		}
 		if !match.lineBytesFn(line) {

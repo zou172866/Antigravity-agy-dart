@@ -13,6 +13,7 @@ import (
 	"agy-dart/internal/index"
 	"agy-dart/internal/mcp"
 	"agy-dart/internal/pathutil"
+	"agy-dart/internal/search"
 	"agy-dart/internal/utf8cap"
 	"agy-dart/internal/workspace"
 )
@@ -113,6 +114,42 @@ func TestBatchSearchContextContinuation(t *testing.T) {
 	last := call()
 	if !strings.Contains(last, "4: X2\n  5- Y\n  6- end") || strings.Contains(last, "X1") || strings.Contains(last, "[Resume]") {
 		t.Fatal(last)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test.txt"), []byte("a\nhit1\nb\ngap\nc\nhit2\nd\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	query = map[string]any{"pattern": "hit", "path": "test.txt", "maxResults": 1, "contextLines": 1}
+	first = call()
+	_, cursor, ok = strings.Cut(first, "[Resume] cursor=")
+	query["cursor"] = cursor
+	if last := call(); !ok || strings.Contains(first, "5- c") || !strings.Contains(last, "5- c\n  6: hit2\n  7- d") {
+		t.Fatalf("separated leading context: %s\n%s", first, last)
+	}
+}
+
+func TestFilePageLateGB18030AndCancellation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "test.txt"), []byte("hit1\nhit2\n\xd6\xd0\xce\xc4 hit3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := pathutil.ConfirmRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := search.Query{Kind: search.KindText, Pattern: "hit", SubPath: "test.txt", MaxResults: 1, ContextLines: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := search.PageFile(ctx, root, q, ""); err != context.Canceled {
+		t.Errorf("cancelled context search returned %v", err)
+	}
+	q.ContextLines = 0
+	cursor := ""
+	for _, want := range []string{"hit1", "hit2", "中文 hit3"} {
+		page, err := search.PageFile(context.Background(), root, q, cursor)
+		if err != nil || page == nil || len(page.Lines) != 1 || page.Lines[0].Text != want {
+			t.Fatalf("wanted %q, got %+v (%v)", want, page, err)
+		}
+		cursor = page.CursorAfter(1)
 	}
 }
 
