@@ -391,33 +391,23 @@ func parseNumRaw(raw any) (float64, bool) {
 }
 
 func posInt(minVal, maxVal int) func(any, bool) (any, bool) {
-	return func(raw any, _ bool) (any, bool) {
-		n, ok := parseNumRaw(raw)
-		if !ok || n <= 0 {
-			return nil, false
-		}
-		f := int(math.Floor(n))
-		if f < 1 {
-			return nil, false
-		}
-		if maxVal > 0 {
-			if f < minVal {
-				f = minVal
-			} else if f > maxVal {
-				f = maxVal
-			}
-		}
-		return f, true
-	}
+	return intParser(minVal, maxVal, false)
 }
 
 func nonNegInt(minVal, maxVal int) func(any, bool) (any, bool) {
+	return intParser(minVal, maxVal, true)
+}
+
+func intParser(minVal, maxVal int, allowZero bool) func(any, bool) (any, bool) {
 	return func(raw any, _ bool) (any, bool) {
 		n, ok := parseNumRaw(raw)
 		if !ok || n < 0 {
 			return nil, false
 		}
 		f := int(math.Floor(n))
+		if !allowZero && f < 1 {
+			return nil, false
+		}
 		if maxVal > 0 {
 			if f < minVal {
 				f = minVal
