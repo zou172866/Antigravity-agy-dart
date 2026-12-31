@@ -1133,43 +1133,45 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 	return candidates, totalDiscovered, budgetHit
 }
 
-func readRetroTranscriptStepsBounded(filePath string, maxBytes int64) ([]json.RawMessage, []map[string]any) {
+// readAuditTranscriptLines returns the raw lines and whether the file exceeded
+// the window. A failed or empty input has no lines.
+func readAuditTranscriptLines(filePath string, maxBytes int64) ([][]byte, bool) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return nil, nil
+		return nil, false
 	}
-	defer func() { _ = f.Close() }()
+	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, nil
+		return nil, false
 	}
-	var chunk []byte
 	if st.Size() <= maxBytes {
-		chunk, err = io.ReadAll(f)
+		data, err := io.ReadAll(f)
 		if err != nil {
-			return nil, nil
+			return nil, false
 		}
-	} else {
-		start := st.Size() - maxBytes - 1
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return nil, nil
-		}
-		buf := make([]byte, maxBytes+1)
-		n, rErr := io.ReadFull(f, buf)
-		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
-			return nil, nil
-		}
-		chunk = buf[:n]
-		if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 {
-			chunk = chunk[nl+1:]
-		} else {
-			chunk = nil
-		}
+		return bytes.Split(data, []byte{'\n'}), false
 	}
 
+	// Include the byte before the window so a line starting exactly at the
+	// limit survives. Without a newline the tail has no complete record.
+	if _, err := f.Seek(st.Size()-maxBytes-1, io.SeekStart); err != nil {
+		return nil, true
+	}
+	buf := make([]byte, maxBytes+1)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, true
+	}
+	_, tail, _ := bytes.Cut(buf[:n], []byte{'\n'})
+	return bytes.Split(tail, []byte{'\n'}), true
+}
+
+func readRetroTranscriptStepsBounded(filePath string, maxBytes int64) ([]json.RawMessage, []map[string]any) {
+	lines, _ := readAuditTranscriptLines(filePath, maxBytes)
 	var raws []json.RawMessage
 	var parsed []map[string]any
-	for _, line := range bytes.Split(chunk, []byte{'\n'}) {
+	for _, line := range lines {
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			continue
@@ -1178,9 +1180,7 @@ func readRetroTranscriptStepsBounded(filePath string, maxBytes int64) ([]json.Ra
 		if json.Unmarshal(trimmed, &m) != nil || m == nil {
 			continue
 		}
-		cp := make([]byte, len(trimmed))
-		copy(cp, trimmed)
-		raws = append(raws, json.RawMessage(cp))
+		raws = append(raws, bytes.Clone(trimmed))
 		parsed = append(parsed, m)
 	}
 	return raws, parsed

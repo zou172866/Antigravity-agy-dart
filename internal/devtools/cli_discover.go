@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -367,43 +364,10 @@ func retroWorkspaceMatches(wsInfo retroWorkspaceInfo, resolvedWorkspace string) 
 }
 
 func readDiscoverTranscriptLinesBounded(filePath string, maxBytes int64, deadline time.Time) ([]discoverLine, bool, bool) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, false, false
+	rawLines, tailTruncated := readAuditTranscriptLines(filePath, maxBytes)
+	if rawLines == nil {
+		return nil, tailTruncated, false
 	}
-	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, false, false
-	}
-
-	tailTruncated := false
-	var chunk []byte
-	if st.Size() <= maxBytes {
-		chunk, err = io.ReadAll(f)
-		if err != nil {
-			return nil, false, false
-		}
-	} else {
-		tailTruncated = true
-		start := st.Size() - maxBytes - 1
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return nil, true, false
-		}
-		buf := make([]byte, maxBytes+1)
-		n, rErr := io.ReadFull(f, buf)
-		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
-			return nil, true, false
-		}
-		chunk = buf[:n]
-		if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 {
-			chunk = chunk[nl+1:]
-		} else {
-			chunk = nil
-		}
-	}
-
-	rawLines := bytes.Split(chunk, []byte{'\n'})
 	out := make([]discoverLine, 0, len(rawLines))
 	for idx, line := range rawLines {
 		if idx&63 == 0 && time.Now().After(deadline) {
