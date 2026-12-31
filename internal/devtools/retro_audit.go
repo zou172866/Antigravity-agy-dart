@@ -1027,10 +1027,6 @@ type retroTranscriptCandidate struct {
 	root     string
 }
 
-func findSafeRetroTranscriptInConvDir(realRoot, convID string) (filePath string, mtimeMs int64, size int64, ok bool) {
-	return findSafeTranscriptInConvDirWithSubpaths(realRoot, convID, retroPreferredSubpaths)
-}
-
 func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredSubpaths [][]string) (filePath string, mtimeMs int64, size int64, ok bool) {
 	if identity.SanitizeConvID(convID) == "" {
 		return "", 0, 0, false
