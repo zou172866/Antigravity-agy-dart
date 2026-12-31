@@ -623,6 +623,7 @@ func (d Deps) indexDirectory(
 func recordReply(c mcp.Call, q store.Q, reply mcp.Reply, event store.Event) mcp.Reply {
 	ready, payload := c.PrepareReply(reply)
 	if !payload.IsError {
+		event.BindReply(payload.Text)
 		event.ReturnedBytes = len(payload.Text)
 		_, _ = q.RecordEvent(event)
 	}
@@ -762,6 +763,7 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 				OK:            true,
 				ReturnedBytes: len(payload.Text),
 			}
+			ev.BindReply(payload.Text)
 			if explicitSourceID != "" && explicitRecallVerified(payload.Text, explicitSourceID, args.Ord != nil) {
 				ev.SourceID = explicitSourceID
 			}

@@ -7,6 +7,63 @@ import (
 	"agy-dart/internal/identity"
 )
 
+func TestReplyStatsAreScopedWithoutGrantingContentAccess(t *testing.T) {
+	db := openTestDB(t)
+	dir := t.TempDir()
+	anon := identity.AnonymousSession(dir)
+	add := func(sid identity.SessionID, text string) int64 {
+		t.Helper()
+		e := Event{SessionID: sid, Worktree: dir, Kind: "execution",
+			Tool: "ctx_execute", SandboxBytes: 12000, ReturnedBytes: len(text), Body: "private", OK: true}
+		e.BindReply(text)
+		seq, err := db.RecordEvent(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seq
+	}
+	add(anon, "ambiguous")
+	add(anon, "ambiguous")
+	add(anon, "old")
+	seq := add(anon, "current")
+	add(anon, "same result")
+	add("named", "same result")
+	if err := db.ClaimReplyStats("named", dir, "ctx_execute", "same result", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := db.Stats("named", 0); err != nil || st.Calls != 1 {
+		t.Fatalf("host callback double-counted a direct reply: %d %v", st.Calls, err)
+	}
+	for _, text := range []string{"ambiguous", "old", "current"} {
+		now := time.Now()
+		if text == "old" {
+			now = now.Add(time.Hour)
+		}
+		if err := db.ClaimReplyStats("owner", dir, "ctx_execute", text, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := db.Stats("owner", 0)
+	if err != nil || st.Calls != 1 || st.TotalReturnedBytes != 7 {
+		t.Fatalf("only the fresh, unambiguous reply belongs here: %+v %v", st, err)
+	}
+	if net, err := db.NetROI("owner", 0, 0); err != nil || net.HonestTokensSaved != st.TokensKeptOut {
+		t.Fatalf("net ROI disagrees with stats: %+v %v", net, err)
+	}
+	if row, err := db.GetEventBySeq(seq, "owner"); err != nil || row != nil {
+		t.Fatalf("stats exposed a workspace event: %+v %v", row, err)
+	}
+	if _, err := db.Purge(PurgeSpec{Scope: PurgeSession, SessionID: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := db.Stats("owner", 0); err != nil || st.Calls != 0 {
+		t.Fatalf("stale attribution after reset: %+v %v", st, err)
+	}
+	if row, err := db.GetEventBySeq(seq, identity.AnonymousSession(dir)); err != nil || row == nil {
+		t.Fatalf("reset removed a workspace event: %v", err)
+	}
+}
+
 func TestSavingsAccountingComparableOutputAndLegacyIsolation(t *testing.T) {
 	db := openTestDB(t)
 	sess := identity.SessionID("sess-acct")

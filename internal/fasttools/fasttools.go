@@ -291,6 +291,7 @@ func (d Deps) sessionID(c mcp.Call, root pathutil.ConfirmedRoot) identity.Sessio
 func (d Deps) eventReply(c mcp.Call, event store.Event, fit func(utf8cap.Budget) mcp.Payload) mcp.Reply {
 	return c.ObserveReply(mcp.Fitted(fit), func(p mcp.Payload) {
 		ev := event
+		ev.BindReply(p.Text)
 		ev.ReturnedBytes = len(p.Text)
 		if d.RecordEventFn != nil {
 			d.RecordEventFn(ev)

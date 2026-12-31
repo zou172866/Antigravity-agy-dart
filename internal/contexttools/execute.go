@@ -619,6 +619,7 @@ func recordExecutionReply(ctx context.Context, c mcp.Call, db *store.DB, reply m
 		Content string `json:"content"`
 	}
 	_ = json.Unmarshal([]byte(payload.Text), &delivered)
+	event.BindReply(payload.Text)
 	event.ReturnedBytes = len(delivered.Output) + len(delivered.Content)
 	n := len(payload.Text)
 	event.OutputBytes = &n

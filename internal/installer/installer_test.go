@@ -64,6 +64,11 @@ func TestAgyManifestGoldenShapes(t *testing.T) {
 	}
 	postList := lc["PostToolUse"].([]any)
 	post0 := postList[0].(map[string]any)
+	for _, name := range []string{"batch_search", "read_slices", "ctx_search", "call_mcp_tool"} {
+		if !strings.Contains(post0["matcher"].(string), name) {
+			t.Errorf("no PostToolUse receipt for %s", name)
+		}
+	}
 	if _, ok := post0["hooks"].([]any); !ok {
 		t.Fatalf("PostToolUse missing nested hooks array")
 	}

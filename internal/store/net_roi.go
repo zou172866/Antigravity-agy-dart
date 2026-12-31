@@ -203,8 +203,8 @@ func (q Q) NetROIWithOptions(sess identity.SessionID, sinceTs int64, opts NetROI
 		err := q.qe.QueryRow(`
 			SELECT COUNT(*) > 0 OR EXISTS (SELECT 1 FROM meta WHERE key IN (?, ?, ?)),
 			       COALESCE(SUM(saved), 0), COALESCE(MAX(saved), 0)
-			FROM (SELECT `+netSavedBytesSQL+` AS saved FROM events WHERE session_id = ? ORDER BY session_id)`,
-			"conv_turn_seq:"+sid, "watchdog_lease:"+sid, "session_workspace:"+sid, sid,
+			FROM (SELECT `+netSavedBytesSQL+` AS saved FROM events WHERE `+statsOwnerFilter+`)`,
+			"conv_turn_seq:"+sid, "watchdog_lease:"+sid, "session_workspace:"+sid, sid, sid,
 		).Scan(&trackedSessions, &s.net, &s.peak)
 		if err != nil {
 			return NetROIReport{}, err
@@ -225,14 +225,12 @@ func (q Q) NetROIWithOptions(sess identity.SessionID, sinceTs int64, opts NetROI
 		const eligible = "TRIM(session_id) NOT IN ('', 'default')"
 		if isApp {
 			bySession = make(map[string]savings)
-			rows, err = q.qe.Query("SELECT TRIM(session_id), "+netSavedBytesSQL+", 0, created_at FROM events WHERE created_at >= ? AND "+eligible, sinceFloorISO(sinceTs))
+			rows, err = q.qe.Query("SELECT TRIM(COALESCE(claimed_conv, session_id)), "+netSavedBytesSQL+", 0, created_at FROM events WHERE created_at >= ? AND "+eligible, sinceFloorISO(sinceTs))
 		} else {
-			// Use the session index first, then merge IDs differing only by spaces.
 			rows, err = q.qe.Query(`
-				SELECT id, SUM(net), MAX(peak), '' FROM (
-					SELECT TRIM(session_id) AS id, SUM(saved) AS net, MAX(saved) AS peak
-					FROM (SELECT session_id, ` + netSavedBytesSQL + ` AS saved FROM events WHERE ` + eligible + ` ORDER BY session_id)
-					GROUP BY session_id
+				SELECT id, SUM(saved), MAX(saved), '' FROM (
+					SELECT TRIM(COALESCE(claimed_conv, session_id)) AS id, ` + netSavedBytesSQL + ` AS saved
+					FROM events WHERE ` + eligible + `
 				) GROUP BY id`)
 		}
 		if err != nil {

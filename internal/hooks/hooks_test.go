@@ -459,6 +459,21 @@ func TestPreInvocationTerminateAnchorUIAlertAndSealedSingleEmit(t *testing.T) {
 	assertSingleJSONLineZeroStderr(t, code, outBuf.String(), errBuf.String())
 }
 
+func TestSavingsReceiptToolNames(t *testing.T) {
+	for _, tc := range []struct{ name, server, want string }{
+		{"call_mcp_tool", "agy-dart_agy-dart", "batch_search"},
+		{"call_mcp_tool", "other", ""},
+		{"mcp__agy-dart_unified__batch_search", "", "batch_search"},
+		{"mcp__other_agy-dart_fast__batch_search", "", ""},
+	} {
+		c := Call{Tool: &ToolCall{Name: tc.name, Args: map[string]any{"ServerName": tc.server, "ToolName": "batch_search"}}, Result: &ToolResult{Output: "result"}}
+		c.ID.Direct = "owner"
+		if tool, _, _ := savingsTool(c); tool != tc.want {
+			t.Errorf("%s %s: got %q, want %q", tc.name, tc.server, tool, tc.want)
+		}
+	}
+}
+
 func TestPostToolUseReceiptInvalidationAndVerification(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "context.db")

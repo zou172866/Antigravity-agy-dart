@@ -32,8 +32,9 @@ var (
 )
 
 const (
-	postToolUseMatcherWithRead    = "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|.*apply_edits|.*run_checks|.*ctx_resume|.*ctx_execute|.*ctx_index|.*ctx_batch|call_mcp_tool"
-	postToolUseMatcherWithoutRead = "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|.*apply_edits|.*run_checks|.*ctx_resume|.*ctx_execute|.*ctx_index|.*ctx_batch|call_mcp_tool"
+	postToolUseCommon             = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|.*apply_edits|.*run_checks|.*batch_search|.*read_slices|.*ctx_resume|.*ctx_execute|.*ctx_index|.*ctx_batch|.*ctx_search|call_mcp_tool"
+	postToolUseMatcherWithRead    = "run_command|read_file|view_file|" + postToolUseCommon
+	postToolUseMatcherWithoutRead = "run_command|" + postToolUseCommon
 )
 
 type agyTarget struct{}

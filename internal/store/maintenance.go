@@ -199,6 +199,10 @@ type ledgerResult struct {
 	breakdown          StatsBreakdown
 }
 
+// The host can identify a conversation after an anonymous MCP reply. Match
+// that receipt for statistics only, never for recovery or reading sources.
+const statsOwnerFilter = `(session_id = ? OR (claim_fingerprint IS NOT NULL AND claimed_conv = ?))`
+
 func (q Q) outputLedger(sess identity.SessionID, sinceTs int64) (ledgerResult, error) {
 	sid := normSessionID(sess)
 	isAll := sid == "all" || sid == "lifetime"
@@ -312,7 +316,7 @@ func (q Q) outputLedger(sess identity.SessionID, sinceTs int64) (ledgerResult, e
 		if isAll {
 			rows, err = q.qe.Query(sqlText + " GROUP BY category")
 		} else {
-			rows, err = q.qe.Query(sqlText+" WHERE session_id = ? GROUP BY category", sid)
+			rows, err = q.qe.Query(sqlText+" WHERE "+statsOwnerFilter+" GROUP BY category", sid, sid)
 		}
 		if err != nil {
 			return ledgerResult{}, err
@@ -599,6 +603,9 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 
 	case PurgeSession:
 		sid := normSessionID(p.SessionID)
+		if _, err := q.qe.Exec("UPDATE events SET claimed_conv = NULL, claim_fingerprint = NULL WHERE claim_fingerprint IS NOT NULL AND claimed_conv = ?", sid); err != nil {
+			return PurgeResult{}, err
+		}
 		if err := execCount("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE session_id = ?)", sid); err != nil {
 			return PurgeResult{}, err
 		}

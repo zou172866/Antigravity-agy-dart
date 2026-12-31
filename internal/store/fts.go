@@ -1555,6 +1555,35 @@ func (q Q) RecentSourcesSince(sessionID identity.SessionID, limit int, since int
 	return out, rows.Err()
 }
 
+// Bind the final MCP text, after fitting and redaction. Never store the reply
+// itself just to correlate an anonymous event with a host callback.
+func (e *Event) BindReply(text string) {
+	// Include direct replies so their callbacks cannot claim an identical
+	// anonymous result from a parallel conversation.
+	e.ClaimFingerprint = replyFingerprint(text)
+}
+
+func replyFingerprint(text string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(text)))
+	return fmt.Sprintf("reply:%x", sum)
+}
+
+// Claim only the counters. The original event, its source and any private
+// recovery data keep their original access scope. Ambiguous matches stay put.
+func (q Q) ClaimReplyStats(owner identity.ConvID, realDir, tool, text string, now int64) error {
+	if owner.IsDefaultOrEmpty() || realDir == "" || text == "" {
+		return nil
+	}
+	_, err := q.qe.Exec(`
+		UPDATE events SET claimed_conv = ?
+		WHERE session_id = ? AND claimed_conv IS NULL AND seq = (
+			SELECT CASE WHEN COUNT(*) = 1 THEN MAX(seq) END FROM events
+			WHERE claim_fingerprint = ? AND session_id IN (?, ?) AND tool = ? AND claimed_conv IS NULL
+			  AND julianday(created_at) BETWEEN julianday(?, 'unixepoch', '-1 minute') AND julianday(?, 'unixepoch', '+1 second')
+		)`, owner, identity.AnonymousSession(realDir), replyFingerprint(text), identity.AnonymousSession(realDir), owner, tool, now/1000, now/1000)
+	return err
+}
+
 func (q Q) RecordEvent(e Event) (int64, error) {
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
 	sid := string(e.SessionID)

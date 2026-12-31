@@ -760,6 +760,61 @@ func TestE2EBinary(t *testing.T) {
 		ctxPC.closeAndAssertZeroStderr()
 	})
 
+	t.Run("AnonymousSearchSavingsFollowHostReceipt", func(t *testing.T) {
+		tmp, ws := t.TempDir(), t.TempDir()
+		dbPath := filepath.Join(tmp, "context.db")
+		env := isolatedEnv(tmp, dbPath, filepath.Join(tmp, "config.json"), "AGY_DART_DISABLE_STALL_WATCHDOG=1")
+		if err := os.WriteFile(filepath.Join(ws, "result.txt"), []byte(strings.Repeat("needle "+strings.Repeat("x", 120)+"\n", 120)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		pc := startMCPBinary(t, bin, env, ws, false, "mcp", "fast")
+		args := map[string]any{"cwd": ws, "maxChars": 1200, "queries": []any{map[string]any{"type": "text", "pattern": "needle", "maxResults": 100}}}
+		result, failed, _ := pc.callTool("batch_search", args)
+		pc.closeAndAssertZeroStderr()
+		if failed || !strings.Contains(result, "needle") {
+			t.Fatal(result)
+		}
+		post := func(conv, dir, body string) {
+			t.Helper()
+			raw, err := json.Marshal(map[string]any{
+				"conversationId": conv, "cwd": dir, "result": body,
+				"toolCall": map[string]any{"name": "call_mcp_tool", "args": map[string]any{
+					"ServerName": "agy-dart_fast", "ToolName": "batch_search", "Arguments": args,
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(bin, "hook", "post-tool-use")
+			cmd.Env, cmd.Dir, cmd.Stdin = env, dir, bytes.NewReader(raw)
+			if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "{}" {
+				t.Fatalf("post-tool-use: %s %v", out, err)
+			}
+		}
+		post("unrelated", tmp, result)
+		post("unrelated", ws, result+" changed")
+		post("owner", ws, result)
+		post("unrelated", ws, result)
+		db, err := store.Open(pathutil.Abs(dbPath), store.MustExist, store.ServerProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, id := range []identity.SessionID{"unrelated", "owner", "all"} {
+			s, err := db.Stats(id, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id == "unrelated" {
+				if s.Calls != 0 {
+					t.Fatalf("wrong conversation claimed the search: %+v", s)
+				}
+			} else if s.Calls != 1 || s.TotalReturnedBytes != int64(len(result)) || s.SavingsPercent <= 0 {
+				t.Fatalf("missing or duplicated search for %s: %+v", id, s)
+			}
+		}
+	})
+
 	t.Run("LifecycleHooks_All5_FastPath_Guards", func(t *testing.T) {
 		tmp := t.TempDir()
 		dbPath := filepath.Join(tmp, "context.db")
