@@ -2,6 +2,7 @@ package filters
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,13 +46,11 @@ type parsedDiag struct {
 }
 
 type diagGroup struct {
-	key        diagKey
 	firstOrder int
 	count      int
 	files      map[string]struct{}
 	locs       []string
-	locSeen    map[string]struct{}
-	firstDiag  parsedDiag
+	firstDiag  *parsedDiag
 }
 
 var (
@@ -110,20 +109,19 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	diags, criticalLines, anchorLines, summaryLines := parseDiagnostics(parseText)
-	if len(diags) == 0 {
+	if len(diags) == 0 || (!exceedsTrigger && len(diags) < diagGroupMinCount) {
 		return DiagGroupResult{}
 	}
 
 	groupsByKey := make(map[diagKey]*diagGroup, len(diags))
 	var groupOrder []*diagGroup
-	for idx, d := range diags {
+	for idx := range diags {
+		d := &diags[idx]
 		g, exists := groupsByKey[d.key]
 		if !exists {
 			g = &diagGroup{
-				key:        d.key,
 				firstOrder: idx,
 				files:      make(map[string]struct{}, 4),
-				locSeen:    make(map[string]struct{}, 4),
 				firstDiag:  d,
 			}
 			groupsByKey[d.key] = g
@@ -133,11 +131,8 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 		if d.file != "" {
 			g.files[d.file] = struct{}{}
 		}
-		if d.loc != "" {
-			if _, seen := g.locSeen[d.loc]; !seen {
-				g.locSeen[d.loc] = struct{}{}
-				g.locs = append(g.locs, d.loc)
-			}
+		if d.loc != "" && len(g.locs) < 3 && !slices.Contains(g.locs, d.loc) {
+			g.locs = append(g.locs, d.loc)
 		}
 	}
 
@@ -152,9 +147,6 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	if len(repeated) == 0 {
-		return DiagGroupResult{}
-	}
-	if !exceedsTrigger && len(diags) < diagGroupMinCount {
 		return DiagGroupResult{}
 	}
 
@@ -284,10 +276,9 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	// 3. Unique diagnostics (skip firstDiag if it was itself a unique diagnostic).
-	firstWasUnique := groupsByKey[firstDiag.key].count == 1
 	omittedUniques := 0
 	for _, g := range uniques {
-		if firstWasUnique && g.firstOrder == firstIdx {
+		if g.firstOrder == firstIdx {
 			continue
 		}
 		if !appendLine(g.firstDiag.single) {
@@ -386,28 +377,21 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 
 func formatRepeatedGroup(g *diagGroup) string {
 	fileCount := len(g.files)
-	if fileCount == 0 && g.firstDiag.file != "" {
-		fileCount = 1
-	}
 	fileUnit := "files"
 	if fileCount == 1 {
 		fileUnit = "file"
 	}
-	tag := formatDiagTag(g.key)
+	tag := formatDiagTag(g.firstDiag.key)
 	msg := g.firstDiag.displayMsg
 	if msg == "" {
-		msg = g.key.Message
+		msg = g.firstDiag.key.Message
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%dx (%d %s) [%s] %s", g.count, fileCount, fileUnit, tag, msg)
 	if len(g.locs) > 0 {
-		shown := g.locs
-		if len(shown) > 3 {
-			shown = shown[:3]
-		}
 		b.WriteString(" — e.g. ")
-		b.WriteString(strings.Join(shown, ", "))
-		if more := g.count - len(shown); more > 0 {
+		b.WriteString(strings.Join(g.locs, ", "))
+		if more := g.count - len(g.locs); more > 0 {
 			fmt.Fprintf(&b, " (+%d more)", more)
 		}
 	}
