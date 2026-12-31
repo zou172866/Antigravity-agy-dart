@@ -649,21 +649,6 @@ func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Ab
 	return out
 }
 
-// prepareReadHistory scans conversation transcripts and stores pointer/occurrence metadata
-// (never file contents or paths) in SQLite meta `read_history:<convID>`.
-func prepareReadHistory(db *store.DB, convID identity.ConvID, cwd string, extraRoots []pathutil.Abs, includeDefault bool) bool {
-	preserve := false
-	if db != nil && !convID.IsDefaultOrEmpty() {
-		if rawOld, ok := db.Q.GetReadHistoryMeta(string(convID)); ok {
-			if oldMeta, decOK := decodeReadHistoryMeta(rawOld); decOK {
-				preserve = oldMeta.HasUserInstructions
-			}
-		}
-	}
-	avail, _ := indexReadHistory(db, convID, cwd, extraRoots, includeDefault, preserve)
-	return avail
-}
-
 func indexReadHistory(db *store.DB, convID identity.ConvID, cwd string, extraRoots []pathutil.Abs, includeDefault, hasUserInstructions bool) (available bool, incomplete bool) {
 	if db == nil || convID.IsDefaultOrEmpty() || cwd == "" {
 		return false, false

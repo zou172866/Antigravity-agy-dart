@@ -1549,16 +1549,6 @@ func topOversizedDirs(stats map[string]*dirOversizeEntry, limit int) []dirOversi
 	return out
 }
 
-func matchesAnyQuery(text string, queries []string) bool {
-	lower := strings.ToLower(text)
-	for _, q := range queries {
-		if strings.Contains(lower, strings.ToLower(q)) {
-			return true
-		}
-	}
-	return false
-}
-
 func isUnsafeBroadDir(realDir pathutil.Abs, home string) bool {
 	s := filepath.Clean(string(realDir))
 	if s == "/" || s == `\` || (len(s) == 3 && s[1] == ':' && (s[2] == '\\' || s[2] == '/')) {
