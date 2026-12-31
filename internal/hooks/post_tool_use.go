@@ -41,6 +41,9 @@ func (postToolUseHandler) Fast(rt *Runtime, c Call) Step[PostToolVerdict] {
 	needsLease := c.ID.Direct != "" && c.ID.Direct != "default" && rt.Config.StallWatchdog && rt.DBExists()
 
 	if !hasClaudePending && !clearAll && len(invPaths) == 0 && !needsVerify && !needsLease {
+		if rt.Config.CLIFilter && canFoldCommand(c) {
+			return Continue[PostToolVerdict]()
+		}
 		if _, _, ok := savingsTool(c); ok {
 			return NeedStore[PostToolVerdict](store.MustExist)
 		}
@@ -122,7 +125,7 @@ func (postToolUseHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[PostTo
 		})
 	}
 
-	return Emit(PostToolVerdict{})
+	return foldCommandOutput(rt, c, db)
 }
 
 func savingsTool(c Call) (string, map[string]any, bool) {

@@ -79,6 +79,7 @@ type IndexInput struct {
 	Content    string
 	SourceID   string
 	IsMarkdown *bool
+	Verbatim   bool // Preserve original line endings and trailing whitespace for command replay.
 	Dedup      bool
 	JIT        bool
 }
@@ -410,7 +411,7 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 	totalBytes := len(in.Content)
 	now := time.Now().UnixMilli()
 
-	if in.Dedup && !in.JIT && in.SourceID == "" && totalBytes > 0 {
+	if in.Dedup && !in.Verbatim && !in.JIT && in.SourceID == "" && totalBytes > 0 {
 		var existing SourceRef
 		err := q.qe.QueryRow(
 			fmt.Sprintf(`
@@ -446,7 +447,17 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 		id = fmt.Sprintf("%s%d_%x_%d", prefix, now, rb, cnt)
 	}
 	isoDate := time.UnixMilli(now).UTC().Format(time.RFC3339Nano)
-	chunks := ChunkContentDetailed(in.Content, MaxChunkBytes, lbl, in.IsMarkdown)
+	var chunks []Chunk
+	if in.Verbatim {
+		line := 1
+		for i, part := range splitOversizedLine(in.Content, MaxChunkBytes) {
+			end := line + strings.Count(part, "\n")
+			chunks = append(chunks, Chunk{Ord: i, Body: part, StartLine: line, EndLine: end})
+			line = end
+		}
+	} else {
+		chunks = ChunkContentDetailed(in.Content, MaxChunkBytes, lbl, in.IsMarkdown)
+	}
 
 	if !isFresh {
 		if _, err := q.qe.Exec("DELETE FROM chunks WHERE source_id = ?", id); err != nil {

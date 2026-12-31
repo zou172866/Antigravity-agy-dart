@@ -201,10 +201,19 @@ func (v PreToolVerdict) render(d Dialect, c *Call) []byte {
 	return b
 }
 
-type PostToolVerdict struct{}
+type PostToolVerdict struct {
+	// The archive ID is only known inside the sealed transaction.
+	replacement *string
+}
 
-func (PostToolVerdict) neutral() bool                    { return true }
-func (PostToolVerdict) render(_ Dialect, _ *Call) []byte { return []byte(`{}`) }
+func (v PostToolVerdict) neutral() bool { return v.replacement == nil || *v.replacement == "" }
+func (v PostToolVerdict) render(d Dialect, _ *Call) []byte {
+	if d != Antigravity || v.neutral() {
+		return []byte(`{}`)
+	}
+	b, _ := json.Marshal(map[string]string{"overwriteResult": *v.replacement})
+	return b
+}
 
 type preInvKind uint8
 
