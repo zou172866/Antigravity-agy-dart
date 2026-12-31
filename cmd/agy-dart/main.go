@@ -336,6 +336,9 @@ func runMCP(cmd cli.Command, io proc.Stdio, env config.Env) int {
 		return 2
 	}
 
+	if !cmd.SandboxTmp && cmd.MCPServer != "fast" {
+		defer installer.StartMCPUpdates(mcpEnv, resolveExecutablePath())()
+	}
 	return mcp.Serve(context.Background(), io, opts)
 }
 
@@ -413,6 +416,9 @@ func runMCPDaemon(cmd cli.Command, io proc.Stdio, env config.Env) int {
 	host := hostapi.New(hostapi.Options{})
 	idleTimeout := mcpdaemon.ResolveIdleTimeout(cmd.IdleTimeout, baseEnv.Lookup)
 
+	if !cmd.SandboxTmp {
+		defer installer.StartMCPUpdates(baseEnv, binPath)()
+	}
 	err := mcpdaemon.Serve(context.Background(), mcpdaemon.Options{
 		StateDir:    stateDir,
 		StateKey:    stateKey,

@@ -241,6 +241,18 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 ## 怎么更新
 
+### Codex 和 DeepSeek Harness
+
+自动安装默认关闭。首次使用请先换成包含此功能的 Go 版。用安装器的用户重跑原来的 `install --target codex` 或 `install --target dsh`，保留原来的 `--profile` 和 `--mcp-only` 选项。DSH 1.x 用户先备份配置和安装记录，再做这次迁移。使用独立 `agy-dart-codex/bin/<版本>/agy-dart.exe` 的用户只需换掉该程序，保留原来的启动命令和 `profile`。
+
+在 DART 进程的 `~/.agy-dart/config.json` 中设置 `"autoUpdateInstall": true`，保留其他字段。独立 Codex 的文件位于 `agy-dart-codex/profile/.agy-dart/config.json`。也可给进程设置 `AGY_DART_AUTO_UPDATE_INSTALL=1`。设为 `false` 或关闭 `autoUpdateCheck` 可停用。此功能独立于面板中的开关。
+
+启动共享后台、`mcp context` 或 `mcp unified` 时会在后台检查，之后每 30 分钟再查一次。仅安装同一大版本、适用本机平台且签名和文件校验都通过的更新。安装器管理的主程序、启动器和已有 DSH 适配器一起更新，其他共用该程序的工具也会使用新版。配置、技能和数据库保持原样。独立 Codex 只原位更新主程序。
+
+可在同一用户目录的 `.agy-dart/mcp-update.json` 查看最近一次检查结果。显示 `updated` 后，当前会话可继续使用，等旧进程退出再重启宿主即可使用新版。遇到下载失败会在下轮重试。若手动改过受管程序，请保留改动并手动更新。
+
+### Antigravity
+
 已安装 Go v2.0.7 的用户可在右侧面板点击「检查更新」和「立即更新」。等安装完成后重启 Antigravity，原有读取模式和工具加载设置会保留。
 
 Go v2.0.5 和 v2.0.6 的内置面板仍读取旧版清单。请从 [v2.0.9 发布页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.9) 下载对应平台的兼容面板 `agy-dart-upgrade-*`。在终端运行该文件更新全局安装，或在项目根目录加 `--project` 更新单个项目。核对安装位置，打开终端打印的本机地址，点击「检查更新」和「立即更新」。重启宿主后，新会话会使用共享后台，以后可直接在内置面板更新。

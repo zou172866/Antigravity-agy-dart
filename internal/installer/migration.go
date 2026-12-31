@@ -43,9 +43,10 @@ func withoutNodeBlock(l Layout, host TargetName, raw []byte, undo *BlockUndo) ([
 }
 
 type installPlan struct {
-	changes []Change
-	journal *Journal
-	path    pathutil.Abs
+	changes      []Change
+	journal      *Journal
+	path         pathutil.Abs
+	journalDirty bool
 }
 
 func planInstall(l Layout, t Target, opts Options) (installPlan, error) {
@@ -59,7 +60,15 @@ func planInstall(l Layout, t Target, opts Options) (installPlan, error) {
 	originals := map[pathutil.Abs][]byte{}
 	read := func(p pathutil.Abs) ([]byte, error) {
 		raw, err := readFileSafe(p)
-		rec := j.Files[normFileKey(p)]
+		key := normFileKey(p)
+		rec := j.Files[key]
+		// A second host may reuse identical binaries without a file change.
+		// Keep its own receipt even if the first host is later uninstalled.
+		if err == nil && opts.Action == ActionInstall && (t.Name() == TargetCodex || t.Name() == TargetDSH) &&
+			(p == l.Bin || p == l.ShimBin) && rec.AfterHash == "" {
+			j.Files[key] = JournalEntry{Path: string(p), AfterHash: sha256Hex(raw)}
+			plan.journalDirty = true
+		}
 		if err != nil || rec.NodeUndo == nil {
 			return raw, err
 		}
@@ -138,7 +147,7 @@ func applyPlans(ctx context.Context, plans []installPlan) (err error) {
 		}
 	}()
 	for _, p := range plans {
-		if len(p.changes) == 0 {
+		if len(p.changes) == 0 && !p.journalDirty {
 			continue
 		}
 		before, e := readFileSafe(p.path)

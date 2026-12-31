@@ -259,6 +259,18 @@ Default `fast-eager` mode loads the 4 high-frequency `agy-dart_fast` tools upfro
 
 ## How to Update
 
+### Codex and DeepSeek Harness
+
+Automatic installation is off by default. Start with a Go build that includes this feature. Rerun your original `install --target codex` or `install --target dsh` command, keeping any `--profile` or `--mcp-only` options. Back up DSH 1.x settings and installation records before migrating. For standalone Codex with `agy-dart-codex/bin/<version>/agy-dart.exe`, replace that program once and keep the command and private profile.
+
+Set `"autoUpdateInstall": true` in the DART process's `~/.agy-dart/config.json`, keeping other settings. Standalone Codex uses `agy-dart-codex/profile/.agy-dart/config.json`. You can also set `AGY_DART_AUTO_UPDATE_INSTALL=1` in the process environment. Set it to `false` or disable `autoUpdateCheck` to stop updates. The dashboard switch is independent.
+
+The shared daemon, `mcp context` and `mcp unified` check in the background at startup and every 30 minutes thereafter. Only newer stable releases for the same major version and platform qualify. Both the signature and file digest must match. Managed installs update the shared executable, launcher and existing DSH adapter together. Other clients using that executable will also use the new version. Standalone Codex updates its executable in place. Host settings, skills and databases stay intact.
+
+Check `.agy-dart/mcp-update.json` under the same home directory for the last result. After `updated`, finish your session, let the previous process exit and restart the host. Failed downloads retry on the next cycle. If you edited managed runtime files, preserve your changes and update manually.
+
+### Antigravity
+
 On Go v2.0.7, select **Check Update** and **Update Now** in the side panel. Restart Antigravity after installation. The update keeps your read mode and tool loading settings.
 
 The built-in dashboards in Go v2.0.5 and v2.0.6 still read the legacy feed. Download the matching `agy-dart-upgrade-*` helper from [v2.0.9](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.9). Run it in a terminal for a global install or add `--project` from the project root. Check the target path, open the printed local address and choose **Check Update** and **Update Now**. Restart the host. Future updates can use the built-in dashboard.
