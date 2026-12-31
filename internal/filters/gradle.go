@@ -215,35 +215,32 @@ func CompactPassingGradleOutput(text string, maxBytes, maxChars int, command str
 		return fitBuildOutputEndsWithChars(text, maxBytes, maxChars)
 	}
 
-	last := len(nonEmpty) - 1
-	diagFlags := make([]bool, len(nonEmpty))
+	// A burst of warnings belongs to the most recent task up to the next
+	// milestone. Avoid walking the same prefix again for each warning.
+	keep := make([]bool, len(nonEmpty))
+	keep[len(keep)-1] = true
+	task := -1
 	for i, l := range nonEmpty {
-		diagFlags[i] = isGradleDiagnosticLine(l)
-	}
-	keepIdx := map[int]bool{last: true}
-	for i, l := range nonEmpty {
-		if diagFlags[i] || gradleMilestoneRE.MatchString(l) {
-			keepIdx[i] = true
-			if diagFlags[i] {
-				if i+1 < len(nonEmpty) && !gradleBareTaskRE.MatchString(nonEmpty[i+1]) {
-					keepIdx[i+1] = true
-				}
-				for prev := i - 1; prev >= 0; prev-- {
-					if gradleBareTaskRE.MatchString(nonEmpty[prev]) {
-						keepIdx[prev] = true
-						break
-					}
-					if gradleMilestoneRE.MatchString(nonEmpty[prev]) {
-						break
-					}
-				}
+		if isGradleDiagnosticLine(l) {
+			keep[i] = true
+			if task >= 0 {
+				keep[task] = true
 			}
+			if i+1 < len(nonEmpty) && !gradleBareTaskRE.MatchString(nonEmpty[i+1]) {
+				keep[i+1] = true
+			}
+		}
+		if gradleBareTaskRE.MatchString(l) {
+			task = i
+		} else if gradleMilestoneRE.MatchString(l) {
+			keep[i] = true
+			task = -1
 		}
 	}
 
-	highlights := make([]string, 0, len(keepIdx))
+	highlights := nonEmpty[:0]
 	for i, l := range nonEmpty {
-		if keepIdx[i] {
+		if keep[i] {
 			highlights = append(highlights, l)
 		}
 	}

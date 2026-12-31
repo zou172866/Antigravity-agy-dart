@@ -13,6 +13,25 @@ import (
 	"agy-dart/internal/utf8cap"
 )
 
+func TestGradleWarningBurstKeepsTaskBoundaries(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("> Task :app:compileKotlin\n")
+	for i := 0; i < 24000; i++ {
+		fmt.Fprintf(&b, "w: src/Project%d.kt: sample warning\n", i)
+	}
+	b.WriteString("BUILD SUCCESSFUL in 1s")
+	compact := func(s string) string { return CompactPassingGradleOutput(s, 8192, 8192, "gradlew assemble") }
+	got := compact(b.String())
+	if len(got) > 8192 || !strings.HasPrefix(got, "> Task :app:compileKotlin\nw: src/Project0.kt") ||
+		!strings.HasSuffix(got, "Project23999.kt: sample warning\nBUILD SUCCESSFUL in 1s") {
+		t.Fatalf("lost task or warning boundaries: %q", got)
+	}
+	got = compact("> Task :old\n" + strings.Repeat("info ", 2000) + "\n1 actionable task: 1 executed\nw: independent warning\nBUILD SUCCESSFUL")
+	if strings.Contains(got, ":old") || !strings.Contains(got, "independent warning") {
+		t.Fatalf("warning attributed past a task boundary: %q", got)
+	}
+}
+
 func TestKotlinFailureAnchor(t *testing.T) {
 	if !IsFailureAnchorLine("e: file:///src/Main.kt:12:5 Unresolved reference: foo", false) {
 		t.Fatal("expected Kotlin file:/// error line to be failure anchor")
