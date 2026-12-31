@@ -246,57 +246,38 @@ func DetectToolLoadingFromMCPConfigs(pluginDirs []string) (mode string, ok bool)
 		}
 		fastSrv, hasFast := doc.MCPServers["fast"]
 		ctxSrv, hasCtx := doc.MCPServers["context"]
-		if !hasFast && !hasCtx {
-			uniSrv, hasUni := doc.MCPServers["agy-dart"]
-			if !hasUni {
-				uniSrv, hasUni = doc.MCPServers["unified"]
-			}
-			if !hasUni {
-				continue
-			}
-			fastEager := false
-			ctxEager := false
-			for name, t := range uniSrv.Tools {
-				if !t.Eager {
-					continue
-				}
-				if strings.HasPrefix(name, "ctx_") {
-					ctxEager = true
-				} else {
-					fastEager = true
+		if hasFast || hasCtx {
+			for _, t := range ctxSrv.Tools {
+				if t.Eager {
+					return "eager", true
 				}
 			}
-			switch {
-			case ctxEager:
-				return "eager", true
-			case fastEager:
-				return "fast-eager", true
-			default:
-				return "lazy", true
+			for _, t := range fastSrv.Tools {
+				if t.Eager {
+					return "fast-eager", true
+				}
 			}
-		}
-		fastEager := false
-		for _, t := range fastSrv.Tools {
-			if t.Eager {
-				fastEager = true
-				break
-			}
-		}
-		ctxEager := false
-		for _, t := range ctxSrv.Tools {
-			if t.Eager {
-				ctxEager = true
-				break
-			}
-		}
-		switch {
-		case ctxEager:
-			return "eager", true
-		case fastEager:
-			return "fast-eager", true
-		default:
 			return "lazy", true
 		}
+
+		uniSrv, hasUni := doc.MCPServers["agy-dart"]
+		if !hasUni {
+			uniSrv, hasUni = doc.MCPServers["unified"]
+		}
+		if !hasUni {
+			continue
+		}
+		mode = "lazy"
+		for name, t := range uniSrv.Tools {
+			if !t.Eager {
+				continue
+			}
+			if strings.HasPrefix(name, "ctx_") {
+				return "eager", true
+			}
+			mode = "fast-eager"
+		}
+		return mode, true
 	}
 	return "", false
 }
