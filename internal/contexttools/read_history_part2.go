@@ -872,14 +872,10 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 	}
 	ig := ignore.Load(cwd, ignore.ProfileWalk)
 
-	type openLog struct {
-		log readHistoryLogMeta
-		f   *os.File
-	}
-	var openLogs []*openLog
+	var openLogs []*os.File
 	defer func() {
-		for _, ol := range openLogs {
-			_ = ol.f.Close()
+		for _, f := range openLogs {
+			_ = f.Close()
 		}
 	}()
 
@@ -908,7 +904,7 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 		if err != nil {
 			continue
 		}
-		openLogs = append(openLogs, &openLog{log: lm, f: f})
+		openLogs = append(openLogs, f)
 		fstat, okFstat := fstatIdentity(f)
 		pathStat, okPathStat := pathStatIdentity(string(cand))
 		if !okFstat || !matchesRHOpenedLog(meta, lm, fstat, pathStat, okPathStat) {
@@ -1096,20 +1092,12 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 		} else {
 			srcName, _ = security.Redact(srcName)
 		}
-		when := ""
-		if rec.time != nil {
-			when = time.UnixMilli(*rec.time).UTC().Format(time.RFC3339Nano)
-		}
-		pos := ""
-		if rec.step != nil {
-			pos = fmt.Sprintf("step %d", *rec.step)
-		}
 		var metaParts []string
-		if when != "" {
-			metaParts = append(metaParts, when)
+		if rec.time != nil {
+			metaParts = append(metaParts, time.UnixMilli(*rec.time).UTC().Format(time.RFC3339Nano))
 		}
-		if pos != "" {
-			metaParts = append(metaParts, pos)
+		if rec.step != nil {
+			metaParts = append(metaParts, fmt.Sprintf("step %d", *rec.step))
 		}
 		suffix := "historical content"
 		if len(metaParts) > 0 {
@@ -1126,8 +1114,6 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 			contentLabel: contentLabel,
 			kind:         itemKind,
 			body:         rec.body,
-			paths:        rec.paths,
-			noOccurrence: rec.child == "" && (it.n >= len(it.log.Occurrences) || (when == "" && pos == "")),
 		})
 	}
 	return out
