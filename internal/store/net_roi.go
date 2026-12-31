@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	DefaultStandingTaxTokens      = 1127
+	DefaultStandingTaxTokens      = 1134
 	DefaultLazyStandingTaxTokens  = 421
-	DefaultEagerStandingTaxTokens = 1788
+	DefaultEagerStandingTaxTokens = 1795
 )
 
 type NetROIOptions struct {
