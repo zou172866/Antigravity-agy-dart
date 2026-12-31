@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -520,12 +521,7 @@ func MergeTTLCalibration(
 	}
 
 	mergeRing := func(prev []TTLSample, inc *TTLSample, minSec int) ([]TTLSample, bool) {
-		type key struct {
-			conv   string
-			atMs   int64
-			gapSec int
-		}
-		seen := make(map[key]struct{}, len(prev)+1)
+		seen := make(map[TTLSample]struct{}, len(prev)+1)
 		out := make([]TTLSample, 0, len(prev)+1)
 		add := func(s TTLSample) bool {
 			if s.GapSec < minSec || s.GapSec > ttlCalMaxSec {
@@ -537,11 +533,10 @@ func MergeTTLCalibration(
 			if len(s.Conv) > 96 {
 				s.Conv = s.Conv[:96]
 			}
-			k := key{conv: s.Conv, atMs: s.AtMs, gapSec: s.GapSec}
-			if _, dup := seen[k]; dup {
+			if _, dup := seen[s]; dup {
 				return false
 			}
-			seen[k] = struct{}{}
+			seen[s] = struct{}{}
 			out = append(out, s)
 			return true
 		}
@@ -557,14 +552,7 @@ func MergeTTLCalibration(
 			added = add(s)
 		}
 		slices.SortStableFunc(out, func(a, b TTLSample) int {
-			switch {
-			case a.AtMs < b.AtMs:
-				return -1
-			case a.AtMs > b.AtMs:
-				return 1
-			default:
-				return 0
-			}
+			return cmp.Compare(a.AtMs, b.AtMs)
 		})
 		if len(out) > ttlCalMaxSamples {
 			out = out[len(out)-ttlCalMaxSamples:]
