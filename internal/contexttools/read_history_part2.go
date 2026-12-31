@@ -1231,7 +1231,7 @@ func searchReadHistory(db *store.DB, convID identity.ConvID, cwd, sourceID strin
 
 // expandReadHistoryWindow returns a ChunkWindowResult for a read-history:* sourceId and ord,
 // enforcing current workspace/ignore/sensitive visibility on every expansion.
-func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID string, ord, contextChunks int, extraRoots []pathutil.Abs, includeDefault bool) (*store.ChunkWindowResult, bool) {
+func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID string, ord, contextChunks int, extraRoots []pathutil.Abs, includeDefault bool) *store.ChunkWindowResult {
 	items := loadDeliveredReads(db, convID, cwd, sourceID, extraRoots, includeDefault)
 	for _, item := range items {
 		occAlias := item.sourceId != sourceID && (sourceID == item.legacyId || sourceID == item.groupId)
@@ -1245,22 +1245,11 @@ func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID
 		text := strings.ReplaceAll(item.body, "\r\n", "\n")
 		rawChunks := rhChunkReceipt(text)
 		if ord < 0 || ord >= len(rawChunks) {
-			return nil, false
+			return nil
 		}
-		if contextChunks < 0 {
-			contextChunks = 0
-		}
-		if contextChunks > 3 {
-			contextChunks = 3
-		}
-		startOrd := ord - contextChunks
-		if startOrd < 0 {
-			startOrd = 0
-		}
-		endOrd := ord + contextChunks
-		if endOrd >= len(rawChunks) {
-			endOrd = len(rawChunks) - 1
-		}
+		around := min(max(contextChunks, 0), 3)
+		startOrd := max(ord-around, 0)
+		endOrd := min(ord+around, len(rawChunks)-1)
 		chunks := make([]store.Chunk, 0, endOrd-startOrd+1)
 		for i := startOrd; i <= endOrd; i++ {
 			chunks = append(chunks, store.Chunk{
@@ -1280,7 +1269,7 @@ func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID
 			HasPrev:    startOrd > 0,
 			HasNext:    endOrd+1 < len(rawChunks),
 			Chunks:     chunks,
-		}, true
+		}
 	}
-	return nil, false
+	return nil
 }

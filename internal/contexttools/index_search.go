@@ -797,19 +797,13 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 		around := 0
 		if args.ContextChunks != nil {
 			around = *args.ContextChunks
-			if around < 0 {
-				around = 0
-			}
-			if around > 3 {
-				around = 3
-			}
 		}
 
 		var win *store.ChunkWindowResult
 		includeDefault := !d.DisableDefaultBrainRoots && os.Getenv("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS") != "1"
 		if isReadHistorySource {
 			if directConvID != "" {
-				win, _ = expandReadHistoryWindow(db, directConvID, string(cr.Logical()), sourceID, *args.Ord, around, d.BrainRoots, includeDefault)
+				win = expandReadHistoryWindow(db, directConvID, string(cr.Logical()), sourceID, *args.Ord, around, d.BrainRoots, includeDefault)
 			}
 		} else if isInstructionSource {
 			if src := d.instructionSource(directConvID, string(cr.Logical()), sourceID, includeDefault); src != nil {
