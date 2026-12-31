@@ -33,7 +33,7 @@ function resolveBinaryPath(config = {}) {
   return exeName;
 }
 
-function invokeGoHook(bin, event, payload, timeoutMs = HOOK_TIMEOUT_MS) {
+function invokeGo(bin, args, payload, timeoutMs = HOOK_TIMEOUT_MS) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (value) => {
@@ -46,7 +46,7 @@ function invokeGoHook(bin, event, payload, timeoutMs = HOOK_TIMEOUT_MS) {
     try {
       child = execFile(
         bin,
-        ["hook", event],
+        args,
         {
           timeout: timeoutMs,
           maxBuffer: MAX_HOOK_STDOUT_BYTES,
@@ -266,6 +266,63 @@ function resolveCwd(ctx, exec) {
   return typeof headerCwd === "string" && headerCwd.trim() ? headerCwd : process.cwd();
 }
 
+// Only direct user events belong to this session. Re-read them for each page
+// so edits invalidate old lookups without persisting a copy of the chat.
+function nativeMessages(session) {
+  const start = session.inheritedEventCount ?? 0;
+  const end = session.seq;
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) ||
+      end < start || typeof session.eventAt !== "function") return null;
+  const messages = [];
+  let remaining = 256 * 1024;
+  let i = end;
+  while (i > start && end - i < 8192) {
+    const event = session.eventAt(i - 1);
+    if (!event) break;
+    const msg = event.data;
+    if (event.type === "user/message" && msg?.role === "user" && msg.source?.kind === "user") {
+      const blocks = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : msg.content;
+      if (!Array.isArray(blocks) || blocks.length > 256) break;
+      const parts = [];
+      for (const block of blocks) {
+        if (block?.type !== "text") continue;
+        if (typeof block.text !== "string") return null;
+        remaining -= Buffer.byteLength(block.text) + 1;
+        if (remaining < 0) break;
+        parts.push(block.text);
+      }
+      if (remaining < 0) break;
+      if (parts.length) messages.push(parts.join("\n"));
+    }
+    i--;
+  }
+  return { messages: messages.reverse(), incomplete: i > start };
+}
+
+async function recoverNative(bin, session, args, result, timeout) {
+  try {
+    const history = nativeMessages(session);
+    if (!history) return result;
+    let resume;
+    if (result) {
+      const content = result.value?.content ?? result.content;
+      if (result.isError || content?.length !== 1 || content[0].type !== "text") return result;
+      resume = JSON.parse(content[0].text);
+      if (resume.sessionId !== session.id || resume.userConstraintLookup) return result;
+    }
+    if (typeof args.ord === "string" && /^\d+$/.test(args.ord)) args = { ...args, ord: Number(args.ord) };
+    const data = await invokeGo(bin, ["--dsh-instructions"], { ...history, args, resume }, timeout);
+    if (!data) return result;
+    const content = [{ type: "text", text: JSON.stringify(data) }];
+    const value = { ...result?.value, content };
+    if (value.structuredContent) value.structuredContent = data;
+    if (Buffer.byteLength(JSON.stringify(value)) > 8500) return result;
+    return { ...result, isError: false, value, content };
+  } catch {
+    return result;
+  }
+}
+
 function extractResultText(result) {
   if (!result) return "";
   if (typeof result === "string") return result;
@@ -311,9 +368,9 @@ export function apply(ctx, config = {}) {
     }
     try {
       const sessionId = resolveSessionId(exec);
-      const out = await invokeGoHook(
+      const out = await invokeGo(
         binPath,
-        "pre-tool-use",
+        ["hook", "pre-tool-use"],
         {
           hook_event_name: "PreToolUse",
           session_id: sessionId,
@@ -369,7 +426,18 @@ export function apply(ctx, config = {}) {
       return next();
     }
     try {
-      return await next();
+      const session = exec?.agent?.session || exec?.session;
+      const args = exec.arguments;
+      if (session?.id && contextTool === "ctx_search" && args.sourceId?.startsWith?.("user-instructions:dsh-") &&
+          (!args.scope || args.scope === "session")) {
+        const page = await recoverNative(binPath, session, args, null, hookTimeoutMs);
+        if (page) return page;
+      }
+      const result = await next();
+      if (session?.id && contextTool === "ctx_resume" && args.seq == null && result) {
+        return await recoverNative(binPath, session, args, result, hookTimeoutMs);
+      }
+      return result;
     } finally {
       exec.arguments = originalArgs;
     }
@@ -397,9 +465,9 @@ export function apply(ctx, config = {}) {
     }
     pendingPostWork = pendingPostWork
       .then(() =>
-        invokeGoHook(
+        invokeGo(
           binPath,
-          "post-tool-use",
+          ["hook", "post-tool-use"],
           {
             hook_event_name: "PostToolUse",
             session_id: sessionId,

@@ -51,6 +51,11 @@ func isMCPDaemonServerArgs(args []string) bool {
 }
 
 func main() {
+	// Private stdin bridge for the bundled DSH adapter. No DB or MCP server.
+	if len(os.Args) == 2 && os.Args[1] == "--dsh-instructions" {
+		contexttools.DSHInstructions(os.Stdin, os.Stdout)
+		return
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "mcp" || isMCPDaemonServerArgs(os.Args[1:]) || os.Args[1] == "hook") {
 		proc.SilenceStderr()
 	}

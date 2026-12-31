@@ -373,6 +373,20 @@ func TestE2EBinary(t *testing.T) {
 	}
 	t.Logf("cold CGO_ENABLED=0 binary size: %d bytes (%.2f MiB)", st.Size(), float64(st.Size())/(1024*1024))
 
+	t.Run("HostAdapters", func(t *testing.T) {
+		node, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("host adapter tests require Node")
+		}
+		tmp := t.TempDir()
+		cmd := exec.Command(node, "--test", filepath.Join(repoRoot, "scripts", "host-adapters.test.mjs"))
+		cmd.Dir = tmp
+		cmd.Env = isolatedEnv(tmp, filepath.Join(tmp, "context.db"), filepath.Join(tmp, "config.json"), "AGY_DART_BIN="+bin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("host adapters: %v\n%s", err, out)
+		}
+	})
+
 	t.Run("MCPFast_NDJSON_And_ContentLength", func(t *testing.T) {
 		for _, useCL := range []bool{false, true} {
 			modeName := "ndjson"

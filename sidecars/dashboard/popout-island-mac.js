@@ -30,6 +30,7 @@ var MAX_CLIPBOARD_CHARS = 524288;
 
 var _flockBound = false;
 var _killBound = false;
+var _errnoBound = false;
 var _evalJsBound = false;
 var _evalJsSel = null;
 var _evalJsBindErr = "";
@@ -45,6 +46,11 @@ try {
 try {
   ObjC.bindFunction("kill", ["int", ["int", "int"]]);
   _killBound = true;
+} catch (e) {}
+
+try {
+  ObjC.bindFunction("__error", ["int*", []]);
+  _errnoBound = true;
 } catch (e) {}
 
 try {
@@ -298,7 +304,9 @@ function releaseSingleInstanceLock() {
 function isParentAlive(parentPid) {
   if (!parentPid || parentPid <= 1 || !_killBound) return true;
   try {
-    return $.kill(parentPid, 0) === 0;
+    if ($.kill(parentPid, 0) === 0) return true;
+    // Darwin EPERM means the process exists. Only ESRCH confirms its exit.
+    return _errnoBound && $.__error()[0] !== 3;
   } catch (e) {
     return true;
   }

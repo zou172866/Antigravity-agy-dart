@@ -216,34 +216,12 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 		rhHint = "Only indexed workspace data is available. Verify user instructions and tasks in the original conversation."
 	}
 	if len(fullRules) > 0 || rec.UserConstraintsOmitted {
-		preview, previewOmitted := handoff.BuildInstructionPreview(fullRules, nil)
-		omitted := previewOmitted || rec.UserConstraintsOmitted
-		if len(preview) > 0 {
-			fields = append(fields, stablejson.Field{Key: "userConstraints", Value: preview})
-		} else {
-			fields = append(fields, stablejson.Field{Key: "userConstraints", Value: fullRules})
-		}
-		fields = append(fields, stablejson.Field{Key: "userConstraintCount", Value: len(fullRules)})
-		if omitted {
-			fields = append(fields, stablejson.Field{Key: "userConstraintsOmitted", Value: true})
-		}
-		incomplete := rec.UserConstraintsIncomplete
 		wsKey := rhWorkspaceKey(string(cr.Logical()))
-		src := handoff.BuildInstructionSource(string(sessionID), wsKey, fullRules, incomplete)
+		src := handoff.BuildInstructionSource(string(sessionID), wsKey, fullRules, rec.UserConstraintsIncomplete)
 		if d.issuedInstructions != nil {
 			d.issuedInstructions.Put(src, directConvID, d.now())
 		}
-		hint := "Pass sessionId, sourceId and ord to ctx_search. Read successive ordinals before acting."
-		if incomplete {
-			hint += " Evidence is incomplete. Confirm missing instructions with the user."
-		}
-		lookup := stablejson.Ordered{
-			{Key: "sourceId", Value: src.SourceID},
-			{Key: "ord", Value: 0},
-			{Key: "sessionId", Value: string(sessionID)},
-			{Key: "hint", Value: hint},
-		}
-		fields = append(fields, stablejson.Field{Key: "userConstraintLookup", Value: lookup})
+		fields = appendInstructions(fields, src, fullRules, rec.UserConstraintsOmitted)
 	}
 	if len(activeSkills) > 0 {
 		fields = append(fields, stablejson.Field{Key: "activeSkills", Value: activeSkills})
@@ -268,6 +246,28 @@ func (d Deps) callResume(ctx context.Context, c mcp.Call) mcp.Reply {
 	}
 
 	return newShedReply(fields)
+}
+
+func appendInstructions(fields stablejson.Ordered, src handoff.UserInstructionSource, rules []string, omitted bool) stablejson.Ordered {
+	preview, partial := handoff.BuildInstructionPreview(rules, nil)
+	if len(preview) == 0 {
+		preview = rules
+	}
+	fields = append(fields, stablejson.Field{Key: "userConstraints", Value: preview},
+		stablejson.Field{Key: "userConstraintCount", Value: len(rules)})
+	if omitted || partial {
+		fields = append(fields, stablejson.Field{Key: "userConstraintsOmitted", Value: true})
+	}
+	hint := "Pass sessionId, sourceId and ord to ctx_search. Read successive ordinals before acting."
+	if src.Incomplete {
+		hint += " Evidence is incomplete. Confirm missing instructions with the user."
+	}
+	return append(fields, stablejson.Field{Key: "userConstraintLookup", Value: stablejson.Ordered{
+		{Key: "sourceId", Value: src.SourceID},
+		{Key: "ord", Value: 0},
+		{Key: "sessionId", Value: src.SessionID},
+		{Key: "hint", Value: hint},
+	}})
 }
 
 func (d Deps) callStats(ctx context.Context, c mcp.Call) mcp.Reply {
