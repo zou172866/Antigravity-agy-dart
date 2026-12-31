@@ -145,10 +145,6 @@ var (
 	reCmdLimitSep        = lazyre.New(`[、，,]|或者?|以及|及|和`)
 	reCmdLimitOnce       = lazyre.New(`^(?:请)?(?:只|仅)(?:允许|能|可)?(?:(?:使用|用|通过)\s*(?:[\w.-]+\s*的\s*)?[\w.-]+)?\s*(?:执行|运行)(?:一|1)次\s*(?:命令|检查|测试|commands\s*=\s*\[[^\]]+\](?:[，,].+)?)?$`)
 
-	reReplyOnlyWord    = lazyre.New(`(?i)(?:只|仅)(?:需|要)?(?:回复|回答|做判断)|\b(?:just|only) (?:reply|answer|acknowledge)\b|\b(?:reply|answer) only\b`)
-	reReplyOnlyForever = lazyre.New(`(?i)(?:每次|每轮|始终|后续|以后|今后|直到|除非|一直|一直到|所有回复)|\b(?:always|every|whenever|unless|until|from now on|all (?:future )?(?:responses|replies))\b`)
-	reReplyOnlyClause  = lazyre.New(`(?i)^(?:(?:此时|这次|本次|本轮|现在|暂时|先|请)\s*){0,3}(?:只|仅)(?:需|要)?(?:回复|回答|做判断)(?:即可|就好|为)?(?:\s*(?:[“「『"'‘` + "`" + `].{1,80}[”」』"'’` + "`" + `]|已记录|收到|确认|好的|明白))?(?:即可|就好)?$|^(?:(?:please|for now)\s+)?(?:(?:just|only) (?:reply|answer|acknowledge)|(?:reply|answer) only)(?:\s+(?:with\s+)?(?:[“"'` + "`" + `].{1,80}[”"'` + "`" + `]|acknowledged|noted|receipt|ok))?$`)
-
 	reNeedsConfirmation            = lazyre.New(`(?i)(?:等待?|等到|须经|需经|待)(?:我|本人|用户|人工|审批人|负责人|再次|明确|最终|的|\s){0,8}(?:确认|批准|审批|同意|授权)|(?:确认|批准|审批|同意|授权)(?:后|之后)(?:才|方)|\b(?:wait for|pending|subject to|until|requires?) (?:my |your |explicit |final )?(?:confirmation|approval|authorization|consent)\b`)
 	reExampleScopeZh               = lazyre.New(`^(?:((?:上|前)(?:一)?句(?:话)?|(?:上面|前面)那句(?:话)?)|以上|上面|上述|前面)(?:的?(?:内容|文字|指令|命令))?\s*(?:仅仅?|只|都只)?(?:(?:是|为|作(?:为)?)(?:一[个条])?(?:错误)?(?:示例|例子|举例|引用|原文)|供参考)`)
 	reExampleScopeEn               = lazyre.New(`(?i)^(?:the )?(?:(previous|preceding|last) (?:sentence|line|instruction)|above(?: text)?) (?:is|was) (?:(?:just|only|merely) )?(?:an? )?(?:example|illustration|quotation)\b`)
