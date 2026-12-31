@@ -533,20 +533,15 @@ func unresolvedSlotCount(slot *store.VerificationSlot) int {
 	if slot == nil {
 		return 0
 	}
-	n := slot.UnresolvedCount
-	if len(slot.UnresolvedFailures) > n {
-		n = len(slot.UnresolvedFailures)
-	}
-	return n
+	return max(slot.UnresolvedCount, len(slot.UnresolvedFailures))
 }
 
-func unresolvedSlotLabels(slot *store.VerificationSlot, limit int) (string, int) {
-	if slot == nil || len(slot.UnresolvedFailures) == 0 {
-		return "", 0
-	}
+const unresolvedPreviewLimit = 3
+
+func unresolvedSlotLabels(failures []store.UnresolvedFailure) (string, int) {
 	var labels []string
 	var hits int
-	for _, f := range slot.UnresolvedFailures {
+	for _, f := range failures {
 		lbl := strings.TrimSpace(f.Name)
 		if lbl == "" {
 			lbl = strings.TrimSpace(f.Command)
@@ -560,7 +555,7 @@ func unresolvedSlotLabels(slot *store.VerificationSlot, limit int) (string, int)
 			hits += lh
 			labels = append(labels, lRed)
 		}
-		if limit > 0 && len(labels) >= limit {
+		if len(labels) == unresolvedPreviewLimit {
 			break
 		}
 	}
@@ -569,7 +564,7 @@ func unresolvedSlotLabels(slot *store.VerificationSlot, limit int) (string, int)
 
 func verifySummaryPart(prefix string, slot *store.VerificationSlot) (string, int) {
 	if n := unresolvedSlotCount(slot); n > 0 {
-		if lbls, h := unresolvedSlotLabels(slot, 3); lbls != "" {
+		if lbls, h := unresolvedSlotLabels(slot.UnresolvedFailures); lbls != "" {
 			return fmt.Sprintf("%s=FAIL (%d unresolved: %s)", prefix, n, lbls), h
 		}
 		return fmt.Sprintf("%s=FAIL (%d unresolved)", prefix, n), 0
@@ -593,7 +588,7 @@ func formatVerificationLineHits(label string, slot *store.VerificationSlot) (str
 	firstNonEmpty := func(raw string) (string, int) {
 		redErr, eh := security.Redact(raw)
 		firstLine := redErr
-		for _, ln := range strings.Split(strings.ReplaceAll(redErr, "\r\n", "\n"), "\n") {
+		for ln := range strings.SplitSeq(redErr, "\n") {
 			if tr := strings.TrimSpace(ln); tr != "" {
 				firstLine = tr
 				break
@@ -645,7 +640,7 @@ func formatVerificationLineHits(label string, slot *store.VerificationSlot) (str
 	if !slot.OK {
 		unresolvedPart := ""
 		if nUnresolved > 0 {
-			if lbls, lh := unresolvedSlotLabels(slot, 3); lbls != "" {
+			if lbls, lh := unresolvedSlotLabels(slot.UnresolvedFailures); lbls != "" {
 				hits += lh
 				unresolvedPart = fmt.Sprintf(" [%d unresolved: %s]", nUnresolved, lbls)
 			} else {
@@ -718,7 +713,7 @@ func formatVerificationLineHits(label string, slot *store.VerificationSlot) (str
 		return strings.Join(lines, "\n"), hits
 	}
 	lines = append(lines, fmt.Sprintf("  - **Prior unresolved failures (%d)**:", nUnresolved))
-	limit := min(3, len(slot.UnresolvedFailures))
+	limit := min(unresolvedPreviewLimit, len(slot.UnresolvedFailures))
 	for _, f := range slot.UnresolvedFailures[:limit] {
 		lines = append(lines, "    - "+formatFailureDetail(f))
 	}
