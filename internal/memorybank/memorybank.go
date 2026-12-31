@@ -88,7 +88,7 @@ func WithMaxIndexBytes(n int) Option           { return func(b *Bank) { b.maxInd
 func WithMaxTopicBytes(n int) Option           { return func(b *Bank) { b.maxTopicBytes = n } }
 func WithWorkspace(slug, hash12 string) Option {
 	return func(b *Bank) {
-		b.workspaceSlug = sanitizeSlug(slug, "")
+		b.workspaceSlug = headerWorkspaceSlug(slug)
 		if validWsHashRE.MatchString(hash12) {
 			b.workspaceHash = hash12
 		}
@@ -203,15 +203,9 @@ func cleanSlug(s string, limit int) string {
 	return strings.Trim(out.String(), "-_")
 }
 
-func sanitizeSlug(raw, fallback string) string {
+func headerWorkspaceSlug(raw string) string {
 	s := SanitizeTopicSlug(raw)
-	if s == "" {
-		return fallback
-	}
-	if len(s) > 32 {
-		s = s[:32]
-	}
-	return s
+	return s[:min(len(s), 32)]
 }
 
 type FileState struct {
@@ -233,15 +227,14 @@ func ParseHeader(raw string) FileState {
 	sum := sha256.Sum256([]byte(norm))
 	diskHash := hex.EncodeToString(sum[:])
 
-	m := memoryHeaderRE.FindStringSubmatchIndex(norm)
-	if m == nil {
+	sub := memoryHeaderRE.FindStringSubmatch(norm)
+	if sub == nil {
 		return FileState{
 			Exists:     true,
 			Body:       norm,
 			DiskSHA256: diskHash,
 		}
 	}
-	sub := memoryHeaderRE.FindStringSubmatch(norm)
 	rev, _ := strconv.Atoi(sub[1])
 	return FileState{
 		Exists:        true,
@@ -251,7 +244,7 @@ func ParseHeader(raw string) FileState {
 		UpdatedAt:     sub[3],
 		WorkspaceSlug: sub[4],
 		WorkspaceHash: sub[5],
-		Body:          norm[m[1]:],
+		Body:          norm[len(sub[0]):],
 		DiskSHA256:    diskHash,
 	}
 }
@@ -275,7 +268,7 @@ func FormatWithHeader(body string, rev int, updated time.Time, wsSlug, wsHash st
 	sb.WriteString(sha12)
 	sb.WriteString(" updated:")
 	sb.WriteString(updated.UTC().Format(time.RFC3339))
-	if slug := sanitizeSlug(wsSlug, ""); slug != "" {
+	if slug := headerWorkspaceSlug(wsSlug); slug != "" {
 		sb.WriteString(" workspace:")
 		sb.WriteString(slug)
 	}
