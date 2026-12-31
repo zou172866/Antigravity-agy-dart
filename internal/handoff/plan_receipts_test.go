@@ -62,6 +62,16 @@ func TestPlanReceiptInOneMirror(t *testing.T) {
 	}
 }
 
+func TestPlanSnapshotsWithDifferentOpenCounts(t *testing.T) {
+	// The first five open tasks are only a preview of each plan.
+	a := nativePlanSnapshot{tasks: []string{"a", "b", "c", "d", "e"}, total: 6, partial: true, found: true}
+	b := a
+	b.total = 7
+	if planSnapshotsEqual(&recoveryStep{plan: &a}, &recoveryStep{plan: &b}) {
+		t.Fatal("equal previews with different totals cannot establish a shared plan")
+	}
+}
+
 func TestHandoffPreviewOmissions(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "conv-preview")
 	logs := filepath.Join(dir, ".system_generated", "logs")
