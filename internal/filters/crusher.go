@@ -137,7 +137,7 @@ func isCrErrCodeStr(v string) bool {
 		return false
 	}
 	if c0 == 'f' || c0 == 'F' {
-		lo := asciiLowerSmall(v[:minInt(len(v), 5)])
+		lo := asciiLowerSmall(v[:min(len(v), 5)])
 		return strings.HasPrefix(lo, "fail") || strings.HasPrefix(lo, "fatal")
 	}
 	return false
@@ -318,12 +318,12 @@ func CrushJSONWithOptions(raw string, opts CrushOptions) (CrushedResult, bool) {
 	}
 
 	profiles := []crushProfile{
-		{headItems: safeHead, tailItems: safeTail, maxAnomalyItems: safeAnom, nestedHead: minInt(3, safeHead), nestedTail: minInt(2, safeTail), nestedAnomalies: minInt(4, safeAnom), nestedArrayByteThreshold: 900, maxStringBytes: 280, maxSchemaKeys: 24, maxTopKeys: 40, maxObjKeys: 24, maxDepth: 4},
-		{headItems: safeHead, tailItems: safeTail, maxAnomalyItems: safeAnom, nestedHead: minInt(2, safeHead), nestedTail: minInt(1, safeTail), nestedAnomalies: minInt(3, safeAnom), nestedArrayByteThreshold: 600, maxStringBytes: 160, maxSchemaKeys: 16, maxTopKeys: 28, maxObjKeys: 16, maxDepth: 3},
-		{headItems: safeHead, tailItems: safeTail, maxAnomalyItems: safeAnom, nestedHead: minInt(2, safeHead), nestedTail: minInt(1, safeTail), nestedAnomalies: minInt(3, safeAnom), nestedArrayByteThreshold: 500, maxStringBytes: 160, maxSchemaKeys: 16, maxTopKeys: 24, maxObjKeys: 14, maxDepth: 3},
-		{headItems: minInt(2, safeHead), tailItems: minInt(1, safeTail), maxAnomalyItems: minInt(3, safeAnom), nestedHead: 1, nestedTail: 1, nestedAnomalies: minInt(2, safeAnom), nestedArrayByteThreshold: 320, maxStringBytes: 100, maxSchemaKeys: 12, maxTopKeys: 14, maxObjKeys: 10, maxDepth: 2},
-		{headItems: minInt(1, safeHead), tailItems: minInt(1, safeTail), maxAnomalyItems: minInt(2, safeAnom), nestedHead: 1, nestedTail: 0, nestedAnomalies: minInt(1, safeAnom), nestedArrayByteThreshold: 200, maxStringBytes: 64, maxSchemaKeys: 8, maxTopKeys: 8, maxObjKeys: 6, maxDepth: 2},
-		{headItems: minInt(1, safeHead), tailItems: 0, maxAnomalyItems: minInt(1, safeAnom), nestedHead: 1, nestedTail: 0, nestedAnomalies: 0, nestedArrayByteThreshold: 120, maxStringBytes: 40, maxSchemaKeys: 5, maxTopKeys: 5, maxObjKeys: 4, maxDepth: 1},
+		{headItems: safeHead, tailItems: safeTail, maxAnomalyItems: safeAnom, nestedHead: min(3, safeHead), nestedTail: min(2, safeTail), nestedAnomalies: min(4, safeAnom), nestedArrayByteThreshold: 900, maxStringBytes: 280, maxSchemaKeys: 24, maxTopKeys: 40, maxObjKeys: 24, maxDepth: 4},
+		{headItems: safeHead, tailItems: safeTail, maxAnomalyItems: safeAnom, nestedHead: min(2, safeHead), nestedTail: min(1, safeTail), nestedAnomalies: min(3, safeAnom), nestedArrayByteThreshold: 600, maxStringBytes: 160, maxSchemaKeys: 16, maxTopKeys: 28, maxObjKeys: 16, maxDepth: 3},
+		{headItems: safeHead, tailItems: safeTail, maxAnomalyItems: safeAnom, nestedHead: min(2, safeHead), nestedTail: min(1, safeTail), nestedAnomalies: min(3, safeAnom), nestedArrayByteThreshold: 500, maxStringBytes: 160, maxSchemaKeys: 16, maxTopKeys: 24, maxObjKeys: 14, maxDepth: 3},
+		{headItems: min(2, safeHead), tailItems: min(1, safeTail), maxAnomalyItems: min(3, safeAnom), nestedHead: 1, nestedTail: 1, nestedAnomalies: min(2, safeAnom), nestedArrayByteThreshold: 320, maxStringBytes: 100, maxSchemaKeys: 12, maxTopKeys: 14, maxObjKeys: 10, maxDepth: 2},
+		{headItems: min(1, safeHead), tailItems: min(1, safeTail), maxAnomalyItems: min(2, safeAnom), nestedHead: 1, nestedTail: 0, nestedAnomalies: min(1, safeAnom), nestedArrayByteThreshold: 200, maxStringBytes: 64, maxSchemaKeys: 8, maxTopKeys: 8, maxObjKeys: 6, maxDepth: 2},
+		{headItems: min(1, safeHead), tailItems: 0, maxAnomalyItems: min(1, safeAnom), nestedHead: 1, nestedTail: 0, nestedAnomalies: 0, nestedArrayByteThreshold: 120, maxStringBytes: 40, maxSchemaKeys: 5, maxTopKeys: 5, maxObjKeys: 4, maxDepth: 1},
 	}
 
 	var chosenText string
@@ -389,7 +389,7 @@ func CrushJSONWithOptions(raw string, opts CrushOptions) (CrushedResult, bool) {
 	}
 
 	crushedBytes := len(chosenText)
-	savedBytes := maxInt(0, rawBytes-crushedBytes)
+	savedBytes := max(0, rawBytes-crushedBytes)
 	savingsPct := 0.0
 	if rawBytes > 0 {
 		savingsPct = math.Round((float64(savedBytes)/float64(rawBytes))*1000) / 10
@@ -637,7 +637,7 @@ func scoreItemAnomaly(item any, nonNullableKeys map[string]bool) (int, string, b
 			if depth >= 3 {
 				return
 			}
-			limit := minInt(len(x), 15)
+			limit := min(len(x), 15)
 			for i := 0; i < limit; i++ {
 				visit(x[i], depth+1)
 			}
@@ -722,7 +722,7 @@ func scoreItemAnomaly(item any, nonNullableKeys map[string]bool) (int, string, b
 		return 0, "", false
 	}
 	seen := make(map[string]bool, len(reasons))
-	unique := make([]string, 0, minInt(4, len(reasons)))
+	unique := make([]string, 0, min(4, len(reasons)))
 	for _, r := range reasons {
 		if !seen[r] {
 			seen[r] = true
@@ -775,7 +775,7 @@ func analyzeArray(arr []any, maxSchemaKeys int) (map[string]any, map[string]bool
 
 	nonNullable := make(map[string]bool)
 	if objectCount >= 5 {
-		maxRareNulls := maxInt(2, int(float64(objectCount)*0.15))
+		maxRareNulls := max(2, int(float64(objectCount)*0.15))
 		for k, info := range fieldMap {
 			if isCrErrorKey(k) {
 				continue
@@ -821,7 +821,7 @@ func analyzeArray(arr []any, maxSchemaKeys int) (map[string]any, map[string]bool
 		}
 		sort.Strings(typeNames)
 		typeStr := strings.Join(typeNames, "|")
-		missing := maxInt(0, objectCount-entry.info.present)
+		missing := max(0, objectCount-entry.info.present)
 		var notes []string
 		if entry.info.nulls > 0 {
 			notes = append(notes, fmt.Sprintf("null:%d", entry.info.nulls))
@@ -885,8 +885,8 @@ func findArrayAnomalies(arr []any, nonNullable map[string]bool, headCount, tailC
 
 func buildCrushedArrayNode(arr []any, ctx *crushContext, depth int, isRoot bool) map[string]any {
 	total := len(arr)
-	hCount := minInt(ctx.headItems, total)
-	tCount := minInt(ctx.tailItems, maxInt(0, total-hCount))
+	hCount := min(ctx.headItems, total)
+	tCount := min(ctx.tailItems, total-hCount)
 
 	schema, nonNullable := analyzeArray(arr, ctx.maxSchemaKeys)
 	totalAnom, selected := findArrayAnomalies(arr, nonNullable, hCount, tCount, ctx.maxAnomalyItems)
@@ -902,22 +902,18 @@ func buildCrushedArrayNode(arr []any, ctx *crushContext, depth int, isRoot bool)
 	}
 
 	anomalies := make([]map[string]any, 0, len(selected))
-	shownIndices := make(map[int]bool, hCount+tCount+len(selected))
-	for i := 0; i < hCount; i++ {
-		shownIndices[i] = true
-	}
-	for i := tailStart; i < total; i++ {
-		shownIndices[i] = true
-	}
+	omittedItems := tailStart - hCount
 	for _, a := range selected {
-		shownIndices[a.index] = true
+		// An anomaly already in the head or tail does not show another item.
+		if a.index >= hCount && a.index < tailStart {
+			omittedItems--
+		}
 		anomalies = append(anomalies, map[string]any{
 			"index":  a.index,
 			"reason": a.reason,
 			"item":   compactValue(a.item, ctx, depth+1),
 		})
 	}
-	omittedItems := maxInt(0, total-len(shownIndices))
 
 	if isRoot {
 		ctx.stats.TotalItems = total
@@ -971,7 +967,7 @@ func compactValue(val any, ctx *crushContext, depth int) any {
 		if len(x) > ctx.maxStringBytes {
 			ctx.stats.CrushedStrings++
 			suffix := fmt.Sprintf("... [truncated, %dB]", len(x))
-			keep := maxInt(16, ctx.maxStringBytes-len(suffix))
+			keep := max(16, ctx.maxStringBytes-len(suffix))
 			return utf8cap.Truncate(x, keep) + suffix
 		}
 		return x
@@ -985,10 +981,10 @@ func compactValue(val any, ctx *crushContext, depth int) any {
 		if needCrush && len(x) > 0 {
 			ctx.stats.CrushedArrays++
 			nestedCtx := *ctx
-			nestedCtx.headItems = minInt(ctx.nestedHead, ctx.headItems)
-			nestedCtx.tailItems = minInt(ctx.nestedTail, ctx.tailItems)
-			nestedCtx.maxAnomalyItems = minInt(ctx.nestedAnomalies, ctx.maxAnomalyItems)
-			nestedCtx.maxSchemaKeys = minInt(ctx.maxSchemaKeys, 16)
+			nestedCtx.headItems = min(ctx.nestedHead, ctx.headItems)
+			nestedCtx.tailItems = min(ctx.nestedTail, ctx.tailItems)
+			nestedCtx.maxAnomalyItems = min(ctx.nestedAnomalies, ctx.maxAnomalyItems)
+			nestedCtx.maxSchemaKeys = min(ctx.maxSchemaKeys, 16)
 			return buildCrushedArrayNode(x, &nestedCtx, depth+1, false)
 		}
 		out := make([]any, len(x))
@@ -1023,7 +1019,7 @@ func compactObject(obj map[string]any, ctx *crushContext, depth int) map[string]
 	if depth == 0 {
 		maxKeys = ctx.maxTopKeys
 	}
-	out := make(map[string]any, minInt(len(keys), maxKeys)+1)
+	out := make(map[string]any, min(len(keys), maxKeys)+1)
 	if len(keys) <= maxKeys {
 		for _, k := range keys {
 			out[k] = compactValue(obj[k], ctx, depth+1)
@@ -1032,40 +1028,31 @@ func compactObject(obj map[string]any, ctx *crushContext, depth int) map[string]
 	}
 
 	ctx.stats.CrushedObjects++
-	headCount := maxInt(2, maxKeys/2)
-	tailCount := maxInt(1, minInt(2, maxKeys-headCount))
-	anomalySlots := maxInt(0, maxKeys-headCount-tailCount)
+	headCount := min(len(keys), max(2, maxKeys/2))
+	tailCount := max(1, min(2, maxKeys-headCount))
+	tailStart := max(headCount, len(keys)-tailCount)
+	anomalySlots := maxKeys - headCount - tailCount
 
-	selected := make(map[string]bool, maxKeys)
-	for i := 0; i < minInt(headCount, len(keys)); i++ {
-		selected[keys[i]] = true
+	for _, k := range keys[:headCount] {
+		out[k] = compactValue(obj[k], ctx, depth+1)
 	}
-	if anomalySlots > 0 {
-		added := 0
-		for i := headCount; i < len(keys)-tailCount && added < anomalySlots; i++ {
-			k := keys[i]
-			v := obj[k]
-			isAnom := (isCrErrorKey(k) && isNonEmptyErrorVal(v)) ||
-				(isCrOKBoolKey(k) && v == false)
-			if !isAnom {
-				_, _, isAnom = scoreItemAnomaly(v, nil)
-			}
-			if isAnom {
-				selected[k] = true
-				added++
-			}
+	for i := headCount; i < tailStart && anomalySlots > 0; i++ {
+		k := keys[i]
+		v := obj[k]
+		isAnom := (isCrErrorKey(k) && isNonEmptyErrorVal(v)) ||
+			(isCrOKBoolKey(k) && v == false)
+		if !isAnom {
+			_, _, isAnom = scoreItemAnomaly(v, nil)
+		}
+		if isAnom {
+			out[k] = compactValue(v, ctx, depth+1)
+			anomalySlots--
 		}
 	}
-	for i := maxInt(headCount, len(keys)-tailCount); i < len(keys); i++ {
-		selected[keys[i]] = true
+	for _, k := range keys[tailStart:] {
+		out[k] = compactValue(obj[k], ctx, depth+1)
 	}
-	for _, k := range keys {
-		if selected[k] {
-			out[k] = compactValue(obj[k], ctx, depth+1)
-		}
-	}
-	omitted := len(keys) - len(selected)
-	if omitted > 0 {
+	if omitted := len(keys) - len(out); omitted > 0 {
 		out["_omittedKeys"] = omitted
 	}
 	return out
@@ -1134,18 +1121,4 @@ func marshalNoEscape(v any) string {
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(v)
 	return strings.TrimSuffix(buf.String(), "\n")
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
