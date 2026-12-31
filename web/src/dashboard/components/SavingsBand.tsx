@@ -1,6 +1,6 @@
 import type { JSX } from 'preact';
 import { t } from '../../shared/i18n';
-import { formatBytes, formatTokensCompact } from '../format';
+import { formatBytes, formatTokensCompact, resolveSavingsPct } from '../format';
 import type { DashboardState, DashboardStore } from '../store';
 
 interface SavingsBandProps {
@@ -41,8 +41,8 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
   const rawBytes = stats?.totalRawBytes ?? 0;
   const retBytes = stats?.totalReturnedBytes ?? 0;
   const keptBytes = stats?.keptOutBytes ?? Math.max(0, rawBytes - retBytes);
-  const savingsPct = Math.max(0, Math.min(100, Math.round(stats?.savingsPercent ?? 0)));
-  const retPct = rawBytes > 0 ? Math.max(0, 100 - savingsPct) : 0;
+  const savingsPct = resolveSavingsPct(stats);
+  const retPct = savingsPct === null ? 0 : 100 - savingsPct;
   const tokensSaved = stats?.tokensKeptOut ?? 0;
   const chunks = stats?.chunksCount ?? 0;
   const sources = stats?.sourcesCount ?? 0;
@@ -101,7 +101,7 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
             {t(locale, 'contextSaved')}
           </h2>
           <span id="savings-pct-badge" class="savings-progress-val tabular">
-            {t(locale, 'pctSaved', { rate: `${savingsPct}%` })}
+            {savingsPct === null ? t(locale, 'savingsNoData') : t(locale, 'pctSaved', { rate: `${savingsPct}%` })}
           </span>
         </div>
 
@@ -109,7 +109,7 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
           <div
             id="savings-kept-bar"
             class="savings-saved-fill"
-            style={{ width: `${savingsPct}%` }}
+            style={{ width: `${savingsPct ?? 0}%` }}
             title={`${t(locale, 'keptOutTip')}: ${formatBytes(keptBytes)}`}
           />
           <div
@@ -125,7 +125,7 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
         <div class="metric-tile" title={t(locale, 'metricReductionTip')}>
           <span class="metric-tile-title">{t(locale, 'metricReductionTitle')}</span>
           <span id="metric-reduction-rate" class="metric-tile-val val-ok tabular">
-            {savingsPct}%
+            {savingsPct === null ? '--' : `${savingsPct}%`}
           </span>
           <span class="metric-tile-desc">{t(locale, 'metricReductionDesc')}</span>
         </div>
@@ -133,17 +133,17 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
         <div class="metric-tile" title={t(locale, 'metricTokensTip')}>
           <span class="metric-tile-title">{t(locale, 'metricTokensTitle')}</span>
           <span id="metric-tokens-saved" class="metric-tile-val tabular">
-            ~{formatTokensCompact(tokensSaved)}
+            {savingsPct === null ? '--' : `~${formatTokensCompact(tokensSaved)}`}
           </span>
           <span class="metric-tile-desc">
-            {t(locale, 'metricTokensDescPrefix')} {formatBytes(keptBytes)}
+            {savingsPct !== null && `${t(locale, 'metricTokensDescPrefix')} ${formatBytes(keptBytes)}`}
           </span>
         </div>
 
         <div class="metric-tile" title={t(locale, 'metricFilteredTip')}>
           <span class="metric-tile-title">{t(locale, 'metricFilteredTitle')}</span>
           <span id="metric-data-filtered" class="metric-tile-val tabular">
-            {formatBytes(rawBytes)} → {formatBytes(retBytes)}
+            {rawBytes || retBytes ? `${rawBytes ? formatBytes(rawBytes) : '--'} → ${formatBytes(retBytes)}` : '--'}
           </span>
           <span class="metric-tile-desc">{t(locale, 'metricFilteredDesc')}</span>
         </div>
@@ -296,20 +296,24 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
             ) : cliReport ? (
               <>
                 <div class="cli-stats-summary-wrap">
-                  <div
-                    id="cli-stats-summary"
-                    class={`cli-stats-summary tabular ${cliReport.netSavedBytes < 0 ? 'is-negative' : ''}`}
-                  >
-                    {t(locale, 'cliStatsSummary', {
-                      calls: cliReport.calls,
-                      net: formatSignedBytes(cliReport.netSavedBytes),
-                      pct: formatSignedPct(cliReport.savingsPercent),
-                      tokens: formatSignedTokens(cliReport.estTokensSaved),
-                    })}
-                  </div>
-                  <div class="cli-stats-note">
-                    {t(locale, 'cliStatsEstimateNote', { days: cliReport.days })}
-                  </div>
+                  {cliReport.calls > 0 && (
+                    <>
+                      <div
+                        id="cli-stats-summary"
+                        class={`cli-stats-summary tabular ${cliReport.netSavedBytes < 0 ? 'is-negative' : ''}`}
+                      >
+                        {t(locale, 'cliStatsSummary', {
+                          calls: cliReport.calls,
+                          net: formatSignedBytes(cliReport.netSavedBytes),
+                          pct: formatSignedPct(cliReport.savingsPercent),
+                          tokens: formatSignedTokens(cliReport.estTokensSaved),
+                        })}
+                      </div>
+                      <div class="cli-stats-note">
+                        {t(locale, 'cliStatsEstimateNote', { days: cliReport.days })}
+                      </div>
+                    </>
+                  )}
                   {cliReport.indexedSources > 0 ? (
                     <div id="cli-stats-recall" class="cli-stats-recall tabular">
                       {t(locale, 'cliStatsRecallSummary', {

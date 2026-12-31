@@ -1,7 +1,15 @@
-import type { QuotaBucket, UILocale } from '../generated/api-contract';
+import type { DBStats, QuotaBucket, UILocale } from '../generated/api-contract';
 import { t } from '../shared/i18n';
 
 export type QuotaLevel = 'ok' | 'warn' | 'critical';
+
+export function resolveSavingsPct(stats: DBStats | undefined): number | null {
+  // Guard hits and partial reads can have calls without a comparable output size.
+  if (stats && stats.totalRawBytes > 0 && Number.isFinite(stats.savingsPercent)) {
+    return Math.max(0, Math.min(100, stats.savingsPercent));
+  }
+  return null;
+}
 
 export function resolveQuotaBucketPct(bucket: QuotaBucket | null | undefined): number | null {
   if (!bucket || bucket.disabled) return null;

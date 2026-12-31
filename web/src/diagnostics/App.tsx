@@ -94,16 +94,16 @@ function StatsView({ data, canRefresh, isRefreshing, onRefresh }: StatsViewProps
   const netShowLazyCallout =
     netRecMode === 'lazy' && netCurrentMode !== 'lazy' && Boolean(netRoi.recommendation);
 
-  const savingsPct = Number(s.savingsPercent || 0);
   const totalRawBytes = Number(s.totalRawBytes || 0);
+  const savingsPct = totalRawBytes > 0 && Number.isFinite(s.savingsPercent) ? Number(s.savingsPercent) : null;
   const totalReturnedBytes = Number(s.totalReturnedBytes || 0);
   const ratio = totalRawBytes > 0 ? Math.min(1, Math.max(0, totalReturnedBytes / totalRawBytes)) : 0;
 
   const kpis: Array<{ label: string; val: string; sub: string }> = [
     {
       label: 'Rough Equivalent',
-      val: `~${fmtNum(s.tokensKeptOut)}`,
-      sub: `${fmtBytes(s.keptOutBytes)} net (${Number(s.netBytes || 0)} B)`,
+      val: savingsPct === null ? '--' : `~${fmtNum(s.tokensKeptOut)}`,
+      sub: savingsPct === null ? 'No comparable output' : `${fmtBytes(s.keptOutBytes)} net (${Number(s.netBytes || 0)} B)`,
     },
     {
       label: 'Operations',
@@ -156,7 +156,9 @@ function StatsView({ data, canRefresh, isRefreshing, onRefresh }: StatsViewProps
         title="agy-dart Context Stats"
         badges={[
           { text: shortSession(s.sessionId), cls: 'mono' },
-          { text: `${savingsPct}% saved`, cls: savingsPct >= 50 ? 'ok' : 'info' },
+          savingsPct === null
+            ? { text: 'No data yet', cls: 'info' }
+            : { text: `${savingsPct}% saved`, cls: savingsPct >= 50 ? 'ok' : 'info' },
         ]}
         refreshable
         canRefresh={canRefresh}

@@ -248,6 +248,21 @@ describe('MCP App Diagnostics UI', () => {
     expect(container.textContent).toContain('5/6 zero-trigger (83.3%)');
     expect(container.textContent).toContain('tool-loading lazy');
 
+    for (const totalRawBytes of [0, 100]) {
+      dispatchHostMsg({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            kind: 'ctx_stats',
+            stats: { totalRawBytes, totalReturnedBytes: totalRawBytes, savingsPercent: 0 },
+          },
+        },
+      });
+      await flushMicrotasks();
+      expect(container.textContent).toContain(totalRawBytes ? '0% saved' : 'No data yet');
+    }
+
     // Host sends ping -> replies with empty result
     dispatchHostMsg({ jsonrpc: '2.0', id: 99, method: 'ping', params: {} });
     await flushMicrotasks();

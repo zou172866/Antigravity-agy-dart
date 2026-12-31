@@ -7,6 +7,7 @@ import {
   formatTokensCompact,
   resolveQuotaBucketLevel,
   resolveQuotaBucketPct,
+  resolveSavingsPct,
 } from '../format';
 import {
   isConfirmedConversation,
@@ -113,7 +114,7 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
         : `0s / ${fmtSec(ttlMax)}`;
 
   const savedTokens = stats?.tokensKeptOut ?? 0;
-  const savingsPct = Math.round(stats?.savingsPercent ?? 0);
+  const savingsPct = resolveSavingsPct(stats);
   const savedBytes = stats?.keptOutBytes ?? 0;
 
   const cacheHitRate =
@@ -154,17 +155,16 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
                 ? t(locale, 'popoutHandoffNoTarget')
                 : '';
 
-  const synthNote =
-    ctxPct > 0
-      ? t(locale, 'ctxSynthActive', {
-          pct: ctxPct,
-          tok: formatTokensCompact(savedTokens),
-          rate: `${savingsPct}%`,
-        })
-      : t(locale, 'ctxSynthIdle', {
-          tok: formatTokensCompact(savedTokens),
-          rate: `${savingsPct}%`,
-        });
+  const synthNote = savingsPct === null
+    ? `${t(locale, 'contextSaved')} · ${t(locale, 'savingsNoData')}`
+    : t(locale, ctxPct > 0 ? 'ctxSynthActive' : 'ctxSynthIdle', {
+        pct: ctxPct,
+        tok: formatTokensCompact(savedTokens),
+        rate: `${savingsPct}%`,
+      });
+  const savingsTitle = savingsPct === null
+    ? t(locale, 'savingsNoData')
+    : `${t(locale, 'guardSavedSub', { rate: `${savingsPct}%` })} · ${formatBytes(savedBytes)}`;
 
   const guidance = resolvePanelGuidanceState({
     kv: diag,
@@ -693,12 +693,12 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
           {turns.length > 0 && <span class="kv-kpi-sub tabular">{turns.length} turns</span>}
         </div>
 
-        <div class="kv-kpi-cell" title={`${t(locale, 'guardSavedSub', { rate: `${savingsPct}%` })} · ${formatBytes(savedBytes)}`}>
+        <div class="kv-kpi-cell" title={savingsTitle}>
           <span class="kv-kpi-label">{t(locale, 'kpiGuardSaved')}</span>
           <span id="kv-kpi-saved" class="kv-kpi-value val-ok tabular">
-            ~{formatTokensCompact(savedTokens)} tok
+            {savingsPct === null ? '--' : `~${formatTokensCompact(savedTokens)} tok`}
           </span>
-          <span class="kv-kpi-sub tabular">{savingsPct}%</span>
+          {savingsPct !== null && <span class="kv-kpi-sub tabular">{savingsPct}%</span>}
         </div>
 
         <div class="kv-kpi-cell">

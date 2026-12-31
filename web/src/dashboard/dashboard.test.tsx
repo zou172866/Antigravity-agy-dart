@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { IslandSnapshotResponse } from '../generated/api-contract';
+import type { DBStats, IslandSnapshotResponse } from '../generated/api-contract';
 import type { FetchLike } from '../shared/api-client';
 import { ApiClient } from '../shared/api-client';
 import { LANG_STORAGE_KEY, t } from '../shared/i18n';
@@ -28,7 +28,7 @@ interface CallRecord {
   body: unknown;
 }
 
-function createMockBackend(recorded: CallRecord[]): FetchLike {
+function createMockBackend(recorded: CallRecord[], stats?: Partial<DBStats>): FetchLike {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = typeof input === 'string' ? input : input.toString();
     const u = new URL(rawUrl, 'http://127.0.0.1:8765');
@@ -60,6 +60,7 @@ function createMockBackend(recorded: CallRecord[]): FetchLike {
             sourcesCount: 6,
             chunksCount: 42,
             breakdown: {},
+            ...stats,
           },
           featureRoi: {},
           quota: { available: true, status: 'ok', refreshing: false, fetchedAt: Date.now(), stale: false },
@@ -500,14 +501,14 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     document.documentElement.removeAttribute('data-palette');
   });
 
-  function setupHarness(): { calls: CallRecord[]; store: DashboardStore; container: HTMLElement } {
+  function setupHarness(stats?: Partial<DBStats>): { calls: CallRecord[]; store: DashboardStore; container: HTMLElement } {
     versionMeta = document.createElement('meta');
     versionMeta.name = 'agy-dart-version';
     versionMeta.content = '2.5.0-test';
     document.head.appendChild(versionMeta);
 
     const calls: CallRecord[] = [];
-    const fetchMock = createMockBackend(calls);
+    const fetchMock = createMockBackend(calls, stats);
     const client = new ApiClient({ fetchImpl: fetchMock, doc: document });
     const store = createDashboardStore({ api: client, doc: document, storage: localStorage, pollIntervalMs: 60_000 });
 
@@ -730,6 +731,33 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
 
     // Doctor health status
     expect(document.getElementById('doctor-status')?.textContent).toBe('HEALTHY');
+  });
+
+  it.each([
+    [0, 0, '暂无统计数据', '--'],
+    [100_000, 0, '已省 0%', '0%'],
+    [100_000, 0.1, '已省 0.1%', '0.1%'],
+  ] as const)('reports savings for %i raw bytes and %s percent', async (totalRawBytes, savingsPercent, badge, rate) => {
+    localStorage.setItem(LANG_STORAGE_KEY, 'zh');
+    const keptOutBytes = (totalRawBytes * savingsPercent) / 100;
+    setupHarness({
+      totalRawBytes,
+      totalReturnedBytes: totalRawBytes - keptOutBytes,
+      keptOutBytes,
+      tokensKeptOut: keptOutBytes / 4,
+      savingsPercent,
+    });
+    await flushUi();
+
+    expect(document.getElementById('savings-pct-badge')?.textContent).toBe(badge);
+    expect(document.getElementById('metric-reduction-rate')?.textContent).toBe(rate);
+    expect(document.getElementById('savings-used-bar')?.style.width).toBe(
+      totalRawBytes ? `${100 - savingsPercent}%` : '0%'
+    );
+    const kpi = document.getElementById('kv-kpi-saved')!.parentElement!;
+    expect(kpi.textContent).toContain(rate);
+    expect(kpi.title).toContain(badge);
+    expect(document.querySelector('.kv-synth-note')?.textContent).toContain(totalRawBytes ? rate : badge);
   });
 
   it('wires Band 2 Stall Watchdog actions and Remote Push Alerts save/test', async () => {
@@ -1172,6 +1200,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     expect(calls.filter((c) => c.path === '/api/cli-stats').length).toBeGreaterThanOrEqual(2);
     expect(document.getElementById('cli-stats-body')?.textContent).not.toContain('test-runner');
+    expect(document.getElementById('cli-stats-body')?.textContent).not.toContain('0.0%');
   });
 
   it('surfaces partial refresh error when /api/stats returns 500 while /api/version succeeds', async () => {
@@ -1207,6 +1236,8 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     expect(store.getState().lastError).toContain('Partial refresh failed (stats)');
     expect(document.getElementById('refresh-error-text')?.textContent).toContain('Partial refresh failed (stats)');
+    expect(document.getElementById('savings-pct-badge')?.textContent).toBe('No data yet');
+    expect(document.getElementById('metric-tokens-saved')?.textContent).toBe('--');
 
     await store.setLocale('zh');
     await flushUi();
@@ -1218,6 +1249,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     expect(store.getState().lastError).toBe('');
     expect(document.getElementById('refresh-error-text')).toBeNull();
+    expect(document.getElementById('savings-pct-badge')?.textContent).toBe('已省 75%');
   });
 
   it('retranslates disconnected fallback lastError when switching locale', async () => {
