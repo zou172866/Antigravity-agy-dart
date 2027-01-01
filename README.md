@@ -53,7 +53,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_checks
 
 Each release is a **single pure-Go download** (`CGO_ENABLED=0`) with SQLite FTS5 (Porter + Trigram). The installer places a lightweight MCP launcher beside the main executable so conversations can share a local background process. Building from source requires **Go 1.27.1+**. The installed plugin does not require Node.js.
 
-> **Go v2.0.12 is the stable release** for Windows, macOS and Linux on x64 / ARM64. Standard global and project installs managed by a 1.x panel that reads the `main` update manifest (v1.14.0 onward) can still upgrade automatically via v1.22.18 → Go v2.0.1, or install v2.0.12 directly with the commands below. [Downloads, migration and rollback](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12)
+> **Go v2.0.12 is the stable release** for Windows, macOS and Linux on x64 / ARM64. Standard global and project installs managed by a 1.x panel that reads the `main` update manifest (v1.14.0 onward) can still upgrade automatically via v1.22.19 → Go v2.0.12 (and existing v1.22.18 panels upgrade manually to Go v2.0.12), or install v2.0.12 directly with the commands below. [Downloads, migration and rollback](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12)
 >
 > Back up the plugin and `~/.agy-dart` first. Quit the host before using the commands below. They replace the global copy and may sync existing GEMINI_HOME and T3 profiles. To try it in a single project, download the binary and run `install --project` in that directory.
 
@@ -273,11 +273,11 @@ Check `.agy-dart/mcp-update.json` under the same home directory for the last res
 
 On Go v2.0.7, select **Check Update** and **Update Now** in the side panel. Restart Antigravity after installation. The update keeps your read mode and tool loading settings.
 
-The built-in dashboards in Go v2.0.5 and v2.0.6 still read the legacy feed. Download the matching `agy-dart-upgrade-*` helper from [v2.0.12](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12). Run it in a terminal for a global install or add `--project` from the project root. Check the target path, open the printed local address and choose **Check Update** and **Update Now**. Restart the host. Future updates can use the built-in dashboard.
+The built-in dashboards in Go v2.0.1 through v2.0.6 still read the legacy feed. Download the matching `agy-dart-upgrade-*` helper from [v2.0.12](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12). Run it in a terminal for a global install or add `--project` from the project root. Check the target path, open the printed local address and choose **Check Update** and **Update Now**. Restart the host. Future updates can use the built-in dashboard.
 
 Before updating the Go plugin, back up the plugin directory and `~/.agy-dart`, then quit the host. For a global installation, rerun the [one-line installer](#how-to-install). For a single project, use the new binary to run `install --project` from the project root. For other tools, keep the original [`--target` option](#using-with-other-ai-tools-cli). Restart the host after updating.
 
-- **Manual updates from 1.x** · If you only check for updates, select **Check Update** and **Update Now**. If you get v1.22.18 first, restart Antigravity and repeat for Go. Keep the panel open while it downloads and verifies the binary, then restart Antigravity. Reopen the panel to retry a failed download. For versions before v1.14.0, custom paths, secondary copies or panels that cannot read the `main` manifest, [install Go manually](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12).
+- **Manual updates from 1.x** · If you only check for updates, select **Check Update** and **Update Now**. If you get v1.22.18 or v1.22.19 first, restart Antigravity and repeat for Go v2.0.12. Keep the panel open while it downloads and verifies the binary, then restart Antigravity. Reopen the panel to retry a failed download. For versions before v1.14.0, custom paths, secondary copies or panels that cannot read the `main` manifest, [install Go manually](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12).
 - **Rollback** · Turn off automatic installation first to prevent another upgrade. Then uninstall Go and reinstall [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17).
 
 ## Settings

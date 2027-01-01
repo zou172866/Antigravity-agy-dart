@@ -1,4 +1,4 @@
-// node scripts/package-v1-migration.mjs <v1.22.17 tgz> <v2.0.1 SHA256SUMS.txt> <output dir>
+// node scripts/package-v1-migration.mjs <v1.22.17 tgz> <v2.0.12 SHA256SUMS.txt> <output dir>
 // Build from the published v1 runtime so that a failed download leaves a working plugin.
 import assert from 'node:assert/strict'
 import { execFileSync, execSync } from 'node:child_process'
@@ -7,16 +7,26 @@ import { copyFileSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+const TARGET_VERSION = '2.0.12'
+const TARGET_ASSETS = new Set([
+  'agy-dart-darwin-amd64',
+  'agy-dart-darwin-arm64',
+  'agy-dart-linux-amd64',
+  'agy-dart-linux-arm64',
+  'agy-dart-windows-amd64.exe',
+  'agy-dart-windows-arm64.exe'
+])
+
 const [archive, sums, out] = process.argv.slice(2).map(p => resolve(p))
 const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex')
 assert.equal(digest(archive), '5084bc6a67789b73ddeb693350022f8a2def1ab6face9e097e09d4e9fcba223c')
-assert.equal(digest(sums), 'd18d36a5cf4fe155657977bc1f9d0aa6a2f6298ff884664e4095d422b684bbae')
+assert.equal(digest(sums), '3e1bee5c4becd2db83a2e63a4acf9de5653099c84e4abcc6002350c95b939319')
 const hashes = {}
-for (const line of readFileSync(sums, 'utf8').trim().split('\n')) {
+for (const line of readFileSync(sums, 'utf8').trim().split(/\r?\n/)) {
   const [hash, name] = line.split('  ')
-  if (name.startsWith('agy-dart-')) hashes[name] = hash
+  if (TARGET_ASSETS.has(name)) hashes[name] = hash
 }
-assert.equal(Object.keys(hashes).length, 6)
+assert.equal(Object.keys(hashes).length, TARGET_ASSETS.size)
 
 const work = mkdtempSync(join(tmpdir(), 'dart-bridge-'))
 try {
@@ -38,7 +48,7 @@ try {
   for (const file of ['plugin.json', 'package.json']) {
     editJSON(file, data => {
       assert.equal(data.version, '1.22.17')
-      data.version = '2.0.1'
+      data.version = TARGET_VERSION
       if (file === 'plugin.json') data.displayName = 'agy-dart (Go migration)'
     })
   }
@@ -77,7 +87,7 @@ if (isDirectRun) {
                   };
               notice.textContent = messages[s.goMigration];
             }`)
-  const filename = 'agy-dart-2.0.1.tgz'
+  const filename = `agy-dart-${TARGET_VERSION}.tgz`
   execSync('npm pack --offline --ignore-scripts --silent', { cwd, windowsHide: true })
   copyFileSync(join(cwd, filename), join(out, filename), constants.COPYFILE_EXCL)
   console.log(digest(join(out, filename)), filename)
