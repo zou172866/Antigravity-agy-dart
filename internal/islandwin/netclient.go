@@ -173,18 +173,10 @@ func (p *SseParser) processLine(line []byte, lineOverflow bool, out []string) []
 		}
 	}
 	if len(line) == 0 {
-		if p.eventDropped {
-			p.droppedEvents++
-		} else if p.overflow {
-			p.truncatedEvents++
-		}
 		if p.hasData && !p.eventDropped {
 			out = append(out, string(p.dataBuf))
 		}
-		p.dataBuf = nil
-		p.hasData = false
-		p.overflow = false
-		p.eventDropped = false
+		p.Flush()
 		return out
 	}
 	if !bytes.HasPrefix(line, []byte("data:")) {
@@ -227,7 +219,6 @@ func (p *SseParser) processLine(line []byte, lineOverflow bool, out []string) []
 // one dispatched.
 type SnapshotDeduplicator struct {
 	mu       sync.Mutex
-	hasLast  bool
 	lastJSON string
 }
 
@@ -240,18 +231,16 @@ func (d *SnapshotDeduplicator) ShouldDispatch(rawJSON string, force bool) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !force && d.hasLast && d.lastJSON == rawJSON {
+	if !force && d.lastJSON == rawJSON {
 		return false
 	}
 	d.lastJSON = rawJSON
-	d.hasLast = true
 	return true
 }
 
 // Reset forgets the last dispatched payload.
 func (d *SnapshotDeduplicator) Reset() {
 	d.mu.Lock()
-	d.hasLast = false
 	d.lastJSON = ""
 	d.mu.Unlock()
 }
