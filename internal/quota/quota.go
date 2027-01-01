@@ -487,6 +487,26 @@ func (f *Fetcher) requiredGapLocked() int64 {
 	}
 }
 
+func (f *Fetcher) markNotInstalledLocked() {
+	f.manualOnly = false
+	f.status = "not_installed"
+	f.lastError = ""
+	f.consecutiveErrors = 0
+	f.consecutiveTimeouts = 0
+	f.stale = hasActivePoolBucket(f.gemini)
+}
+
+func (f *Fetcher) markUnavailableLocked() {
+	f.status = "unavailable"
+	f.lastError = ""
+	f.consecutiveErrors = 0
+	f.consecutiveTimeouts = 0
+	f.gemini = nil
+	f.thirdParty = nil
+	f.fetchedAt = 0
+	f.stale = false
+}
+
 func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) {
 	f.mu.Lock()
 	if f.resetGen != gen {
@@ -498,25 +518,14 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) {
 	if binPath == "" {
 		binPath = ResolveAgyBinary(f.baseEnv)
 	}
-	env := BuildQuotaEnv(f.baseEnv)
-	authCheck := f.authCheck
-	f.mu.Unlock()
-
 	if binPath == "" {
-		f.mu.Lock()
-		if f.resetGen != gen {
-			f.mu.Unlock()
-			return
-		}
-		f.manualOnly = false
-		f.status = "not_installed"
-		f.lastError = ""
-		f.consecutiveErrors = 0
-		f.consecutiveTimeouts = 0
-		f.stale = hasActivePoolBucket(f.gemini)
+		f.markNotInstalledLocked()
 		f.mu.Unlock()
 		return
 	}
+	env := BuildQuotaEnv(f.baseEnv)
+	authCheck := f.authCheck
+	f.mu.Unlock()
 
 	usageArgs := defaultUsageArgs
 	preflightCheckedFalse := false
@@ -545,47 +554,25 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) {
 			usageArgs = legacyPrintUsageArgs
 		}
 		if !pre.OK {
+			f.mu.Lock()
+			if f.resetGen != gen {
+				f.mu.Unlock()
+				return
+			}
 			switch pre.Status {
 			case "not_installed":
-				f.mu.Lock()
-				if f.resetGen != gen {
-					f.mu.Unlock()
-					return
-				}
-				f.manualOnly = false
-				f.status = "not_installed"
-				f.lastError = ""
-				f.consecutiveErrors = 0
-				f.consecutiveTimeouts = 0
-				f.stale = hasActivePoolBucket(f.gemini)
+				f.markNotInstalledLocked()
 				f.mu.Unlock()
 				return
 			case "auth_required", "unavailable":
-				f.mu.Lock()
-				if f.resetGen != gen {
-					f.mu.Unlock()
-					return
-				}
 				f.manualOnly = false
-				f.status = "unavailable"
-				f.lastError = ""
-				f.consecutiveErrors = 0
-				f.consecutiveTimeouts = 0
-				f.gemini = nil
-				f.thirdParty = nil
-				f.fetchedAt = 0
-				f.stale = false
+				f.markUnavailableLocked()
 				f.mu.Unlock()
 				if f.cacheStore != nil {
 					_ = f.cacheStore.Clear(ctx)
 				}
 				return
 			default:
-				f.mu.Lock()
-				if f.resetGen != gen {
-					f.mu.Unlock()
-					return
-				}
 				f.status = "error"
 				f.consecutiveErrors++
 				if pre.IsTimeout {
@@ -653,25 +640,13 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) {
 	}
 	switch {
 	case isNotFound:
-		f.manualOnly = false
-		f.status = "not_installed"
-		f.lastError = ""
-		f.consecutiveErrors = 0
-		f.consecutiveTimeouts = 0
-		f.stale = hasActivePoolBucket(f.gemini)
+		f.markNotInstalledLocked()
 	case isUnavailable:
-		f.status = "unavailable"
-		f.lastError = ""
+		f.markUnavailableLocked()
 		// A failed sign-in during usage requires an explicit retry, even on modern CLIs.
 		if isAuthFailure {
 			f.manualOnly = true
 		}
-		f.consecutiveErrors = 0
-		f.consecutiveTimeouts = 0
-		f.gemini = nil
-		f.thirdParty = nil
-		f.fetchedAt = 0
-		f.stale = false
 	default:
 		f.status = "error"
 		f.consecutiveErrors++
