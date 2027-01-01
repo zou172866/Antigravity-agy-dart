@@ -53,7 +53,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_checks
 
 每个平台只需下载**一个纯 Go 程序**（`CGO_ENABLED=0`），内置 SQLite FTS5（Porter + Trigram）搜索引擎。安装器会把轻量启动器放在主程序旁边，让多个对话共享后台进程。运行时无需 Node.js，从源码编译需要 **Go 1.27.1+**。
 
-> **Go v2.0.10 正式版**　支持 Windows、macOS 和 Linux 的 x64 / ARM64。自 v1.14.0 起，能读取 `main` 分支更新清单的 1.x 面板仍可经由 v1.22.18 自动升级到 Go v2.0.1，也可直接用下方命令一步安装或更新到 v2.0.10。[下载、迁移与回退说明](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.10)
+> **Go v2.0.11 正式版**　支持 Windows、macOS 和 Linux 的 x64 / ARM64。自 v1.14.0 起，能读取 `main` 分支更新清单的 1.x 面板仍可经由 v1.22.18 自动升级到 Go v2.0.1，也可直接用下方命令一步安装或更新到 v2.0.11。[下载、迁移与回退说明](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.11)
 >
 > 升级前请备份插件目录和 `~/.agy-dart`。使用下方命令前请退出宿主，命令会替换全局插件，并可能同步到已有的 GEMINI_HOME 和 T3。只想在测试项目中使用时，请下载对应程序后在项目目录运行 `install --project`。
 
@@ -64,13 +64,13 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_checks
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.10/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.11/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.10/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.11/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -78,13 +78,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请从 https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.10 下载适配当前系统架构的预编译文件，按 SHA256SUMS.txt 校验后，仅在当前项目运行 install --project，核对安装清单版本并报告。
+请从 https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.11 下载适配当前系统架构的预编译文件，按 SHA256SUMS.txt 校验后，仅在当前项目运行 install --project，核对安装清单版本并报告。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v2.0.10 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v2.0.11 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell
@@ -255,11 +255,11 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 
 已安装 Go v2.0.7 的用户可在右侧面板点击「检查更新」和「立即更新」。等安装完成后重启 Antigravity，原有读取模式和工具加载设置会保留。
 
-Go v2.0.5 和 v2.0.6 的内置面板仍读取旧版清单。请从 [v2.0.10 发布页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.10) 下载对应平台的兼容面板 `agy-dart-upgrade-*`。在终端运行该文件更新全局安装，或在项目根目录加 `--project` 更新单个项目。核对安装位置，打开终端打印的本机地址，点击「检查更新」和「立即更新」。重启宿主后，新会话会使用共享后台，以后可直接在内置面板更新。
+Go v2.0.5 和 v2.0.6 的内置面板仍读取旧版清单。请从 [v2.0.11 发布页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.11) 下载对应平台的兼容面板 `agy-dart-upgrade-*`。在终端运行该文件更新全局安装，或在项目根目录加 `--project` 更新单个项目。核对安装位置，打开终端打印的本机地址，点击「检查更新」和「立即更新」。重启宿主后，新会话会使用共享后台，以后可直接在内置面板更新。
 
 更新 Go 版前，请备份插件目录和 `~/.agy-dart`，然后退出宿主。全局安装可重跑[一行安装命令](#怎么安装)。单项目安装请用新版程序在项目根目录运行 `install --project`。其他工具请保留原来的 [`--target` 参数](#在其他-ai-工具里使用cli-命令行)。更新后重启宿主。
 
-- **从 1.x 手动更新**　如果只检查更新，可在面板点「检查更新」→「立即更新」。若先装到了 v1.22.18，重启 Antigravity 后再操作一次即可升级到 Go 版。下载和校验期间请保持面板开启，安装完成后重启 Antigravity。下载失败时可重新打开面板重试。早于 v1.14.0 的版本、自定义目录、同步副本，以及无法读取 `main` 分支更新清单的面板，请[手动安装 Go 版](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.10)。
+- **从 1.x 手动更新**　如果只检查更新，可在面板点「检查更新」→「立即更新」。若先装到了 v1.22.18，重启 Antigravity 后再操作一次即可升级到 Go 版。下载和校验期间请保持面板开启，安装完成后重启 Antigravity。下载失败时可重新打开面板重试。早于 v1.14.0 的版本、自定义目录、同步副本，以及无法读取 `main` 分支更新清单的面板，请[手动安装 Go 版](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.11)。
 - **回退到 1.x**　请先关闭自动安装，以免再次自动升级。然后卸载 Go 版，重新安装 [v1.22.17](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.22.17)。
 
 ## 设置调节
@@ -324,6 +324,8 @@ Go 版默认把记忆保存在工作区的 `.agy-dart/memory`。打开对应会�
 仓库本地配置（`.agy-dart/config.json` 或 `.agents/agy-dart.json`）严格遵循**只收紧不放宽（tighten-only）**原则，会直接拒绝 `execEnvAllowlist`，防止陌生仓库暴露宿主机环境变量。
 
 ## 更新日志
+
+[v2.0.11 版本说明](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.11) · 压缩对话后遇到任务记录冲突时，助手会提醒核对原计划。搜索行号更准确，中文摘要在长度限制处保留完整字符。
 
 [v2.0.10 版本说明](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.10) · Codex 和 DSH 默认在后台更新，保留手动关闭选项。修复部分 DSH 旧配置无法迁移的问题。
 
