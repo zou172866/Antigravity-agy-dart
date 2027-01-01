@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +21,6 @@ import (
 	"agy-dart/internal/proc"
 	"agy-dart/internal/security"
 	"agy-dart/internal/store"
-	"agy-dart/internal/transcript"
 	"agy-dart/internal/utf8cap"
 )
 
@@ -1341,20 +1339,6 @@ type maskedSentence struct {
 	question bool
 }
 
-func splitMaskedLineSentences(masked string) []string {
-	parts := splitMaskedLineSentencesWithMeta(masked)
-	if len(parts) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if !p.question {
-			out = append(out, p.text)
-		}
-	}
-	return out
-}
-
 func splitMaskedLineSentencesWithMeta(masked string) []maskedSentence {
 	trimmed := strings.TrimSpace(masked)
 	if trimmed == "" {
@@ -1551,118 +1535,6 @@ func hasExplicitProhibition(triggerText, originalText string) bool {
 		return false
 	}
 	return hasObjectClue(originalText)
-}
-
-func ExtractUserConstraints(texts []string) []string {
-	var tier1 []string
-	var tier2 []string
-
-	for _, rawText := range texts {
-		if strings.TrimSpace(rawText) == "" {
-			continue
-		}
-		lines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
-		var openFence *fenceState
-		inConstraintList := false
-
-		for _, rawLine := range lines {
-			nextOpen, isBoundary := stepFenceState(openFence, rawLine)
-			if isBoundary {
-				openFence = nextOpen
-				inConstraintList = false
-				continue
-			}
-			if openFence != nil {
-				continue
-			}
-			trimmed := strings.TrimSpace(rawLine)
-			if trimmed == "" {
-				inConstraintList = false
-				continue
-			}
-
-			if inConstraintList {
-				if body, ok := stripBulletPrefix(trimmed); ok && body != "" {
-					for _, sub := range splitInlineMixedBullets(body) {
-						subBody, _ := stripBulletPrefix(sub)
-						if subBody == "" {
-							continue
-						}
-						q := maskQuotedSpansForLine(subBody)
-						trig := strings.TrimSpace(q.toMatchText(q.masked))
-						if trig == "" {
-							continue
-						}
-						if hasExplicitProhibition(trig, subBody) || transcript.ClassifyInstructionKind(trig) != transcript.InstructionGeneral {
-							tier1 = append(tier1, subBody)
-						} else {
-							tier2 = append(tier2, subBody)
-						}
-					}
-					continue
-				}
-				inConstraintList = false
-			}
-
-			lineMask := maskQuotedSpansForLine(trimmed)
-			if strings.HasPrefix(trimmed, "#") ||
-				strings.HasSuffix(trimmed, ":") ||
-				strings.HasSuffix(trimmed, "：") ||
-				strings.HasSuffix(trimmed, ":**") ||
-				strings.HasSuffix(trimmed, "：**") {
-				triggerLine := strings.TrimSpace(lineMask.toTriggerText(lineMask.masked))
-				if isConstraintListHeader(triggerLine) {
-					inConstraintList = true
-					continue
-				}
-			}
-
-			for _, sub := range splitInlineMixedBullets(lineMask.masked) {
-				subClean, _ := stripBulletPrefix(sub)
-				for _, maskedSeg := range splitMaskedLineSentences(subClean) {
-					trig := strings.TrimSpace(lineMask.toMatchText(maskedSeg))
-					if trig == "" {
-						continue
-					}
-					hasProhib := (hasNonASCII(trig) && reProhibitionZH.MatchString(trig)) || reProhibitionEN.MatchString(trig)
-					if hasProhib {
-						orig := strings.TrimSpace(lineMask.toOriginalText(maskedSeg))
-						if orig == "" {
-							continue
-						}
-						if hasObjectClue(orig) {
-							tier1 = append(tier1, orig)
-							continue
-						}
-						kind := transcript.ClassifyInstructionKind(trig)
-						if kind == transcript.InstructionRestriction ||
-							kind == transcript.InstructionRevocation ||
-							kind == transcript.InstructionScope {
-							tier1 = append(tier1, orig)
-						}
-						continue
-					}
-					kind := transcript.ClassifyInstructionKind(trig)
-					if kind == transcript.InstructionRestriction ||
-						kind == transcript.InstructionRevocation ||
-						kind == transcript.InstructionScope {
-						orig := strings.TrimSpace(lineMask.toOriginalText(maskedSeg))
-						if orig != "" {
-							tier1 = append(tier1, orig)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	combined := make([]string, 0, len(tier1)+len(tier2))
-	combined = append(combined, tier1...)
-	combined = append(combined, tier2...)
-	slices.Reverse(combined)
-	out := cleanStringList(combined, maxConstraints)
-	slices.Reverse(out)
-	return out
 }
 
 var (

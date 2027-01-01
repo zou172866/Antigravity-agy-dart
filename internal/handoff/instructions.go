@@ -57,7 +57,7 @@ type RecoveryDecision struct {
 	ReleaseType string
 }
 
-// ConstraintsResult extends ExtractUserConstraints with omission/authority metadata.
+// ConstraintsResult holds extractUserConstraints output with omission/authority metadata.
 type ConstraintsResult struct {
 	Rules               []string
 	Incomplete          bool

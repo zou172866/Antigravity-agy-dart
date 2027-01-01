@@ -196,10 +196,10 @@ func TestExtractUserConstraints_MultiBacktickAndMixedBullets(t *testing.T) {
 		"1. Never commit secrets 2) Avoid `exec.Command` directly",
 		"```go\n// Do not extract from code fence\n```",
 	}
-	got := ExtractUserConstraints(texts)
+	got := extractUserConstraints(texts, false, false).Rules
 	joined := strings.Join(got, "\n")
 
-	if strings.Contains(joined, "example string only") {
+	if strings.Contains(joined, "example string") || strings.Contains(joined, "go.mod") {
 		t.Fatalf("backtick-masked example should not be extracted as constraint: %v", got)
 	}
 	if strings.Contains(joined, "code fence") {
@@ -213,9 +213,9 @@ func TestExtractUserConstraints_MultiBacktickAndMixedBullets(t *testing.T) {
 
 	huge := strings.Repeat("`a` ", 4000) + "Do not break linear time."
 	start := time.Now()
-	_ = ExtractUserConstraints([]string{huge})
+	_ = extractUserConstraints([]string{huge}, false, false)
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("ExtractUserConstraints took too long (%v) on large input", elapsed)
+		t.Fatalf("extractUserConstraints took too long (%v) on large input", elapsed)
 	}
 }
 
