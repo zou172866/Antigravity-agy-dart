@@ -84,8 +84,11 @@ func (u *mcpUpdater) enabled() bool {
 		return false
 	}
 	cfg := config.Load(u.env)
+	// Only eligible MCP installations default to on. Keep explicit settings
+	// and the dashboard's independent opt-in default.
+	install := cfg.SourceOf("autoUpdateInstall") == config.SourceDefault || cfg.AutoUpdateInstall
 	info, err := os.Stat(u.exe)
-	return err == nil && os.SameFile(u.original, info) && cfg.ConfigError == "" && cfg.AutoUpdateCheck && cfg.AutoUpdateInstall
+	return err == nil && os.SameFile(u.original, info) && cfg.ConfigError == "" && cfg.AutoUpdateCheck && install
 }
 
 func (u *mcpUpdater) check(ctx context.Context, opts ...update.Option) bool {

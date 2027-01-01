@@ -29,13 +29,16 @@ func TestMCPUpdateFixedPath(t *testing.T) {
 			return nil, errors.New("offline")
 		}))
 	}
+	seedMigration(t, config.ConfigPath(env), `{"autoUpdateInstall":false}`)
 	check()
 	seedMigration(t, config.ConfigPath(env), `{"autoUpdateInstall":true,"autoUpdateCheck":false}`)
 	check()
 	if calls != 0 {
-		t.Fatal("network request without consent")
+		t.Fatal("network request after opt-out")
 	}
-	seedMigration(t, config.ConfigPath(env), `{"autoUpdateInstall":true}`)
+	if err := os.Remove(config.ConfigPath(env)); err != nil {
+		t.Fatal(err)
+	}
 	check()
 	first := calls
 	check()
@@ -64,8 +67,8 @@ func TestMCPRuntimeUpdate(t *testing.T) {
 			t.Fatal(err)
 		}
 		l, _ := ResolveLayout(env, opts)
-		if newMCPUpdater(env, string(l.Bin)) == nil {
-			t.Fatal("missing shared updater")
+		if u := newMCPUpdater(env, string(l.Bin)); u == nil || !u.enabled() {
+			t.Fatal("expected shared runtime updates by default")
 		}
 		patch := filepath.Join(env.Home(), ".dsh", "profiles", "work", "cordis.patch.yml")
 		toml := filepath.Join(env.Home(), ".codex", "config.toml")
