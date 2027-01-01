@@ -273,16 +273,12 @@ func TestFormalHandoffIsland(t *testing.T) {
 				s := maps.Clone(ok)
 				s["anchors"] = M{"confirmed": false}
 				bad = append(bad, s)
-				legacy := maps.Clone(ok)
-				delete(legacy, "handoffPrompt")
-				if iw.ResolvePromptFromHandoff(legacy, a, state.IsZh()).Status != iw.PromptStatusLegacyCompat {
-					t.Fatal("legacy")
+				missing := maps.Clone(ok)
+				delete(missing, "handoffPrompt")
+				if got := iw.ResolvePromptFromHandoff(missing, a, state.IsZh()); got.Status != iw.PromptStatusInvalidOrMissing || got.Text != "" {
+					t.Fatalf("missing handoffPrompt resolved to %+v", got)
 				}
-				finish(start(btn), legacy)
-				if len(writes) != 1 || writes[0] == "" {
-					t.Fatal("legacy clipboard")
-				}
-				writes = nil
+				bad = append(bad, missing)
 			}
 			for n, s := range bad {
 				finish(start(btn), s)
