@@ -215,7 +215,7 @@ type mcpClient struct {
 func startContextMCP(bin string, env []string, dir string) (*mcpClient, error) {
 	cmd := exec.Command(bin, "mcp", "context")
 	cmd.Dir = dir
-	cmd.Env = env
+	cmd.Env = append(env, "ANTIGRAVITY_WORKSPACE_ROOT="+dir)
 	inW, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -298,7 +298,8 @@ func (c *mcpClient) request(method string, params any) (json.RawMessage, int, er
 
 func (c *mcpClient) callResume(cwd, sessionID string) (map[string]any, int, error) {
 	raw, wireLen, err := c.request("tools/call", map[string]any{
-		"name": "ctx_resume",
+		"name":  "ctx_resume",
+		"_meta": map[string]any{"conversationId": sessionID},
 		"arguments": map[string]any{
 			"cwd":       cwd,
 			"sessionId": sessionID,
@@ -338,6 +339,9 @@ func (c *mcpClient) callResume(cwd, sessionID string) (map[string]any, int, erro
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &parsed); err != nil {
 		return nil, wireLen, fmt.Errorf("ctx_resume text is not valid JSON: %w", err)
+	}
+	if parsed["readOnly"] == true {
+		return nil, wireLen, fmt.Errorf("ctx_resume returned a read-only result for the current session")
 	}
 	return parsed, wireLen, nil
 }
@@ -1110,12 +1114,17 @@ func checkRandomizedLifecycle(bin, tmp string, seed uint32, steps int) error {
 			if res["sessionId"] != conv {
 				return fmt.Errorf("step %d ctx_resume sessionId=%v, want %s", i, res["sessionId"], conv)
 			}
+			receipt, err := json.Marshal(res)
+			if err != nil {
+				return fmt.Errorf("step %d marshal ctx_resume receipt: %w", i, err)
+			}
 			r, err := runHook(s.bin, "post-tool-use", map[string]any{
 				"conversationId": conv,
 				"cwd":            s.ws,
+				"tool_response":  string(receipt),
 				"toolCall": map[string]any{
 					"name": "ctx_resume",
-					"args": map[string]any{"cwd": s.ws},
+					"args": map[string]any{"cwd": s.ws, "sessionId": conv},
 				},
 			}, s.env, s.ws)
 			if err != nil || assertHookWire("post-tool-use", r) != nil {
