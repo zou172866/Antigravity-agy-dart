@@ -629,10 +629,10 @@ func TestSSRFIPsAndFetch(t *testing.T) {
 		}
 	}
 
-	if _, _, err := ValidateFetchTarget(context.Background(), "file:///etc/passwd", false); err == nil {
+	if _, _, err := validateFetchTargetWithLookup(context.Background(), "file:///etc/passwd", false, nil); err == nil {
 		t.Errorf("expected file:// to be blocked")
 	}
-	if _, _, err := ValidateFetchTarget(context.Background(), "http://[::ffff:127.0.0.1]/", false); err == nil {
+	if _, _, err := validateFetchTargetWithLookup(context.Background(), "http://[::ffff:127.0.0.1]/", false, nil); err == nil {
 		t.Errorf("expected ::ffff:127.0.0.1 to be blocked")
 	}
 

@@ -46,7 +46,7 @@ func ParsePowerShell(cmd string) ShellAnalysis {
 	}
 
 	topSingle := len(stmts) == 1
-	for stmtIdx, stmt := range stmts {
+	for _, stmt := range stmts {
 		pipeSc := psScanner{s: stmt}
 		pipeStages := pipeSc.splitPipes()
 		if pipeSc.err != "" && out.ParseError == "" {
@@ -65,7 +65,7 @@ func ParsePowerShell(cmd string) ShellAnalysis {
 					}
 				}
 			}
-			stage, stErr := lexPSStage(rawStage, stmtIdx, pipeIdx, n > 1, down, hasDownSummary, topSingle && n == 1)
+			stage, stErr := lexPSStage(rawStage, n > 1, down, hasDownSummary, topSingle && n == 1)
 			if stErr != "" {
 				if out.ParseError == "" {
 					out.ParseError = stErr
@@ -75,7 +75,6 @@ func ParsePowerShell(cmd string) ShellAnalysis {
 			if !stage.Inspectable {
 				out.Inspectable = false
 			}
-			out.HasDynSubst = out.HasDynSubst || stage.HasDynSubst
 			out.Stages = append(out.Stages, stage)
 		}
 	}
@@ -102,7 +101,7 @@ func (sc *psScanner) skipWS() {
 
 // readDblQuote scans a PowerShell double-quoted string starting at sc.s[sc.i] == '"'.
 // Only backtick (`) escapes inside double quotes — never backslash (\).
-func (sc *psScanner) readDblQuote() (decoded string, nested []NestedCmd, insp, dyn, pexp bool) {
+func (sc *psScanner) readDblQuote() (decoded string, nested []NestedCmd, insp, dyn bool) {
 	insp = true
 	sc.i++ // opening '"'
 	var b strings.Builder
@@ -125,7 +124,7 @@ func (sc *psScanner) readDblQuote() (decoded string, nested []NestedCmd, insp, d
 		}
 		if ch == '"' {
 			sc.i++
-			return b.String(), nested, insp, dyn, pexp
+			return b.String(), nested, insp, dyn
 		}
 		if ch == '$' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '(' {
 			start := sc.i
@@ -145,7 +144,6 @@ func (sc *psScanner) readDblQuote() (decoded string, nested []NestedCmd, insp, d
 		}
 		if ch == '$' && sc.i+1 < len(sc.s) && (isIdentChar(sc.s[sc.i+1], true) || sc.s[sc.i+1] == '{') {
 			raw, known := sc.readVarRef()
-			pexp = true
 			if !known {
 				insp = false
 			}
@@ -156,7 +154,7 @@ func (sc *psScanner) readDblQuote() (decoded string, nested []NestedCmd, insp, d
 		sc.i++
 	}
 	sc.setErr("unterminated PowerShell double-quoted string")
-	return b.String(), nested, false, dyn, pexp
+	return b.String(), nested, false, dyn
 }
 
 // readSglQuote scans a PowerShell single-quoted string starting at sc.s[sc.i] == '\”.
@@ -380,13 +378,12 @@ func (sc *psScanner) readWord(stopChars string, stopRedir bool) (ShellWord, []Ne
 		switch {
 		case ch == '"':
 			word.Quoted = true
-			dec, subN, insp, dyn, pexp := sc.readDblQuote()
+			dec, subN, insp, dyn := sc.readDblQuote()
 			b.WriteString(dec)
 			if !insp {
 				word.Inspectable = false
 			}
 			word.HasDynSubst = word.HasDynSubst || dyn
-			word.HasParamExp = word.HasParamExp || pexp
 			nested = append(nested, subN...)
 		case ch == '\'':
 			word.Quoted = true
@@ -427,7 +424,6 @@ func (sc *psScanner) readWord(stopChars string, stopRedir bool) (ShellWord, []Ne
 			}
 		case ch == '$' && sc.i+1 < len(sc.s) && (isIdentChar(sc.s[sc.i+1], true) || sc.s[sc.i+1] == '{'):
 			raw, known := sc.readVarRef()
-			word.HasParamExp = true
 			if !known {
 				word.Inspectable = false
 			}
@@ -463,26 +459,21 @@ func (sc *psScanner) tryReadRedir() (ShellRedir, []NestedCmd, bool) {
 	}
 	tw, nested := sc.readWord(" \t\r\n;|", false)
 	sr := ShellRedir{
-		Op:       op,
 		Fd:       fd,
 		Target:   tw,
-		IsStderr: fd == "2",
 		IsStdout: fd != "2" && (op == ">" || op == ">>"),
 	}
 	return sr, nested, true
 }
 
-func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPipes []string, hasDownSummary, standalone bool) (ShellStage, string) {
+func lexPSStage(rawStage string, inPipe bool, downstreamPipes []string, hasDownSummary, standalone bool) (ShellStage, string) {
 	stage := ShellStage{
 		Raw:                    rawStage,
-		Shell:                  ShellPowerShell,
 		Inspectable:            true,
 		InPipeline:             inPipe,
-		PipeIndex:              pipeIdx,
 		PipeStages:             downstreamPipes,
 		HasOuterSummaryLimiter: hasDownSummary,
 		Standalone:             standalone,
-		StatementIndex:         stmtIdx,
 	}
 	downstreamTail := ""
 	if len(downstreamPipes) > 0 {
@@ -491,7 +482,6 @@ func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPi
 
 	s := strings.TrimSpace(rawStage)
 	if len(s) >= 2 && ((s[0] == '&' && s[1] != '&') || (s[0] == '.' && strings.IndexByte(" \t{", s[1]) >= 0)) {
-		stage.HasCallOp = true
 		s = strings.TrimLeft(s[1:], " \t\r\n")
 	}
 
@@ -720,7 +710,7 @@ func parsePSHashtableEntries(inner string) ([]string, bool) {
 					return nil, false
 				}
 			} else {
-				keyRaw, _, _, _, _ = ks.readDblQuote()
+				keyRaw, _, _, _ = ks.readDblQuote()
 				if ks.err != "" {
 					return nil, false
 				}

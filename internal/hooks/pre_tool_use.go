@@ -8,6 +8,7 @@ import (
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/security"
 	"agy-dart/internal/store"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -130,11 +131,7 @@ func (preToolUseHandler) Fast(rt *Runtime, c Call) Step[PreToolVerdict] {
 			return Continue[PreToolVerdict]()
 		}
 		if res := inspectShellDump(rt, c, cmd, nil); res.needDBForWarn {
-			display := res.warnDisplay
-			if display == "" {
-				display = string(res.warnAbs)
-			}
-			return ContinueFailClosed(Deny(fmt.Sprintf("[agy-dart sensitive-file] Sensitive file guard warning could not be verified (database unavailable) for '%s' (%s); failing closed.", display, res.warnReason)))
+			return ContinueFailClosed(res.verdict)
 		} else if res.blocked {
 			if !rt.Config.StallWatchdog || !rt.DBExists() {
 				return Done(res.verdict)
@@ -230,7 +227,7 @@ func handleCommandSlow(rt *Runtime, c Call, db *store.DB) PreToolVerdict {
 		recordHookEvent(db, c, "interception", "run_command", "command_guard", "", false, 0, int64(len(res.verdict.reason)))
 		return res.verdict
 	} else if res.needDBForWarn {
-		return Deny(fmt.Sprintf("[agy-dart sensitive-file] Sensitive file guard warning could not be verified (database unavailable) for '%s' (%s); failing closed.", res.warnDisplay, res.warnReason))
+		return res.verdict
 	}
 	if v, ok := maybeRunCommandAsyncRewrite(rt, c, cmd); ok {
 		return v
@@ -353,18 +350,14 @@ type shellDumpContext struct {
 
 type shellDumpResult struct {
 	blocked       bool
-	verdict       PreToolVerdict
 	needDBForWarn bool
-	warnAbs       pathutil.Abs
-	warnDisplay   string
-	warnReason    string
+	verdict       PreToolVerdict
 }
 
 func (r shellDumpResult) active() bool { return r.blocked || r.needDBForWarn }
 
 type dumpTarget struct {
 	raw         string
-	value       string
 	inspectable bool
 }
 
@@ -382,11 +375,6 @@ func applyChdirDirs(base string, dirs []string) string {
 		}
 	}
 	return cur
-}
-
-func maybeShellDumpDeny(rt *Runtime, c Call, cmd string) (PreToolVerdict, bool) {
-	res := inspectShellDump(rt, c, cmd, nil)
-	return res.verdict, res.blocked
 }
 
 func inspectShellDump(rt *Runtime, c Call, cmd string, db *store.DB) (res shellDumpResult) {
@@ -649,7 +637,7 @@ func extractDumpTargetsFromStage(args []security.ShellWord, redirs []security.Sh
 				if flagName, inlineVal, hasColon := strings.Cut(low, ":"); hasColon && len(flagName) > 1 {
 					if psPathFlags[flagName] && inlineVal != "" {
 						rawInline := t[len(flagName)+1:]
-						targets = append(targets, dumpTarget{raw: rawInline, value: rawInline, inspectable: w.Inspectable})
+						targets = append(targets, dumpTarget{raw: rawInline, inspectable: w.Inspectable})
 					}
 					continue
 				}
@@ -674,7 +662,7 @@ func extractDumpTargetsFromStage(args []security.ShellWord, redirs []security.Sh
 		if rawVal == "" {
 			rawVal = w.Raw
 		}
-		targets = append(targets, dumpTarget{raw: rawVal, value: t, inspectable: w.Inspectable})
+		targets = append(targets, dumpTarget{raw: rawVal, inspectable: w.Inspectable})
 	}
 
 	for _, r := range redirs {
@@ -683,7 +671,7 @@ func extractDumpTargetsFromStage(args []security.ShellWord, redirs []security.Sh
 			if rawVal == "" {
 				rawVal = r.Target.Raw
 			}
-			targets = append(targets, dumpTarget{raw: rawVal, value: r.Target.Value, inspectable: r.Target.Inspectable})
+			targets = append(targets, dumpTarget{raw: rawVal, inspectable: r.Target.Inspectable})
 		}
 	}
 	return targets
@@ -714,18 +702,14 @@ func checkSensitiveCandidates(
 		if strings.ContainsAny(rawTarget, "*?") {
 			for _, absPat := range cands {
 				if sens, reason := security.DetectSensitiveFile(string(absPat)); sens {
-					if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, absPat, rawTarget, reason, trigger); res.active() {
+					if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, rawTarget, reason, trigger); res.active() {
 						return res
 					}
 				}
 				if matches, err := filepath.Glob(string(absPat)); err == nil {
 					for _, match := range matches {
 						if sens, reason := detectSensitiveResolved(match); sens {
-							matchAbs := pathutil.Abs(match)
-							if mp, mErr := pathutil.Resolve(effectiveCwd, match); mErr == nil {
-								matchAbs = mp
-							}
-							if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, matchAbs, rawTarget, reason, trigger); res.active() {
+							if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, rawTarget, reason, trigger); res.active() {
 								return res
 							}
 						}
@@ -736,18 +720,14 @@ func checkSensitiveCandidates(
 		}
 		if checkUnresolved {
 			if sens, reason := security.DetectSensitiveFile(clean); sens {
-				absPath := pathutil.Abs(clean)
-				if len(cands) > 0 {
-					absPath = cands[0]
-				}
-				if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, absPath, clean, reason, trigger); res.active() {
+				if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, clean, reason, trigger); res.active() {
 					return res
 				}
 			}
 		}
 		for _, absPath := range cands {
 			if sens, reason := detectSensitiveResolved(string(absPath)); sens {
-				if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, absPath, clean, reason, trigger); res.active() {
+				if res := sensitiveGuardVerdict(rt, sessionID, confirmScope, db, clean, reason, trigger); res.active() {
 					return res
 				}
 			}
@@ -760,7 +740,7 @@ func conservativeSensitiveCheck(rt *Runtime, effectiveCwd, sessionID string, con
 	if g := guardMode(rt); g != "deny" && g != "warn" {
 		return shellDumpResult{}
 	}
-	tokens := expandConservativeEnvSplitTokens(security.ExtractConservativeTokens(rawText))
+	tokens := security.ExtractConservativeTokens(rawText)
 	return checkSensitiveCandidates(rt, effectiveCwd, sessionID, confirmScope, "cat", trigger, tokens, true, db)
 }
 
@@ -877,7 +857,7 @@ func conservativeDumpCheck(rt *Runtime, effectiveCwd, rawText string, parentCtx 
 	if parentCtx.isScalarOutput || parentCtx.isOuterLimitedPipe || stageTailLimited || hasBoundedPipeLimiter(stripQuotedLiterals(rawText)) {
 		return shellDumpResult{}
 	}
-	tokens := expandConservativeEnvSplitTokens(security.ExtractConservativeTokens(rawText))
+	tokens := security.ExtractConservativeTokens(rawText)
 	dumpIdx, dumpVerb := -1, ""
 	for i, tok := range tokens {
 		if v, ok := classifyDumpVerb(tok); ok {
@@ -906,28 +886,6 @@ func conservativeDumpCheck(rt *Runtime, effectiveCwd, rawText string, parentCtx 
 		}
 	}
 	return shellDumpResult{}
-}
-
-// expandConservativeEnvSplitTokens also splits GNU `env -S` `\_` space escapes so
-// conservative scanning sees individual tokens inside `env -S 'cat\_big.log'`.
-func expandConservativeEnvSplitTokens(tokens []string) []string {
-	var out []string
-	seen := make(map[string]bool, len(tokens))
-	add := func(s string) {
-		if s = strings.TrimSpace(s); s != "" && !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	for _, tok := range tokens {
-		add(tok)
-		if strings.Contains(tok, `\_`) {
-			for _, part := range strings.Split(tok, `\_`) {
-				add(part)
-			}
-		}
-	}
-	return out
 }
 
 func lookupShellEnvVar(rt *Runtime, varName string, caseInsensitive bool) string {
@@ -981,22 +939,13 @@ func expandShellDumpPath(rt *Runtime, raw string) string {
 		return joinTail(homeDir(), m[1])
 	}
 	if m := envNamedPathRE.FindStringSubmatch(p); m != nil {
-		varName := firstNonEmpty(m[2], m[4], m[5])
+		varName := cmp.Or(m[2], m[4], m[5])
 		ci := runtime.GOOS == "windows" || m[1] != "" || m[3] != "" || m[5] != ""
 		if base := lookupShellEnvVar(rt, varName, ci); base != "" {
 			return joinTail(base, m[6])
 		}
 	}
 	return p
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // Missing files produce no dump only when the target is known before execution.
@@ -1006,7 +955,7 @@ func isConcretePowerShellPath(rt *Runtime, raw, expanded string) bool {
 	}
 	literal := psEnvPrefixRE.ReplaceAllStringFunc(strings.TrimSpace(raw), func(ref string) string {
 		m := psEnvPrefixRE.FindStringSubmatch(ref)
-		if base := lookupShellEnvVar(rt, firstNonEmpty(m[1], m[2]), true); base != "" {
+		if base := lookupShellEnvVar(rt, cmp.Or(m[1], m[2]), true); base != "" {
 			return base + m[3]
 		}
 		return ref
@@ -1020,18 +969,6 @@ func isConcretePowerShellPath(rt *Runtime, raw, expanded string) bool {
 		return strings.EqualFold(normLit, normExp)
 	}
 	return normLit == normExp
-}
-
-func unescapePOSIXBackslash(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
 }
 
 func resolveDumpTargetCandidates(cwdRaw, cleanTarget, verb string) []pathutil.Abs {
@@ -1056,13 +993,28 @@ func resolveDumpTargetCandidates(cwdRaw, cleanTarget, verb string) []pathutil.Ab
 			addUnique(alt)
 		}
 		if runtime.GOOS != "windows" || verb == "cat" {
-			addUnique(unescapePOSIXBackslash(cleanTarget))
+			addUnique(security.UnescapePOSIXBackslash(cleanTarget))
 		}
 	}
 	return out
 }
 
-func confirmOrDenyGuard(rt *Runtime, sessionID string, confirmScope pathutil.Abs, db *store.DB, warnAbs pathutil.Abs, warnDisplay, warnReason, denyMsg, warnMsg, dbErrSubject string) shellDumpResult {
+func checkSensitiveWarnConfirm(rt *Runtime, db *store.DB, sessionID string, scope pathutil.Abs, prefix, dbErrSubject, warnMsg string) (PreToolVerdict, bool) {
+	confirmKey := store.KeySensitiveReadConfirm(sessionID, scope)
+	prev, ok, err := store.GetMeta(db.Q, confirmKey)
+	if err != nil {
+		return Deny(fmt.Sprintf("%sSensitive file guard warning could not be verified (database error) for %s; failing closed.", prefix, dbErrSubject)), true
+	}
+	if !ok || rt.Now()-prev.Ts > defaultConfirmTTLMs {
+		if setErr := store.SetMeta(db.Q, confirmKey, store.Timed[int]{V: 1, Ts: rt.Now()}); setErr != nil {
+			return Deny(fmt.Sprintf("%sSensitive file guard warning could not be persisted (database error) for %s; failing closed.", prefix, dbErrSubject)), true
+		}
+		return Deny(warnMsg), true
+	}
+	return PreToolVerdict{}, false
+}
+
+func confirmOrDenyGuard(rt *Runtime, sessionID string, confirmScope pathutil.Abs, db *store.DB, warnDisplay, warnReason, denyMsg, warnMsg, dbErrSubject string) shellDumpResult {
 	guard := guardMode(rt)
 	if guard != "deny" && guard != "warn" {
 		return shellDumpResult{}
@@ -1071,37 +1023,32 @@ func confirmOrDenyGuard(rt *Runtime, sessionID string, confirmScope pathutil.Abs
 		return shellDumpResult{blocked: true, verdict: Deny(denyMsg)}
 	}
 	if db == nil {
-		return shellDumpResult{needDBForWarn: true, warnAbs: warnAbs, warnDisplay: warnDisplay, warnReason: warnReason}
-	}
-	confirmKey := store.KeySensitiveReadConfirm(sessionID, confirmScope)
-	prev, ok, err := store.GetMeta(db.Q, confirmKey)
-	if err != nil {
-		return shellDumpResult{blocked: true, verdict: Deny(fmt.Sprintf("[agy-dart sensitive-file] Sensitive file guard warning could not be verified (database error) for %s; failing closed.", dbErrSubject))}
-	}
-	if !ok || rt.Now()-prev.Ts > defaultConfirmTTLMs {
-		if setErr := store.SetMeta(db.Q, confirmKey, store.Timed[int]{V: 1, Ts: rt.Now()}); setErr != nil {
-			return shellDumpResult{blocked: true, verdict: Deny(fmt.Sprintf("[agy-dart sensitive-file] Sensitive file guard warning could not be persisted (database error) for %s; failing closed.", dbErrSubject))}
+		return shellDumpResult{
+			needDBForWarn: true,
+			verdict:       Deny(fmt.Sprintf("[agy-dart sensitive-file] Sensitive file guard warning could not be verified (database unavailable) for '%s' (%s); failing closed.", warnDisplay, warnReason)),
 		}
-		return shellDumpResult{blocked: true, verdict: Deny(warnMsg)}
+	}
+	if v, blocked := checkSensitiveWarnConfirm(rt, db, sessionID, confirmScope, "[agy-dart sensitive-file] ", dbErrSubject, warnMsg); blocked {
+		return shellDumpResult{blocked: true, verdict: v}
 	}
 	return shellDumpResult{}
 }
 
-func sensitiveGuardVerdict(rt *Runtime, sessionID string, confirmScope pathutil.Abs, db *store.DB, absPath pathutil.Abs, displayTarget, reason, trigger string) shellDumpResult {
+func sensitiveGuardVerdict(rt *Runtime, sessionID string, confirmScope pathutil.Abs, db *store.DB, displayTarget, reason, trigger string) shellDumpResult {
 	denyMsg := fmt.Sprintf("[agy-dart sensitive-file] Command references sensitive file '%s' (%s) via %s, blocked by AGY_DART_SENSITIVE_FILE_GUARD=deny.", displayTarget, reason, trigger)
 	if trigger == "file dump" {
 		denyMsg = fmt.Sprintf("[agy-dart sensitive-file] Command attempts to dump sensitive file '%s' (%s), blocked by AGY_DART_SENSITIVE_FILE_GUARD=deny.", displayTarget, reason)
 	}
 	warnMsg := fmt.Sprintf("[agy-dart sensitive-file] Sensitive file guard warning for '%s' (%s) via %s. Re-run the exact same command to confirm.", displayTarget, reason, trigger)
 	dbErrSubj := fmt.Sprintf("'%s' (%s) via %s", displayTarget, reason, trigger)
-	return confirmOrDenyGuard(rt, sessionID, confirmScope, db, absPath, displayTarget, reason, denyMsg, warnMsg, dbErrSubj)
+	return confirmOrDenyGuard(rt, sessionID, confirmScope, db, displayTarget, reason, denyMsg, warnMsg, dbErrSubj)
 }
 
 func wrapperCapExceededResult(rt *Runtime, sessionID string, confirmScope pathutil.Abs, db *store.DB) shellDumpResult {
 	const reason = "Command exceeds wrapper/shell inspection depth limit and cannot be verified"
 	return confirmOrDenyGuard(
 		rt, sessionID, confirmScope, db,
-		pathutil.Abs("<wrapper-inspection-cap>"), "<wrapper-inspection-cap>", reason,
+		"<wrapper-inspection-cap>", reason,
 		"[agy-dart sensitive-file] "+reason+", blocked by AGY_DART_SENSITIVE_FILE_GUARD=deny.",
 		"[agy-dart sensitive-file] Sensitive file guard warning: "+reason+". Re-run the exact same command to confirm.",
 		"uninspectable command",

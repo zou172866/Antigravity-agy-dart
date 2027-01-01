@@ -162,10 +162,6 @@ func defaultLookup(ctx context.Context, host string) ([]net.IP, error) {
 	return ips, nil
 }
 
-func ValidateFetchTarget(ctx context.Context, rawURL string, allowPrivate bool) (*url.URL, []net.IP, error) {
-	return validateFetchTargetWithLookup(ctx, rawURL, allowPrivate, nil)
-}
-
 func validateFetchTargetWithLookup(ctx context.Context, rawURL string, allowPrivate bool, lookup func(context.Context, string) ([]net.IP, error)) (*url.URL, []net.IP, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {

@@ -24,16 +24,13 @@ type ShellWord struct {
 	Inspectable bool   // False if word contains CmdSubst, ProcSubst, ANSI-C, dynamic expansion, or parse error
 	HasDynSubst bool   // True if word contains CmdSubst ($(...), `...`) or ProcSubst (<(...), >(...))
 	HasANSIC    bool   // True if word contains Bash ANSI-C $'...' quoting
-	HasParamExp bool   // True if word contains parameter expansion ($var, ${var})
 }
 
 // ShellRedir represents an I/O redirection attached to a shell stage.
 type ShellRedir struct {
-	Op          string
 	Fd          string
 	Target      ShellWord
 	IsStdout    bool
-	IsStderr    bool
 	IsInputFile bool
 }
 
@@ -52,20 +49,15 @@ type NestedCmd struct {
 // ShellStage represents one command invocation in a statement or pipeline.
 type ShellStage struct {
 	Raw                    string
-	Shell                  Shell
 	Args                   []ShellWord
-	Assigns                []string
 	Redirs                 []ShellRedir
 	Inspectable            bool
 	HasDynSubst            bool
 	HasANSIC               bool
-	HasCallOp              bool
 	InPipeline             bool
-	PipeIndex              int
 	PipeStages             []string
 	HasOuterSummaryLimiter bool
 	Standalone             bool
-	StatementIndex         int
 	Nested                 []NestedCmd
 	IsCD                   bool
 	CDTarget               string
@@ -78,8 +70,6 @@ type ShellAnalysis struct {
 	Stages      []ShellStage
 	Inspectable bool
 	ParseError  string
-	HasDynSubst bool
-	HasANSIC    bool
 }
 
 // WrapperStripResult holds the outcome of stripping linear command wrappers
@@ -348,7 +338,6 @@ func ParseBash(cmd string) ShellAnalysis {
 		for _, st := range file.Stmts {
 			if st != nil {
 				w.walkStmt(st, nil, topSingle, 0)
-				w.stmtSeq++
 			}
 		}
 	}
@@ -359,10 +348,9 @@ func ParseBash(cmd string) ShellAnalysis {
 }
 
 type bashWalker struct {
-	src     string
-	out     *ShellAnalysis
-	stmtSeq int
-	nodes   int
+	src   string
+	out   *ShellAnalysis
+	nodes int
 }
 
 func isNilNode(n syntax.Node) bool {
@@ -414,7 +402,6 @@ func (w *bashWalker) walkStmts(stmts []*syntax.Stmt, downstreamPipes []string, d
 	for _, s := range stmts {
 		if s != nil {
 			w.walkStmt(s, downstreamPipes, false, depth)
-			w.stmtSeq++
 		}
 	}
 }
@@ -457,7 +444,7 @@ func (w *bashWalker) walkStmt(stmt *syntax.Stmt, downstreamPipes []string, stand
 				}
 				down = append(down, downstreamPipes...)
 				if call, ok := ps.Cmd.(*syntax.CallExpr); ok && call != nil {
-					w.walkCallStage(ps, call, i, len(stages) > 1, down, standalone && len(stages) == 1, depth+1)
+					w.walkCallStage(ps, call, len(stages) > 1, down, standalone && len(stages) == 1, depth+1)
 				} else {
 					w.walkStmt(ps, down, standalone && len(stages) == 1, depth+1)
 				}
@@ -466,7 +453,6 @@ func (w *bashWalker) walkStmt(stmt *syntax.Stmt, downstreamPipes []string, stand
 		}
 		if c.X != nil {
 			w.walkStmt(c.X, nil, false, depth+1)
-			w.stmtSeq++
 		}
 		if c.Y != nil {
 			w.walkStmt(c.Y, downstreamPipes, false, depth+1)
@@ -474,7 +460,7 @@ func (w *bashWalker) walkStmt(stmt *syntax.Stmt, downstreamPipes []string, stand
 
 	case *syntax.CallExpr:
 		if c != nil {
-			w.walkCallStage(stmt, c, 0, len(downstreamPipes) > 0, downstreamPipes, standalone, depth+1)
+			w.walkCallStage(stmt, c, len(downstreamPipes) > 0, downstreamPipes, standalone, depth+1)
 		}
 		return
 
@@ -504,23 +490,20 @@ func (w *bashWalker) walkStmt(stmt *syntax.Stmt, downstreamPipes []string, stand
 			if n == stmt.Cmd {
 				return true
 			}
+			if stmts, ok := substNodeStmts(n); ok {
+				w.emitSubstStage(stmts, n)
+				return false
+			}
 			switch x := n.(type) {
 			case *syntax.Stmt:
 				w.walkStmt(x, downstreamPipes, false, depth+1)
-				w.stmtSeq++
 				return false
 			case *syntax.Word:
 				w.inspectStandaloneWord(x, depth+1)
 				return false
-			case *syntax.CmdSubst:
-				w.emitSubstStage(x.Stmts, x)
-				return false
-			case *syntax.ProcSubst:
-				w.emitSubstStage(x.Stmts, x)
-				return false
 			case *syntax.SglQuoted:
 				if x.Dollar {
-					w.appendStage(ShellStage{Raw: w.rawNode(x), Shell: ShellPosix, HasANSIC: true, StatementIndex: w.stmtSeq})
+					w.appendStage(ShellStage{Raw: w.rawNode(x), HasANSIC: true})
 				}
 				return false
 			}
@@ -543,26 +526,19 @@ func flattenBashPipeline(stmt *syntax.Stmt) []*syntax.Stmt {
 	return []*syntax.Stmt{stmt}
 }
 
-func (w *bashWalker) walkCallStage(stmt *syntax.Stmt, call *syntax.CallExpr, pipeIdx int, inPipe bool, downstreamPipes []string, standalone bool, depth int) {
+func (w *bashWalker) walkCallStage(stmt *syntax.Stmt, call *syntax.CallExpr, inPipe bool, downstreamPipes []string, standalone bool, depth int) {
 	stage := ShellStage{
-		Raw:            w.rawNode(stmt),
-		Shell:          ShellPosix,
-		Inspectable:    true,
-		InPipeline:     inPipe,
-		PipeIndex:      pipeIdx,
-		PipeStages:     downstreamPipes,
-		Standalone:     standalone,
-		StatementIndex: w.stmtSeq,
+		Raw:         w.rawNode(stmt),
+		Inspectable: true,
+		InPipeline:  inPipe,
+		PipeStages:  downstreamPipes,
+		Standalone:  standalone,
 	}
 
 	for _, a := range call.Assigns {
-		if a == nil {
-			continue
+		if a != nil {
+			w.scanNodeIntoStage(a, &stage, depth+1)
 		}
-		if raw := w.rawNode(a); raw != "" {
-			stage.Assigns = append(stage.Assigns, raw)
-		}
-		w.scanNodeIntoStage(a, &stage, depth+1)
 	}
 
 	for _, word := range call.Args {
@@ -607,14 +583,34 @@ func mergeWordIntoStage(stage *ShellStage, sw ShellWord, nested []NestedCmd) {
 	stage.Nested = append(stage.Nested, nested...)
 }
 
+func substNodeStmts(n syntax.Node) ([]*syntax.Stmt, bool) {
+	switch x := n.(type) {
+	case *syntax.CmdSubst:
+		return x.Stmts, true
+	case *syntax.ProcSubst:
+		return x.Stmts, true
+	default:
+		return nil, false
+	}
+}
+
+func (w *bashWalker) appendSubstNested(dst *[]NestedCmd, stmts []*syntax.Stmt) {
+	if inner := w.formatStmts(stmts); inner != "" {
+		*dst = append(*dst, NestedCmd{Command: inner, Shell: ShellPosix, FromSubst: true})
+	}
+}
+
+func (w *bashWalker) recordWordSubst(sw *ShellWord, nested *[]NestedCmd, stmts []*syntax.Stmt) {
+	sw.Inspectable, sw.HasDynSubst = false, true
+	w.appendSubstNested(nested, stmts)
+}
+
 func (w *bashWalker) emitRedirOnlyStage(stmt *syntax.Stmt, downstreamPipes []string, standalone bool, depth int) {
 	stage := ShellStage{
-		Raw:            w.rawNode(stmt),
-		Shell:          ShellPosix,
-		Inspectable:    true,
-		Standalone:     standalone,
-		PipeStages:     downstreamPipes,
-		StatementIndex: w.stmtSeq,
+		Raw:         w.rawNode(stmt),
+		Inspectable: true,
+		Standalone:  standalone,
+		PipeStages:  downstreamPipes,
 	}
 	w.collectRedirs(stmt.Redirs, &stage, depth+1)
 	if !stage.Inspectable || len(stage.Nested) > 0 || len(stage.Redirs) > 0 {
@@ -623,10 +619,8 @@ func (w *bashWalker) emitRedirOnlyStage(stmt *syntax.Stmt, downstreamPipes []str
 }
 
 func (w *bashWalker) emitSubstStage(stmts []*syntax.Stmt, node syntax.Node) {
-	stage := ShellStage{Raw: w.rawNode(node), Shell: ShellPosix, HasDynSubst: true, StatementIndex: w.stmtSeq}
-	if inner := w.formatStmts(stmts); inner != "" {
-		stage.Nested = []NestedCmd{{Command: inner, Shell: ShellPosix, FromSubst: true}}
-	}
+	stage := ShellStage{Raw: w.rawNode(node), HasDynSubst: true}
+	w.appendSubstNested(&stage.Nested, stmts)
 	w.appendStage(stage)
 }
 
@@ -637,14 +631,12 @@ func (w *bashWalker) inspectStandaloneWord(word *syntax.Word, depth int) {
 	sw, nested := w.evalWord(word, depth+1)
 	if !sw.Inspectable || len(nested) > 0 {
 		w.appendStage(ShellStage{
-			Raw:            sw.Raw,
-			Shell:          ShellPosix,
-			Args:           []ShellWord{sw},
-			Inspectable:    sw.Inspectable,
-			HasDynSubst:    sw.HasDynSubst,
-			HasANSIC:       sw.HasANSIC,
-			Nested:         nested,
-			StatementIndex: w.stmtSeq,
+			Raw:         sw.Raw,
+			Args:        []ShellWord{sw},
+			Inspectable: sw.Inspectable,
+			HasDynSubst: sw.HasDynSubst,
+			HasANSIC:    sw.HasANSIC,
+			Nested:      nested,
 		})
 	}
 }
@@ -655,21 +647,19 @@ func (w *bashWalker) scanNodeIntoStage(node syntax.Node, stage *ShellStage, dept
 		return
 	}
 	w.safeWalk(node, func(n syntax.Node) bool {
+		if stmts, ok := substNodeStmts(n); ok {
+			stage.Inspectable, stage.HasDynSubst = false, true
+			w.appendSubstNested(&stage.Nested, stmts)
+			return false
+		}
 		switch x := n.(type) {
 		case *syntax.Word:
 			sw, nested := w.evalWord(x, depth+1)
 			mergeWordIntoStage(stage, sw, nested)
 			return false
-		case *syntax.CmdSubst:
-			w.recordSubstIntoStage(stage, x.Stmts)
-			return false
-		case *syntax.ProcSubst:
-			w.recordSubstIntoStage(stage, x.Stmts)
-			return false
 		case *syntax.SglQuoted:
 			if x.Dollar {
-				stage.Inspectable = false
-				stage.HasANSIC = true
+				stage.Inspectable, stage.HasANSIC = false, true
 			}
 			return false
 		}
@@ -679,20 +669,11 @@ func (w *bashWalker) scanNodeIntoStage(node syntax.Node, stage *ShellStage, dept
 
 func (w *bashWalker) scanSubtreeSubst(node syntax.Node, sw *ShellWord, nested *[]NestedCmd) {
 	w.safeWalk(node, func(n syntax.Node) bool {
-		switch x := n.(type) {
-		case *syntax.CmdSubst:
-			sw.Inspectable, sw.HasDynSubst = false, true
-			if inner := w.formatStmts(x.Stmts); inner != "" {
-				*nested = append(*nested, NestedCmd{Command: inner, Shell: ShellPosix, FromSubst: true})
-			}
+		if stmts, ok := substNodeStmts(n); ok {
+			w.recordWordSubst(sw, nested, stmts)
 			return false
-		case *syntax.ProcSubst:
-			sw.Inspectable, sw.HasDynSubst = false, true
-			if inner := w.formatStmts(x.Stmts); inner != "" {
-				*nested = append(*nested, NestedCmd{Command: inner, Shell: ShellPosix, FromSubst: true})
-			}
-			return false
-		case *syntax.SglQuoted:
+		}
+		if x, ok := n.(*syntax.SglQuoted); ok {
 			if x.Dollar {
 				sw.Inspectable, sw.HasANSIC = false, true
 			}
@@ -702,20 +683,12 @@ func (w *bashWalker) scanSubtreeSubst(node syntax.Node, sw *ShellWord, nested *[
 	})
 }
 
-func (w *bashWalker) recordSubstIntoStage(stage *ShellStage, stmts []*syntax.Stmt) {
-	stage.Inspectable = false
-	stage.HasDynSubst = true
-	if inner := w.formatStmts(stmts); inner != "" {
-		stage.Nested = append(stage.Nested, NestedCmd{Command: inner, Shell: ShellPosix, FromSubst: true})
-	}
-}
-
 func (w *bashWalker) collectRedirs(redirs []*syntax.Redirect, stage *ShellStage, depth int) {
 	for _, r := range redirs {
 		if r == nil {
 			continue
 		}
-		sr := ShellRedir{Op: r.Op.String()}
+		var sr ShellRedir
 		if r.N != nil {
 			sr.Fd = r.N.Value
 		}
@@ -735,10 +708,7 @@ func (w *bashWalker) collectRedirs(redirs []*syntax.Redirect, stage *ShellStage,
 		case syntax.RdrIn, syntax.RdrInOut:
 			sr.IsInputFile = true
 		case syntax.RdrOut, syntax.AppOut, syntax.RdrClob:
-			sr.IsStderr = sr.Fd == "2"
 			sr.IsStdout = sr.Fd == "" || sr.Fd == "1"
-		case syntax.DplOut:
-			sr.IsStderr = sr.Fd == "2"
 		case syntax.RdrAll, syntax.AppAll, syntax.RdrAllClob, syntax.AppAllClob:
 			sr.IsStdout = true
 		}
@@ -750,8 +720,6 @@ func (w *bashWalker) appendStage(stage ShellStage) {
 	if !stage.Inspectable {
 		w.out.Inspectable = false
 	}
-	w.out.HasDynSubst = w.out.HasDynSubst || stage.HasDynSubst
-	w.out.HasANSIC = w.out.HasANSIC || stage.HasANSIC
 	w.out.Stages = append(w.out.Stages, stage)
 }
 
@@ -789,12 +757,10 @@ func (w *bashWalker) evalWordPart(part syntax.WordPart, inDblQuote bool, b *stri
 	if isNilNode(part) {
 		return
 	}
-	addSubst := func(stmts []*syntax.Stmt) {
-		sw.Inspectable, sw.HasDynSubst = false, true
+	if stmts, ok := substNodeStmts(part); ok {
 		b.WriteString(w.rawNode(part))
-		if inner := w.formatStmts(stmts); inner != "" {
-			*nested = append(*nested, NestedCmd{Command: inner, Shell: ShellPosix, FromSubst: true})
-		}
+		w.recordWordSubst(sw, nested, stmts)
+		return
 	}
 	switch p := part.(type) {
 	case *syntax.Lit:
@@ -820,16 +786,11 @@ func (w *bashWalker) evalWordPart(part syntax.WordPart, inDblQuote bool, b *stri
 			w.evalWordPart(dp, true, b, sw, nested, depth)
 		}
 	case *syntax.ParamExp:
-		sw.HasParamExp = true
 		b.WriteString(w.rawNode(p))
 		if !isSimpleKnownEnvParamExp(p) {
 			sw.Inspectable = false
 		}
 		w.scanSubtreeSubst(p, sw, nested)
-	case *syntax.CmdSubst:
-		addSubst(p.Stmts)
-	case *syntax.ProcSubst:
-		addSubst(p.Stmts)
 	case *syntax.ArithmExp:
 		sw.Inspectable = false
 		b.WriteString(w.rawNode(p))
@@ -942,19 +903,18 @@ func (w *bashWalker) salvageOnParseError(cmd string) {
 		if err != nil || subFile == nil {
 			continue
 		}
-		subW := &bashWalker{src: part, out: w.out, stmtSeq: w.stmtSeq + 1, nodes: w.nodes}
+		subW := &bashWalker{src: part, out: w.out, nodes: w.nodes}
 		for _, st := range subFile.Stmts {
 			raw := subW.rawNode(st)
 			if st == nil || (raw != "" && seen[raw]) {
 				continue
 			}
 			subW.walkStmt(st, nil, false, 0)
-			subW.stmtSeq++
 			if raw != "" {
 				seen[raw] = true
 			}
 		}
-		w.stmtSeq, w.nodes = subW.stmtSeq, subW.nodes
+		w.nodes = subW.nodes
 	}
 }
 
@@ -1053,8 +1013,22 @@ func DecodeANSIC(s string) string {
 	return b.String()
 }
 
+// UnescapePOSIXBackslash strips one layer of POSIX backslash escapes from s.
+func UnescapePOSIXBackslash(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // ExtractConservativeTokens extracts candidate file/path tokens from raw command text
 // when structured parsing is incomplete, uninspectable, or degraded via panic recovery.
+// It also splits GNU `env -S` `\_` space escapes so nested targets stay visible.
 func ExtractConservativeTokens(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -1062,10 +1036,18 @@ func ExtractConservativeTokens(raw string) []string {
 	decoded := decodeInlineANSICLiterals(raw)
 	var out []string
 	seen := make(map[string]bool)
-	add := func(tok string) {
+	addOne := func(tok string) {
 		if tok = strings.TrimSpace(tok); tok != "" && !seen[tok] {
 			seen[tok] = true
 			out = append(out, tok)
+		}
+	}
+	add := func(tok string) {
+		addOne(tok)
+		if strings.Contains(tok, `\_`) {
+			for _, part := range strings.Split(tok, `\_`) {
+				addOne(part)
+			}
 		}
 	}
 	emit := func(cand string) {
@@ -1079,14 +1061,7 @@ func ExtractConservativeTokens(raw string) []string {
 				add(dec)
 			}
 			if !isWinPathBackslashContext(trimmed) {
-				var u strings.Builder
-				for j := 0; j < len(trimmed); j++ {
-					if trimmed[j] == '\\' && j+1 < len(trimmed) {
-						j++
-					}
-					u.WriteByte(trimmed[j])
-				}
-				if s := u.String(); s != trimmed {
+				if s := UnescapePOSIXBackslash(trimmed); s != trimmed {
 					add(s)
 				}
 			}

@@ -52,18 +52,7 @@ func containsASCIIFold(s, lowerNeedle string) bool {
 		if c != first && c != firstUpper {
 			continue
 		}
-		matched := true
-		for j := 1; j < n; j++ {
-			sc := s[i+j]
-			if sc >= 'A' && sc <= 'Z' {
-				sc += 32
-			}
-			if sc != lowerNeedle[j] {
-				matched = false
-				break
-			}
-		}
-		if matched {
+		if equalASCIIFold(s[i+1:i+n], lowerNeedle[1:]) {
 			return true
 		}
 	}

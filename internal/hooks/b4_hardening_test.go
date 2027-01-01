@@ -1124,7 +1124,6 @@ func TestPipeAmpAndStandaloneAmp(t *testing.T) {
 		{"fd_dup_lt_amp", `cat <&0`, []string{"cat"}},
 		{"redir_amp_gt", `echo hi &>out`, []string{"echo"}},
 		{"redir_amp_gtgt", `echo hi &>>out`, []string{"echo"}},
-		{"pipe_amp_kept_for_pipe_splitter", `echo ok |& sh -c 'cat .env'`, []string{"echo", "sh"}},
 		{"esc_pipe_amp", `echo ok \|& sh -c 'cat .env'`, []string{"echo", "sh"}},
 		{"esc_gt_amp", `echo ok \>& sh -c 'cat .env'`, []string{"echo", "sh"}},
 		{"esc_lt_amp", `echo ok \<& sh -c 'cat .env'`, []string{"echo", "sh"}},

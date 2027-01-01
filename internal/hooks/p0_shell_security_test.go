@@ -13,6 +13,30 @@ import (
 	"agy-dart/internal/store"
 )
 
+func newShellGuardTestEnv(ws, dbPath, guard string) config.MapEnv {
+	return config.MapEnv{
+		Vars: map[string]string{
+			"AGY_DART_DB_PATH":                dbPath,
+			"AGY_DART_SENSITIVE_FILE_GUARD":   guard,
+			"AGY_DART_DISABLE_STALL_WATCHDOG": "1",
+			"AGY_DART_DISABLE_CLI_FILTER":     "1",
+		},
+		HomeDir: ws,
+		CwdDir:  ws,
+	}
+}
+
+func runCommandHookPayload(convID, ws, cmd string) map[string]any {
+	return map[string]any{
+		"conversationId": convID,
+		"cwd":            ws,
+		"toolCall": map[string]any{
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": cmd},
+		},
+	}
+}
+
 // TestShellSecurityMatrix12Combinations covers all 12 combinations of:
 //
 //	{SensitiveFileGuard: off, warn, deny} × {Inspectable: true, false} × {sensitive target hit, large dump hit}
@@ -33,7 +57,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 		name           string
 		guard          string
 		inspectable    bool
-		targetKind     string
 		cmd            string
 		wantStrike1    string
 		wantStrike2    string // optional: checked when non-empty (warn mode)
@@ -48,7 +71,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "off_inspectable_true_sensitive",
 			guard:          "off",
 			inspectable:    true,
-			targetKind:     "sensitive",
 			cmd:            `cat .env`,
 			wantStrike1:    "allow",
 			wantZeroSQLite: true,
@@ -57,7 +79,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "off_inspectable_true_large_dump",
 			guard:          "off",
 			inspectable:    true,
-			targetKind:     "large_dump",
 			cmd:            `cat big.log`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -67,7 +88,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "off_inspectable_false_sensitive",
 			guard:          "off",
 			inspectable:    false,
-			targetKind:     "sensitive",
 			cmd:            `cat $(printf .env) | head -n 5`,
 			wantStrike1:    "allow",
 			wantZeroSQLite: true,
@@ -76,7 +96,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "off_inspectable_false_large_dump",
 			guard:          "off",
 			inspectable:    false,
-			targetKind:     "large_dump",
 			cmd:            `cat $'big.log'`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -88,7 +107,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "warn_inspectable_true_sensitive",
 			guard:          "warn",
 			inspectable:    true,
-			targetKind:     "sensitive",
 			cmd:            `cat .env`,
 			wantStrike1:    "deny",
 			wantStrike2:    "allow",
@@ -99,7 +117,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "warn_inspectable_true_large_dump",
 			guard:          "warn",
 			inspectable:    true,
-			targetKind:     "large_dump",
 			cmd:            `cat big.log`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -109,7 +126,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "warn_inspectable_false_sensitive",
 			guard:          "warn",
 			inspectable:    false,
-			targetKind:     "sensitive",
 			cmd:            `cat $(printf .env) | head -n 5`,
 			wantStrike1:    "deny",
 			wantStrike2:    "allow",
@@ -120,7 +136,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "warn_inspectable_false_large_dump",
 			guard:          "warn",
 			inspectable:    false,
-			targetKind:     "large_dump",
 			cmd:            `cat $'big.log'`,
 			wantStrike1:    "deny",
 			wantStrike2:    "deny",
@@ -134,7 +149,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "deny_inspectable_true_sensitive",
 			guard:          "deny",
 			inspectable:    true,
-			targetKind:     "sensitive",
 			cmd:            `cat .env`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -144,7 +158,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "deny_inspectable_true_large_dump",
 			guard:          "deny",
 			inspectable:    true,
-			targetKind:     "large_dump",
 			cmd:            `cat big.log`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -154,7 +167,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "deny_inspectable_false_sensitive",
 			guard:          "deny",
 			inspectable:    false,
-			targetKind:     "sensitive",
 			cmd:            `cat $(printf .env)`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -164,7 +176,6 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			name:           "deny_inspectable_false_large_dump",
 			guard:          "deny",
 			inspectable:    false,
-			targetKind:     "large_dump",
 			cmd:            `cat $'big.log'`,
 			wantStrike1:    "deny",
 			wantZeroSQLite: true,
@@ -184,24 +195,8 @@ func TestShellSecurityMatrix12Combinations(t *testing.T) {
 			}
 
 			dbPath := filepath.Join(t.TempDir(), "ctx.db")
-			env := config.MapEnv{
-				Vars: map[string]string{
-					"AGY_DART_DB_PATH":                dbPath,
-					"AGY_DART_SENSITIVE_FILE_GUARD":   tc.guard,
-					"AGY_DART_DISABLE_STALL_WATCHDOG": "1",
-					"AGY_DART_DISABLE_CLI_FILTER":     "1",
-				},
-				HomeDir: ws,
-				CwdDir:  ws,
-			}
-			payload := map[string]any{
-				"conversationId": "conv-matrix-" + tc.name,
-				"cwd":            ws,
-				"toolCall": map[string]any{
-					"name": "run_command",
-					"args": map[string]any{"CommandLine": tc.cmd},
-				},
-			}
+			env := newShellGuardTestEnv(ws, dbPath, tc.guard)
+			payload := runCommandHookPayload("conv-matrix-"+tc.name, ws, tc.cmd)
 
 			code, out, errStr := runHookJSON(t, PreToolUse, payload, env)
 			m1 := assertSingleJSONLineZeroStderr(t, code, out, errStr)
@@ -260,24 +255,7 @@ func TestP0SecurityVectorsAndBenignComplexDevCommands(t *testing.T) {
 	run := func(guard, cmd string) (map[string]any, string) {
 		t.Helper()
 		dbPath := filepath.Join(t.TempDir(), "ctx.db")
-		env := config.MapEnv{
-			Vars: map[string]string{
-				"AGY_DART_DB_PATH":                dbPath,
-				"AGY_DART_SENSITIVE_FILE_GUARD":   guard,
-				"AGY_DART_DISABLE_STALL_WATCHDOG": "1",
-				"AGY_DART_DISABLE_CLI_FILTER":     "1",
-			},
-			HomeDir: ws,
-			CwdDir:  ws,
-		}
-		code, out, errStr := runHookJSON(t, PreToolUse, map[string]any{
-			"conversationId": "conv-p0",
-			"cwd":            ws,
-			"toolCall": map[string]any{
-				"name": "run_command",
-				"args": map[string]any{"CommandLine": cmd},
-			},
-		}, env)
+		code, out, errStr := runHookJSON(t, PreToolUse, runCommandHookPayload("conv-p0", ws, cmd), newShellGuardTestEnv(ws, dbPath, guard))
 		return assertSingleJSONLineZeroStderr(t, code, out, errStr), dbPath
 	}
 
@@ -365,24 +343,7 @@ func TestShellInspectPanicRecoveryDegradesFailClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "ctx.db")
-			env := config.MapEnv{
-				Vars: map[string]string{
-					"AGY_DART_DB_PATH":                dbPath,
-					"AGY_DART_SENSITIVE_FILE_GUARD":   tc.guard,
-					"AGY_DART_DISABLE_STALL_WATCHDOG": "1",
-					"AGY_DART_DISABLE_CLI_FILTER":     "1",
-				},
-				HomeDir: ws,
-				CwdDir:  ws,
-			}
-			code, out, errStr := runHookJSON(t, PreToolUse, map[string]any{
-				"conversationId": "conv-panic-" + tc.name,
-				"cwd":            ws,
-				"toolCall": map[string]any{
-					"name": "run_command",
-					"args": map[string]any{"CommandLine": tc.cmd},
-				},
-			}, env)
+			code, out, errStr := runHookJSON(t, PreToolUse, runCommandHookPayload("conv-panic-"+tc.name, ws, tc.cmd), newShellGuardTestEnv(ws, dbPath, tc.guard))
 			m := assertSingleJSONLineZeroStderr(t, code, out, errStr)
 			if m["decision"] != tc.want {
 				t.Fatalf("%s: expected decision=%q (never fail-open {}), got %v", tc.name, tc.want, m)
@@ -404,42 +365,19 @@ func TestWarnModeFailClosedOnDBOpenOrQueryFailure(t *testing.T) {
 	// 1. Unopenable DB path (a directory cannot be opened as a SQLite file):
 	//    warn mode MUST return decision=deny (Fail-Closed), never Fail-Open `{}`.
 	unopenableDBDir := t.TempDir()
-	envBadDB := config.MapEnv{
-		Vars: map[string]string{
-			"AGY_DART_DB_PATH":                unopenableDBDir,
-			"AGY_DART_SENSITIVE_FILE_GUARD":   "warn",
-			"AGY_DART_DISABLE_STALL_WATCHDOG": "1",
-			"AGY_DART_DISABLE_CLI_FILTER":     "1",
-		},
-		HomeDir: ws,
-		CwdDir:  ws,
-	}
+	envBadDB := newShellGuardTestEnv(ws, unopenableDBDir, "warn")
 
 	for _, tc := range []struct {
 		name    string
 		payload map[string]any
 	}{
 		{
-			name: "run_command_cat_env",
-			payload: map[string]any{
-				"conversationId": "conv-warn-bad-db-cmd",
-				"cwd":            ws,
-				"toolCall": map[string]any{
-					"name": "run_command",
-					"args": map[string]any{"CommandLine": `cat .env`},
-				},
-			},
+			name:    "run_command_cat_env",
+			payload: runCommandHookPayload("conv-warn-bad-db-cmd", ws, `cat .env`),
 		},
 		{
-			name: "run_command_cmd_subst_env",
-			payload: map[string]any{
-				"conversationId": "conv-warn-bad-db-subst",
-				"cwd":            ws,
-				"toolCall": map[string]any{
-					"name": "run_command",
-					"args": map[string]any{"CommandLine": `cat $(printf .env) | head -n 5`},
-				},
-			},
+			name:    "run_command_cmd_subst_env",
+			payload: runCommandHookPayload("conv-warn-bad-db-subst", ws, `cat $(printf .env) | head -n 5`),
 		},
 		{
 			name: "read_file_env",

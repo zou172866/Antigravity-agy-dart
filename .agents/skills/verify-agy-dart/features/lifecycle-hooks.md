@@ -45,7 +45,7 @@ Preconditions:
 
 - Never omit `HOME`, `USERPROFILE`, `AGY_DART_DB_PATH`, or `AGY_DART_CONFIG_PATH` (and strip `AGY_DART_FILTERS_PATH` via `AGY_DART_*`) when invoking hooks or `cli-filter` manually, or `agy-dart` may read/write `~/.agy-dart/`.
 - `cli-filter --b64` only decodes URL-safe base64 (`RawURLEncoding`/`URLEncoding`) when prefixed with `b:`; unprefixed `--b64` uses standard base64 and fails with exit code `2` on `-` or `_` characters.
-- `Get-Content med.txt,med2.txt` denies via the unresolvable-path fallback (`extractFileDumpTargets` does not split on commas); cumulative multi-file byte summing requires whitespace-separated paths (`cat med.txt med2.txt`).
+- `Get-Content med.txt,med2.txt` is split on commas by the PowerShell parser (`internal/security/shell_ps.go`) for cumulative multi-file byte summing (or denies via the unresolvable-path fallback when those optional fixture files are absent); POSIX `cat` requires whitespace-separated paths (`cat med.txt med2.txt`).
 - There is no `pre-compact` hook subcommand; compaction detection and `[agy-dart post-compact anchor]` injection live inside `agy-dart hook pre-invocation` (and in `dsh/plugin.mjs` for DSH hosts, though `dsh/recovery.mjs` is absent on pure-Go so the dynamic import fails open).
 - The `AGENTS.md` `0-SQLite` fast allow only runs when `SensitiveFileGuard` is empty or `"off"`.
 - `hook` subcommands intentionally silence `stderr` and fail open (`{}` or `{"decision":"allow"}`) on malformed input.

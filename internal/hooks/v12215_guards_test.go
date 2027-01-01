@@ -28,22 +28,22 @@ func TestMissingConcretePowerShellReadAllowedAndDynamicDenied(t *testing.T) {
 	}
 	c := Call{CwdRaw: ws}
 
-	if _, blocked := maybeShellDumpDeny(rt, c, `Get-Content "`+missingFile+`"`); blocked {
+	if inspectShellDump(rt, c, `Get-Content "`+missingFile+`"`, nil).blocked {
 		t.Fatalf("expected standalone missing concrete PowerShell Get-Content to be allowed")
 	}
-	if _, blocked := maybeShellDumpDeny(rt, c, `Get-Content "$env:LOCALAPPDATA\missing.log"`); blocked {
+	if inspectShellDump(rt, c, `Get-Content "$env:LOCALAPPDATA\missing.log"`, nil).blocked {
 		t.Fatalf("expected standalone missing $env:LOCALAPPDATA concrete path to be allowed")
 	}
-	if _, blocked := maybeShellDumpDeny(rt, c, `Get-Content "`+missingFile+`"; Get-Content "`+existingBig+`"`); !blocked {
+	if !inspectShellDump(rt, c, `Get-Content "`+missingFile+`"; Get-Content "`+existingBig+`"`, nil).blocked {
 		t.Fatalf("expected multi-statement command containing big file to be denied")
 	}
-	if _, blocked := maybeShellDumpDeny(rt, c, `Get-Content "`+ws+`\missing*.log"`); !blocked {
+	if !inspectShellDump(rt, c, `Get-Content "`+ws+`\missing*.log"`, nil).blocked {
 		t.Fatalf("expected wildcard missing read to stay denied")
 	}
-	if _, blocked := maybeShellDumpDeny(rt, c, `Get-Content "$unknownVar\missing.log"`); !blocked {
+	if !inspectShellDump(rt, c, `Get-Content "$unknownVar\missing.log"`, nil).blocked {
 		t.Fatalf("expected dynamic PowerShell variable read to stay denied")
 	}
-	if _, blocked := maybeShellDumpDeny(rt, c, `Get-Content "%APPDATA%\missing.log"`); !blocked {
+	if !inspectShellDump(rt, c, `Get-Content "%APPDATA%\missing.log"`, nil).blocked {
 		t.Fatalf("expected unset %%APPDATA%% read to stay denied fail-closed")
 	}
 }
@@ -62,13 +62,13 @@ func TestOuterSummaryLimiterScopedPerStatementAndStage(t *testing.T) {
 
 	// Trailing summary limiter on statement 2 must NOT exempt un-paged statement 1.
 	stmtLeak := `Get-ChildItem | ForEach-Object { Get-Content $_.FullName }; Write-Output ok | Measure-Object`
-	if _, blocked := maybeShellDumpDeny(rt, c, stmtLeak); !blocked {
+	if !inspectShellDump(rt, c, stmtLeak, nil).blocked {
 		t.Fatalf("summary limiter in second statement must not exempt first statement")
 	}
 
 	// Summary limiter on the SAME pipeline stage MUST still allow loop read.
 	samePipe := `Get-ChildItem | ForEach-Object { Get-Content $_.FullName } | Measure-Object`
-	if _, blocked := maybeShellDumpDeny(rt, c, samePipe); blocked {
+	if inspectShellDump(rt, c, samePipe, nil).blocked {
 		t.Fatalf("downstream summary limiter on same pipeline should allow bounded loop")
 	}
 

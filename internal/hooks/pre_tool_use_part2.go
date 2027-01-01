@@ -8,6 +8,7 @@ import (
 	"agy-dart/internal/textdiff"
 	"agy-dart/internal/utf8cap"
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -128,25 +129,19 @@ func handleReadSlow(rt *Runtime, c Call, db *store.DB) PreToolVerdict {
 		}
 	}
 
-	guard := strings.ToLower(strings.TrimSpace(rt.Config.SensitiveFileGuard))
+	guard := guardMode(rt)
 	if guard == "warn" || guard == "deny" {
 		if sens, reason := detectSensitiveResolved(string(abs)); sens {
+			subject := fmt.Sprintf("%s (%s)", filepath.Base(string(abs)), reason)
 			if guard == "deny" {
-				return Deny(fmt.Sprintf("Sensitive file guard blocked read of %s (%s).", filepath.Base(string(abs)), reason))
+				return Deny(fmt.Sprintf("Sensitive file guard blocked read of %s.", subject))
 			}
 			if db == nil {
-				return Deny(fmt.Sprintf("Sensitive file guard warning could not be verified (database unavailable) for %s (%s); failing closed.", filepath.Base(string(abs)), reason))
+				return Deny(fmt.Sprintf("Sensitive file guard warning could not be verified (database unavailable) for %s; failing closed.", subject))
 			}
-			confirmKey := store.KeySensitiveReadConfirm(string(c.ID.Session), abs)
-			prev, ok, err := store.GetMeta(db.Q, confirmKey)
-			if err != nil {
-				return Deny(fmt.Sprintf("Sensitive file guard warning could not be verified (database error) for %s (%s); failing closed.", filepath.Base(string(abs)), reason))
-			}
-			if !ok || rt.Now()-prev.Ts > defaultConfirmTTLMs {
-				if setErr := store.SetMeta(db.Q, confirmKey, store.Timed[int]{V: 1, Ts: rt.Now()}); setErr != nil {
-					return Deny(fmt.Sprintf("Sensitive file guard warning could not be persisted (database error) for %s (%s); failing closed.", filepath.Base(string(abs)), reason))
-				}
-				return Deny(fmt.Sprintf("Sensitive file guard warning for %s (%s). Re-run the exact same read to confirm.", filepath.Base(string(abs)), reason))
+			if v, blocked := checkSensitiveWarnConfirm(rt, db, string(c.ID.Session), abs, "", subject,
+				fmt.Sprintf("Sensitive file guard warning for %s. Re-run the exact same read to confirm.", subject)); blocked {
+				return v
 			}
 		}
 	}
@@ -220,6 +215,26 @@ func handleReadSlow(rt *Runtime, c Call, db *store.DB) PreToolVerdict {
 	return Allow()
 }
 
+func (rc readCtx) sessionStepContext() (stepIdx *int, turnSeq, ctxTokens *int64) {
+	if rc.call.Turn.HasStepIdx {
+		s := rc.call.Turn.StepIdx
+		stepIdx = &s
+	}
+	convID := cmp.Or(rc.call.ID.Direct, "default")
+	if ts, ok, err := store.GetMeta(rc.db.Q, store.KeyTurnSeq(convID)); err == nil && ok && ts.V >= 0 {
+		v := ts.V
+		turnSeq = &v
+	}
+	if rc.call.Turn.HasContextTokens && rc.call.Turn.ContextTokens > 0 {
+		v := rc.call.Turn.ContextTokens
+		ctxTokens = &v
+	} else if ct, ok, err := store.GetMeta(rc.db.Q, store.KeyCtxTokens(convID)); err == nil && ok && ct.V > 0 {
+		v := ct.V
+		ctxTokens = &v
+	}
+	return stepIdx, turnSeq, ctxTokens
+}
+
 func checkReadDedup(rc readCtx) (PreToolVerdict, bool) {
 	if !rc.rt.Config.ReadDedup || rc.skipDedup {
 		return PreToolVerdict{}, false
@@ -241,25 +256,7 @@ func checkReadDedup(rc readCtx) (PreToolVerdict, bool) {
 		MaxTurnGap:     int64(rc.rt.Config.ReadDedupMaxTurns),
 		MaxDeltaTokens: int64(rc.rt.Config.ReadDedupMaxDeltaTokens),
 	}
-	if rc.call.Turn.HasStepIdx {
-		s := rc.call.Turn.StepIdx
-		win.CurrentStepIdx = &s
-	}
-	convID := rc.call.ID.Direct
-	if convID == "" {
-		convID = "default"
-	}
-	if ts, ok, err := store.GetMeta(rc.db.Q, store.KeyTurnSeq(convID)); err == nil && ok && ts.V >= 0 {
-		v := ts.V
-		win.CurrentTurnSeq = &v
-	}
-	if rc.call.Turn.HasContextTokens && rc.call.Turn.ContextTokens > 0 {
-		v := rc.call.Turn.ContextTokens
-		win.CurrentContextTokens = &v
-	} else if ct, ok, err := store.GetMeta(rc.db.Q, store.KeyCtxTokens(convID)); err == nil && ok && ct.V > 0 {
-		v := ct.V
-		win.CurrentContextTokens = &v
-	}
+	win.CurrentStepIdx, win.CurrentTurnSeq, win.CurrentContextTokens = rc.sessionStepContext()
 	hit, err := rc.db.FindDuplicateRead(rk, win)
 	if err != nil || hit == nil {
 		return PreToolVerdict{}, false
@@ -573,28 +570,7 @@ func isExemptRead(exemptPaths, exemptExts []string, relPosix string) bool {
 
 func recordAllowedRead(rc readCtx) {
 	mtimeMs := float64(rc.info.ModTime().UnixMilli())
-	var readStep *int
-	if rc.call.Turn.HasStepIdx {
-		s := rc.call.Turn.StepIdx
-		readStep = &s
-	}
-	convID := rc.call.ID.Direct
-	if convID == "" {
-		convID = "default"
-	}
-	var readTurnSeq *int64
-	if ts, ok, err := store.GetMeta(rc.db.Q, store.KeyTurnSeq(convID)); err == nil && ok && ts.V >= 0 {
-		v := ts.V
-		readTurnSeq = &v
-	}
-	var readCtxTokens *int64
-	if rc.call.Turn.HasContextTokens && rc.call.Turn.ContextTokens > 0 {
-		v := rc.call.Turn.ContextTokens
-		readCtxTokens = &v
-	} else if ct, ok, err := store.GetMeta(rc.db.Q, store.KeyCtxTokens(convID)); err == nil && ok && ct.V > 0 {
-		v := ct.V
-		readCtxTokens = &v
-	}
+	readStep, readTurnSeq, readCtxTokens := rc.sessionStepContext()
 
 	if rc.hasRange && rc.endLine > 0 {
 		estBytes := rc.info.Size()

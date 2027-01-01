@@ -106,6 +106,10 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "docs", "escape.txt"), []byte("foo-bar\nfoo 1 bar 2 baz\nline:42:ok\nxyzAAA\nalpha\nbeta\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	wsWithEscape, err := index.BuildWorkspace(pathutil.Abs(dir), 32<<20)
+	if err != nil {
+		t.Fatalf("BuildWorkspace after escape.txt: %v", err)
+	}
 	for _, pat := range []struct {
 		pattern string
 		cs      bool
@@ -114,9 +118,14 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 		{`.*:\d+.*`, false},
 		{`[^a]+A+`, true},
 	} {
-		res, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: pat.pattern, CaseSensitive: pat.cs})
+		q := Query{Kind: KindRegex, Pattern: pat.pattern, CaseSensitive: pat.cs}
+		res, err := ColdSearch(dir, q)
 		if err != nil || res.TotalMatches == 0 {
-			t.Fatalf("normal regex %q should compile and match cleanly, got res=%+v err=%v", pat.pattern, res, err)
+			t.Fatalf("cold: normal regex %q should compile and match cleanly, got res=%+v err=%v", pat.pattern, res, err)
+		}
+		idxRes, err := RunIndexed(wsWithEscape, q)
+		if err != nil || idxRes.TotalMatches != res.TotalMatches {
+			t.Fatalf("indexed: normal regex %q mismatch: idx=%+v cold=%+v err=%v", pat.pattern, idxRes, res, err)
 		}
 	}
 	resEsc, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: `foo\-bar`, Multiline: true})

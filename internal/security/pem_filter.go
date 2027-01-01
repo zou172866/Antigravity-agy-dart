@@ -1,17 +1,12 @@
 package security
 
-import (
-	"agy-dart/internal/lazyre"
-	"bytes"
-)
+import "bytes"
 
 const (
 	pemBeginPrefix   = "-----BEGIN "
 	pemMaxBeginLen   = len(pemBeginPrefix) + 41 + len("PRIVATE KEY BLOCK-----")
 	pemRedactedLabel = "[REDACTED:PRIVATE_KEY]"
 )
-
-var pemOpeningRE = lazyre.New(`-----BEGIN ((?:[A-Z0-9 -]{1,40} )?PRIVATE KEY(?: BLOCK)?)-----`)
 
 type PEMStreamFilter struct {
 	closing    string
@@ -67,7 +62,7 @@ func (f *PEMStreamFilter) push(chunk string, final bool) []byte {
 			f.closing = ""
 			continue
 		}
-		loc := pemOpeningRE.FindStringSubmatchIndex(input[offset:])
+		loc := pemBeginRE.FindStringSubmatchIndex(input[offset:])
 		if loc != nil {
 			start := offset + loc[0]
 			end := offset + loc[1]
