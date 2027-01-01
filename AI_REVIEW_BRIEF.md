@@ -5,7 +5,7 @@
 <!-- AUTO:INTRO:END -->
 
 <!-- AUTO:META:START -->
-> **同步快照（由 `scripts/gen-review-brief.mjs` 自动维护）**：版本 `v1.22.18` · 核心追踪文件 106 个（合计 157,132 行） · 测试套件 156 个 / 1250 个用例 · 可运行 `node scripts/gen-review-brief.mjs --check` 检验零漂移。
+> **同步快照（由 `scripts/gen-review-brief.mjs` 自动维护）**：版本 `v1.22.18` · 核心追踪文件 106 个（合计 157,141 行） · 测试套件 156 个 / 1250 个用例 · 可运行 `node scripts/gen-review-brief.mjs --check` 检验零漂移。
 <!-- AUTO:META:END -->
 
 ---
@@ -188,7 +188,7 @@ flowchart TB
 | `scripts/retro-audit.mjs` | 1,879 | 跨会话双向复盘引擎 `npm run retro:audit`（devtools）：Stage A 本地 0-Token 只读扫描近期三端 Transcript、严格 `USER_INPUT` 纠偏隔离、工作区规则消融减法候选（`ablation_candidates`）与零纠偏多步 Skill 沉淀候选（`skill_candidates`）、强制脱敏、`<= 6 KB` 摘要与零外链离线 HTML 报告 |
 | `scripts/harness-audit.mjs` | 1,286 | 提示词与 Harness 消融静态体检 `agy-dart audit harness` / `npm run harness:audit`（devtools）：本地 0-LLM 只读扫描规则/Skill/Hook 中的泛化强调口号、悬空复查仪式、强制派工/每步审查、超长微步骤/臃肿文件与自相矛盾指令，内置安全/格式硬契约豁免与模型档位 Goldilocks 边界提示 |
 | `scripts/hook-bootstrap.mjs` | 76 | 安装和自更新共用的生命周期钩子启动命令生成器 |
-| `scripts/install.mjs` | 2,215 | 跨平台安装/卸载/模式切换/`doctor` 健康自检：消费 `scripts/package-manifest.json` 导出 `RUNTIME_FILES`（默认）与 `DEVTOOLS_FILES`（`--with-devtools`），校验 5 大 Hook 与 Watchdog 并输出生效配置 |
+| `scripts/install.mjs` | 2,224 | 跨平台安装/卸载/模式切换/`doctor` 健康自检：消费 `scripts/package-manifest.json` 导出 `RUNTIME_FILES`（默认）与 `DEVTOOLS_FILES`（`--with-devtools`），校验 5 大 Hook 与 Watchdog 并输出生效配置 |
 | `scripts/targets/index.mjs` | 494 | 多宿主安装/卸载/`doctor` 路由器与并发安全安装互斥锁（token + 新建宽限窗口 + `.reclaim` 失效锁回收） |
 | `scripts/targets/shared.mjs` | 317 | 多宿主共享运行时同步、托管文件哈希、退役清理与安装收据管理 |
 | `scripts/targets/antigravity.mjs` | 8 | Antigravity 宿主适配器：委派主安装器并透传子进程退出状态 |

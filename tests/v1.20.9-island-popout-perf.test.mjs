@@ -267,7 +267,10 @@ rl.on("line", (line) => {
   fs.writeFileSync(
     path.join(probeTarget, "hooks", "session-start.mjs"),
     `import fs from "node:fs";
-fs.appendFileSync(${JSON.stringify(seenLog)}, JSON.stringify({ role: "session-start", disableCC: process.env.AGY_DART_DISABLE_COMPILE_CACHE || "" }) + "\\n");
+import path from "node:path";
+const p = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+const srcFiles = p.cwd && fs.existsSync(path.join(p.cwd, "src")) ? fs.readdirSync(path.join(p.cwd, "src")).sort() : [];
+fs.appendFileSync(${JSON.stringify(seenLog)}, JSON.stringify({ role: "session-start", disableCC: process.env.AGY_DART_DISABLE_COMPILE_CACHE || "", sampleCwd: p.cwd || "", srcFiles }) + "\\n");
 console.log(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "ok" } }] }));
 `,
     "utf8"
@@ -295,7 +298,8 @@ console.log(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "ok
   fs.writeFileSync(
     probeBootScript,
     `import fs from "node:fs";
-fs.appendFileSync(${JSON.stringify(seenLog)}, JSON.stringify({ role: "hooks-bootstrap", disableCC: process.env.AGY_DART_DISABLE_COMPILE_CACHE || "" }) + "\\n");
+const p = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+fs.appendFileSync(${JSON.stringify(seenLog)}, JSON.stringify({ role: "hooks-bootstrap", disableCC: process.env.AGY_DART_DISABLE_COMPILE_CACHE || "", sampleCwd: p.cwd || "" }) + "\\n");
 console.log(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "boot-ok" } }] }));
 `,
     "utf8"
@@ -330,6 +334,12 @@ console.log(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "bo
   for (const row of seen) {
     assert.equal(row.disableCC, "1", `doctor child ${row.role} must receive AGY_DART_DISABLE_COMPILE_CACHE=1`);
   }
+  const ssRow = seen.find((r) => r.role === "session-start");
+  const bootRow = seen.find((r) => r.role === "hooks-bootstrap");
+  assert.ok(ssRow?.sampleCwd && ssRow.sampleCwd === bootRow?.sampleCwd, "doctor SessionStart checks must share lightweight temp sample dir");
+  assert.notEqual(path.resolve(ssRow.sampleCwd).toLowerCase(), path.resolve(probeTarget).toLowerCase(), "doctor SessionStart must not scan full targetDir");
+  assert.deepEqual(ssRow.srcFiles, ["a.js", "b.js", "util.js"]);
+  assert.equal(fs.existsSync(ssRow.sampleCwd), false, "doctor must clean up temp sample-workspace on exit");
 
   // Uninstall WITHOUT --purge preserves popout-profile
   const popoutRoot = path.join(fakeHome, ".agy-dart", "popout-profile");
