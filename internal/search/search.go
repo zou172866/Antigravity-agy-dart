@@ -152,6 +152,13 @@ type FileMatch struct {
 	Lines    []LineMatch `json:"lines,omitempty"`
 }
 
+func newFileMatch(file, encoding string, count int, lines []LineMatch) FileMatch {
+	if encoding == "utf-8" {
+		encoding = ""
+	}
+	return FileMatch{File: file, Count: count, Encoding: encoding, Lines: lines}
+}
+
 type Result struct {
 	Files        []FileMatch `json:"files"`
 	TotalMatches int         `json:"totalMatches"`
@@ -952,22 +959,15 @@ func RunIndexed(ws *index.Workspace, q Query) (Result, error) {
 		if cnt == 0 {
 			continue
 		}
-		enc := ""
-		if freshRec.Encoding != "" && freshRec.Encoding != "utf-8" {
-			enc = freshRec.Encoding
+		if summary && len(res.Files) >= maxResults {
+			res.Truncated = true
+			break
 		}
+		res.Files = append(res.Files, newFileMatch(rec.RelPosix, freshRec.Encoding, cnt, lines))
 		if summary {
-			if len(res.Files) >= maxResults {
-				res.Truncated = true
-				break
-			}
-			res.Files = append(res.Files, FileMatch{File: rec.RelPosix, Count: cnt, Encoding: enc})
 			continue
 		}
-		if fileTrunc {
-			res.Truncated = true
-		}
-		res.Files = append(res.Files, FileMatch{File: rec.RelPosix, Count: cnt, Encoding: enc, Lines: lines})
+		res.Truncated = res.Truncated || fileTrunc
 		res.TotalMatches += cnt
 		if res.TotalMatches >= maxResults {
 			res.Truncated = true
@@ -1093,15 +1093,12 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 				if cnt == 0 {
 					continue
 				}
-				enc := ""
-				if dec.Encoding != "" && dec.Encoding != "utf-8" {
-					enc = dec.Encoding
-				}
+				fm := newFileMatch(rel, dec.Encoding, cnt, lines)
 				mu.Lock()
 				hits = append(hits, hit{
 					idx:       idx,
 					mtime:     st.ModTime().UnixNano(),
-					fm:        FileMatch{File: rel, Count: cnt, Encoding: enc, Lines: lines},
+					fm:        fm,
 					truncated: fTrunc,
 				})
 				mu.Unlock()
@@ -1148,9 +1145,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 				fm.Lines[i].IsMatch = false
 			}
 		}
-		if h.truncated {
-			res.Truncated = true
-		}
+		res.Truncated = res.Truncated || h.truncated
 		res.Files = append(res.Files, fm)
 		res.TotalMatches += fm.Count
 	}
