@@ -2,6 +2,7 @@ package quota
 
 import (
 	"agy-dart/internal/lazyre"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -828,7 +829,7 @@ func ParseUsageOutput(rawStdout string, now time.Time) ParseResult {
 }
 
 func extractPoolBuckets(groups []rawGroup) (*Pool, *Pool) {
-	var gem, tp Pool
+	var gem, tp *Pool
 	for _, g := range groups {
 		for _, rb := range g.Buckets {
 			b := normalizeBucket(rb)
@@ -842,48 +843,40 @@ func extractPoolBuckets(groups []rawGroup) (*Pool, *Pool) {
 			if !is5h && !isWeekly {
 				continue
 			}
-			isGem := strings.HasPrefix(idLower, "gemini-") || isGeminiGroup(g.Name)
-			is3p := !isGem && (strings.HasPrefix(idLower, "3p-") || isThirdPartyGroup(g.Name))
-			if isGem {
-				if is5h && gem.FiveHour == nil {
-					gem.FiveHour = b
+			var pool *Pool
+			switch {
+			case strings.HasPrefix(idLower, "gemini-") || geminiGroupRE.MatchString(g.Name):
+				if gem == nil {
+					gem = &Pool{}
 				}
-				if isWeekly && gem.Weekly == nil {
-					gem.Weekly = b
+				pool = gem
+			case strings.HasPrefix(idLower, "3p-") || thirdPartyRE.MatchString(g.Name):
+				if tp == nil {
+					tp = &Pool{}
 				}
-			} else if is3p {
-				if is5h && tp.FiveHour == nil {
-					tp.FiveHour = b
-				}
-				if isWeekly && tp.Weekly == nil {
-					tp.Weekly = b
-				}
+				pool = tp
+			default:
+				continue
+			}
+			if is5h && pool.FiveHour == nil {
+				pool.FiveHour = b
+			}
+			if isWeekly && pool.Weekly == nil {
+				pool.Weekly = b
 			}
 		}
 	}
-	var gemOut, tpOut *Pool
-	if gem.FiveHour != nil || gem.Weekly != nil {
-		gemOut = &gem
-	}
-	if tp.FiveHour != nil || tp.Weekly != nil {
-		tpOut = &tp
-	}
-	return gemOut, tpOut
+	return gem, tp
 }
 
 func normalizeBucket(rb rawBucket) *Bucket {
-	var fracPtr *float64
-	if rb.RemainingFraction != nil {
-		fracPtr = rb.RemainingFraction
-	} else if rb.RemainingFracCam != nil {
-		fracPtr = rb.RemainingFracCam
-	}
+	fracPtr := cmp.Or(rb.RemainingFraction, rb.RemainingFracCam)
 	if fracPtr == nil || math.IsNaN(*fracPtr) || math.IsInf(*fracPtr, 0) {
 		return nil
 	}
 	frac := math.Max(0, math.Min(1, *fracPtr))
 	pctExact := math.Round(frac*1000) / 10
-	pct := int(math.Max(0, math.Min(100, math.Round(frac*100))))
+	pct := int(math.Round(frac * 100))
 
 	rawReset := strings.TrimSpace(rb.ResetTime)
 	if rawReset == "" {
@@ -947,9 +940,6 @@ var (
 	geminiGroupRE = lazyre.New(`(?i)\bgemini\b`)
 	thirdPartyRE  = lazyre.New(`(?i)\b(?:claude|gpt|3p|third[- ]?party|partner)\b`)
 )
-
-func isGeminiGroup(name string) bool     { return geminiGroupRE.MatchString(name) }
-func isThirdPartyGroup(name string) bool { return thirdPartyRE.MatchString(name) }
 
 func ResolveAgyBinary(env []string) string {
 	var pathVal string
