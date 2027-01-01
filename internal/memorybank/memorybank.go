@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -753,7 +752,6 @@ func (b *Bank) discoverMarkdownFiles() ([]discoveredFile, int, error) {
 	if st, err := os.Lstat(topicsDir); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
 		entries, err := os.ReadDir(topicsDir)
 		if err == nil {
-			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 			count := 0
 			for _, ent := range entries {
 				name := ent.Name()
@@ -823,7 +821,6 @@ func (b *Bank) Audit() (AuditReport, error) {
 		}
 		return rep, err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	for _, ent := range entries {
 		name := ent.Name()
@@ -836,14 +833,11 @@ func (b *Bank) Audit() (AuditReport, error) {
 			continue
 		}
 		matches := entryMetaRE.FindAllStringSubmatch(st.Body, -1)
-		seenFP := make(map[string]int, len(matches))
-		dups := 0
+		seenFP := make(map[string]struct{}, len(matches))
 		for _, m := range matches {
-			seenFP[m[1]]++
-			if seenFP[m[1]] > 1 {
-				dups++
-			}
+			seenFP[m[1]] = struct{}{}
 		}
+		dups := len(matches) - len(seenFP)
 		relHits := len(relativeTimeRE.FindAllString(st.Body, -1))
 		overQuota := st.Size > int64(b.maxTopicBytes)
 		if overQuota || dups > 0 {
@@ -886,7 +880,6 @@ func (b *Bank) Consolidate(dryRun bool) (ConsolidateReport, error) {
 		}
 		return rep, err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	for _, ent := range entries {
 		name := ent.Name()
