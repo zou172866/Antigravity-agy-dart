@@ -120,13 +120,12 @@ type CacheAuditReport struct {
 	SafetyAuditResult            *transcript.SafetyAuditResult `json:"safetyAudit,omitempty"`
 }
 
-func AuditCache(_ context.Context, env config.Env, opts CacheAuditOptions) (CacheAuditReport, error) {
+func resolveAuditWorkspace(env config.Env, explicit string) (config.Env, config.Snapshot, string) {
 	if env == nil {
 		env = config.OSEnv()
 	}
 	snap := config.Load(env)
-
-	wsDir := strings.TrimSpace(opts.WorkspaceDir)
+	wsDir := strings.TrimSpace(explicit)
 	if wsDir == "" {
 		wsDir = strings.TrimSpace(snap.DefaultCwd)
 	}
@@ -138,6 +137,11 @@ func AuditCache(_ context.Context, env config.Env, opts CacheAuditOptions) (Cach
 			wsDir = abs
 		}
 	}
+	return env, snap, wsDir
+}
+
+func AuditCache(_ context.Context, env config.Env, opts CacheAuditOptions) (CacheAuditReport, error) {
+	env, snap, wsDir := resolveAuditWorkspace(env, opts.WorkspaceDir)
 
 	cfgDir := strings.TrimSpace(opts.ConfigDir)
 	explicitCfgDir := cfgDir != ""
@@ -836,16 +840,7 @@ func mdCell(s string) string {
 }
 
 func formatBytesCompact(n int) string {
-	if n <= 0 {
-		return "0 B"
-	}
-	if n < 1024 {
-		return fmt.Sprintf("%d B", n)
-	}
-	if n < 1024*1024 {
-		return fmt.Sprintf("%.1f KB", float64(n)/1024.0)
-	}
-	return fmt.Sprintf("%.2f MB", float64(n)/(1024.0*1024.0))
+	return formatUnsignedBytes(int64(max(0, n)))
 }
 
 func appendHostBuiltinBaselineMarkdown(b *strings.Builder, hb *HostBuiltinBaseline) {
@@ -1041,25 +1036,8 @@ type MemoryAuditReport struct {
 }
 
 func AuditMemory(_ context.Context, env config.Env, opts MemoryAuditOptions) (MemoryAuditReport, error) {
-	if env == nil {
-		env = config.OSEnv()
-	}
-	snap := config.Load(env)
-
-	wsDir := strings.TrimSpace(opts.WorkspaceDir)
-	if wsDir == "" {
-		wsDir = strings.TrimSpace(snap.DefaultCwd)
-	}
-	if wsDir == "" {
-		wsDir = env.Cwd()
-	}
-	if wsDir != "" {
-		if abs, err := filepath.Abs(wsDir); err == nil {
-			wsDir = abs
-		}
-	}
-
-	snap = config.LoadWithWorkspace(env, wsDir)
+	env, _, wsDir := resolveAuditWorkspace(env, opts.WorkspaceDir)
+	snap := config.LoadWithWorkspace(env, wsDir)
 	memDir := strings.TrimSpace(opts.MemoryDir)
 	if memDir == "" {
 		memDir = strings.TrimSpace(snap.MemoryDir)
@@ -1169,29 +1147,7 @@ type transcriptCandidate struct {
 }
 
 func discoverTranscriptPaths(env config.Env, extraRoots []string, limit int) []string {
-	var roots []string
-	roots = append(roots, extraRoots...)
-	if env != nil {
-		if envDir, ok := env.Lookup("ANTIGRAVITY_GEMINI_DIR"); ok && strings.TrimSpace(envDir) != "" {
-			for _, sub := range []string{"antigravity", "antigravity-ide", "antigravity-cli"} {
-				roots = append(roots, filepath.Join(strings.TrimSpace(envDir), sub, "brain"))
-			}
-		}
-		if home := strings.TrimSpace(env.Home()); home != "" {
-			for _, sub := range []string{"antigravity", "antigravity-ide", "antigravity-cli"} {
-				roots = append(roots, filepath.Join(home, ".gemini", sub, "brain"))
-			}
-		}
-	}
-
-	relChoices := [][]string{
-		{".system_generated", "logs", "transcript.jsonl"},
-		{".system_generated", "transcript.jsonl"},
-		{"transcript.jsonl"},
-		{".system_generated", "logs", "transcript_full.jsonl"},
-		{".system_generated", "transcript_full.jsonl"},
-		{"transcript_full.jsonl"},
-	}
+	roots := append(slices.Clone(extraRoots), resolveRetroBrainRoots(env, nil)...)
 
 	seen := make(map[string]struct{})
 	var candidates []transcriptCandidate
@@ -1206,7 +1162,7 @@ func discoverTranscriptPaths(env config.Env, extraRoots []string, limit int) []s
 				continue
 			}
 			convDir := filepath.Join(root, ent.Name())
-			for _, segs := range relChoices {
+			for _, segs := range retroPreferredSubpaths {
 				cand := filepath.Join(append([]string{convDir}, segs...)...)
 				st, sErr := os.Stat(cand)
 				if sErr != nil || st.IsDir() {
