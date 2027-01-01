@@ -30,7 +30,6 @@ const (
 )
 
 type dirWatcher struct {
-	root      string
 	dirHandle windows.Handle
 	iocp      windows.Handle
 	pruned    map[string]struct{}
@@ -52,8 +51,7 @@ type dirWatcher struct {
 }
 
 func startDirWatcher(root pathutil.Abs) *dirWatcher {
-	raw := filepath.Clean(string(root))
-	openPath := raw
+	openPath := filepath.Clean(string(root))
 	if len(openPath) >= 248 && !strings.HasPrefix(openPath, `\\?\`) {
 		if strings.HasPrefix(openPath, `\\`) {
 			openPath = `\\?\UNC\` + openPath[2:]
@@ -84,7 +82,6 @@ func startDirWatcher(root pathutil.Abs) *dirWatcher {
 	}
 
 	w := &dirWatcher{
-		root:      raw,
 		dirHandle: h,
 		iocp:      iocp,
 		pruned:    ignore.Pruned(ignore.ProfileWalk),

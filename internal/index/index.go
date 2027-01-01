@@ -493,13 +493,7 @@ func buildWorkspaceInternal(root pathutil.Abs, budgetBytes int64, enableWatch bo
 		keepContent = false
 	}
 
-	workers := runtime.NumCPU()
-	if workers > 8 {
-		workers = 8
-	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers := min(8, max(1, runtime.NumCPU()))
 
 	validIndices := make([]int, 0, len(metas))
 	for i := range metas {
@@ -1185,13 +1179,7 @@ func (ws *Workspace) collectFullWalkChanges() ([]pathutil.Abs, bool) {
 	rootDirs := walkOneDir(walkDirTask{absDir: root, relDir: ""}, &changed, &allSeenSkipped, &seenIgnoreCount)
 
 	if len(rootDirs) > 0 && !ignoreChanged.Load() {
-		workers := runtime.NumCPU()
-		if workers > 8 {
-			workers = 8
-		}
-		if workers < 1 {
-			workers = 1
-		}
+		workers := min(8, max(1, runtime.NumCPU()))
 		if workers == 1 {
 			for head := 0; head < len(rootDirs); head++ {
 				if ignoreChanged.Load() {
