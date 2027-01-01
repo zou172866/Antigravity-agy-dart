@@ -26,7 +26,7 @@ func TestLazyCompilation(t *testing.T) {
 	if first, second := re.Get(), re.Get(); first != second {
 		t.Fatal("expected Get() to return the same compiled instance")
 	}
-	if !re.Match([]byte("xyz-9")) {
+	if !re.Get().Match([]byte("xyz-9")) {
 		t.Fatal("expected Match to match")
 	}
 	if got := re.FindString("pre abc-42 post"); got != "abc-42" {
@@ -59,13 +59,13 @@ func TestLazyCompilation(t *testing.T) {
 	if got := re.ReplaceAllStringFunc("a-1", func(s string) string { return "[" + s + "]" }); got != "[a-1]" {
 		t.Fatalf("ReplaceAllStringFunc = %q", got)
 	}
-	if got := re.ReplaceAllLiteralString("a-1", "$1"); got != "$1" {
+	if got := re.Get().ReplaceAllLiteralString("a-1", "$1"); got != "$1" {
 		t.Fatalf("ReplaceAllLiteralString = %q", got)
 	}
 	if got := re.Split("x a-1 y b-2 z", -1); !reflect.DeepEqual(got, []string{"x ", " y ", " z"}) {
 		t.Fatalf("Split = %v", got)
 	}
-	if got := re.SubexpNames(); !reflect.DeepEqual(got, []string{"", "word", ""}) {
+	if got := re.Get().SubexpNames(); !reflect.DeepEqual(got, []string{"", "word", ""}) {
 		t.Fatalf("SubexpNames = %v", got)
 	}
 }

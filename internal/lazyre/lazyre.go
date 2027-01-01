@@ -26,10 +26,6 @@ func (l *Regexp) MatchString(s string) bool {
 	return l.Get().MatchString(s)
 }
 
-func (l *Regexp) Match(b []byte) bool {
-	return l.Get().Match(b)
-}
-
 func (l *Regexp) FindString(s string) string {
 	return l.Get().FindString(s)
 }
@@ -70,18 +66,10 @@ func (l *Regexp) ReplaceAllStringFunc(src string, repl func(string) string) stri
 	return l.Get().ReplaceAllStringFunc(src, repl)
 }
 
-func (l *Regexp) ReplaceAllLiteralString(src, repl string) string {
-	return l.Get().ReplaceAllLiteralString(src, repl)
-}
-
 func (l *Regexp) Split(s string, n int) []string {
 	return l.Get().Split(s, n)
 }
 
 func (l *Regexp) String() string {
 	return l.expr
-}
-
-func (l *Regexp) SubexpNames() []string {
-	return l.Get().SubexpNames()
 }
