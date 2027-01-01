@@ -1265,21 +1265,7 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 		return ActionResult{OK: true, ConversationID: a.ConversationID}, nil
 
 	case ActionResetTTLKeepaliveOverride:
-		targetConv := a.ConversationID
-		if targetConv.IsDefaultOrEmpty() {
-			targetConv = identity.ConvID("__unbound__")
-		}
-		m.kaMu.Lock()
-		defer m.kaMu.Unlock()
-		if m.deps.DB != nil {
-			if err := store.DelMeta(m.deps.DB.Q, store.KeyKeepaliveConv(targetConv)); err != nil {
-				return ActionResult{OK: false, Error: err.Error()}, err
-			}
-		}
-		m.mu.Lock()
-		delete(m.kaOverrides, targetConv)
-		m.mu.Unlock()
-		return ActionResult{OK: true, ConversationID: targetConv}, nil
+		return m.deleteTTLKeepaliveOverride(a.ConversationID)
 
 	case ActionResetTTLKeepalive:
 		targetConv := a.ConversationID
@@ -1298,23 +1284,15 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 		return ActionResult{OK: true, ConversationID: targetConv}, nil
 
 	case ActionSetTTLKeepalive:
+		if a.FollowGlobal {
+			return m.deleteTTLKeepaliveOverride(a.ConversationID)
+		}
 		targetConv := a.ConversationID
 		if targetConv.IsDefaultOrEmpty() {
 			targetConv = identity.ConvID("__unbound__")
 		}
 		m.kaMu.Lock()
 		defer m.kaMu.Unlock()
-		if a.FollowGlobal {
-			if m.deps.DB != nil {
-				if err := store.DelMeta(m.deps.DB.Q, store.KeyKeepaliveConv(targetConv)); err != nil {
-					return ActionResult{OK: false, Error: err.Error()}, err
-				}
-			}
-			m.mu.Lock()
-			delete(m.kaOverrides, targetConv)
-			m.mu.Unlock()
-			return ActionResult{OK: true, ConversationID: targetConv}, nil
-		}
 		if a.MaxCount != nil && (*a.MaxCount < 1 || *a.MaxCount > 20) {
 			return ActionResult{OK: false, Error: "Invalid 'maxCount' value: expected integer between 1 and 20"}, errors.New("invalid maxCount")
 		}
@@ -1482,6 +1460,23 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 	default:
 		return ActionResult{OK: false, Error: fmt.Sprintf("unknown action %q", a.Kind)}, fmt.Errorf("unknown action %q", a.Kind)
 	}
+}
+
+func (m *Monitor) deleteTTLKeepaliveOverride(convID identity.ConvID) (ActionResult, error) {
+	if convID.IsDefaultOrEmpty() {
+		convID = identity.ConvID("__unbound__")
+	}
+	m.kaMu.Lock()
+	defer m.kaMu.Unlock()
+	if m.deps.DB != nil {
+		if err := store.DelMeta(m.deps.DB.Q, store.KeyKeepaliveConv(convID)); err != nil {
+			return ActionResult{OK: false, Error: err.Error()}, err
+		}
+	}
+	m.mu.Lock()
+	delete(m.kaOverrides, convID)
+	m.mu.Unlock()
+	return ActionResult{OK: true, ConversationID: convID}, nil
 }
 
 func (m *Monitor) getOrCreateMemLocked(cid identity.ConvID) *convMemState {
