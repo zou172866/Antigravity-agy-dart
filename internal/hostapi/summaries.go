@@ -613,12 +613,6 @@ func NewBurstTracker(burstWindowMs int64) *BurstTracker {
 	return &BurstTracker{burstWindowMs: burstWindowMs}
 }
 
-func (b *BurstTracker) Select(entries []AnnotationEntry, prevConvID identity.ConvID) (AnnotationEntry, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.selectView(append([]AnnotationEntry(nil), entries...), prevConvID, nil)
-}
-
 func (b *BurstTracker) selectView(entries []AnnotationEntry, prevConvID identity.ConvID, eligible func(identity.ConvID) bool) (AnnotationEntry, bool) {
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].ViewMs != entries[j].ViewMs {
@@ -657,14 +651,6 @@ func (b *BurstTracker) selectView(entries []AnnotationEntry, prevConvID identity
 		}
 	}
 	return best, best.ConvID != ""
-}
-
-func ActiveConversation(annotationsDir pathutil.Abs, tracker *BurstTracker, prevConvID identity.ConvID) (identity.ConvID, bool) {
-	if tracker == nil {
-		tracker = NewBurstTracker(defaultBurstWindowMs)
-	}
-	best, ok := tracker.ActiveView(annotationsDir, prevConvID, nil)
-	return best.ConvID, ok
 }
 
 // ActiveView observes in-place edits as well as file creation. Directory mtime
