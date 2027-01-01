@@ -372,13 +372,10 @@ func combineStreams(outText, errText string) string {
 }
 
 func stripTrailingTruncatedLine(text string, truncated bool) string {
-	if !truncated || text == "" || strings.HasSuffix(text, "\n") {
+	if !truncated {
 		return text
 	}
-	if idx := strings.LastIndexByte(text, '\n'); idx >= 0 {
-		return text[:idx+1]
-	}
-	return ""
+	return text[:strings.LastIndexByte(text, '\n')+1]
 }
 
 func resolveRule(ruleID, cmd, execCwd, callerCwd string, env config.Env) filters.Rule {
@@ -639,16 +636,10 @@ func recordTelemetry(
 
 func compactVerdict(filtered string, exitCode int) string {
 	lastClean := ""
-	end := len(filtered)
-	for end > 0 {
+	for end := len(filtered); end > 0; {
 		idx := strings.LastIndexByte(filtered[:end], '\n')
-		line := filtered[idx+1 : end]
-		if idx < 0 {
-			end = 0
-		} else {
-			end = idx
-		}
-		t := strings.TrimSpace(line)
+		t := strings.TrimSpace(filtered[idx+1 : end])
+		end = idx
 		if t == "" || strings.HasPrefix(t, "[agy-dart cli-filter:") {
 			continue
 		}
