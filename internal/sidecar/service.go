@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -753,6 +754,9 @@ func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[s
 		TranscriptPath:        txPath,
 		ConversationConfirmed: &briefConfirmed,
 	})
+	brief.WorkspaceUnverified = brief.WorkspaceUnverified ||
+		!confirmedConv ||
+		!s.matchesSessionWorkspace(responseConvID, brief.Workspace)
 	resp := HandoffResponse{
 		OK:             true,
 		Scope:          scope,
@@ -802,6 +806,34 @@ func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[s
 		}
 	}
 	return resp, nil
+}
+
+// matchesSessionWorkspace reports whether convID has a verified session_workspace
+// binding in SQLite whose canonical root matches briefWorkspace and is not inside
+// an installed plugin directory.
+func (s *Service) matchesSessionWorkspace(convID, briefWorkspace string) bool {
+	safeID := identity.SanitizeConvID(convID)
+	ws := strings.TrimSpace(briefWorkspace)
+	if safeID == "" || ws == "" || s.deps.DB == nil {
+		return false
+	}
+	sw, bound, err := store.GetMeta(s.deps.DB.Q, store.KeySessionWorkspace(safeID))
+	if err != nil || !bound {
+		return false
+	}
+	boundDir := strings.TrimSpace(sw.Dir())
+	if !filepath.IsAbs(boundDir) || !filepath.IsAbs(ws) {
+		return false
+	}
+	binding, err := pathutil.ConfirmRoot(boundDir)
+	if err != nil || pathutil.InsideInstalledPlugin(binding.Real()) {
+		return false
+	}
+	briefRoot, err := pathutil.ConfirmRoot(ws)
+	if err != nil || pathutil.InsideInstalledPlugin(briefRoot.Real()) {
+		return false
+	}
+	return pathutil.Key(binding.Real()) == pathutil.Key(briefRoot.Real())
 }
 
 func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[string]any) (any, error) {

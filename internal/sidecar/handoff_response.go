@@ -237,6 +237,76 @@ func flattenCompactRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes-1]) + "…"
 }
 
+// compactFilePath trims an overlong file path from the head so the trailing
+// directory segments and filename remain intact (for example, "…/dir/file.go"
+// or "…\dir\file.go"). Both '/' and '\' separators are handled regardless of OS.
+func compactFilePath(s string, maxRunes int) string {
+	flat := strings.Join(strings.Fields(s), " ")
+	if flat == "" || maxRunes <= 0 {
+		return flat
+	}
+	runes := []rune(flat)
+	if len(runes) <= maxRunes {
+		return flat
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	end := len(runes)
+	for end > 0 && (runes[end-1] == '/' || runes[end-1] == '\\') {
+		end--
+	}
+	if end == 0 {
+		return "…" + string(runes[len(runes)-(maxRunes-1):])
+	}
+	runes = runes[:end]
+	if len(runes) <= maxRunes {
+		return string(runes)
+	}
+	minStart := len(runes) - (maxRunes - 1)
+	for i := minStart; i < len(runes); i++ {
+		if runes[i] == '/' || runes[i] == '\\' {
+			return "…" + string(runes[i:])
+		}
+	}
+	return "…" + string(runes[minStart:])
+}
+
+func formatModifiedCompactSegment(files []string, total int, isEn bool, maxRunes int) string {
+	if len(files) == 0 {
+		return ""
+	}
+	label := "已改文件："
+	if isEn {
+		label = "Modified: "
+	}
+	build := func(shown []string) string {
+		extra := ""
+		if total > len(shown) {
+			extra = fmt.Sprintf(" (+%d more)", total-len(shown))
+		}
+		return label + strings.Join(shown, ", ") + extra
+	}
+	if maxRunes <= 0 {
+		return build(files)
+	}
+	for count := len(files); count >= 1; count-- {
+		cand := build(files[:count])
+		if len([]rune(cand)) <= maxRunes {
+			return cand
+		}
+	}
+	extra := ""
+	if total > 1 {
+		extra = fmt.Sprintf(" (+%d more)", total-1)
+	}
+	singleBudget := maxRunes - len([]rune(label)) - len([]rune(extra))
+	if singleBudget < 4 {
+		return ""
+	}
+	return label + compactFilePath(files[0], singleBudget) + extra
+}
+
 func buildCompactCommandLocalized(brief handoff.Brief, confirmedConv bool) *LocalizedTextDTO {
 	return &LocalizedTextDTO{
 		Zh: buildCompactCommand(brief, confirmedConv, "zh"),
@@ -246,11 +316,19 @@ func buildCompactCommandLocalized(brief handoff.Brief, confirmedConv bool) *Loca
 
 func buildCompactCommand(brief handoff.Brief, confirmedConv bool, lang string) string {
 	isEn := strings.EqualFold(strings.TrimSpace(lang), "en")
-	tail := "丢弃中间翻文件与旧试错日志；压缩后调用 ctx_resume({}) 继续当前任务。"
+	canResumeWorkspace := confirmedConv && strings.TrimSpace(brief.Workspace) != "" && !brief.WorkspaceUnverified
+
+	tail := "丢弃中间翻文件与旧试错日志；压缩后核对当前目标与最新状态再继续。"
+	if canResumeWorkspace {
+		tail = "丢弃中间翻文件与旧试错日志；压缩后调用 ctx_resume({}) 继续当前任务。"
+	}
 	generic := "/compact 保留当前任务目标、用户红线约束、已修改文件与未通过测试；" + tail
 	sep, itemSep, prefix := "；", "；", "/compact 保留："
 	if isEn {
-		tail = "Drop exploratory reads and stale logs; call ctx_resume({}) after compacting and continue."
+		tail = "Drop exploratory reads and stale logs. After compacting, verify the current goal and latest state before continuing."
+		if canResumeWorkspace {
+			tail = "Drop exploratory reads and stale logs; call ctx_resume({}) after compacting and continue."
+		}
 		generic = "/compact Preserve current task goal, user constraints, modified files, and failing checks; " + tail
 		sep, itemSep, prefix = "; ", " | ", "/compact Preserve: "
 	}
@@ -258,27 +336,28 @@ func buildCompactCommand(brief handoff.Brief, confirmedConv bool, lang string) s
 		return flattenCompactRunes(generic, compactCommandMaxRunes)
 	}
 	cp := store.RedactSessionCheckpoint(brief.Checkpoint)
-	var segments []string
-	var modified string
+	type compactSeg struct {
+		text     string
+		modFiles []string
+		modTotal int
+	}
+	var segments []compactSeg
+	var modifiedSeg *compactSeg
 	if len(cp.ModifiedFiles) > 0 {
 		limit := min(6, len(cp.ModifiedFiles))
 		shown := make([]string, 0, limit)
 		for _, f := range cp.ModifiedFiles[:limit] {
-			if clean := flattenCompactRunes(f, 64); clean != "" {
+			if clean := compactFilePath(f, 64); clean != "" {
 				shown = append(shown, clean)
 			}
 		}
 		if len(shown) > 0 {
 			total := max(cp.ModifiedFileCount, len(cp.ModifiedFiles))
-			extra := ""
-			if total > len(shown) {
-				extra = fmt.Sprintf(" (+%d more)", total-len(shown))
+			modifiedSeg = &compactSeg{
+				text:     formatModifiedCompactSegment(shown, total, isEn, 0),
+				modFiles: shown,
+				modTotal: total,
 			}
-			label := "已改文件："
-			if isEn {
-				label = "Modified: "
-			}
-			modified = label + strings.Join(shown, ", ") + extra
 		}
 	}
 
@@ -327,18 +406,18 @@ func buildCompactCommand(brief handoff.Brief, confirmedConv bool, lang string) s
 		if isEn {
 			label = "Failing: "
 		}
-		segments = append(segments, label+strings.Join(failing, itemSep))
+		segments = append(segments, compactSeg{text: label + strings.Join(failing, itemSep)})
 	}
 	if len(passing) > 0 {
 		label := "最近通过："
 		if isEn {
 			label = "Latest pass: "
 		}
-		segments = append(segments, label+strings.Join(passing, itemSep))
+		segments = append(segments, compactSeg{text: label + strings.Join(passing, itemSep)})
 	}
 
-	if modified != "" {
-		segments = append(segments, modified)
+	if modifiedSeg != nil {
+		segments = append(segments, *modifiedSeg)
 	}
 	if len(brief.OpenTasks) > 0 {
 		limit := min(3, len(brief.OpenTasks))
@@ -353,15 +432,25 @@ func buildCompactCommand(brief handoff.Brief, confirmedConv bool, lang string) s
 			if isEn {
 				label = "Next: "
 			}
-			segments = append(segments, label+strings.Join(tasks, itemSep))
+			segments = append(segments, compactSeg{text: label + strings.Join(tasks, itemSep)})
 		}
 	}
 
+	fullTexts := make([]string, len(segments))
+	for i, seg := range segments {
+		fullTexts[i] = seg.text
+	}
 	suffix := sep + tail
-	if partialPreview(brief) || len(brief.OpenTasks) > 3 || len([]rune(prefix+strings.Join(segments, sep)+suffix)) > compactCommandMaxRunes {
-		note := "仅为预览，核对用户约束及 task.md 或当前计划。"
+	if partialPreview(brief) || len(brief.OpenTasks) > 3 || len([]rune(prefix+strings.Join(fullTexts, sep)+suffix)) > compactCommandMaxRunes {
+		note := "仅为预览，核对用户约束与当前计划。"
+		if canResumeWorkspace {
+			note = "仅为预览，核对用户约束及 task.md 或当前计划。"
+		}
 		if isEn {
-			note = " Preview only. Verify constraints and check task.md or the current plan."
+			note = " Preview only. Verify constraints and the current plan."
+			if canResumeWorkspace {
+				note = " Preview only. Verify constraints and check task.md or the current plan."
+			}
 		}
 		suffix += note
 		generic += note
@@ -383,12 +472,17 @@ func buildCompactCommand(brief handoff.Brief, confirmedConv bool, lang string) s
 		if rem <= 0 {
 			break
 		}
-		segLen := len([]rune(seg))
+		segLen := len([]rune(seg.text))
 		if segLen <= rem {
-			kept = append(kept, seg)
+			kept = append(kept, seg.text)
 			used += joinCost + segLen
+		} else if len(seg.modFiles) > 0 {
+			if fitted := formatModifiedCompactSegment(seg.modFiles, seg.modTotal, isEn, rem); fitted != "" {
+				kept = append(kept, fitted)
+			}
+			break
 		} else if rem >= 18 {
-			if clipped := flattenCompactRunes(seg, rem); clipped != "" {
+			if clipped := flattenCompactRunes(seg.text, rem); clipped != "" {
 				kept = append(kept, clipped)
 			}
 			break

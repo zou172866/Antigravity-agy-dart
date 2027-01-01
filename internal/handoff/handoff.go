@@ -65,20 +65,21 @@ type BriefOptions struct {
 }
 
 type Brief struct {
-	SessionID       string
-	Workspace       string
-	Branch          string
-	GitDiffStat     string
-	StallContext    *StallContext
-	Checkpoint      store.SessionCheckpoint
-	RecentSources   []store.SourceSummary
-	UserConstraints []string
-	OpenTasks       []string
-	Summary         string
-	Markdown        string
-	RedactedSecrets int
-	Truncated       bool
-	PreviewOmitted  bool `json:"-"`
+	SessionID           string
+	Workspace           string
+	Branch              string
+	GitDiffStat         string
+	StallContext        *StallContext
+	Checkpoint          store.SessionCheckpoint
+	RecentSources       []store.SourceSummary
+	UserConstraints     []string
+	OpenTasks           []string
+	Summary             string
+	Markdown            string
+	RedactedSecrets     int
+	Truncated           bool
+	PreviewOmitted      bool `json:"-"`
+	WorkspaceUnverified bool `json:"-"`
 }
 
 const nextStepLine = "Use `ctx_resume` for the current session and `ctx_search` with `sourceId` and `ord` to inspect indexed details."
@@ -444,20 +445,21 @@ func BuildBrief(ctx context.Context, q store.Q, opts BriefOptions) Brief {
 	hits2 += hDiff
 
 	return Brief{
-		SessionID:       sid,
-		Workspace:       workspace,
-		Branch:          branch,
-		GitDiffStat:     redactedDiff,
-		StallContext:    opts.StallContext,
-		Checkpoint:      cp,
-		RecentSources:   sources,
-		UserConstraints: redactedConstraints,
-		OpenTasks:       openTasks,
-		Summary:         summary,
-		Markdown:        markdown,
-		RedactedSecrets: inlineHits + diffHits + hits1 + hits2,
-		Truncated:       truncated,
-		PreviewOmitted:  constraintsOmitted || tasksOmitted || incompleteConstraints || disputed || familyIncomplete,
+		SessionID:           sid,
+		Workspace:           workspace,
+		Branch:              branch,
+		GitDiffStat:         redactedDiff,
+		StallContext:        opts.StallContext,
+		Checkpoint:          cp,
+		RecentSources:       sources,
+		UserConstraints:     redactedConstraints,
+		OpenTasks:           openTasks,
+		Summary:             summary,
+		Markdown:            markdown,
+		RedactedSecrets:     inlineHits + diffHits + hits1 + hits2,
+		Truncated:           truncated,
+		PreviewOmitted:      constraintsOmitted || tasksOmitted || incompleteConstraints || disputed || familyIncomplete,
+		WorkspaceUnverified: familyIncomplete,
 	}
 }
 

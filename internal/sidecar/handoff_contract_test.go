@@ -1,7 +1,9 @@
 package sidecar
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"agy-dart/internal/config"
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
+	"agy-dart/internal/lease"
 	"agy-dart/internal/store"
 )
 
@@ -205,6 +208,7 @@ func TestHandleHandoffContractAndSecurity(t *testing.T) {
 func TestHandoffPreviewCopies(t *testing.T) {
 	brief := handoff.Brief{
 		SessionID:       "preview",
+		Workspace:       "/repo",
 		UserConstraints: []string{"private_constraint_do_not_copy"},
 		OpenTasks:       []string{"one", "two", "three", "four", "five"},
 		Checkpoint:      store.SessionCheckpoint{LastTest: &store.VerificationSlot{Command: "node bad.cjs", Summary: "ERR_731"}, ModifiedFiles: []string{strings.Repeat("长", 70), strings.Repeat("二", 70), strings.Repeat("三", 70), strings.Repeat("四", 70), strings.Repeat("五", 70), strings.Repeat("六", 70)}},
@@ -919,4 +923,361 @@ func TestHandoffOpenTasksTaskMdAndMirroredPlan(t *testing.T) {
 			t.Fatalf("expected empty openTasks for completed plan, tasks=%+v md=\n%s", resp.Brief.OpenTasks, resp.Markdown)
 		}
 	})
+}
+
+func TestCompactFilePath(t *testing.T) {
+	longPosix := "workspace/monorepo/packages/very-long-service-name/internal/sidecar/handoff_response.go"
+	longWin := `C:\Users\Alice\Workspaces\very-long-organization-name\internal\sidecar\handoff_response.go`
+	longCJK := "项目根目录/超长子模块名称一二三四五六七八九十/子目录甲乙丙丁戊己庚辛壬癸/内部服务目录/关键配置文件.go"
+	exact64 := strings.Repeat("a", 56) + "/file.go" // 64 runes
+	over65 := strings.Repeat("a", 57) + "/file.go"  // 65 runes
+	overFilename := "dir/" + strings.Repeat("x", 60) + "_handoff_response.go"
+	trailingSlash := "workspace/monorepo/packages/very-long-service-name/internal/sidecar/subdir///"
+
+	cases := []struct {
+		name     string
+		in       string
+		maxRunes int
+		want     string
+		suffix   string
+	}{
+		{name: "short_unchanged", in: "internal/sidecar/handoff_response.go", maxRunes: 64, want: "internal/sidecar/handoff_response.go"},
+		{name: "unlimited", in: longPosix, maxRunes: 0, want: longPosix},
+		{name: "exact_64_boundary", in: exact64, maxRunes: 64, want: exact64},
+		{name: "65_rune_keeps_tail_segment", in: over65, maxRunes: 64, want: "…/file.go"},
+		{name: "posix_long_keeps_dir_and_file", in: longPosix, maxRunes: 64, suffix: "/internal/sidecar/handoff_response.go"},
+		{name: "windows_long_keeps_backslash_tail", in: longWin, maxRunes: 64, suffix: `\internal\sidecar\handoff_response.go`},
+		{name: "cjk_long_keeps_utf8_tail", in: longCJK, maxRunes: 32, suffix: "/关键配置文件.go"},
+		{name: "overlong_single_filename_keeps_extension", in: overFilename, maxRunes: 64, suffix: "_handoff_response.go"},
+		{name: "exact_filename_plus_ellipsis_boundary", in: "a/b/c/file.go", maxRunes: 8, want: "…file.go"},
+		{name: "exact_sep_and_filename_boundary", in: "a/b/c/file.go", maxRunes: 9, want: "…/file.go"},
+		{name: "filename_fills_budget_keeps_tail_extension", in: "a/b/c/file.go", maxRunes: 7, want: "…ile.go"},
+		{name: "trailing_slashes_stripped_before_cut", in: trailingSlash, maxRunes: 32, want: "…/internal/sidecar/subdir"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compactFilePath(tc.in, tc.maxRunes)
+			if tc.maxRunes > 0 && len([]rune(got)) > tc.maxRunes {
+				t.Fatalf("compactFilePath(%q, %d) exceeded maxRunes: len=%d got=%q", tc.in, tc.maxRunes, len([]rune(got)), got)
+			}
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("compactFilePath(%q, %d) = %q, want %q", tc.in, tc.maxRunes, got, tc.want)
+			}
+			if tc.suffix != "" {
+				if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, tc.suffix) {
+					t.Fatalf("compactFilePath(%q, %d) = %q, want prefix '…' and suffix %q", tc.in, tc.maxRunes, got, tc.suffix)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildCompactCommandModifiedBudgetPreservesFilenames(t *testing.T) {
+	// Each path compresses under compactFilePath(..., 64) to exactly 64 runes (…/ + 62 runes),
+	// so 6 paths (~394 runes) + failing check (~140 runes) exceed both ZH (~518) and EN (~418)
+	// body budgets and MUST trigger secondary file-dropping with recalculated (+N more).
+	mkLongPath := func(name string) string {
+		prefix := "org/monorepo/root/pkg/"
+		tail := "/sidecar/" + name
+		pad := 63 - len([]rune(tail)) - len([]rune("/mod_"))
+		return prefix + "mod_" + strings.Repeat("p", pad) + tail
+	}
+	files := []string{
+		mkLongPath("alpha_handler.go"),
+		mkLongPath("beta_handler.go"),
+		mkLongPath("gamma_handler.go"),
+		mkLongPath("delta_handler.go"),
+		mkLongPath("epsilon_handler.go"),
+		mkLongPath("zeta_handler.go"),
+		mkLongPath("eta_handler.go"),
+	}
+	for _, f := range files[:6] {
+		if gotLen := len([]rune(compactFilePath(f, 64))); gotLen != 64 {
+			t.Fatalf("fixture path %q compressed to %d runes, want 64", f, gotLen)
+		}
+	}
+	exit1 := 1
+	brief := handoff.Brief{
+		SessionID:       "sess-budget",
+		Workspace:       "/repo",
+		UserConstraints: []string{"keep-strict"},
+		OpenTasks:       []string{"task-1", "task-2", "task-3", "task-4"},
+		Checkpoint: store.SessionCheckpoint{
+			LastTest: &store.VerificationSlot{
+				OK:             false,
+				Command:        "go test ./internal/sidecar -run TestCompactCommandLongName",
+				FailureExcerpt: "ERR_BUDGET_CHECK: expected tail filename preserved without mid-word truncation",
+				ExitCode:       &exit1,
+			},
+			ModifiedFiles:     files,
+			ModifiedFileCount: len(files),
+		},
+	}
+
+	for _, lang := range []string{"zh", "en"} {
+		got := buildCompactCommand(brief, true, lang)
+		if len([]rune(got)) > compactCommandMaxRunes {
+			t.Fatalf("lang=%s exceeded %d runes: %d (%q)", lang, compactCommandMaxRunes, len([]rune(got)), got)
+		}
+		if !strings.Contains(got, "alpha_handler.go") {
+			t.Fatalf("lang=%s expected intact first filename alpha_handler.go: %q", lang, got)
+		}
+		// Ensure secondary budget clipping actually dropped below the 6-file cap and kept every shown filename intact.
+		marker := "已改文件："
+		sep := "；"
+		if lang == "en" {
+			marker = "Modified: "
+			sep = "; "
+		}
+		_, after, ok := strings.Cut(got, marker)
+		if !ok {
+			t.Fatalf("lang=%s missing modified segment %q in %q", lang, marker, got)
+		}
+		modSeg, _, _ := strings.Cut(after, sep)
+		if idx := strings.Index(modSeg, " (+"); idx >= 0 {
+			modSeg = modSeg[:idx]
+		}
+		shownFiles := strings.Split(modSeg, ", ")
+		if len(shownFiles) == 0 || len(shownFiles) >= 6 {
+			t.Fatalf("lang=%s expected secondary budget drop to keep 1..5 files, got %d (%v) in %q", lang, len(shownFiles), shownFiles, got)
+		}
+		for _, item := range shownFiles {
+			if !strings.HasSuffix(item, ".go") {
+				t.Fatalf("lang=%s file entry chopped mid-filename: %q (full=%q)", lang, item, got)
+			}
+		}
+		wantMore := fmt.Sprintf("(+%d more)", len(files)-len(shownFiles))
+		if !strings.Contains(got, wantMore) {
+			t.Fatalf("lang=%s expected %q for %d shown of %d total files: %q", lang, wantMore, len(shownFiles), len(files), got)
+		}
+	}
+
+	// Tight single-file budget (e.g., 7-rune "…/db.go" under singleBudget=7) should still be preserved.
+	shortPath := "org/monorepo/packages/storage/internal/store/db.go"
+	tightZH := formatModifiedCompactSegment([]string{compactFilePath(shortPath, 64)}, 2, false, len([]rune("已改文件：…/db.go (+1 more)")))
+	if tightZH != "已改文件：…/db.go (+1 more)" {
+		t.Fatalf("tight single-file budget dropped short filename: got %q", tightZH)
+	}
+	tooTight := formatModifiedCompactSegment([]string{compactFilePath(shortPath, 64)}, 2, false, len([]rune("已改文件： (+1 more)"))+2)
+	if tooTight != "" {
+		t.Fatalf("impossibly tight single-file budget should return empty, got %q", tooTight)
+	}
+}
+
+func TestCompactCommandWorkspaceVerification(t *testing.T) {
+	// Unit matrix: verified vs missing vs unverified vs unconfirmed.
+	base := handoff.Brief{
+		SessionID:       "conv-ws-unit",
+		UserConstraints: []string{"constraint-a"},
+		OpenTasks:       []string{"finish check"},
+		Checkpoint: store.SessionCheckpoint{
+			ModifiedFiles: []string{"a/b/c/internal/sidecar/handoff_response.go"},
+		},
+	}
+
+	verified := base
+	verified.Workspace = "/repo"
+	for _, lang := range []string{"zh", "en"} {
+		got := buildCompactCommand(verified, true, lang)
+		if !strings.Contains(got, "ctx_resume({})") || !strings.Contains(got, "task.md") {
+			t.Fatalf("verified workspace lang=%s should keep ctx_resume({}) and task.md: %q", lang, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		ws        string
+		unverif   bool
+		confirmed bool
+	}{
+		{name: "no_workspace", ws: "", unverif: false, confirmed: true},
+		{name: "unverified_workspace", ws: "/repo", unverif: true, confirmed: true},
+		{name: "unconfirmed_conv", ws: "/repo", unverif: false, confirmed: false},
+	} {
+		t.Run("unit_"+tc.name, func(t *testing.T) {
+			b := base
+			b.Workspace = tc.ws
+			b.WorkspaceUnverified = tc.unverif
+			for _, lang := range []string{"zh", "en"} {
+				got := buildCompactCommand(b, tc.confirmed, lang)
+				if strings.Contains(got, "ctx_resume") || strings.Contains(got, "task.md") {
+					t.Fatalf("%s lang=%s leaked ctx_resume/task.md: %q", tc.name, lang, got)
+				}
+				if tc.confirmed && !strings.Contains(got, "handoff_response.go") {
+					t.Fatalf("%s lang=%s should still retain modified files: %q", tc.name, lang, got)
+				}
+			}
+		})
+	}
+
+	// HTTP /api/handoff E2E matrix verifying handleHandoff workspace validation.
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	h, _, _, db := newTestSetup(t, ModeStandalone, tok)
+
+	postHandoff := func(t *testing.T, payload map[string]any) (string, string) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/handoff", strings.NewReader(string(raw)))
+		req.Host = "127.0.0.1:8765"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Agy-Dart-Token", tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/handoff HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			CompactCommand struct {
+				Zh string `json:"zh"`
+				En string `json:"en"`
+			} `json:"compactCommand"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.CompactCommand.Zh, out.CompactCommand.En
+	}
+
+	wsValid := t.TempDir()
+	wsOther := t.TempDir()
+	wsPlugin := filepath.Join(t.TempDir(), ".agents", "plugins", "agy-dart")
+	if err := os.MkdirAll(wsPlugin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid session_workspace binding (even when Active=false after normal Stop) -> keeps ctx_resume({}).
+	convValid := identity.ConvID("conv-compact-valid")
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace(convValid), store.SessionWorkspace{
+		Cwd: wsValid, Active: new(false), UpdatedTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Q.RecordModifiedFile(identity.SessionID(convValid), []string{"a/b/c/internal/sidecar/handoff_response.go"}, wsValid, "edit"); err != nil {
+		t.Fatal(err)
+	}
+	zhValid, enValid := postHandoff(t, map[string]any{"scope": "conversation", "conversationId": string(convValid), "conversationConfirmed": true})
+	if !strings.Contains(zhValid, "ctx_resume({})") || !strings.Contains(enValid, "ctx_resume({})") {
+		t.Fatalf("valid bound workspace should keep ctx_resume({}): zh=%q en=%q", zhValid, enValid)
+	}
+
+	// 2. Watchdog lease has workspace, but session_workspace binding is missing -> unverified.
+	convLeaseOnly := identity.ConvID("conv-compact-lease-only")
+	if err := store.SetMeta(db.Q, store.KeyWatchdogLease(convLeaseOnly), lease.Lease{
+		V: 1, ConversationID: convLeaseOnly, Cwd: wsValid, LastHeartbeatTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zhLease, enLease := postHandoff(t, map[string]any{"scope": "conversation", "conversationId": string(convLeaseOnly), "conversationConfirmed": true})
+	if strings.Contains(zhLease, "ctx_resume") || strings.Contains(enLease, "ctx_resume") || strings.Contains(zhLease, "task.md") || strings.Contains(enLease, "task.md") {
+		t.Fatalf("lease-only workspace must omit ctx_resume/task.md: zh=%q en=%q", zhLease, enLease)
+	}
+
+	// 3. session_workspace points to a deleted directory -> unverified.
+	convDead := identity.ConvID("conv-compact-dead-ws")
+	deadDir := filepath.Join(t.TempDir(), "removed-dir")
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace(convDead), store.SessionWorkspace{
+		Cwd: deadDir, Active: new(true), UpdatedTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zhDead, enDead := postHandoff(t, map[string]any{"scope": "conversation", "conversationId": string(convDead), "conversationConfirmed": true})
+	if strings.Contains(zhDead, "ctx_resume") || strings.Contains(enDead, "ctx_resume") {
+		t.Fatalf("nonexistent workspace must omit ctx_resume: zh=%q en=%q", zhDead, enDead)
+	}
+
+	// 4. session_workspace points inside installed plugin directory -> unverified.
+	convPlugin := identity.ConvID("conv-compact-plugin-ws")
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace(convPlugin), store.SessionWorkspace{
+		Cwd: wsPlugin, Active: new(true), UpdatedTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zhPlug, enPlug := postHandoff(t, map[string]any{"scope": "conversation", "conversationId": string(convPlugin), "conversationConfirmed": true})
+	if strings.Contains(zhPlug, "ctx_resume") || strings.Contains(enPlug, "ctx_resume") {
+		t.Fatalf("plugin-dir workspace must omit ctx_resume: zh=%q en=%q", zhPlug, enPlug)
+	}
+
+	// 5. Requested cwd (known via event) differs from session_workspace binding -> unverified.
+	convMismatch := identity.ConvID("conv-compact-mismatch-ws")
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace(convMismatch), store.SessionWorkspace{
+		Cwd: wsValid, Active: new(true), UpdatedTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Q.RecordModifiedFile(identity.SessionID(convMismatch), []string{"other.go"}, wsOther, "edit"); err != nil {
+		t.Fatal(err)
+	}
+	zhMis, enMis := postHandoff(t, map[string]any{"scope": "conversation", "conversationId": string(convMismatch), "cwd": wsOther, "conversationConfirmed": true})
+	if strings.Contains(zhMis, "ctx_resume") || strings.Contains(enMis, "ctx_resume") {
+		t.Fatalf("mismatched session_workspace must omit ctx_resume: zh=%q en=%q", zhMis, enMis)
+	}
+
+	// 6. Non-conversation scopes (app / lifetime) must omit ctx_resume even though briefConfirmed is true.
+	for _, sc := range []string{"app", "lifetime"} {
+		zhSc, enSc := postHandoff(t, map[string]any{"scope": sc})
+		if strings.Contains(zhSc, "ctx_resume") || strings.Contains(enSc, "ctx_resume") || strings.Contains(zhSc, "task.md") || strings.Contains(enSc, "task.md") {
+			t.Fatalf("scope=%s must omit ctx_resume/task.md: zh=%q en=%q", sc, zhSc, enSc)
+		}
+	}
+
+	// 7. DB-less service with a real transcript-extracted workspace -> still unverified.
+	noDBHome := t.TempDir()
+	noDBConv := "11111111-2222-4333-8444-555555555557"
+	txDir := filepath.Join(noDBHome, ".gemini", "antigravity", "brain", noDBConv, ".system_generated", "logs")
+	if err := os.MkdirAll(txDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	txLine := `{"step_index":1,"type":"SYSTEM_MESSAGE","content":"[agy-dart startup snapshot] Workspace: ` + filepath.ToSlash(wsValid) + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(txDir, "transcript.jsonl"), []byte(txLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svcNoDB := NewService(ServiceDeps{
+		Env: config.MapEnv{HomeDir: noDBHome, Vars: map[string]string{"ANTIGRAVITY_GEMINI_DIR": filepath.Join(noDBHome, ".gemini")}},
+	})
+	noDBResp, err := svcNoDB.handleHandoff(context.Background(), httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/handoff", nil), map[string]any{
+		"scope": "conversation", "conversationId": noDBConv, "conversationConfirmed": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hr := noDBResp.(HandoffResponse)
+	if hr.Brief.Workspace == "" {
+		t.Fatalf("expected transcript-extracted workspace on DB-less brief, got %+v", hr.Brief)
+	}
+	if strings.Contains(hr.CompactCommand.Zh, "ctx_resume") || strings.Contains(hr.CompactCommand.En, "ctx_resume") ||
+		strings.Contains(hr.CompactCommand.Zh, "task.md") || strings.Contains(hr.CompactCommand.En, "task.md") {
+		t.Fatalf("DB-less handoff must omit ctx_resume/task.md: zh=%q en=%q", hr.CompactCommand.Zh, hr.CompactCommand.En)
+	}
+
+	// 8. Child session with valid own session_workspace, but related root workspace is unverified
+	//    (familyIncomplete == true) -> BuildBrief marks WorkspaceUnverified and omits ctx_resume/task.md.
+	convChild := identity.ConvID("conv-compact-family-child")
+	convRoot := identity.ConvID("conv-compact-family-root")
+	if err := store.SetMeta(db.Q, store.KeySessionWorkspace(convChild), store.SessionWorkspace{
+		Cwd: wsValid, Active: new(true), UpdatedTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMeta(db.Q, store.KeyWatchdogLease(convChild), lease.Lease{
+		V: 1, ConversationID: convChild, RootSessionID: convRoot, Cwd: wsValid, LastHeartbeatTs: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Q.RecordModifiedFile(identity.SessionID(convChild), []string{"child.go"}, wsValid, "edit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Q.RecordModifiedFile(identity.SessionID(convRoot), []string{"root.go"}, wsOther, "edit"); err != nil {
+		t.Fatal(err)
+	}
+	zhFam, enFam := postHandoff(t, map[string]any{"scope": "conversation", "conversationId": string(convChild), "conversationConfirmed": true})
+	if strings.Contains(zhFam, "ctx_resume") || strings.Contains(enFam, "ctx_resume") || strings.Contains(zhFam, "task.md") || strings.Contains(enFam, "task.md") {
+		t.Fatalf("familyIncomplete session must omit ctx_resume/task.md: zh=%q en=%q", zhFam, enFam)
+	}
+	if !strings.Contains(zhFam, "child.go") || !strings.Contains(enFam, "child.go") {
+		t.Fatalf("familyIncomplete session should still retain its modified file: zh=%q en=%q", zhFam, enFam)
+	}
 }
