@@ -523,6 +523,44 @@ func TestIndexSearchExecuteBatchResumeStatsPurgeE2E(t *testing.T) {
 		}
 	}
 
+	// A PEM key spanning a 4096-byte chunk boundary must be redacted during
+	// execution, indexed safely, and keep its non-secret suffix searchable.
+	const pemSecret = "MIIEowIBAAKCAQEA1234567890abcdef"
+	const pemSuffix = "pem_boundary_suffix_token"
+	pemPayload := strings.Repeat("A", 4085) +
+		"-----BEGIN RSA PRIVATE KEY-----\n" + pemSecret + "\n-----END RSA PRIVATE KEY-----\n" +
+		pemSuffix + "\n"
+	pemExec, _ := call("ctx_execute", map[string]any{
+		"language": "shell",
+		"code":     catFile("pem.log", []byte(pemPayload)),
+	}, nil)
+	pemSrcID, _ := pemExec["sourceId"].(string)
+	pemOut, _ := pemExec["output"].(string)
+	if pemExec["ok"] != true || pemSrcID == "" || pemExec["redactedSecrets"] != float64(1) ||
+		strings.Contains(pemOut, pemSecret) || !strings.Contains(pemOut, "[REDACTED:PRIVATE_KEY]") {
+		t.Fatalf("cross-4096B PEM execution failed redaction/indexing: ok=%v sourceId=%q redacted=%v", pemExec["ok"], pemSrcID, pemExec["redactedSecrets"])
+	}
+	pemSearch, _ := call("ctx_search", map[string]any{
+		"queries":  []string{pemSuffix},
+		"sourceId": pemSrcID,
+	}, nil)
+	pemHits, _ := pemSearch["hits"].([]any)
+	if len(pemHits) == 0 {
+		t.Fatalf("cross-4096B PEM non-secret suffix not searchable by sourceId=%q: %v", pemSrcID, pemSearch)
+	}
+	pemHit := pemHits[0].(map[string]any)
+	pemSnippet, _ := pemHit["snippet"].(string)
+	if pemHit["sourceId"] != pemSrcID || !strings.Contains(pemSnippet, pemSuffix) || strings.Contains(pemSnippet, pemSecret) {
+		t.Fatalf("unexpected PEM suffix search hit for sourceId=%q: %v", pemSrcID, pemHit)
+	}
+	pemLeak, _ := call("ctx_search", map[string]any{
+		"queries":  []string{pemSecret},
+		"sourceId": pemSrcID,
+	}, nil)
+	if pemLeak["returned"] != float64(0) {
+		t.Fatalf("raw PEM body leaked into indexed store for sourceId=%q: %v", pemSrcID, pemLeak)
+	}
+
 	// The label limit cuts through this synthetic token unless redaction runs first.
 	const fixtureToken = "ghp_0123456789abcdef0123456789abcdef0123"
 	execMeta, _ := call("ctx_execute", map[string]any{
