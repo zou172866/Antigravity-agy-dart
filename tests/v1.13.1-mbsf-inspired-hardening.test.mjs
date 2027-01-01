@@ -1052,12 +1052,30 @@ test("v1.13.1-P2: Sidecar /api/stats & /api/doctor expose compact eventLoop diag
   assert.equal(typeof statsRes.json.diagnostics.eventLoop.p95Ms, "number");
   assert.equal(typeof statsRes.json.diagnostics.eventLoop.maxMs, "number");
   assert.equal(statsRes.json.diagnostics.eventLoop.lastSlowPhase, "slow-sync-phase");
+  assert.equal(statsRes.json.diagnostics.eventLoop.lastSlowMs, elDiag.lastSlowMs);
+  assert.equal(statsRes.json.diagnostics.eventLoop.lastSlowAt, elDiag.lastSlowAt);
+
+  // /api/stats finishes markSidecarPhase("api:stats") in finally before responding,
+  // so a >100ms stats call legitimately updates the latest slow-phase snapshot seen by /api/doctor.
+  const postStatsElDiag = getSidecarEventLoopDiagnostics();
+  if (postStatsElDiag.lastSlowPhase === "api:stats") {
+    assert.ok(postStatsElDiag.lastSlowMs > 100, "api:stats slow phase must exceed 100ms threshold");
+    assert.ok(typeof postStatsElDiag.lastSlowAt === "string" && postStatsElDiag.lastSlowAt.length > 0);
+  } else {
+    assert.equal(postStatsElDiag.lastSlowPhase, elDiag.lastSlowPhase);
+    assert.equal(postStatsElDiag.lastSlowMs, elDiag.lastSlowMs);
+    assert.equal(postStatsElDiag.lastSlowAt, elDiag.lastSlowAt);
+  }
 
   const docRes = await httpRequestJson(port, "/api/doctor", { token: authToken });
   assert.equal(docRes.status, 200);
   assert.ok(docRes.json?.eventLoop, "/api/doctor must expose eventLoop");
   assert.equal(typeof docRes.json.eventLoop.p50Ms, "number");
-  assert.equal(docRes.json.eventLoop.lastSlowPhase, "slow-sync-phase");
+  assert.equal(typeof docRes.json.eventLoop.p95Ms, "number");
+  assert.equal(typeof docRes.json.eventLoop.maxMs, "number");
+  assert.equal(docRes.json.eventLoop.lastSlowPhase, postStatsElDiag.lastSlowPhase);
+  assert.equal(docRes.json.eventLoop.lastSlowMs, postStatsElDiag.lastSlowMs);
+  assert.equal(docRes.json.eventLoop.lastSlowAt, postStatsElDiag.lastSlowAt);
 
   // 3. ctx_doctor exposes compact runtimes.eventLoop and strictly honors <= 8400 B JSON cap
   const store = new ContextModeStore({ dbPath });
