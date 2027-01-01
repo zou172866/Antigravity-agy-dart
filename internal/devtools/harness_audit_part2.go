@@ -459,26 +459,24 @@ func FormatHarnessAuditMarkdown(report HarnessAuditReport, maxBytes int) string 
 	if budgetForBody < 64 {
 		budgetForBody = 64
 	}
-	var kept []string
-	used := 0
-	for _, line := range bodyLines {
-		piece := "\n" + line
-		if used+len(piece) > budgetForBody {
-			break
-		}
-		kept = append(kept, line)
-		used += len(piece)
-	}
-	var combined string
-	if len(kept) > 0 {
-		combined = head + "\n" + strings.Join(kept, "\n") + trimNote + "\n" + tail
-	} else {
-		combined = head + trimNote + "\n" + tail
-	}
+	combined := head + prefixedLinesWithinBudget(bodyLines, budgetForBody) + trimNote + "\n" + tail
 	if len(combined) <= safeCap {
 		return combined
 	}
 	return utf8cap.Truncate(combined, safeCap)
+}
+
+// prefixedLinesWithinBudget returns the longest whole-line prefix whose "\n"-prefixed UTF-8 byte length fits in budget.
+func prefixedLinesWithinBudget(lines []string, budget int) string {
+	var b strings.Builder
+	for _, line := range lines {
+		if b.Len()+1+len(line) > budget {
+			break
+		}
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 // RunHarnessAudit executes AuditHarness and returns JSON or UTF-8 capped Markdown.

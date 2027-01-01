@@ -920,21 +920,7 @@ func FormatRetroMarkdown(report RetroAuditReport) string {
 	const trimNote = "\n- ...(trimmed)"
 	fixedBytes := len(headText) + len(fixedTail)
 	budgetForBody := MaxRetroSummaryBytes - fixedBytes - len(trimNote)
-	var kept []string
-	usedBytes := 0
-	for _, line := range bodyLines {
-		piece := "\n" + line
-		if usedBytes+len(piece) > budgetForBody {
-			break
-		}
-		kept = append(kept, line)
-		usedBytes += len(piece)
-	}
-	trimmedBody := trimNote
-	if len(kept) > 0 {
-		trimmedBody = "\n" + strings.Join(kept, "\n") + trimNote
-	}
-	combined := headText + trimmedBody + fixedTail
+	combined := headText + prefixedLinesWithinBudget(bodyLines, budgetForBody) + trimNote + fixedTail
 	if len(combined) <= MaxRetroSummaryBytes {
 		return combined
 	}
