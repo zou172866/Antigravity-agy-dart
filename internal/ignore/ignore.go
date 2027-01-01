@@ -223,22 +223,17 @@ func (m *Matcher) loadDirLocked(relDir string) {
 		return
 	}
 	fsDir := m.root
-	if relDir != "" {
-		fsDir = filepath.Join(m.root, filepath.FromSlash(relDir))
-	}
 	var rules []rule
 	if relDir == "" {
-		if parsed := m.readIgnoreFileLocked(filepath.Join(m.root, ".git", "info", "exclude")); len(parsed) > 0 {
-			rules = append(rules, parsed...)
-		}
+		rules = m.readIgnoreFileLocked(filepath.Join(m.root, ".git", "info", "exclude"))
+	} else {
+		fsDir = filepath.Join(m.root, filepath.FromSlash(relDir))
 	}
 	for _, name := range ignoreFileNames {
 		if m.totalRules >= maxTotalRules {
 			break
 		}
-		if parsed := m.readIgnoreFileLocked(filepath.Join(fsDir, name)); len(parsed) > 0 {
-			rules = append(rules, parsed...)
-		}
+		rules = append(rules, m.readIgnoreFileLocked(filepath.Join(fsDir, name))...)
 	}
 	if len(rules) > 0 {
 		m.dirRules[relDir] = rules
@@ -277,16 +272,7 @@ func parseRuleLine(raw string, caseInsensitive bool) (rule, bool) {
 		return rule{}, false
 	}
 
-	body := trimmed
-	negated := false
-	if body[0] == '!' {
-		negated = true
-		body = body[1:]
-	}
-	if body == "" {
-		return rule{}, false
-	}
-
+	body, negated := strings.CutPrefix(trimmed, "!")
 	dirOnly := false
 	for len(body) > 1 && strings.HasSuffix(body, "/") {
 		if hasOddTrailingBackslashes(body[:len(body)-1]) {
@@ -294,9 +280,6 @@ func parseRuleLine(raw string, caseInsensitive bool) (rule, bool) {
 		}
 		dirOnly = true
 		body = body[:len(body)-1]
-	}
-	if body == "/" || body == "" {
-		return rule{}, false
 	}
 
 	anchored := strings.Contains(body, "/")
@@ -323,9 +306,6 @@ func parseRuleLine(raw string, caseInsensitive bool) (rule, bool) {
 			u = strings.ToLower(u)
 		}
 		segs = append(segs, u)
-	}
-	if len(segs) == 0 {
-		return rule{}, false
 	}
 	return rule{
 		negated:  negated,
