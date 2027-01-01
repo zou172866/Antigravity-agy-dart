@@ -455,6 +455,22 @@ func isVerificationRule(ruleID, cmd string) (kind string, ok bool) {
 	}
 }
 
+func openFilterDB(cfg config.Snapshot, env config.Env) *store.DB {
+	rawDB := cfg.EffectiveDBPath(env)
+	if rawDB == "" {
+		return nil
+	}
+	dbPath, err := pathutil.Resolve("", rawDB)
+	if err != nil {
+		return nil
+	}
+	db, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
+	if err != nil {
+		return nil
+	}
+	return db
+}
+
 func indexRawBeforeFilter(
 	cfg config.Snapshot,
 	env config.Env,
@@ -470,16 +486,8 @@ func indexRawBeforeFilter(
 	if !needFTS && rawCombined == "" && !needVerify {
 		return nil, ""
 	}
-	rawDB := cfg.EffectiveDBPath(env)
-	if rawDB == "" {
-		return nil, ""
-	}
-	dbPath, err := pathutil.Resolve("", rawDB)
-	if err != nil {
-		return nil, ""
-	}
-	db, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
-	if err != nil {
+	db := openFilterDB(cfg, env)
+	if db == nil {
 		return nil, ""
 	}
 	var sourceID string
@@ -529,20 +537,11 @@ func recordTelemetry(
 ) {
 	vKind, needVerify := isVerificationRule(inv.Rule, safeOrig)
 	if db == nil {
-		rawDB := cfg.EffectiveDBPath(env)
-		if rawDB == "" {
+		db = openFilterDB(cfg, env)
+		if db == nil {
 			return
 		}
-		dbPath, err := pathutil.Resolve("", rawDB)
-		if err != nil {
-			return
-		}
-		opened, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
-		if err != nil {
-			return
-		}
-		defer func() { _ = opened.Close() }()
-		db = opened
+		defer func() { _ = db.Close() }()
 	}
 
 	ec := res.ExitCode
