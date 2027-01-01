@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"fmt"
+	"slices"
 
 	"agy-dart/internal/config"
 	"agy-dart/internal/identity"
@@ -173,16 +174,10 @@ func plan(in planInput) planResult {
 			}
 
 			if dec, policy, kaState := decideKeepalive(cid, l, obs, mem, in); dec.Kind == keepalive.Fire {
-				res.Actions = append(res.Actions, fireKeepalive{
-					Conv:            cid,
-					Anchor:          dec.Timing.IdleAnchorTs,
-					OriginTs:        dec.Timing.OriginTs,
-					EffectiveTTLSec: dec.Timing.EffectiveTTLSec,
-					Manual:          false,
-				})
+				res.Actions = append(res.Actions, automaticKeepalive(cid, dec.Timing))
 			} else if dec.Kind == keepalive.Exhausted &&
 				in.RemoteNotifyEnabled &&
-				hasNotifyEvent(in.Config.RemoteNotifyEvents, string(notify.EventKeepaliveExhausted)) &&
+				slices.Contains(in.Config.RemoteNotifyEvents, string(notify.EventKeepaliveExhausted)) &&
 				(mem == nil || mem.LastKeepaliveExhaustedAnchor != dec.Timing.IdleAnchorTs) {
 				res.Actions = append(res.Actions, notifyKeepaliveExhausted{
 					Conv:            cid,
@@ -325,15 +320,6 @@ func plan(in planInput) planResult {
 	return res
 }
 
-func hasNotifyEvent(events []string, target string) bool {
-	for _, ev := range events {
-		if ev == target {
-			return true
-		}
-	}
-	return false
-}
-
 func decideKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, mem *convMemState, in planInput) (keepalive.Decision, keepalive.Policy, keepalive.State) {
 	if l.IsSubagent {
 		return keepalive.Decision{Kind: keepalive.Skip, Reason: "subagent"}, keepalive.Policy{}, keepalive.State{}
@@ -347,7 +333,6 @@ func decideKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, me
 	}
 
 	globalMax := 0
-	globalExplicit := in.GlobalKeepaliveSet
 	if in.GlobalKeepaliveSet && in.GlobalKeepaliveMax != nil {
 		globalMax = *in.GlobalKeepaliveMax
 	}
@@ -357,7 +342,7 @@ func decideKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, me
 		ConvEnabled:       convEnabled,
 		ConvMax:           convMax,
 		GlobalMax:         globalMax,
-		GlobalMaxExplicit: globalExplicit,
+		GlobalMaxExplicit: in.GlobalKeepaliveSet,
 		ConfigEnabled:     in.Config.TTLKeepalive,
 		ConfigMaxCount:    in.Config.TTLKeepaliveMaxCount,
 		ConfigExplicit:    keepaliveConfigured(&in.Config),
@@ -410,13 +395,17 @@ func planKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, mem 
 	if dec.Kind != keepalive.Fire {
 		return fireKeepalive{}, false
 	}
+	return automaticKeepalive(cid, dec.Timing), true
+}
+
+func automaticKeepalive(cid identity.ConvID, timing keepalive.Timing) fireKeepalive {
 	return fireKeepalive{
 		Conv:            cid,
-		Anchor:          dec.Timing.IdleAnchorTs,
-		OriginTs:        dec.Timing.OriginTs,
-		EffectiveTTLSec: dec.Timing.EffectiveTTLSec,
+		Anchor:          timing.IdleAnchorTs,
+		OriginTs:        timing.OriginTs,
+		EffectiveTTLSec: timing.EffectiveTTLSec,
 		Manual:          false,
-	}, true
+	}
 }
 
 func buildSessionStatus(cid identity.ConvID, l lease.Lease, assess lease.Assessment) SessionStatus {
