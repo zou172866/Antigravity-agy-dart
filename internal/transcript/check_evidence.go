@@ -93,7 +93,6 @@ var (
 	trustedCancelStatusRE = lazyre.New(`(?im)^\s*Status:\s*(?:CANCELED|CANCELLED|KILLED|ABORTED)\b`)
 	stripSysMsgTagRE      = lazyre.New(`(?i)</?SYSTEM_MESSAGE>`)
 	zeroMatchCmdRE        = lazyre.New(`(?i)^(?:grep|rg|ripgrep|ag|ack|findstr|select-string|diff|cmp)(?:\.exe)?(?:\s|$)`)
-	timeoutExit124RE      = lazyre.New(`(?i)\bexit\s+(\d+)\b`)
 	readOnlyTools         = map[string]bool{
 		"read_file": true, "view_file": true, "read_slices": true, "batch_search": true,
 		"grep_search": true, "find_by_name": true, "list_dir": true, "view_file_outline": true,

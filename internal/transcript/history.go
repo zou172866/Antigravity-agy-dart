@@ -31,10 +31,7 @@ type ReadHistoryResult struct {
 	Size         int64
 }
 
-var (
-	reDeliveryHeader = lazyre.New(`^\[Message\][ \t]+timestamp=(\S+)[ \t]+sender=([A-Za-z0-9._-]+)[ \t]+(?:priority=\S+[ \t]+)?content=([\s\S]+)$`)
-	reSliceHeader    = lazyre.New(`(?m)^## (?:Slice|Outline): ([^\r\n]+?) \(\d+ lines\)(?: \[[^\r\n]+\])?\r?$`)
-)
+var reDeliveryHeader = lazyre.New(`^\[Message\][ \t]+timestamp=(\S+)[ \t]+sender=([A-Za-z0-9._-]+)[ \t]+(?:priority=\S+[ \t]+)?content=([\s\S]+)$`)
 
 func verifyHandleMatchesPath(f *os.File, realPath pathutil.Abs) (os.FileInfo, error) {
 	st, err := f.Stat()
