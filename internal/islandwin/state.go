@@ -253,12 +253,7 @@ func (s *IslandState) CurrentTheme() ThemeDef { return FindThemeByKey(s.ThemeKey
 // InitFromConfig applies the validated launch configuration.
 func (s *IslandState) InitFromConfig(cfg IslandConfig, nowMs int64) {
 	s.IsDemoMode = cfg.IsDemoMode
-	key := cfg.InitPalette + ":" + cfg.InitTheme
-	if HasThemeKey(key) {
-		s.ThemeKey = key
-	} else {
-		s.ThemeKey = "macaron:light"
-	}
+	s.ThemeKey = FindThemeByKey(cfg.InitPalette + ":" + cfg.InitTheme).Key
 	if cfg.InitLang == "en" {
 		s.Lang = "en"
 	} else {
@@ -390,24 +385,21 @@ func (s *IslandState) FormatConvTipLabel() string {
 // ApplyQuotaJSON replaces the quota fields from a sidecar quota object; a
 // nil or unavailable object resets them.
 func (s *IslandState) ApplyQuotaJSON(q map[string]any) {
+	s.QuotaManualOnly = jAsBool(q["manualOnly"], false)
+	s.QuotaRefreshing = jAsBool(q["refreshing"], false)
 	gem, gemOK := jsonObject(q["gemini"])
-	if q != nil && jAsBool(q["available"], false) && gemOK {
-		s.QuotaAvailable = true
-		s.QuotaManualOnly = jAsBool(q["manualOnly"], false)
-		s.QuotaRefreshing = jAsBool(q["refreshing"], false)
-		s.QuotaStale = jAsBool(q["stale"], false)
-		s.QuotaFetchedAt = jAsInt64(q["fetchedAt"], 0)
-		s.Quota5hPct, s.Quota5hResetAtMs, s.Quota5hLevel = quotaBucket(gem["fiveHour"])
-		s.QuotaWkPct, s.QuotaWkResetAtMs, s.QuotaWkLevel = quotaBucket(gem["weekly"])
+	s.QuotaAvailable = jAsBool(q["available"], false) && gemOK
+	if !s.QuotaAvailable {
+		s.QuotaStale = false
+		s.QuotaFetchedAt = 0
+		s.Quota5hPct, s.Quota5hResetAtMs, s.Quota5hLevel = -1, 0, "ok"
+		s.QuotaWkPct, s.QuotaWkResetAtMs, s.QuotaWkLevel = -1, 0, "ok"
 		return
 	}
-	s.QuotaAvailable = false
-	s.QuotaManualOnly = q != nil && jAsBool(q["manualOnly"], false)
-	s.QuotaRefreshing = jAsBool(q["refreshing"], false)
-	s.QuotaStale = false
-	s.QuotaFetchedAt = 0
-	s.Quota5hPct, s.Quota5hResetAtMs, s.Quota5hLevel = -1, 0, "ok"
-	s.QuotaWkPct, s.QuotaWkResetAtMs, s.QuotaWkLevel = -1, 0, "ok"
+	s.QuotaStale = jAsBool(q["stale"], false)
+	s.QuotaFetchedAt = jAsInt64(q["fetchedAt"], 0)
+	s.Quota5hPct, s.Quota5hResetAtMs, s.Quota5hLevel = quotaBucket(gem["fiveHour"])
+	s.QuotaWkPct, s.QuotaWkResetAtMs, s.QuotaWkLevel = quotaBucket(gem["weekly"])
 }
 
 func clampFloatToInt(val float64, lo, hi int) int {
@@ -438,12 +430,8 @@ func quotaBucket(v any) (pct int, resetAtMs int64, level string) {
 	}
 	pct = clampFloatToInt(math.Round(rp), 0, 100)
 	resetAtMs = jAsInt64(b["resetAtMs"], 0)
-	level = "ok"
-	if l, present := b["level"]; present {
-		str, _ := jsonString(l)
-		level = normalizeWatermark(str)
-	}
-	return pct, resetAtMs, level
+	str, _ := jsonString(b["level"])
+	return pct, resetAtMs, normalizeWatermark(str)
 }
 
 // CheckQuotaResetCrossed reports (at most once per 3 minutes) that a quota
