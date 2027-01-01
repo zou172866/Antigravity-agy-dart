@@ -687,24 +687,22 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 		rawOpenTasks = rec.OpenTasks
 		rawOpenOmitted = rec.OpenTasksOmitted
 	}
-	if len(rawOpenTasks) > 0 {
-		var parts []string
-		tasksOmitted := rawOpenOmitted || len(rawOpenTasks) > 4
-		for _, task := range rawOpenTasks[:min(len(rawOpenTasks), 4)] {
-			flat := handoff.InstructionLine(task, 0)
-			if flat != "" {
-				if len(flat) > 100 || strings.HasSuffix(flat, "...") {
-					tasksOmitted = true
-				}
-				parts = append(parts, utf8cap.Truncate(flat, 100))
+	var parts []string
+	tasksOmitted := rawOpenOmitted || len(rawOpenTasks) > 4
+	for _, task := range rawOpenTasks[:min(len(rawOpenTasks), 4)] {
+		flat := handoff.InstructionLine(task, 0)
+		if flat != "" {
+			if len(flat) > 100 || strings.HasSuffix(flat, "...") {
+				tasksOmitted = true
 			}
+			parts = append(parts, utf8cap.Truncate(flat, 100))
 		}
-		if tasksOmitted {
-			openTasksOmittedLine = "- Partial task list. Check task.md or the current conversation plan for remaining items."
-		}
-		if len(parts) > 0 {
-			openTasksLine = "- Open tasks: " + strings.Join(parts, " | ")
-		}
+	}
+	if tasksOmitted {
+		openTasksOmittedLine = "- Partial task list. Check task.md or the current conversation plan for remaining items."
+	}
+	if len(parts) > 0 {
+		openTasksLine = "- Open tasks: " + strings.Join(parts, " | ")
 	}
 
 	header := strings.Join([]string{
