@@ -153,29 +153,12 @@ type CrushOptions struct {
 	EmittedRawBytes  int
 }
 
-type CrushStats struct {
-	Format          string  `json:"format"`
-	TotalItems      int     `json:"totalItems,omitempty"`
-	TopLevelKeys    int     `json:"topLevelKeys,omitempty"`
-	KeptHead        int     `json:"keptHead,omitempty"`
-	KeptTail        int     `json:"keptTail,omitempty"`
-	KeptAnomalies   int     `json:"keptAnomalies,omitempty"`
-	TotalAnomalies  int     `json:"totalAnomalies,omitempty"`
-	CrushedArrays   int     `json:"crushedArrays,omitempty"`
-	CrushedStrings  int     `json:"crushedStrings,omitempty"`
-	CrushedObjects  int     `json:"crushedObjects,omitempty"`
-	FallbackMinimal bool    `json:"fallbackMinimal,omitempty"`
-	SavedBytes      int     `json:"savedBytes"`
-	SavingsPct      float64 `json:"savingsPct"`
-}
-
 type CrushedResult struct {
-	Crushed      bool       `json:"crushed"`
-	Format       string     `json:"format"`
-	Text         string     `json:"text"`
-	RawBytes     int        `json:"rawBytes"`
-	CrushedBytes int        `json:"crushedBytes"`
-	Stats        CrushStats `json:"stats"`
+	Crushed      bool   `json:"crushed"`
+	Format       string `json:"format"`
+	Text         string `json:"text"`
+	RawBytes     int    `json:"rawBytes"`
+	CrushedBytes int    `json:"crushedBytes"`
 }
 
 type parsedJSON struct {
@@ -327,19 +310,14 @@ func CrushJSONWithOptions(raw string, opts CrushOptions) (CrushedResult, bool) {
 	}
 
 	var chosenText string
-	var chosenStats CrushStats
-	found := false
 	for _, prof := range profiles {
-		text, st := buildCrushedRoot(parsed, rawBytes, prof, hint)
-		if len(text) <= effectiveMax {
+		if text := buildCrushedRoot(parsed, rawBytes, prof, hint); len(text) <= effectiveMax {
 			chosenText = text
-			chosenStats = st
-			found = true
 			break
 		}
 	}
 
-	if !found {
+	if chosenText == "" {
 		formatName := "json_object"
 		if parsed.format == "jsonl" {
 			formatName = "jsonl"
@@ -367,7 +345,6 @@ func CrushJSONWithOptions(raw string, opts CrushOptions) (CrushedResult, bool) {
 			`{"_crushed":true}`,
 			`{}`,
 		}
-		chosenText = ""
 		for _, c := range candidates {
 			if len(c) <= effectiveMax {
 				chosenText = c
@@ -377,33 +354,14 @@ func CrushJSONWithOptions(raw string, opts CrushOptions) (CrushedResult, bool) {
 		if chosenText == "" && effectiveMax >= 1 {
 			chosenText = "0"
 		}
-		chosenStats = CrushStats{
-			Format:          formatName,
-			FallbackMinimal: true,
-		}
-		if arr, ok := parsed.data.([]any); ok && parsed.isArray {
-			chosenStats.TotalItems = len(arr)
-		} else if obj, ok := parsed.data.(map[string]any); ok {
-			chosenStats.TopLevelKeys = len(obj)
-		}
 	}
-
-	crushedBytes := len(chosenText)
-	savedBytes := max(0, rawBytes-crushedBytes)
-	savingsPct := 0.0
-	if rawBytes > 0 {
-		savingsPct = math.Round((float64(savedBytes)/float64(rawBytes))*1000) / 10
-	}
-	chosenStats.SavedBytes = savedBytes
-	chosenStats.SavingsPct = savingsPct
 
 	return CrushedResult{
 		Crushed:      true,
 		Format:       parsed.format,
 		Text:         chosenText,
 		RawBytes:     rawBytes,
-		CrushedBytes: crushedBytes,
-		Stats:        chosenStats,
+		CrushedBytes: len(chosenText),
 	}, true
 }
 
@@ -504,34 +462,29 @@ type crushContext struct {
 	rootFormat   string
 	invalidLines int
 	hint         string
-	stats        *CrushStats
 }
 
-func buildCrushedRoot(parsed *parsedJSON, rawBytes int, prof crushProfile, hint string) (string, CrushStats) {
+func buildCrushedRoot(parsed *parsedJSON, rawBytes int, prof crushProfile, hint string) string {
 	formatName := "json_object"
 	if parsed.format == "jsonl" {
 		formatName = "jsonl"
 	} else if parsed.isArray {
 		formatName = "json_array"
 	}
-	stats := CrushStats{Format: formatName}
 	ctx := &crushContext{
 		crushProfile: prof,
 		rawBytes:     rawBytes,
 		rootFormat:   formatName,
 		invalidLines: parsed.invalidLines,
 		hint:         hint,
-		stats:        &stats,
 	}
 
 	var payload any
 	if parsed.isArray {
-		stats.CrushedArrays++
 		arr, _ := parsed.data.([]any)
 		payload = buildCrushedArrayNode(arr, ctx, 0, true)
 	} else {
 		obj, _ := parsed.data.(map[string]any)
-		stats.TopLevelKeys = len(obj)
 		compacted := compactObject(obj, ctx, 0)
 		meta := map[string]any{
 			"format":       "json_object",
@@ -545,7 +498,7 @@ func buildCrushedRoot(parsed *parsedJSON, rawBytes int, prof crushProfile, hint 
 		payload = compacted
 	}
 
-	return marshalNoEscape(payload), stats
+	return marshalNoEscape(payload)
 }
 
 type fieldInfo struct {
@@ -915,14 +868,6 @@ func buildCrushedArrayNode(arr []any, ctx *crushContext, depth int, isRoot bool)
 		})
 	}
 
-	if isRoot {
-		ctx.stats.TotalItems = total
-		ctx.stats.KeptHead = len(head)
-		ctx.stats.KeptTail = len(tail)
-	}
-	ctx.stats.KeptAnomalies += len(anomalies)
-	ctx.stats.TotalAnomalies += totalAnom
-
 	node := make(map[string]any, 10)
 	if isRoot {
 		node["_crushed"] = true
@@ -965,7 +910,6 @@ func compactValue(val any, ctx *crushContext, depth int) any {
 		return x
 	case string:
 		if len(x) > ctx.maxStringBytes {
-			ctx.stats.CrushedStrings++
 			suffix := fmt.Sprintf("... [truncated, %dB]", len(x))
 			keep := max(16, ctx.maxStringBytes-len(suffix))
 			return utf8cap.Truncate(x, keep) + suffix
@@ -973,13 +917,11 @@ func compactValue(val any, ctx *crushContext, depth int) any {
 		return x
 	case []any:
 		if depth >= ctx.maxDepth {
-			ctx.stats.CrushedArrays++
 			return fmt.Sprintf("[Array(%d)]", len(x))
 		}
 		needCrush := len(x) > ctx.nestedHead+ctx.nestedTail+2 ||
 			(len(x) > 0 && estimateQuickBytes(x, ctx.nestedArrayByteThreshold+1) > ctx.nestedArrayByteThreshold)
 		if needCrush && len(x) > 0 {
-			ctx.stats.CrushedArrays++
 			nestedCtx := *ctx
 			nestedCtx.headItems = min(ctx.nestedHead, ctx.headItems)
 			nestedCtx.tailItems = min(ctx.nestedTail, ctx.tailItems)
@@ -994,7 +936,6 @@ func compactValue(val any, ctx *crushContext, depth int) any {
 		return out
 	case map[string]any:
 		if depth >= ctx.maxDepth {
-			ctx.stats.CrushedObjects++
 			keys := sortedMapKeys(x)
 			preview := keys
 			more := ""
@@ -1027,7 +968,6 @@ func compactObject(obj map[string]any, ctx *crushContext, depth int) map[string]
 		return out
 	}
 
-	ctx.stats.CrushedObjects++
 	headCount := min(len(keys), max(2, maxKeys/2))
 	tailCount := max(1, min(2, maxKeys-headCount))
 	tailStart := max(headCount, len(keys)-tailCount)
