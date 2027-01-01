@@ -392,7 +392,7 @@ func (m *Matcher) Ignored(relPosix string, isDir bool) bool {
 	}
 
 	rawSegs := strings.Split(posix, "/")
-	segs := make([]string, 0, len(rawSegs))
+	segs := rawSegs[:0]
 	folded := make([]string, 0, len(rawSegs))
 	for _, s := range rawSegs {
 		if s == "" || s == "." {
@@ -514,7 +514,7 @@ func splitCleanGlobSegs(p string) []string {
 	}
 	p = strings.ReplaceAll(p, "\\", "/")
 	raw := strings.Split(p, "/")
-	out := make([]string, 0, len(raw))
+	out := raw[:0]
 	for _, s := range raw {
 		if s == "" || s == "." {
 			continue
@@ -540,18 +540,14 @@ func matchAnchoredSegments(patSegs, pathSegs []string) bool {
 				return slices.Contains(dp[:m], true)
 			}
 			for j := 1; j <= m; j++ {
-				if dp[j-1] {
-					dp[j] = true
-				}
+				dp[j] = dp[j] || dp[j-1]
 			}
 		} else {
-			next := make([]bool, m+1)
-			for j := 1; j <= m; j++ {
-				if dp[j-1] && matchGlobSegment(pSeg, pathSegs[j-1]) {
-					next[j] = true
-				}
+			// Walk backwards so dp[j-1] still describes the previous pattern segment.
+			for j := m; j > 0; j-- {
+				dp[j] = dp[j-1] && matchGlobSegment(pSeg, pathSegs[j-1])
 			}
-			dp = next
+			dp[0] = false
 		}
 	}
 	return dp[m]
