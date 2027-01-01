@@ -54,10 +54,10 @@
 ## 4. 一键验证命令
 
 ```bash
-gofmt -l cmd internal embed.go embed_test.go
+gofmt -l cmd internal conformance embed.go embed_test.go
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=0 go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
+CGO_ENABLED=0 AGY_DART_BIN="$PWD/agy-dart" AGY_DART_REQUIRE_P0=1 go test -count=1 ./...
 ./agy-dart audit prefix-budget --json
 ./agy-dart audit cache --workspace . --no-live --json
 ./agy-dart audit harness --workspace . --json

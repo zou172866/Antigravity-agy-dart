@@ -20,10 +20,10 @@
 
 ## Verification
 ```powershell
-gofmt -l cmd internal embed.go embed_test.go
+gofmt -l cmd internal conformance embed.go embed_test.go
 go vet ./...
-go test -count=1 ./...
 go build -ldflags="-s -w" -o agy-dart.exe ./cmd/agy-dart
+$env:AGY_DART_BIN = (Resolve-Path .\agy-dart.exe).Path; $env:AGY_DART_REQUIRE_P0 = '1'; go test -count=1 ./...
 .\agy-dart.exe audit prefix-budget --json
 .\agy-dart.exe audit cache --workspace . --no-live --json
 ```
