@@ -1,16 +1,9 @@
 package transcript
 
 import (
-	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"os"
 	"strings"
 
 	"agy-dart/internal/lazyre"
-	"agy-dart/internal/pathutil"
 )
 
 type InstructionKind string
@@ -23,19 +16,6 @@ const (
 	InstructionGrant            InstructionKind = "grant"
 	InstructionGeneral          InstructionKind = "general"
 )
-
-type UserInstruction struct {
-	Text      string
-	Kind      InstructionKind
-	StepIndex int
-	At        string
-}
-
-type InstructionRecoveryResult struct {
-	Instructions []UserInstruction
-	Incomplete   bool
-	SourceDigest string
-}
 
 var (
 	reRevocation  = lazyre.New(`(?i)\b(?:no longer|revoke|cancel|stop allowing|do not allow|disallow|forbid)\b|撤销|撤回|收回|取消|不再允许`)
@@ -99,76 +79,4 @@ func IsNonHumanSourceStep(m map[string]any) bool {
 		}
 	}
 	return false
-}
-
-func RecoverUserInstructions(transcriptPath pathutil.Abs) (InstructionRecoveryResult, error) {
-	if transcriptPath == "" {
-		return InstructionRecoveryResult{}, errors.New("transcript: empty path")
-	}
-	f, err := os.Open(string(transcriptPath))
-	if err != nil {
-		return InstructionRecoveryResult{}, err
-	}
-	defer f.Close()
-
-	var instructions []UserInstruction
-	incomplete := false
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-	idx := 0
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || line[0] != '{' {
-			continue
-		}
-		var m map[string]any
-		if json.Unmarshal([]byte(line), &m) != nil || m == nil {
-			continue
-		}
-		stepIdx := idx
-		if ex, ok := parseExplicitStepIndex(m); ok {
-			stepIdx = ex
-		}
-		idx++
-
-		if detectExplicitCompactionStep(m) {
-			incomplete = true
-			continue
-		}
-		if isSubagentStepMap(m) || IsNonHumanSourceStep(m) {
-			continue
-		}
-		t := strings.TrimPrefix(strings.ToUpper(strField(m, "type")), "CORTEX_STEP_TYPE_")
-		role := strings.ToLower(strField(m, "role"))
-		if t == "USER_INPUT" || t == "USER" || t == "USER_MESSAGE" || (t == "" && role == "user") {
-			rawTxt := firstNonEmptyStr(extractStepText(m["content"]), extractStepText(m["user_input"]), extractStepText(m["text"]), extractTrailingStepText(m))
-			txt := strings.TrimSpace(UnwrapUserRequestText(rawTxt))
-			if txt == "" || IsSlashCompactText(txt) {
-				if IsSlashCompactText(txt) {
-					incomplete = true
-				}
-				continue
-			}
-			instructions = append(instructions, UserInstruction{
-				Text:      txt,
-				Kind:      ClassifyInstructionKind(txt),
-				StepIndex: stepIdx,
-				At:        extractStepCreatedAt(m),
-			})
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return InstructionRecoveryResult{}, err
-	}
-
-	h := sha256.New()
-	for _, ins := range instructions {
-		h.Write([]byte(ins.Text))
-		h.Write([]byte{0})
-	}
-	return InstructionRecoveryResult{
-		Instructions: instructions,
-		Incomplete:   incomplete,
-		SourceDigest: hex.EncodeToString(h.Sum(nil)),
-	}, nil
 }
