@@ -131,79 +131,45 @@ func (m *PopoutManager) SyncAppearance(theme, palette, lang string, bumpPrefs bo
 	}
 }
 
-func (m *PopoutManager) resolveShowQuotaLocked() bool {
-	if m.showQuota != nil {
-		return *m.showQuota
+func (m *PopoutManager) resolveBoolPrefLocked(slot **bool, key store.MetaKey[string], fallback bool) bool {
+	if *slot != nil {
+		return **slot
 	}
 	if m.db != nil {
-		if raw, ok, err := store.GetMeta(m.db.Q, store.KeyIslandShowQuota()); err == nil && ok {
-			if raw == "0" {
-				v := false
-				m.showQuota = &v
-				return false
-			}
-			if raw == "1" {
-				v := true
-				m.showQuota = &v
-				return true
-			}
+		if raw, ok, err := store.GetMeta(m.db.Q, key); err == nil && ok && (raw == "0" || raw == "1") {
+			v := raw == "1"
+			*slot = &v
+			return v
 		}
 	}
-	return true
-}
-
-func (m *PopoutManager) resolveHostOnlyLocked() bool {
-	if m.hostOnly != nil {
-		return *m.hostOnly
-	}
-	if m.db != nil {
-		if raw, ok, err := store.GetMeta(m.db.Q, store.KeyIslandHostOnly()); err == nil && ok {
-			if raw == "0" {
-				v := false
-				m.hostOnly = &v
-				return false
-			}
-			if raw == "1" {
-				v := true
-				m.hostOnly = &v
-				return true
-			}
-		}
-	}
-	return true
+	return fallback
 }
 
 func (m *PopoutManager) resolveAutoLaunchLocked() bool {
-	var cfgSnap config.Snapshot
-	hasCfg := false
+	fallback := false
 	if m.cfg != nil {
-		cfgSnap = m.cfg.Current()
-		hasCfg = true
+		cfgSnap := m.cfg.Current()
 		if cfgSnap.SourceOf("islandAutoLaunch") == config.SourceEnv {
 			return cfgSnap.IslandAutoLaunch
 		}
+		fallback = cfgSnap.IslandAutoLaunch
 	}
-	if m.autoLaunch != nil {
-		return *m.autoLaunch
+	return m.resolveBoolPrefLocked(&m.autoLaunch, store.KeyIslandAutoLaunch(), fallback)
+}
+
+func (m *PopoutManager) setBoolPref(enabled *bool, key store.MetaKey[string], slot **bool) PopoutStatus {
+	if enabled == nil {
+		return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
 	}
+	v := *enabled
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db != nil {
-		if raw, ok, err := store.GetMeta(m.db.Q, store.KeyIslandAutoLaunch()); err == nil && ok {
-			if raw == "0" {
-				v := false
-				m.autoLaunch = &v
-				return false
-			}
-			if raw == "1" {
-				v := true
-				m.autoLaunch = &v
-				return true
-			}
-		}
+		_ = store.SetMeta(m.db.Q, key, bool01(v))
 	}
-	if hasCfg {
-		return cfgSnap.IslandAutoLaunch
-	}
-	return false
+	*slot = &v
+	m.prefsSeq++
+	return m.statusLocked()
 }
 
 func (m *PopoutManager) resolveAppearanceLocked() (theme, palette, lang string) {
@@ -286,8 +252,8 @@ func (m *PopoutManager) statusLocked() PopoutStatus {
 		Theme:                theme,
 		Palette:              palette,
 		Lang:                 lang,
-		ShowQuota:            m.resolveShowQuotaLocked(),
-		HostOnly:             m.resolveHostOnlyLocked(),
+		ShowQuota:            m.resolveBoolPrefLocked(&m.showQuota, store.KeyIslandShowQuota(), true),
+		HostOnly:             m.resolveBoolPrefLocked(&m.hostOnly, store.KeyIslandHostOnly(), true),
 		AutoLaunch:           m.resolveAutoLaunchLocked(),
 		PrefsSeq:             m.prefsSeq,
 		FocusSeq:             m.focusSeq,
@@ -368,59 +334,15 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 		m.mu.Unlock()
 		return st
 	case "setshowquota":
-		if req.Enabled == nil {
-			return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
-		}
-		v := *req.Enabled
-		m.mu.Lock()
-		if m.db != nil {
-			val := "0"
-			if v {
-				val = "1"
-			}
-			_ = store.SetMeta(m.db.Q, store.KeyIslandShowQuota(), val)
-		}
-		m.showQuota = &v
-		m.prefsSeq++
-		st := m.statusLocked()
-		m.mu.Unlock()
-		return st
+		return m.setBoolPref(req.Enabled, store.KeyIslandShowQuota(), &m.showQuota)
 	case "sethostonly":
-		if req.Enabled == nil {
-			return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
-		}
-		v := *req.Enabled
-		m.mu.Lock()
-		if m.db != nil {
-			val := "0"
-			if v {
-				val = "1"
-			}
-			_ = store.SetMeta(m.db.Q, store.KeyIslandHostOnly(), val)
-		}
-		m.hostOnly = &v
-		m.prefsSeq++
-		st := m.statusLocked()
-		m.mu.Unlock()
-		return st
+		return m.setBoolPref(req.Enabled, store.KeyIslandHostOnly(), &m.hostOnly)
 	case "setautolaunch":
-		if req.Enabled == nil {
-			return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
+		st := m.setBoolPref(req.Enabled, store.KeyIslandAutoLaunch(), &m.autoLaunch)
+		if st.OK && req.Enabled != nil {
+			v := *req.Enabled
+			st.PersistedAutoLaunch = &v
 		}
-		v := *req.Enabled
-		m.mu.Lock()
-		if m.db != nil {
-			val := "0"
-			if v {
-				val = "1"
-			}
-			_ = store.SetMeta(m.db.Q, store.KeyIslandAutoLaunch(), val)
-		}
-		m.autoLaunch = &v
-		m.prefsSeq++
-		st := m.statusLocked()
-		st.PersistedAutoLaunch = &v
-		m.mu.Unlock()
 		return st
 	case "theme", "settheme":
 		theme := strings.ToLower(strings.TrimSpace(req.Theme))
