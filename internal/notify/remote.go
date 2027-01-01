@@ -287,10 +287,8 @@ func BuildSanitizedPayload(m Message, now time.Time, isTest bool) SanitizedPaylo
 	sessionTitle := cleanSingleLine(m.ConvTitle, 48)
 	if sessionTitle == "" {
 		cid := nonAlnumDashRE.ReplaceAllString(string(m.Conv), "")
-		if len(cid) >= 4 {
-			sessionTitle = "#" + cid[:4]
-		} else if cid != "" {
-			sessionTitle = "#" + cid
+		if cid != "" {
+			sessionTitle = "#" + cid[:min(len(cid), 4)]
 		} else {
 			sessionTitle = "session"
 		}
@@ -328,10 +326,7 @@ func BuildSanitizedPayload(m Message, now time.Time, isTest bool) SanitizedPaylo
 		st := cleanSingleLine(nonAlnumDashRE.ReplaceAllString(metricString(m.Metrics, "status", "alert"), ""), 32)
 		heavy := metricInt(m.Metrics, "heavyReviewCount", 0)
 		burst5m := metricInt(m.Metrics, "recentHeavyBurst5m", 0)
-		winH := metricInt(m.Metrics, "windowHours", 5)
-		if winH < 1 {
-			winH = 1
-		}
+		winH := max(1, metricInt(m.Metrics, "windowHours", 5))
 		title = fmt.Sprintf("agy-dart [%s] Safety/429 Alert", project)
 		if st == "429_avalanche" {
 			statusText = fmt.Sprintf("Status: Safety monitor HTTP 429 avalanche (%d heavy reviews in %dh)", heavy, winH)
@@ -351,18 +346,12 @@ func BuildSanitizedPayload(m Message, now time.Time, isTest bool) SanitizedPaylo
 		statusText = fmt.Sprintf("Status: Context critical (%dk%s); recommend /compact at milestone", ctxK, winLabel)
 	case EventKeepaliveExhausted:
 		used := metricInt(m.Metrics, "usedCount", 0)
-		maxCnt := metricInt(m.Metrics, "maxCount", 1)
-		if maxCnt < 1 {
-			maxCnt = 1
-		}
+		maxCnt := max(1, metricInt(m.Metrics, "maxCount", 1))
 		remSec := metricInt(m.Metrics, "remSec", 0)
 		ctxTokens := metricInt(m.Metrics, "contextTokens", 0)
-		ctxK := 0
-		if ctxTokens >= 1000 {
-			ctxK = int(math.Round(float64(ctxTokens) / 1000.0))
-		}
 		compactTail := ""
 		if ctxTokens >= 100_000 {
+			ctxK := int(math.Round(float64(ctxTokens) / 1000.0))
 			if isZh {
 				compactTail = fmt.Sprintf("（%dk），建议过期前 /compact", ctxK)
 			} else {
@@ -379,9 +368,9 @@ func BuildSanitizedPayload(m Message, now time.Time, isTest bool) SanitizedPaylo
 	}
 
 	finalTitle := cleanSingleLine(title, 80)
-	summaryPrefix := "Session: "
+	lang, summaryPrefix := "en", "Session: "
 	if isZh {
-		summaryPrefix = "会话: "
+		lang, summaryPrefix = "zh", "会话: "
 	}
 	summary := cleanSingleLine(summaryPrefix+sessionTitle+" · "+statusText, 220)
 	text := cleanSingleLine(finalTitle+" | "+summary, 300)
@@ -395,7 +384,7 @@ func BuildSanitizedPayload(m Message, now time.Time, isTest bool) SanitizedPaylo
 		Title:        finalTitle,
 		Summary:      summary,
 		Text:         text,
-		Lang:         map[bool]string{true: "zh", false: "en"}[isZh],
+		Lang:         lang,
 		Timestamp:    now.UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -679,38 +668,19 @@ func sanitizeRemoteError(err error) string {
 }
 
 func metricInt(m map[string]any, key string, fallback int) int {
-	if m == nil {
-		return fallback
-	}
-	v, ok := m[key]
-	if !ok {
-		return fallback
-	}
-	switch n := v.(type) {
+	switch n := m[key].(type) {
 	case int:
-		if n < 0 {
-			return 0
-		}
-		return n
+		return max(n, 0)
 	case int64:
-		if n < 0 {
-			return 0
-		}
-		return int(n)
+		return int(max(n, 0))
 	case float64:
-		if n < 0 {
-			return 0
-		}
-		return int(n)
+		return int(max(n, 0))
 	default:
 		return fallback
 	}
 }
 
 func metricString(m map[string]any, key, fallback string) string {
-	if m == nil {
-		return fallback
-	}
 	if s, ok := m[key].(string); ok && strings.TrimSpace(s) != "" {
 		return s
 	}
