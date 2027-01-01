@@ -40,7 +40,7 @@ node --test --test-name-pattern="fast evidence survives capture and escaped JSON
 
 ## Quick Start
 
-These instructions install the **v1.22.18 bridge** for 1.x users. For a new installation, go directly to [Go v2.0.1](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1).
+These instructions install the **v1.22.19 bridge** for 1.x users. For a new installation, go directly to [Go v2.0.12](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12).
 
 Use **Node.js 22.16+ (22.x) or 24+** with built-in SQLite FTS5. No third-party npm packages are required.
 
@@ -51,13 +51,13 @@ Use **Node.js 22.16+ (22.x) or 24+** with built-in SQLite FTS5. No third-party n
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.18/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.19/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.18/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.22.19/install.sh | sh
 ```
 
 Restart or reload Antigravity, start a new chat and open **agy-dart Context** in the right Aux Pane.
@@ -79,7 +79,7 @@ See [**`gtp-dart/README.md`**](gtp-dart/README.md) for Codex `/hooks` setup, MCP
 Clone the release, then choose one of the commands below.
 
 ```bash
-git clone --branch v1.22.18 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.22.19 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 ```
 
@@ -107,7 +107,7 @@ node bin/agy-dart.mjs install --target codex
 **Let Antigravity install it:**
 
 ```text
-Clone tag v1.22.18 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.22.19 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 **Clone & install with custom flags:**
@@ -204,9 +204,9 @@ Default `fast-eager` mode loads the 4 high-frequency `agy-dart_fast` tools upfro
 
 Updates preserve your settings, history and local `rules/*.local.md` files.
 
-- **Automatic updates.** With both update checks and automatic installation enabled, the Antigravity panel on v1.14.0 or later in the 1.x series receives v1.22.18 first for standard global and project installs. For v1.13.2 and earlier, install Go directly. Once the bridge starts, it can install Go v2.0.1 without another prompt. Automatic installation remains off by default.
-- **Manual updates.** Open **agy-dart Context** → **Check Update** → **Update Now**. If you receive v1.22.18 first, restart Antigravity and repeat for Go. Checking alone never enables automatic installation. Update custom directories and secondary host copies manually.
-- **Direct Go install.** Quit the host and back up your plugin directory and `~/.agy-dart`. Download the [Go v2.0.1 executable](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.1) for your platform and verify it against `SHA256SUMS.txt`. On macOS and Linux, grant execute permission with `chmod +x`. Run the binary with `install` for a global install or `install --project` in the project root, then restart the host.
+- **Automatic updates.** With both update checks and automatic installation enabled, the Antigravity panel on v1.14.0 or later in the 1.x series receives v1.22.19 first for standard global and project installs. For v1.13.2 and earlier, install Go directly. Once the bridge starts, it installs Go v2.0.12 without another prompt. Automatic installation remains off by default.
+- **Manual updates.** Open **agy-dart Context** → **Check Update** → **Update Now**. If you receive v1.22.18 or v1.22.19 first, restart Antigravity and repeat for Go v2.0.12. Checking alone never enables automatic installation. Update custom directories and secondary host copies manually (secondary host copies synced during manual updates remain on Node until Go is installed for that host).
+- **Direct Go install.** Quit the host and back up your plugin directory and `~/.agy-dart`. Download the [Go v2.0.12 executable](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12) for your platform and verify it against `SHA256SUMS.txt`. On macOS and Linux, grant execute permission with `chmod +x`. Run the binary with `install` for a global install or `install --project` in the project root, then restart the host.
 
 ---
 
@@ -281,12 +281,12 @@ After adding or editing tracked modules or tests, keep `scripts/install.mjs` (`R
 
 ## 1.x Release Notes
 
-### v1.22.18
+### v1.22.19
 
-- The bridge upgrades eligible 1.x installs to Go v2.0.1 without another prompt when automatic checks and installation are both enabled.
+- Retargets 1.x-to-Go migration from Go v2.0.1 to Go v2.0.12 so eligible 1.x installs land directly on the stable Go release with proxy support, bundled `agy-dart-shim`, and per-platform `go-updates/` auto-updates.
 - Existing update preferences stay in effect. See [How to Update](#how-to-update) for panel updates and direct Go installation.
 
-Full release history (`v1.1.0` – `v1.22.18`): [**`CHANGELOG.md`**](CHANGELOG.md) · [**GitHub Releases**](https://github.com/zou172866/Antigravity-agy-dart/releases)
+Full release history (`v1.1.0` – `v1.22.19`): [**`CHANGELOG.md`**](CHANGELOG.md) · [**GitHub Releases**](https://github.com/zou172866/Antigravity-agy-dart/releases)
 
 ---
 

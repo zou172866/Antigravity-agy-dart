@@ -741,7 +741,7 @@ test("v1.21.14-4b: default manual handlePluginUpdate enforces requireVerifiedAss
   const installedRoot = path.join(tmpDir, "plugins", "agy-dart");
   const sidecarDir = path.join(installedRoot, "sidecars", "dashboard");
   fs.mkdirSync(sidecarDir, { recursive: true });
-  fs.writeFileSync(path.join(installedRoot, "plugin.json"), JSON.stringify({ name: "agy-dart", version: "1.22.18" }));
+  fs.writeFileSync(path.join(installedRoot, "plugin.json"), JSON.stringify({ name: "agy-dart", version: "1.22.19" }));
   fs.writeFileSync(path.join(sidecarDir, "sidecar.json"), JSON.stringify({ name: "dashboard" }));
 
   const origFetch = globalThis.fetch;
@@ -781,7 +781,7 @@ test("v1.21.14-4b: default manual handlePluginUpdate enforces requireVerifiedAss
     sidecarDirectory: sidecarDir,
     getRuntimeStore: () => null,
     getExistingRuntimeStore: () => null,
-    getPackageVersion: () => "1.22.18",
+    getPackageVersion: () => "1.22.19",
     invalidateVersionCache: () => {}
   });
 

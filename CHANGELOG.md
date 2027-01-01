@@ -2,6 +2,36 @@
 
 All notable changes to **agy-dart** are documented here. Signed release archives and SHA-256 checksums are published on [GitHub Releases](https://github.com/zou172866/Antigravity-agy-dart/releases).
 
+### v1.22.19
+
+#### 本次更新了什么
+
+- 将 1.x 自动与手动迁移落点从早期 Go v2.0.1 升级至 [Go v2.0.12](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12)，避免老用户落地后遇到代理/Fake-IP 更新报错或因旧清单而停留在 v2.0.1。
+- 从 v1.14.0 起，标准全局或单项目安装的 1.x 用户开启自动检查和自动安装后，Antigravity 内的面板会先收到 v1.22.19，启动后自动升级到 Go v2.0.12（内置 `agy-dart-shim` 与分平台 `go-updates/` 清单，后续可直接在面板内更新）。
+- 已在 v1.22.18 的用户同样不再自动落到 v2.0.1，在面板确认显示 **Go v2.0.12** 后点一次「立即更新」即可直达 Go v2.0.12。只检查更新或关闭自动安装的用户保留原开关不变；自定义安装目录及其他宿主中的同步副本请手动安装 Go 版。
+
+#### 怎么更新
+
+**自动升级**　保持 Antigravity 面板开启。看到 Go 版安装完成的提示后，重启 Antigravity。升级会保留设置、历史记录和本地规则。v1.13.2 及更早版本无法自动收到过渡版，请直接安装 Go 版。
+
+**面板手动更新**　在 agy-dart Context 中点击「检查更新」和「立即更新」。如果先装到了 v1.22.18 或 v1.22.19，重启 Antigravity 后再检查一次，看到 Go v2.0.12 后点击「立即更新」。
+
+**直接安装 Go 版**　可跳过过渡版。退出宿主，备份插件目录和 `~/.agy-dart`，从 [Go v2.0.12 下载页](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12) 获取对应平台的可执行文件，并按 `SHA256SUMS.txt` 校验。macOS 和 Linux 先用 `chmod +x` 赋予执行权限。全局安装时给程序传入 `install`，单项目安装时在项目根目录传入 `install --project`。安装完成后重启宿主。
+
+#### English Summary
+
+- Retargets 1.x-to-Go migration from legacy Go v2.0.1 to [Go v2.0.12](https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12), eliminating proxy/Fake-IP update errors and legacy-feed stranding on v2.0.1.
+- With automatic checks and installation enabled, standard global and project installs from v1.14.0 onward upgrade via v1.22.19 to Go v2.0.12 without another prompt. Existing v1.22.18 users upgrade manually to Go v2.0.12 in one click.
+- Your settings, history and local rules stay intact. Custom directories and secondary host copies should still install Go v2.0.12 directly.
+
+<details>
+<summary>技术细节与验证 / Technical Details & Verification</summary>
+
+- 跨主版本自动安装仅适用于 v1.22.19 到已签名的 Go v2.0.12 兼容迁移包（`agy-dart-2.0.12.tgz`）。1.x 安装脚本固定使用 v1.22.19 源码标签。GitHub 最新正式版仍保持 Go v2.0.12。
+- Go 迁移清单的 Ed25519 签名与 `agy-dart-2.0.12.tgz` SHA-256 摘要已校验，覆盖 `v1.22.17 → v1.22.19 → Go v2.0.12` 自动链与全局/单项目端到端迁移实测（含 `agy-dart-shim` 与 MCP 握手）。
+
+</details>
+
 ### v1.22.18
 
 #### 本次更新了什么

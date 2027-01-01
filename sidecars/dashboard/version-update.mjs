@@ -1186,15 +1186,15 @@ async function syncOwnedSecondaryHosts(
   return { syncedCount, warnings };
 }
 
-// The only automatic major transition is the signed v2.0.1 compatibility package.
+// The only automatic major transition is the signed v2.0.12 compatibility package.
 // Check both discovery and the fresh lookup, which may fall back to the GitHub API.
 function allowedAutoVersion(cur, latest, release) {
   return cur.core[0] === latest.core[0] || (
-    cur.version === GO_BRIDGE_VERSION && latest.version === "2.0.1" &&
-    release.signatureVerified === true && release.releaseTag === "v2.0.1" &&
-    release.assetName === "agy-dart-2.0.1.tgz" &&
-    release.assetUrl === RELEASES_URL + "/download/v2.0.1/agy-dart-2.0.1.tgz" &&
-    release.assetSha256 === "a848bda64b479fd199f4460e7c4a738925f7ec272f2995ff81c6eecba42eaca7"
+    cur.version === GO_BRIDGE_VERSION && latest.version === "2.0.12" &&
+    release.signatureVerified === true && release.releaseTag === "v2.0.12" &&
+    release.assetName === "agy-dart-2.0.12.tgz" &&
+    release.assetUrl === RELEASES_URL + "/download/v2.0.12/agy-dart-2.0.12.tgz" &&
+    release.assetSha256 === "943e33f4613ac940e99d72f7009870cb71e5518a5c7e3883234538b1518e25da"
   );
 }
 

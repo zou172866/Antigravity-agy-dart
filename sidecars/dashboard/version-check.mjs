@@ -9,7 +9,7 @@ export const RELEASES_URL = `https://github.com/${REPO}/releases`;
 export const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 export const LATEST_MANIFEST_RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/latest.json`;
 export const LATEST_MANIFEST_JSDELIVR_URL = `https://cdn.jsdelivr.net/gh/${REPO}@main/latest.json`;
-export const GO_BRIDGE_VERSION = "1.22.18";
+export const GO_BRIDGE_VERSION = "1.22.19";
 export const CN_MIRROR_PREFIXES = Object.freeze([
   "https://ghfast.top/",
   "https://gh-proxy.com/"

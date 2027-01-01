@@ -297,30 +297,31 @@ function setupMockPluginInstall(rootDir, version = "1.7.2") {
   return sidecarDir;
 }
 
-test("v1.22.18 only auto-migrates to the signed Go compatibility package", async (t) => {
+test("v1.22.19 only auto-migrates to the signed Go compatibility package", async (t) => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "go-v2/latest.json"), "utf8"));
   const urls = [];
   const checker = createVersionChecker({
     useStaticManifest: true,
-    getCurrentVersion: () => "1.22.18",
+    getCurrentVersion: () => "1.22.19",
     fetchImpl: async url => {
       urls.push(url);
       return Response.json(manifest);
     }
   });
   const release = await checker("auto");
-  const eligibility = (overrides, currentVersion = "1.22.18", failedVersion = "") =>
+  const eligibility = (overrides, currentVersion = "1.22.19", failedVersion = "") =>
     evaluateAutoInstallEligibility({ release: { ...release, ...overrides }, currentVersion, failedVersion });
   assert.equal(release.signatureVerified, true);
   assert.equal(eligibility().eligible, true);
   assert.match(urls[0], /\/main\/go-v2\/latest\.json$/);
-  assert.equal(eligibility({}, "1.22.17").skipReason, "majorUpgrade");
-  assert.equal(eligibility({}, "1.22.18", "2.0.1").skipReason, "failedCircuitOpen");
+  assert.equal(eligibility({}, "1.22.18").skipReason, "majorUpgrade");
+  assert.equal(eligibility({}, "1.22.19", "2.0.12").skipReason, "failedCircuitOpen");
   for (const change of [
     { signatureVerified: undefined },
-    { latestVersion: "2.0.2", releaseTag: "v2.0.2" },
+    { latestVersion: "2.0.1", releaseTag: "v2.0.1" },
+    { latestVersion: "2.0.13", releaseTag: "v2.0.13" },
     { assetSha256: "0".repeat(64) },
-    { assetUrl: manifest.assetUrl.replace("v2.0.1", "v2.0.2") }
+    { assetUrl: manifest.assetUrl.replace("v2.0.12", "v2.0.13") }
   ]) assert.equal(eligibility(change).skipReason, "majorUpgrade");
 
   // A fresh lookup may fall back to the unsigned GitHub API after the signed check.
@@ -328,21 +329,21 @@ test("v1.22.18 only auto-migrates to the signed Go compatibility package", async
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const root = path.join(home, "plugins/agy-dart");
   const updater = createPluginUpdater({
-    sidecarDirectory: setupMockPluginInstall(root, "1.22.18"),
+    sidecarDirectory: setupMockPluginInstall(root, "1.22.19"),
     checkVersion: async () => ({ ...release, signatureVerified: undefined }),
     downloadOptions: { fetchImpl: async () => { throw new Error("unexpected download"); } }
   });
-  const result = await updater("2.0.1", { automatic: true, expectedAsset: release });
+  const result = await updater("2.0.12", { automatic: true, expectedAsset: release });
   assert.equal(result.reason, "releaseChanged");
   const custom = createPluginUpdater({
     sidecarDirectory: path.join(root, "sidecars/dashboard"),
     checkVersion: checker,
     downloadOptions: { fetchImpl: async () => { throw new Error("unexpected download"); } }
   });
-  const skipped = await custom("2.0.1", { automatic: true, expectedAsset: release, canAutoInstall: () => true });
+  const skipped = await custom("2.0.12", { automatic: true, expectedAsset: release, canAutoInstall: () => true });
   assert.equal(skipped.status, "skipped");
   assert.equal(skipped.reason, "manualMigration");
-  assert.equal(readLocalVersion(root), "1.22.18");
+  assert.equal(readLocalVersion(root), "1.22.19");
 });
 
 test("disabling auto-install during download cancels replacement without tripping the breaker", async (t) => {
