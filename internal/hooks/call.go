@@ -109,7 +109,7 @@ func parseCall(ev Event, raw []byte, env config.Env) (Call, bool) {
 		}
 	}
 
-	c.Tool = extractToolCall(m, c.CwdRaw, c.Dialect)
+	c.Tool = extractToolCall(m)
 	if c.Tool != nil && c.Dialect == ClaudeCode && c.Tool.BridgeInput != nil {
 		if wd, ok := strVal(c.Tool.BridgeInput["workdir"]); ok && wd != "" {
 			resolved := wd
@@ -207,7 +207,7 @@ func extractWorkspaces(m map[string]any) []pathutil.Abs {
 	return out
 }
 
-func extractToolCall(m map[string]any, cwd string, dialect Dialect) *ToolCall {
+func extractToolCall(m map[string]any) *ToolCall {
 	if tc, ok := mapVal(m["toolCall"]); ok {
 		name, _ := strVal(tc["name"])
 		args, _ := mapVal(tc["args"])
@@ -234,14 +234,17 @@ func extractToolCall(m map[string]any, cwd string, dialect Dialect) *ToolCall {
 	if input == nil {
 		input = map[string]any{}
 	}
-	toolUseID := firstNonEmptyStr(m, "tool_use_id", "toolUseId")
-
-	lower := strings.ToLower(rawTool)
-	switch lower {
+	tc := &ToolCall{
+		Name:        rawTool,
+		RawName:     rawTool,
+		Args:        input,
+		BridgeInput: input,
+		ToolUseID:   firstNonEmptyStr(m, "tool_use_id", "toolUseId"),
+	}
+	switch strings.ToLower(rawTool) {
 	case "read":
-		args := map[string]any{
-			"Path": firstNonEmptyStr(input, "file_path", "path"),
-		}
+		tc.Name = "read_file"
+		tc.Args = map[string]any{"Path": firstNonEmptyStr(input, "file_path", "path")}
 		offset, hasOffset := intVal(input["offset"])
 		limit, hasLimit := intVal(input["limit"])
 		start := 1
@@ -249,37 +252,15 @@ func extractToolCall(m map[string]any, cwd string, dialect Dialect) *ToolCall {
 			start = offset
 		}
 		if hasOffset || hasLimit {
-			args["StartLine"] = start
+			tc.Args["StartLine"] = start
 		}
 		if hasLimit && limit > 0 {
-			args["EndLine"] = start + limit - 1
-		}
-		return &ToolCall{
-			Name:        "read_file",
-			RawName:     rawTool,
-			Args:        args,
-			BridgeInput: input,
-			ToolUseID:   toolUseID,
+			tc.Args["EndLine"] = start + limit - 1
 		}
 	case "bash", "pwsh":
-		return &ToolCall{
-			Name:        "run_command",
-			RawName:     rawTool,
-			Args:        input,
-			BridgeInput: input,
-			ToolUseID:   toolUseID,
-		}
-	default:
-		_ = cwd
-		_ = dialect
-		return &ToolCall{
-			Name:        rawTool,
-			RawName:     rawTool,
-			Args:        input,
-			BridgeInput: input,
-			ToolUseID:   toolUseID,
-		}
+		tc.Name = "run_command"
 	}
+	return tc
 }
 
 func extractMCPContentText(v any) string {
@@ -367,46 +348,26 @@ func extractToolResult(m map[string]any) *ToolResult {
 }
 
 func extractTurnInfo(m map[string]any) TurnInfo {
+	common, _ := mapVal(m["common"])
 	var ti TurnInfo
-	if n, ok := firstIntVal(m, "invocationNum", "invocation_num"); ok {
-		ti.InvocationNum = n
-		ti.HasInvocationNum = true
-	}
-	if n, ok := firstIntVal(m, "stepIdx", "step_idx", "stepIndex", "step_index"); ok {
-		ti.StepIdx = n
-		ti.HasStepIdx = true
-	}
-	if n, ok := firstInt64Val(m, "contextTokens", "context_tokens"); ok {
-		ti.ContextTokens = n
-		ti.HasContextTokens = true
-	}
-	ti.LastUserInput = firstNonEmptyStr(m, "lastUserInput", "last_user_input")
-	ti.Model = firstNonEmptyStr(m, "model", "modelName", "model_name")
-
-	if common, ok := mapVal(m["common"]); ok {
+	for _, src := range [2]map[string]any{m, common} {
+		if src == nil {
+			continue
+		}
 		if !ti.HasInvocationNum {
-			if n, ok := firstIntVal(common, "invocationNum", "invocation_num"); ok {
-				ti.InvocationNum = n
-				ti.HasInvocationNum = true
-			}
+			ti.InvocationNum, ti.HasInvocationNum = firstIntVal(src, "invocationNum", "invocation_num")
 		}
 		if !ti.HasStepIdx {
-			if n, ok := firstIntVal(common, "stepIdx", "step_idx", "stepIndex", "step_index"); ok {
-				ti.StepIdx = n
-				ti.HasStepIdx = true
-			}
+			ti.StepIdx, ti.HasStepIdx = firstIntVal(src, "stepIdx", "step_idx", "stepIndex", "step_index")
 		}
 		if !ti.HasContextTokens {
-			if n, ok := firstInt64Val(common, "contextTokens", "context_tokens"); ok {
-				ti.ContextTokens = n
-				ti.HasContextTokens = true
-			}
+			ti.ContextTokens, ti.HasContextTokens = firstInt64Val(src, "contextTokens", "context_tokens")
 		}
 		if ti.LastUserInput == "" {
-			ti.LastUserInput = firstNonEmptyStr(common, "lastUserInput", "last_user_input")
+			ti.LastUserInput = firstNonEmptyStr(src, "lastUserInput", "last_user_input")
 		}
 		if ti.Model == "" {
-			ti.Model = firstNonEmptyStr(common, "model", "modelName", "model_name")
+			ti.Model = firstNonEmptyStr(src, "model", "modelName", "model_name")
 		}
 	}
 	return ti
