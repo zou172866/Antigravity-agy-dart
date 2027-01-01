@@ -615,17 +615,7 @@ func stripLeadingWSCols(line string, strip int) string {
 }
 
 func extractCommentLandmark(inner string) string {
-	isDecor := func(b byte) bool {
-		return strings.ContainsRune("=-*#:~ \t\r\n", rune(b))
-	}
-	s, e := 0, len(inner)
-	for s < e && isDecor(inner[s]) {
-		s++
-	}
-	for e > s && isDecor(inner[e-1]) {
-		e--
-	}
-	cleaned := inner[s:e]
+	cleaned := strings.Trim(inner, "=-*#:~ \t\r\n")
 	if len(cleaned) < 2 || len(cleaned) > 60 {
 		return ""
 	}
