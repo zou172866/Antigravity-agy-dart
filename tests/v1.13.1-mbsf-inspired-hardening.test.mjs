@@ -1021,9 +1021,10 @@ test("v1.13.1-P2: Sidecar /api/stats & /api/doctor expose compact eventLoop diag
     else process.env.AGY_DART_DB_PATH = prevDb;
   });
 
-  // 1. markSidecarPhase records > 100ms slow phases and ignores fast phases
-  markSidecarPhase("fast-op", 12.4);
+  // 1. markSidecarPhase records > 100ms slow phases and ignores <= 100ms phases
   markSidecarPhase("slow-sync-phase", 145.6);
+  markSidecarPhase("fast-op", 12.4);
+  markSidecarPhase("boundary-op", 100);
   const elDiag = getSidecarEventLoopDiagnostics();
   assert.equal(typeof elDiag.p50Ms, "number");
   assert.equal(typeof elDiag.p95Ms, "number");
@@ -1059,7 +1060,10 @@ test("v1.13.1-P2: Sidecar /api/stats & /api/doctor expose compact eventLoop diag
   // so a >100ms stats call legitimately updates the latest slow-phase snapshot seen by /api/doctor.
   const postStatsElDiag = getSidecarEventLoopDiagnostics();
   if (postStatsElDiag.lastSlowPhase === "api:stats") {
-    assert.ok(postStatsElDiag.lastSlowMs > 100, "api:stats slow phase must exceed 100ms threshold");
+    assert.ok(
+      Number.isFinite(postStatsElDiag.lastSlowMs) && postStatsElDiag.lastSlowMs >= 100,
+      "api:stats slow phase must record >= 100ms after 1-decimal rounding"
+    );
     assert.ok(typeof postStatsElDiag.lastSlowAt === "string" && postStatsElDiag.lastSlowAt.length > 0);
   } else {
     assert.equal(postStatsElDiag.lastSlowPhase, elDiag.lastSlowPhase);
