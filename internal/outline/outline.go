@@ -551,46 +551,17 @@ func leadingIndentCols(line string) int {
 
 func consumePyDecoratorExpr(lines []string, startIdx int) int {
 	depth := 0
-	var quote byte
-	triple := false
+	var str pyStringState
 	for idx := startIdx; idx < len(lines) && idx < startIdx+30; idx++ {
 		line := lines[idx]
-		for j := 0; j < len(line); j++ {
-			ch := line[j]
-			if quote != 0 {
-				if triple {
-					if ch == '\\' {
-						j++
-						continue
-					}
-					if j+2 < len(line) && line[j] == quote && line[j+1] == quote && line[j+2] == quote {
-						quote = 0
-						triple = false
-						j += 2
-					}
-					continue
-				}
-				if ch == '\\' {
-					j++
-					continue
-				}
-				if ch == quote {
-					quote = 0
-				}
+		for j := 0; j < len(line); {
+			if inStr, step := str.step(line, j, false); inStr {
+				j += step
 				continue
 			}
+			ch := line[j]
 			if ch == '#' {
 				break
-			}
-			if ch == '\'' || ch == '"' {
-				if j+2 < len(line) && line[j+1] == ch && line[j+2] == ch {
-					quote = ch
-					triple = true
-					j += 2
-				} else {
-					quote = ch
-				}
-				continue
 			}
 			switch ch {
 			case '(', '[', '{':
@@ -600,8 +571,9 @@ func consumePyDecoratorExpr(lines []string, startIdx int) int {
 					depth--
 				}
 			}
+			j++
 		}
-		if quote == 0 && depth == 0 {
+		if str.quote == 0 && depth == 0 {
 			return idx
 		}
 	}

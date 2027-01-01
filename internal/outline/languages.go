@@ -82,44 +82,54 @@ func extractPythonStringLiteral(expr string) (string, bool) {
 	return "", false
 }
 
+type pyStringState struct {
+	quote  byte
+	triple bool
+}
+
+func (s *pyStringState) step(src string, i int, endSingleOnNewline bool) (bool, int) {
+	ch := src[i]
+	if s.quote != 0 {
+		if ch == '\\' && i+1 < len(src) {
+			return true, 2
+		}
+		if s.triple {
+			if i+2 < len(src) && ch == s.quote && src[i+1] == s.quote && src[i+2] == s.quote {
+				s.quote = 0
+				s.triple = false
+				return true, 3
+			}
+		} else if ch == s.quote || (endSingleOnNewline && ch == '\n') {
+			s.quote = 0
+		}
+		return true, 1
+	}
+	if ch == '\'' || ch == '"' {
+		s.quote = ch
+		if i+2 < len(src) && src[i+1] == ch && src[i+2] == ch {
+			s.triple = true
+			return true, 3
+		}
+		s.triple = false
+		return true, 1
+	}
+	return false, 0
+}
+
 func splitTopLevelPythonArgs(argsText string) []string {
 	var parts []string
 	depth := 0
 	start := 0
-	var quote byte
-	triple := false
-	for k := 0; k < len(argsText); k++ {
-		ch := argsText[k]
-		if quote != 0 {
-			if ch == '\\' && k+1 < len(argsText) {
-				k++
-				continue
-			}
-			if triple {
-				if k+2 < len(argsText) && argsText[k] == quote && argsText[k+1] == quote && argsText[k+2] == quote {
-					quote = 0
-					triple = false
-					k += 2
-				}
-			} else if ch == quote {
-				quote = 0
-			}
+	var str pyStringState
+	for k := 0; k < len(argsText); {
+		if inStr, step := str.step(argsText, k, false); inStr {
+			k += step
 			continue
 		}
+		ch := argsText[k]
 		if ch == '#' {
 			for k < len(argsText) && argsText[k] != '\n' {
 				k++
-			}
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			if k+2 < len(argsText) && argsText[k+1] == ch && argsText[k+2] == ch {
-				quote = ch
-				triple = true
-				k += 2
-			} else {
-				quote = ch
-				triple = false
 			}
 			continue
 		}
@@ -139,6 +149,7 @@ func splitTopLevelPythonArgs(argsText string) []string {
 				start = k + 1
 			}
 		}
+		k++
 	}
 	if tail := strings.TrimSpace(argsText[start:]); tail != "" {
 		parts = append(parts, tail)
@@ -164,28 +175,13 @@ func parsePythonDecorators(rawBlock string) []pyDecorator {
 
 	skipExpr := func() {
 		depth := 0
-		var q byte
-		triple := false
+		var str pyStringState
 		for i < n {
-			ch := rawBlock[i]
-			if q != 0 {
-				if ch == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if triple {
-					if i+2 < n && rawBlock[i] == q && rawBlock[i+1] == q && rawBlock[i+2] == q {
-						q = 0
-						triple = false
-						i += 3
-						continue
-					}
-				} else if ch == q || ch == '\n' {
-					q = 0
-				}
-				i++
+			if inStr, step := str.step(rawBlock, i, true); inStr {
+				i += step
 				continue
 			}
+			ch := rawBlock[i]
 			if ch == '\n' {
 				i++
 				if depth == 0 {
@@ -196,18 +192,6 @@ func parsePythonDecorators(rawBlock string) []pyDecorator {
 			}
 			if ch == '#' {
 				for i < n && rawBlock[i] != '\n' {
-					i++
-				}
-				continue
-			}
-			if ch == '\'' || ch == '"' {
-				if i+2 < n && rawBlock[i+1] == ch && rawBlock[i+2] == ch {
-					q = ch
-					triple = true
-					i += 3
-				} else {
-					q = ch
-					triple = false
 					i++
 				}
 				continue
@@ -277,28 +261,13 @@ func parsePythonDecorators(rawBlock string) []pyDecorator {
 		var argBuf strings.Builder
 		segStart := i
 		closed := false
-		var q byte
-		triple := false
+		var str pyStringState
 		for i < n && pDepth > 0 {
-			cur := rawBlock[i]
-			if q != 0 {
-				if cur == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if triple {
-					if i+2 < n && rawBlock[i] == q && rawBlock[i+1] == q && rawBlock[i+2] == q {
-						q = 0
-						triple = false
-						i += 3
-						continue
-					}
-				} else if cur == q || cur == '\n' {
-					q = 0
-				}
-				i++
+			if inStr, step := str.step(rawBlock, i, true); inStr {
+				i += step
 				continue
 			}
+			cur := rawBlock[i]
 			if cur == '#' {
 				argBuf.WriteString(rawBlock[segStart:i])
 				for i < n && rawBlock[i] != '\n' {
@@ -309,18 +278,6 @@ func parsePythonDecorators(rawBlock string) []pyDecorator {
 					i++
 				}
 				segStart = i
-				continue
-			}
-			if cur == '\'' || cur == '"' {
-				if i+2 < n && rawBlock[i+1] == cur && rawBlock[i+2] == cur {
-					q = cur
-					triple = true
-					i += 3
-				} else {
-					q = cur
-					triple = false
-					i++
-				}
 				continue
 			}
 			if cur == '(' {
