@@ -107,6 +107,21 @@ func TestParseUsageOutputAndBuildEnv(t *testing.T) {
 	}
 }
 
+func TestQuotaErrorUTF8(t *testing.T) {
+	msg := "E:" + strings.Repeat("错", 40)
+	raw := fmt.Sprintf("{\"status\":\"ERROR\",\"error\":%q}", msg)
+	if got := ParseUsageOutput(raw, time.Time{}).Error; got != "E:"+strings.Repeat("错", 39) {
+		t.Errorf("120-byte diagnostic: %q", got)
+	}
+	f := NewFetcher(WithBinaryPath("/fake/agy"), WithRunner(func(context.Context, string, []string, []string) (string, string, int, error) {
+		return raw, "", 1, nil
+	}))
+	snap, err := f.Fetch(context.Background(), true)
+	if err != nil || snap.Error != "E:"+strings.Repeat("错", 32) {
+		t.Errorf("100-byte diagnostic: %q, err %v", snap.Error, err)
+	}
+}
+
 func TestFetcherThrottleAndResetBoundary(t *testing.T) {
 	now := time.Date(2026, 12, 9, 11, 58, 0, 0, time.UTC)
 	var runs atomic.Int32
