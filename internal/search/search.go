@@ -160,17 +160,11 @@ type Result struct {
 	GitOutput    string      `json:"gitOutput,omitempty"`
 }
 
-func clampInt(v, def, minV, maxV int) int {
+func clampResultLimit(v int) int {
 	if v == 0 {
-		return def
+		return 40
 	}
-	if v < minV {
-		return minV
-	}
-	if v > maxV {
-		return maxV
-	}
-	return v
+	return min(max(v, 1), 200)
 }
 
 const maxContextLines = 20
@@ -876,7 +870,7 @@ func Run(ctx context.Context, ws *index.Workspace, root pathutil.Abs, q Query) (
 // Cross-file searches reserve room for later files. A symbol search in one
 // specific file can use the full budget to find definitions after many uses.
 func (q Query) resultLimits(targetsFile bool) (total, perFile int) {
-	total = clampInt(q.MaxResults, 40, 1, 200)
+	total = clampResultLimit(q.MaxResults)
 	if targetsFile && q.Kind == KindSymbol {
 		return total, total
 	}
@@ -1061,13 +1055,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 		fm        FileMatch
 		truncated bool
 	}
-	workers := runtime.NumCPU()
-	if workers > 8 {
-		workers = 8
-	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers := min(max(runtime.NumCPU(), 1), 8)
 	jobs := make(chan int, len(filtered))
 	for i := range filtered {
 		jobs <- i
@@ -1078,7 +1066,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 	var hits []hit
 	var timedOut atomic.Bool
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

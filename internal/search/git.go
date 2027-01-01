@@ -478,7 +478,7 @@ func RunGit(ctx context.Context, root pathutil.Abs, rawArgs []string, maxResults
 		return Result{}, err
 	}
 
-	limit := clampInt(maxResults, 40, 1, 200)
+	limit := clampResultLimit(maxResults)
 	lines := strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
