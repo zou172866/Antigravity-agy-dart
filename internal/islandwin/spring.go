@@ -69,9 +69,7 @@ func (c *SpringChannel) Retarget(newTarget, stiff, damp float64) {
 	if math.Abs(c.Value-c.Target) >= c.Precision || math.Abs(c.Velocity) >= c.Precision*4.0 {
 		c.Active = true
 	} else {
-		c.Value = c.Target
-		c.Velocity = 0
-		c.Active = false
+		c.Snap(c.Target)
 	}
 }
 
@@ -99,9 +97,7 @@ func (c *SpringChannel) Step(dt float64) bool {
 		c.Value += c.Velocity * h
 	}
 	if math.Abs(c.Velocity) < c.Precision*6.0 && math.Abs(c.Value-c.Target) < c.Precision {
-		c.Value = c.Target
-		c.Velocity = 0
-		c.Active = false
+		c.Snap(c.Target)
 	}
 	return true
 }
@@ -136,19 +132,10 @@ type MorphFrame struct {
 
 func defaultMorphFrame() MorphFrame {
 	return MorphFrame{
-		ShellTop:       12.0,
-		ShellW:         276.0,
-		ShellH:         36.0,
-		ShellR:         18.0,
-		PillOpacity:    1.0,
-		PillScale:      1.0,
-		PillHitVisible: true,
-		ExpScale:       0.985,
-		ExpTranslateY:  -4.0,
-		PillFillW:      4.0,
-		HeroFillW:      8.0,
-		TTLFillW:       4.0,
-		HaloScale:      1.0,
+		PillFillW: 4.0,
+		HeroFillW: 8.0,
+		TTLFillW:  4.0,
+		HaloScale: 1.0,
 	}
 }
 
@@ -315,10 +302,7 @@ func (e *SpringEngine) PauseGaugeSprings() {
 // SnapWindowTo moves the window toward target, animated or immediate.
 func (e *SpringEngine) SnapWindowTo(curLeft, curTop, targetLeft, targetTop float64, animate bool) {
 	if !animate {
-		e.winLeft.Snap(targetLeft)
-		e.winTop.Snap(targetTop)
-		e.frame.WinLeft = targetLeft
-		e.frame.WinTop = targetTop
+		e.SetWindowPositionImmediate(targetLeft, targetTop)
 		return
 	}
 	e.winLeft.Value = curLeft
@@ -511,9 +495,6 @@ func (e *SpringEngine) CardH() float64 { return e.cardH }
 
 // TargetExpanded reports the last requested expansion state.
 func (e *SpringEngine) TargetExpanded() bool { return e.targetExpanded }
-
-// BusyPulse reports whether the busy halo pulse is enabled.
-func (e *SpringEngine) BusyPulse() bool { return e.busyPulse }
 
 func (e *SpringEngine) refreshDerivedFrame() {
 	cw := maxf(140.0, e.w.Value)
