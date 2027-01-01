@@ -47,6 +47,14 @@ func deriveCompactProps(fullProps map[string]any) map[string]any {
 	return deriveCompactSchema(fullProps, true).(map[string]any)
 }
 
+func objectSchema(props map[string]any, required ...string) json.RawMessage {
+	obj := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		obj["required"] = required
+	}
+	return mustJSON(obj)
+}
+
 func batchSearchSchema() mcp.Schema {
 	fullProps := map[string]any{
 		"cwd": map[string]any{
@@ -136,18 +144,9 @@ func batchSearchSchema() mcp.Schema {
 		},
 	}
 
-	req := []string{"queries"}
 	return mcp.Schema{
-		Compact: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": deriveCompactProps(fullProps),
-			"required":   req,
-		}),
-		Full: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": fullProps,
-			"required":   req,
-		}),
+		Compact: objectSchema(deriveCompactProps(fullProps), "queries"),
+		Full:    objectSchema(fullProps, "queries"),
 		FullDescription: "Search the live workspace or Git history with 1-20 concurrent queries.\n" +
 			"Use this to locate code across files. Use read_slices for known paths and ranges or ctx_search for indexed documents and logs.\n" +
 			"Mix text, regex, glob, fuzzy, git, symbol and related queries. Use enclosing to show surrounding blocks for text, regex or symbol content matches. If a single-file text or regex content search returns a [Resume] cursor, repeat that query with the cursor and leave enclosing off.\n" +
@@ -259,18 +258,9 @@ func applyEditsSchema() mcp.Schema {
 		},
 	}
 
-	req := []string{"edits"}
 	return mcp.Schema{
-		Compact: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": deriveCompactProps(fullProps),
-			"required":   req,
-		}),
-		Full: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": fullProps,
-			"required":   req,
-		}),
+		Compact: objectSchema(deriveCompactProps(fullProps), "edits"),
+		Full:    objectSchema(fullProps, "edits"),
 		FullDescription: "Modify or create workspace files in one batch and optionally run a shell command after writing.\n" +
 			"Use dryRun to validate without writing or running verify. Use run_checks for verification alone.\n" +
 			"Supply either create or nonempty hunks per path. Only create supports overwrite. Each target must be unique in its range unless replaceAll is true. Writes are atomic by default. With bestEffort, valid files may be written even if others fail.\n" +
@@ -367,14 +357,8 @@ func readSlicesSchema() mcp.Schema {
 	}
 
 	return mcp.Schema{
-		Compact: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": deriveCompactProps(fullProps),
-		}),
-		Full: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": fullProps,
-		}),
+		Compact: objectSchema(deriveCompactProps(fullProps)),
+		Full:    objectSchema(fullProps),
 		FullDescription: "Read outlines, symbol bodies and line ranges from known workspace files.\n" +
 			"Use this to inspect specific code before editing. Use batch_search to find unknown paths or ctx_search for indexed documents.\n" +
 			"Supply at least one selector. You can mix outlines (up to 40 paths), symbols (up to 30 entries such as 'main.go::main'), structured slices and shorthand lineRanges. The last two share a limit of 30 entries. 'main.go:1-5,12-14' reads two inclusive ranges starting at lines 1 and 12. Set mode to skeleton for signatures without bodies in outlines.\n" +
@@ -458,18 +442,9 @@ func runChecksSchema() mcp.Schema {
 		},
 	}
 
-	req := []string{"commands"}
 	return mcp.Schema{
-		Compact: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": deriveCompactProps(fullProps),
-			"required":   req,
-		}),
-		Full: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": fullProps,
-			"required":   req,
-		}),
+		Compact: objectSchema(deriveCompactProps(fullProps), "commands"),
+		Full:    objectSchema(fullProps, "commands"),
 		FullDescription: "Run 1-12 shell commands to check a workspace. Commands can modify files or external state.\n" +
 			"Use this for independent tests, lint and type checks. Use ctx_batch for sequential steps with indexed logs or ctx_execute for custom output filtering.\n" +
 			"Each command may override cwd and timeoutSec. The default concurrency is 4, or 1 with failFast enabled. On the first failure, error or timeout, failFast skips pending checks and requests cancellation of running siblings.\n" +
