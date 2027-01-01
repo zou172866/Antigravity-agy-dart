@@ -241,81 +241,52 @@ func Run(ctx context.Context, j Job) (Output, error) {
 	return runSpecWithSnapshot(ctx, spec, j, maxBytes)
 }
 
+func newSnapshotStream(snap *ExecutionSnapshot, stream string) (write func([]byte), flush func()) {
+	pem := security.NewPEMStreamFilter()
+	var mu sync.Mutex
+	write = func(chunk []byte) {
+		mu.Lock()
+		filtered := pem.Write(chunk)
+		mu.Unlock()
+		if len(filtered) > 0 {
+			snap.Push(stream, filtered)
+		}
+	}
+	flush = func() {
+		mu.Lock()
+		if rem := pem.Flush(); len(rem) > 0 {
+			snap.Push(stream, rem)
+		}
+		mu.Unlock()
+	}
+	return write, flush
+}
+
 func runSpecWithSnapshot(ctx context.Context, spec proc.Spec, j Job, maxBytes int) (Output, error) {
-	if j.Snapshot != nil {
-		outPem := security.NewPEMStreamFilter()
-		errPem := security.NewPEMStreamFilter()
-		var outMu, errMu sync.Mutex
-		spec.OnStdout = func(chunk []byte) {
-			outMu.Lock()
-			filtered := outPem.Write(chunk)
-			outMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stdout", filtered)
-			}
-		}
-		spec.OnStderr = func(chunk []byte) {
-			errMu.Lock()
-			filtered := errPem.Write(chunk)
-			errMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stderr", filtered)
-			}
-		}
+	if j.Snapshot == nil {
 		res, runErr := proc.Run(ctx, spec)
-		outMu.Lock()
-		if rem := outPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stdout", rem)
-		}
-		outMu.Unlock()
-		errMu.Lock()
-		if rem := errPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stderr", rem)
-		}
-		errMu.Unlock()
 		return finalizeOutput(res, runErr, maxBytes)
 	}
-
+	var flushOut, flushErr func()
+	spec.OnStdout, flushOut = newSnapshotStream(j.Snapshot, "stdout")
+	spec.OnStderr, flushErr = newSnapshotStream(j.Snapshot, "stderr")
 	res, runErr := proc.Run(ctx, spec)
+	flushOut()
+	flushErr()
 	return finalizeOutput(res, runErr, maxBytes)
 }
 
 func runPooledWithSnapshot(ctx context.Context, opts proc.PowerShellPoolOptions, j Job, maxBytes int) (Output, error) {
-	if j.Snapshot != nil {
-		outPem := security.NewPEMStreamFilter()
-		errPem := security.NewPEMStreamFilter()
-		var outMu, errMu sync.Mutex
-		opts.OnStdout = func(chunk []byte) {
-			outMu.Lock()
-			filtered := outPem.Write(chunk)
-			outMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stdout", filtered)
-			}
-		}
-		opts.OnStderr = func(chunk []byte) {
-			errMu.Lock()
-			filtered := errPem.Write(chunk)
-			errMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stderr", filtered)
-			}
-		}
+	if j.Snapshot == nil {
 		res, runErr := proc.RunPowerShellPooled(ctx, opts)
-		outMu.Lock()
-		if rem := outPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stdout", rem)
-		}
-		outMu.Unlock()
-		errMu.Lock()
-		if rem := errPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stderr", rem)
-		}
-		errMu.Unlock()
 		return finalizeOutput(res, runErr, maxBytes)
 	}
-
+	var flushOut, flushErr func()
+	opts.OnStdout, flushOut = newSnapshotStream(j.Snapshot, "stdout")
+	opts.OnStderr, flushErr = newSnapshotStream(j.Snapshot, "stderr")
 	res, runErr := proc.RunPowerShellPooled(ctx, opts)
+	flushOut()
+	flushErr()
 	return finalizeOutput(res, runErr, maxBytes)
 }
 

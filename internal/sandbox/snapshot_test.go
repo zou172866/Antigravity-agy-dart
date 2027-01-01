@@ -78,3 +78,46 @@ func TestExecutionSnapshotFlushEndCommandAndDiscard(t *testing.T) {
 		t.Fatal("expected Discard to remove saved snapshot")
 	}
 }
+
+func TestNewSnapshotStreamIndependentFiltersAndFlush(t *testing.T) {
+	sink := &memSnapshotSink{}
+	snap := NewExecutionSnapshot(sink)
+	snap.initialDelay = time.Hour
+	defer snap.Stop()
+
+	writeOut, flushOut := newSnapshotStream(snap, "stdout")
+	writeErr, flushErr := newSnapshotStream(snap, "stderr")
+
+	writeOut([]byte("stdout-before\n-----BEGIN PRIVATE KEY-----\nTOP_SECRET_KEY_BODY\n"))
+	writeErr([]byte("stderr-intact\n"))
+	writeErr([]byte("trailing\n-----BEGIN "))
+
+	snap.Flush()
+	sink.mu.Lock()
+	beforeFlush := sink.saved[snap.ID()]
+	sink.mu.Unlock()
+	if strings.Contains(beforeFlush, "-----BEGIN") {
+		t.Fatalf("expected partial PEM prefix buffered until stream flush, got %q", beforeFlush)
+	}
+
+	flushOut()
+	flushErr()
+	snap.EndCommand()
+	snap.Flush()
+
+	sink.mu.Lock()
+	afterFlush := sink.saved[snap.ID()]
+	sink.mu.Unlock()
+	if !strings.Contains(afterFlush, "stdout-before") || !strings.Contains(afterFlush, "[REDACTED:PRIVATE_KEY]") {
+		t.Fatalf("expected redacted stdout in snapshot, got %q", afterFlush)
+	}
+	if strings.Contains(afterFlush, "TOP_SECRET_KEY_BODY") {
+		t.Fatalf("expected PEM body redacted from stdout snapshot, got %q", afterFlush)
+	}
+	if !strings.Contains(afterFlush, "stderr-intact") {
+		t.Fatalf("expected independent stderr stream unaffected by stdout PEM state, got %q", afterFlush)
+	}
+	if !strings.Contains(afterFlush, "trailing\n-----BEGIN ") {
+		t.Fatalf("expected buffered stderr carry emitted on flush, got %q", afterFlush)
+	}
+}
