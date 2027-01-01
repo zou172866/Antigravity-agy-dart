@@ -301,26 +301,56 @@ func extractMCPContentText(v any) string {
 }
 
 func extractToolResult(m map[string]any) *ToolResult {
-	var resp map[string]any
-	for _, k := range []string{"tool_response", "toolResponse", "toolResult"} {
-		if obj, ok := mapVal(m[k]); ok {
-			resp = obj
-			break
+	var respLayers []map[string]any
+	addLayer := func(obj map[string]any) {
+		if obj == nil {
+			return
+		}
+		respLayers = append(respLayers, obj)
+		if nested, ok := mapVal(obj["result"]); ok {
+			respLayers = append(respLayers, nested)
 		}
 	}
-	nested, _ := mapVal(resp["result"])
-	tr := ToolResult{Output: firstNonEmptyStr(m, "tool_response", "toolResponse", "output", "result")}
-	for _, layer := range []map[string]any{resp, nested} {
-		if tr.Output == "" {
-			tr.Output = firstNonEmptyStr(layer, "output", "stdout", "text", "content", "markdown")
-			if tr.Output == "" {
-				tr.Output = extractMCPContentText(layer["content"])
+	for _, k := range []string{"tool_response", "toolResponse", "toolResult", "toolOutput", "tool_output", "response"} {
+		if obj, ok := mapVal(m[k]); ok {
+			addLayer(obj)
+		}
+	}
+	var toolCallStr string
+	if tc, ok := mapVal(m["toolCall"]); ok {
+		for _, k := range []string{"result", "output"} {
+			if obj, ok := mapVal(tc[k]); ok {
+				addLayer(obj)
+			} else if toolCallStr == "" {
+				if s, ok := strVal(tc[k]); ok && s != "" {
+					toolCallStr = s
+				}
 			}
 		}
 	}
+
+	tr := ToolResult{
+		Output: firstNonEmptyStr(m, "tool_response", "toolResponse", "toolResult", "toolOutput", "tool_output", "response", "output", "result"),
+	}
+	for _, layer := range respLayers {
+		if tr.Output != "" {
+			break
+		}
+		tr.Output = firstNonEmptyStr(layer, "output", "stdout", "text", "content", "markdown")
+		if tr.Output == "" {
+			tr.Output = extractMCPContentText(layer["content"])
+		}
+	}
+	if tr.Output == "" {
+		tr.Output = toolCallStr
+	}
+
 	// A transport success cannot cancel a failure reported by another layer.
 	found := tr.Output != ""
-	for _, layer := range []map[string]any{m, resp, nested} {
+	checkErrLayers := make([]map[string]any, 0, 1+len(respLayers))
+	checkErrLayers = append(checkErrLayers, m)
+	checkErrLayers = append(checkErrLayers, respLayers...)
+	for _, layer := range checkErrLayers {
 		if b, ok := firstBoolVal(layer, "is_error", "isError"); ok {
 			tr.IsError = tr.IsError || b
 			found = true

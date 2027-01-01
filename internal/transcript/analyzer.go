@@ -18,9 +18,15 @@ type ContextComposition struct {
 	AssistantText  int
 	Thinking       int
 	ToolCalls      int
+	FileReads      int
 	ToolResults    int
 	Other          int
 	TotalEstTokens int
+}
+
+type TurnCacheMetric struct {
+	CacheHitPct float64
+	Busted      bool
 }
 
 type LoopWatch struct {
@@ -45,6 +51,7 @@ type AnalyzeOptions struct {
 
 type Diagnosis struct {
 	TurnsWithUsage           int
+	ContextOwnedCacheTurns   int
 	WarmTurns                int
 	CacheableTurns           int
 	CachedTokensTotal        int
@@ -61,11 +68,15 @@ type Diagnosis struct {
 	CriticalTokens           int
 	ModelProfile             ModelProfile
 	CurrentModel             string
+	LastPlannerAtMs          int64
 	Warmth                   CacheWarmthResult
 	LoopWatch                LoopWatch
 	ThinkingBurnSharePct     float64
 	CacheBusts               int
 	PrefixBusts              int // Cold cache misses without a context shrink on that turn.
+	RePrefillWasteTokens     int
+	LatestBustCause          string
+	RecentTurns              []TurnCacheMetric
 	CompactionCount          int
 	LatestCompaction         *CompactionSignal
 	ContextComposition       ContextComposition
@@ -125,9 +136,12 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 	var diag Diagnosis
 	diag.CurrentModel = strings.TrimSpace(opts.Model)
 	var lastPlannerMs int64
+	var prevOwnedTurnMs int64
 
 	var recentCallSigs []string
+	var recentTurns []TurnCacheMetric
 	pendingEdits := make(map[string]*fileOsc)
+	pendingReadCalls := make(map[string]bool)
 	fileOscMap := make(map[string]*fileOsc)
 
 	var thinkingUSD float64
@@ -203,9 +217,15 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 
 		if typeUpper == "TOOL_RESULT" || typeUpper == "GENERIC" {
 			txt := firstNonEmptyStr(extractStepText(m["content"]), extractStepText(m["text"]))
-			comp.ToolResults += estimateTextTokens(len(txt))
+			cid := firstNonEmptyStr(strField(m, "tool_call_id"), strField(m, "call_id"), strField(m, "toolCallId"))
+			est := estimateTextTokens(len(txt))
+			if cid != "" && pendingReadCalls[cid] {
+				comp.FileReads += est
+				delete(pendingReadCalls, cid)
+			} else {
+				comp.ToolResults += est
+			}
 			if ownsContext {
-				cid := firstNonEmptyStr(strField(m, "tool_call_id"), strField(m, "call_id"), strField(m, "toolCallId"))
 				st := pendingEdits[cid]
 				delete(pendingEdits, cid)
 				if st != nil {
@@ -221,11 +241,11 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 		}
 
 		if isPlanner {
-			if ownsContext {
-				if tsStr := strField(m, "created_at"); tsStr != "" {
-					if parsed, err := time.Parse(time.RFC3339Nano, tsStr); err == nil {
-						lastPlannerMs = parsed.UnixMilli()
-					}
+			var stepMs int64
+			if parsedMs, ok := parseStepCreatedAtMs(m); ok {
+				stepMs = parsedMs
+				if ownsContext {
+					lastPlannerMs = parsedMs
 				}
 			}
 			txt := firstNonEmptyStr(extractStepText(m["content"]), extractStepText(m["text"]))
@@ -242,10 +262,18 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 						rawArgs, _ = json.Marshal(cm["args"])
 					}
 					comp.ToolCalls += estimateTextTokens(len(name)) + estimateTextTokens(len(rawArgs))
+					cid := firstNonEmptyStr(strField(cm, "id"), strField(cm, "tool_call_id"), strField(cm, "call_id"))
+					if cid != "" {
+						_, effBare, _ := unwrapEffectiveCall(cm)
+						if isFileReadToolName(name) || isFileReadToolName(effBare) {
+							pendingReadCalls[cid] = true
+						} else {
+							delete(pendingReadCalls, cid)
+						}
+					}
 					if ownsContext {
 						recentCallSigs = append(recentCallSigs, name+":"+string(rawArgs))
 
-						cid := firstNonEmptyStr(strField(cm, "id"), strField(cm, "tool_call_id"), strField(cm, "call_id"))
 						var st *fileOsc
 						if fp := extractEditTargetPath(cm); fp != "" && isEditToolName(name) {
 							st = fileOscMap[fp]
@@ -313,8 +341,29 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 			}
 			shrunk, severe := DetectContextShrink(prevCtx, u.ContextTokens)
 			coldMiss := cacheable && prevCtx >= prof.MinCacheableTokens && u.CacheReadTokens == 0
-			if coldMiss || (severe && u.CacheReadReported) {
+			busted := coldMiss || (severe && u.CacheReadReported)
+			if busted {
 				diag.CacheBusts++
+				expectedReusable := min(prevCtx, u.ContextTokens)
+				if expectedReusable > u.CacheReadTokens {
+					diag.RePrefillWasteTokens += expectedReusable - u.CacheReadTokens
+				}
+				switch {
+				case shrunk:
+					diag.LatestBustCause = "compaction"
+				case prevOwnedTurnMs > 0 && stepMs > prevOwnedTurnMs && (stepMs-prevOwnedTurnMs)/1000 >= int64(prof.TTLSec):
+					diag.LatestBustCause = "ttl_idle_expiry"
+				default:
+					diag.LatestBustCause = "prefix_bust"
+				}
+			}
+			if u.CacheReadReported {
+				diag.ContextOwnedCacheTurns++
+				hitPct := math.Round(math.Min(100, math.Max(0, float64(u.CacheReadTokens)/float64(u.ContextTokens)*100))*10) / 10
+				recentTurns = append(recentTurns, TurnCacheMetric{
+					CacheHitPct: hitPct,
+					Busted:      busted,
+				})
 			}
 			if shrunk {
 				kind := CompactionShrink
@@ -329,6 +378,9 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 			}
 			diag.CurrentContextTokens = u.ContextTokens
 			prevCtx = u.ContextTokens
+			if stepMs > 0 {
+				prevOwnedTurnMs = stepMs
+			}
 			continue
 		}
 
@@ -336,8 +388,13 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 	}
 
 	comp.TotalEstTokens = comp.SystemAndTools + comp.UserPrompts + comp.AssistantText +
-		comp.Thinking + comp.ToolCalls + comp.ToolResults + comp.Other
+		comp.Thinking + comp.ToolCalls + comp.FileReads + comp.ToolResults + comp.Other
 	diag.ContextComposition = comp
+	diag.LastPlannerAtMs = lastPlannerMs
+	if len(recentTurns) > 24 {
+		recentTurns = recentTurns[len(recentTurns)-24:]
+	}
+	diag.RecentTurns = recentTurns
 	if diag.EstimatedCostUSD > 0 {
 		diag.ThinkingBurnSharePct = math.Min(100, math.Max(0, math.Round((thinkingUSD/diag.EstimatedCostUSD)*1000)/10))
 	}
@@ -476,6 +533,12 @@ type fileOsc struct {
 func isEditToolName(name string) bool {
 	lower := strings.ToLower(name)
 	return strings.Contains(lower, "edit") || strings.Contains(lower, "write") || strings.Contains(lower, "replace")
+}
+
+func isFileReadToolName(name string) bool {
+	bare := strings.ToLower(stripTXHostNamespace(name))
+	return bare == "read_file" || bare == "view_file" || bare == "read_slices" || bare == "read" ||
+		strings.HasSuffix(bare, "_read_slices") || strings.HasSuffix(bare, "_read_file")
 }
 
 func extractEditTargetPath(cm map[string]any) string {

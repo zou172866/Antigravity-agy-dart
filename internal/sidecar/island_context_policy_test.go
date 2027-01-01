@@ -213,13 +213,36 @@ func TestIslandSnapshotCompactionZeroNotResurrectedAndConfigOverrideLifecycle(t 
 		t.Fatalf("removing config override did not restore Neon profile: %+v", restored)
 	}
 
-	// /api/cache-diag without transcript still resolves model window & TTL from DB lease.
+	// /api/cache-diag without transcript still resolves model window, TTL & idleSec from DB lease.
 	diagRes, err := svc.handleCacheDiag(t.Context(), nil, map[string]any{"scope": "conversation", "conversationId": "conv-cfg"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	diag := diagRes.(CacheDiagResponse)
-	if diag.ModelProfile.WindowTokens != 512000 || diag.CacheTTLSec != 300 || diag.Watermark != "ok" {
+	if diag.ModelProfile.WindowTokens != 512000 || diag.CacheTTLSec != 300 || diag.EstimatedTTLSec != 300 || diag.Watermark != "ok" {
 		t.Fatalf("cache-diag lease fallback mismatch: %+v", diag)
+	}
+	if diag.IdleSec == nil || *diag.IdleSec < 1 {
+		t.Fatalf("expected non-nil idleSec from idle lease fallback, got %+v", diag.IdleSec)
+	}
+	// Active lease phase reports idleSec=0 without changing total TTL fields.
+	if err := store.SetMeta(db.Q, store.KeyWatchdogLease("conv-cfg"), lease.Lease{
+		ConversationID: "conv-cfg",
+		Phase:          lease.LLMInflight,
+		Model:          "gemini-4-neon-xhigh",
+		ContextTokens:  160000,
+		WindowTokens:   512000,
+		CacheTtlSec:    300,
+		UpdatedTs:      now - 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeRes, err := svc.handleCacheDiag(t.Context(), nil, map[string]any{"scope": "conversation", "conversationId": "conv-cfg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeDiag := activeRes.(CacheDiagResponse)
+	if activeDiag.IdleSec == nil || *activeDiag.IdleSec != 0 || activeDiag.EstimatedTTLSec != 300 {
+		t.Fatalf("active lease cache-diag mismatch: idle=%v estTTL=%d", activeDiag.IdleSec, activeDiag.EstimatedTTLSec)
 	}
 }

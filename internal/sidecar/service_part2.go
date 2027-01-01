@@ -31,35 +31,43 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 
 	switch ua.Kind {
 	case watchdog.ActionSetUIAppearance:
-		if err := validateStringFields(data, "themeMode", "theme", "palette", "effectiveTheme"); err != nil {
+		if err := validateStringFields(data, "themeMode", "theme", "palette", "effectiveTheme", "handoffGreeting"); err != nil {
 			return nil, err
 		}
 		hasThemeMode := data["themeMode"] != nil
 		hasTheme := data["theme"] != nil
 		hasPalette := data["palette"] != nil
-		if !hasThemeMode && !hasTheme && !hasPalette {
-			return nil, badRequest("Expected at least one of 'themeMode' or 'palette'")
+		hasGreeting := data["handoffGreeting"] != nil
+		if !hasThemeMode && !hasTheme && !hasPalette && !hasGreeting {
+			return nil, badRequest("Expected at least one of 'themeMode', 'palette', or 'handoffGreeting'")
 		}
-		app := s.currentUIAppearance()
+		var patch store.UIAppearancePatch
 		if hasThemeMode {
 			tm := strings.ToLower(strField(data, "themeMode"))
 			if !validUIThemeModes[tm] {
 				return nil, badRequest("Invalid 'themeMode' value: expected one of auto, light, mocha")
 			}
-			app.Theme = tm
+			patch.Theme = &tm
 		} else if hasTheme {
 			tm := strings.ToLower(strField(data, "theme"))
 			if !validUIThemeModes[tm] {
 				return nil, badRequest("Invalid 'theme' value: expected one of auto, light, mocha")
 			}
-			app.Theme = tm
+			patch.Theme = &tm
 		}
 		if hasPalette {
 			pal := strings.ToLower(strField(data, "palette"))
 			if !validUIPalettes[pal] {
 				return nil, badRequest("Invalid 'palette' value: expected a supported palette")
 			}
-			app.Palette = pal
+			patch.Palette = &pal
+		}
+		if hasGreeting {
+			greeting, err := parseAndNormalizeHandoffGreeting(strField(data, "handoffGreeting"))
+			if err != nil {
+				return nil, err
+			}
+			patch.HandoffGreeting = &greeting
 		}
 		if data["effectiveTheme"] != nil {
 			eff := strings.ToLower(strField(data, "effectiveTheme"))
@@ -67,22 +75,43 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 				return nil, badRequest("Invalid 'effectiveTheme' value: expected 'light' or 'mocha'")
 			}
 		}
-		ua.UIAppearance = &app
+		ua.UIAppearancePatch = &patch
 		if s.deps.Watchdog == nil {
+			var app store.UIAppearance
+			if s.deps.DB != nil {
+				merged, err := store.UpdateUIAppearance(ctx, s.deps.DB, patch)
+				if err != nil {
+					return nil, err
+				}
+				app = withDisplayUIAppearanceDefaults(merged)
+			} else {
+				app = s.currentUIAppearance()
+				if patch.Theme != nil {
+					app.Theme = *patch.Theme
+				}
+				if patch.Palette != nil {
+					app.Palette = *patch.Palette
+				}
+				if patch.HandoffGreeting != nil {
+					app.HandoffGreeting = *patch.HandoffGreeting
+				}
+			}
 			return WatchdogUIAppearanceResponse{
 				OK:     true,
 				Action: action,
 				UIAppearance: UIAppearancePayload{
-					ThemeMode: app.Theme,
-					Palette:   app.Palette,
-					Source:    "sqlite",
+					ThemeMode:       app.Theme,
+					Palette:         app.Palette,
+					HandoffGreeting: app.HandoffGreeting,
+					Source:          "sqlite",
 				},
 			}, nil
 		}
 		if _, err := s.deps.Watchdog.Act(ctx, ua); err != nil {
 			return nil, err
 		}
-		if s.deps.Popout != nil {
+		app := s.currentUIAppearance()
+		if s.deps.Popout != nil && (hasThemeMode || hasTheme || hasPalette || data["effectiveTheme"] != nil) {
 			eff := strings.ToLower(strField(data, "effectiveTheme"))
 			if eff == "" && validEffectiveThemes[app.Theme] {
 				eff = app.Theme
@@ -92,9 +121,10 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		return WatchdogUIAppearanceResponse{
 			OK: true,
 			UIAppearance: UIAppearancePayload{
-				ThemeMode: app.Theme,
-				Palette:   app.Palette,
-				Source:    "sqlite",
+				ThemeMode:       app.Theme,
+				Palette:         app.Palette,
+				HandoffGreeting: app.HandoffGreeting,
+				Source:          "sqlite",
 			},
 		}, nil
 
@@ -106,10 +136,13 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		if !validUILocales[lang] {
 			return nil, badRequest("Invalid 'lang' value: expected 'zh' or 'en'")
 		}
-		app := s.currentUIAppearance()
-		app.Lang = lang
-		ua.UIAppearance = &app
+		ua.UIAppearancePatch = &store.UIAppearancePatch{Lang: &lang}
 		if s.deps.Watchdog == nil {
+			if s.deps.DB != nil {
+				if _, err := store.UpdateUIAppearance(ctx, s.deps.DB, *ua.UIAppearancePatch); err != nil {
+					return nil, err
+				}
+			}
 			if s.deps.Popout != nil {
 				s.deps.Popout.SyncAppearance("", "", lang, true)
 			}

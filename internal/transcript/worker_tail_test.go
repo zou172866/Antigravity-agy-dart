@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestTailWorkerCannotFinishOrClaimPrimaryTools(t *testing.T) {
@@ -75,8 +77,30 @@ func TestWorkerContextPeakAndSampledCacheBusts(t *testing.T) {
 
 	// A cold read and a large context drop on the same turn are one cache bust.
 	drop := orchAnalyze(t, orchMain(100000), orchMain(40000))
-	if drop.CacheBusts != 1 || drop.CompactionCount != 1 {
-		t.Errorf("one cold compaction counted as %d busts and %d compactions", drop.CacheBusts, drop.CompactionCount)
+	if drop.CacheBusts != 1 || drop.CompactionCount != 1 || drop.RePrefillWasteTokens != 40000 || drop.LatestBustCause != "compaction" || drop.ContextOwnedCacheTurns != 2 || len(drop.RecentTurns) != 2 || !drop.RecentTurns[1].Busted {
+		t.Errorf("one cold compaction mismatch: busts=%d compactions=%d waste=%d cause=%q owned=%d turns=%+v", drop.CacheBusts, drop.CompactionCount, drop.RePrefillWasteTokens, drop.LatestBustCause, drop.ContextOwnedCacheTurns, drop.RecentTurns)
+	}
+
+	// TTL idle expiry cause and mutually exclusive FileReads vs ToolResults accounting.
+	t0 := orchNow().Add(-15 * time.Minute).Format(time.RFC3339)
+	t1 := orchNow().Add(-1 * time.Minute).Format(time.RFC3339)
+	ttlDiag := orchAnalyze(t,
+		orchMain(50000, map[string]any{
+			"created_at": t0,
+			"tool_calls": []any{
+				map[string]any{"id": "c-read", "name": "read_file", "args": map[string]any{"Path": "a.go"}},
+				map[string]any{"id": "c-cmd", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+			},
+		}),
+		map[string]any{"type": "TOOL_RESULT", "tool_call_id": "c-read", "content": strings.Repeat("r", 400)},
+		map[string]any{"type": "TOOL_RESULT", "tool_call_id": "c-cmd", "content": strings.Repeat("c", 200)},
+		orchMain(52000, map[string]any{"created_at": t1}),
+	)
+	if ttlDiag.CacheBusts != 1 || ttlDiag.LatestBustCause != "ttl_idle_expiry" || ttlDiag.RePrefillWasteTokens != 50000 {
+		t.Errorf("ttl bust mismatch: busts=%d cause=%q waste=%d", ttlDiag.CacheBusts, ttlDiag.LatestBustCause, ttlDiag.RePrefillWasteTokens)
+	}
+	if ttlDiag.ContextComposition.FileReads != 100 || ttlDiag.ContextComposition.ToolResults != 50 {
+		t.Errorf("file_reads/tool_results split mismatch: %+v", ttlDiag.ContextComposition)
 	}
 
 	marker := map[string]any{"isSwarmWorker": true, "conversationId": "worker"}
@@ -98,11 +122,11 @@ func TestWorkerContextPeakAndSampledCacheBusts(t *testing.T) {
 			t.Errorf("%q lost usage: turns=%d, input=%d", cid, d.TurnsWithUsage, d.UncachedInputTokensTotal)
 		}
 		if cid == "worker" {
-			if d.PeakContextTokens != 140000 || d.CurrentContextTokens != 135000 || d.CacheBusts != 1 {
-				t.Errorf("matching worker lost owned context: peak=%d current=%d busts=%d", d.PeakContextTokens, d.CurrentContextTokens, d.CacheBusts)
+			if d.PeakContextTokens != 140000 || d.CurrentContextTokens != 135000 || d.CacheBusts != 1 || d.ContextOwnedCacheTurns != 2 {
+				t.Errorf("matching worker lost owned context: peak=%d current=%d busts=%d owned=%d", d.PeakContextTokens, d.CurrentContextTokens, d.CacheBusts, d.ContextOwnedCacheTurns)
 			}
-		} else if d.PeakContextTokens != 0 || d.CurrentContextTokens != 0 || d.CacheBusts != 0 || d.CacheableTurns != 0 {
-			t.Errorf("unowned tail %q: peak=%d current=%d busts=%d cacheable=%d", cid, d.PeakContextTokens, d.CurrentContextTokens, d.CacheBusts, d.CacheableTurns)
+		} else if d.PeakContextTokens != 0 || d.CurrentContextTokens != 0 || d.CacheBusts != 0 || d.CacheableTurns != 0 || d.ContextOwnedCacheTurns != 0 || len(d.RecentTurns) != 0 {
+			t.Errorf("unowned tail %q: peak=%d current=%d busts=%d cacheable=%d owned=%d turns=%d", cid, d.PeakContextTokens, d.CurrentContextTokens, d.CacheBusts, d.CacheableTurns, d.ContextOwnedCacheTurns, len(d.RecentTurns))
 		}
 	}
 }

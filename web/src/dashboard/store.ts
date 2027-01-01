@@ -2,6 +2,7 @@ import type {
   CacheDiagResponse,
   HandoffBriefDTO,
   IslandSnapshotResponse,
+  LocalizedTextDTO,
   QuotaResponse,
   SearchScope,
   UILocale,
@@ -32,7 +33,9 @@ import {
   buildSemanticHandoffPrompt,
   persistHandoffGreetingPref,
   readStoredHandoffGreetingPref,
+  resolveServerCompactCommand,
   sanitizeHandoffGreetingCustom,
+  type HandoffGreetingPref,
 } from './handoff-prompt';
 import { postFramelessIslandMessage } from './macos-bridge';
 import { createFramelessController } from './store-frameless';
@@ -210,7 +213,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     handoffLoading: false,
     handoffError: '',
     handoffBrief: null,
-    handoffGreeting: readStoredHandoffGreetingPref(storage),
+    handoffGreeting: readStoredHandoffGreetingPref(storage, doc),
     handoffCopyStatus: null,
 
     safetyDetailsOpen: false,
@@ -269,6 +272,15 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
   let handoffRequestSeq = 0;
   let handoffBriefSessionId = '';
   let handoffBriefPinnedRescue = false;
+  let handoffCompactCommand: LocalizedTextDTO | null = null;
+  let handoffGreetingDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let handoffGreetingPendingDebounced: HandoffGreetingPref | null = null;
+  let handoffGreetingDesired: HandoffGreetingPref | null = null;
+  let handoffGreetingPumpActive = false;
+  let handoffGreetingInFlightAbort: AbortController | null = null;
+  let handoffGreetingInFlightValue: HandoffGreetingPref | null = null;
+  let handoffGreetingInFlightKeepalive = false;
+  let handoffGreetingEpoch = 0;
   let globalKeepaliveActionSeq = 0;
   let inFlightGlobalKeepaliveCount = 0;
 
@@ -311,6 +323,13 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       handoffRequestSeq++;
       handoffBriefSessionId = '';
       handoffBriefPinnedRescue = false;
+      handoffCompactCommand = null;
+      if (state.cacheDiag?.sessionId && nextSessionId && state.cacheDiag.sessionId !== nextSessionId) {
+        state = {
+          ...state,
+          cacheDiag: null,
+        };
+      }
       if (state.handoffBrief !== null || state.handoffLoading || state.handoffError) {
         state = {
           ...state,
@@ -443,6 +462,107 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         lang: locale,
       }),
     ]);
+  }
+
+  function sendHandoffGreetingNow(
+    pref: HandoffGreetingPref,
+    opts: { keepalive?: boolean; signal?: AbortSignal } = {}
+  ): Promise<void> {
+    return api
+      .request(
+        '/api/watchdog/action',
+        {
+          action: 'setUiAppearance',
+          handoffGreeting: JSON.stringify(pref),
+        },
+        opts.keepalive
+          ? { keepalive: true }
+          : opts.signal
+            ? { signal: opts.signal }
+            : undefined
+      )
+      .then(() => undefined)
+      .catch(() => undefined);
+  }
+
+  function pumpHandoffGreetingSync(): void {
+    if (handoffGreetingPumpActive) return;
+    const next = handoffGreetingDesired;
+    if (!next) return;
+    handoffGreetingDesired = null;
+    handoffGreetingPumpActive = true;
+    handoffGreetingInFlightValue = next;
+    handoffGreetingInFlightKeepalive = false;
+    const epoch = handoffGreetingEpoch;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    handoffGreetingInFlightAbort = controller;
+    void sendHandoffGreetingNow(next, controller ? { signal: controller.signal } : undefined).finally(() => {
+      if (epoch !== handoffGreetingEpoch) return;
+      handoffGreetingInFlightAbort = null;
+      handoffGreetingInFlightValue = null;
+      handoffGreetingInFlightKeepalive = false;
+      handoffGreetingPumpActive = false;
+      if (handoffGreetingDesired) {
+        pumpHandoffGreetingSync();
+      }
+    });
+  }
+
+  function enqueueHandoffGreetingSync(pref: HandoffGreetingPref): void {
+    // Supersede any unsent desired value so stale intermediate states are never dispatched.
+    handoffGreetingDesired = pref;
+    pumpHandoffGreetingSync();
+  }
+
+  function flushPendingHandoffGreetingSync(keepalive = false): void {
+    if (handoffGreetingDebounceTimer) {
+      clearTimeout(handoffGreetingDebounceTimer);
+      handoffGreetingDebounceTimer = null;
+    }
+    const pendingDebounced = handoffGreetingPendingDebounced;
+    handoffGreetingPendingDebounced = null;
+
+    if (keepalive) {
+      if (!pendingDebounced && !handoffGreetingDesired && handoffGreetingInFlightKeepalive) {
+        return;
+      }
+      const latest = pendingDebounced ?? handoffGreetingDesired ?? handoffGreetingInFlightValue;
+      if (!latest) return;
+      // Invalidate any in-flight non-keepalive continuation, abort it, and keep the
+      // keepalive request serialized inside the pump so post-restore edits wait for it.
+      handoffGreetingEpoch++;
+      const epoch = handoffGreetingEpoch;
+      handoffGreetingDesired = null;
+      if (handoffGreetingInFlightAbort) {
+        try {
+          handoffGreetingInFlightAbort.abort();
+        } catch {
+          // ignore
+        }
+        handoffGreetingInFlightAbort = null;
+      }
+      handoffGreetingPumpActive = true;
+      handoffGreetingInFlightValue = latest;
+      handoffGreetingInFlightKeepalive = true;
+      void sendHandoffGreetingNow(latest, { keepalive: true }).finally(() => {
+        if (epoch !== handoffGreetingEpoch) return;
+        handoffGreetingInFlightValue = null;
+        handoffGreetingInFlightKeepalive = false;
+        handoffGreetingPumpActive = false;
+        if (handoffGreetingDesired) {
+          pumpHandoffGreetingSync();
+        }
+      });
+      return;
+    }
+
+    if (pendingDebounced) {
+      enqueueHandoffGreetingSync(pendingDebounced);
+    }
+  }
+
+  function onPageHide(): void {
+    flushPendingHandoffGreetingSync(true);
   }
 
   let quotaInFlight: Promise<QuotaResponse> | null = null;
@@ -639,7 +759,8 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         patchState.lastError = '';
       }
     }
-    if (typeof snap.autoFollow === 'boolean') {
+    const isExplicitlyLocked = !state.autoFollow && Boolean(state.lockedConversationId.trim());
+    if (typeof snap.autoFollow === 'boolean' && !isExplicitlyLocked) {
       patchState.autoFollow = snap.autoFollow;
     }
     const st = snap.status;
@@ -734,6 +855,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         const validBrief = mismatched ? null : rawBrief;
         handoffBriefSessionId = validBrief ? reqSessionId : '';
         handoffBriefPinnedRescue = Boolean(validBrief && pinRescue);
+        handoffCompactCommand = validBrief ? (res.compactCommand ?? null) : null;
         patch({
           handoffLoading: false,
           handoffBrief: validBrief,
@@ -746,6 +868,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         }
         handoffBriefSessionId = '';
         handoffBriefPinnedRescue = false;
+        handoffCompactCommand = null;
         patch({
           handoffLoading: false,
           handoffBrief: null,
@@ -779,18 +902,25 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
   async function copyCurrentHandoff(
     mode: 'brief' | 'agent',
-    format: (brief: HandoffBriefDTO) => string,
+    format: (brief: HandoffBriefDTO, compactCmd: LocalizedTextDTO | null) => string,
     opts: { allowPinnedRescue?: boolean; pinRescue?: boolean } = {}
   ): Promise<boolean> {
     const brief = await resolveHandoffForCopy(mode, opts);
     if (!brief || getCurrentHandoffBrief() !== brief) {
       return false;
     }
-    const text = format(brief);
+    const text = format(brief, handoffCompactCommand);
     if (!text || getCurrentHandoffBrief() !== brief) {
       return false;
     }
     return copyViaIslandOrClipboard(text);
+  }
+
+  function formatCompactForCopy(
+    brief: HandoffBriefDTO,
+    compactCmd: LocalizedTextDTO | null
+  ): string {
+    return resolveServerCompactCommand(compactCmd, state.locale) || buildCompactCommand(brief, state.locale);
   }
 
   async function executeSearchInternal(overrideQuery?: string): Promise<void> {
@@ -842,6 +972,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     start: () => {
       if (started) return;
       started = true;
+      win?.addEventListener?.('pagehide', onPageHide);
       bindFramelessListeners();
       void refreshAll(false);
       startIslandStream();
@@ -855,6 +986,9 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       handoffRequestSeq++;
       handoffBriefSessionId = '';
       handoffBriefPinnedRescue = false;
+      handoffCompactCommand = null;
+      win?.removeEventListener?.('pagehide', onPageHide);
+      flushPendingHandoffGreetingSync(true);
       stopThemeSync();
       unbindFramelessListeners();
       stopPopoutWorker();
@@ -1180,19 +1314,37 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       await loadHandoffInternal('brief', { pinRescue: false });
     },
     setHandoffGreetingMode: (mode) => {
+      if (handoffGreetingDebounceTimer) {
+        clearTimeout(handoffGreetingDebounceTimer);
+        handoffGreetingDebounceTimer = null;
+      }
+      handoffGreetingPendingDebounced = null;
       const saved = persistHandoffGreetingPref(
         { mode, custom: state.handoffGreeting.custom },
-        storage
+        storage,
+        doc
       );
       patch({ handoffGreeting: saved });
+      enqueueHandoffGreetingSync(saved);
     },
     setHandoffGreetingCustom: (custom) => {
       const cleaned = sanitizeHandoffGreetingCustom(custom);
       const saved = persistHandoffGreetingPref(
         { mode: 'custom', custom: cleaned },
-        storage
+        storage,
+        doc
       );
       patch({ handoffGreeting: saved });
+      // Supersede any unsent mode switch so it cannot flush ahead of the typed custom text.
+      handoffGreetingDesired = null;
+      handoffGreetingPendingDebounced = saved;
+      if (handoffGreetingDebounceTimer) {
+        clearTimeout(handoffGreetingDebounceTimer);
+      }
+      handoffGreetingDebounceTimer = setTimeout(() => {
+        handoffGreetingDebounceTimer = null;
+        flushPendingHandoffGreetingSync(false);
+      }, 300);
     },
     copyHandoffBrief: async () => {
       const ok = await copyCurrentHandoff('brief', (brief) => brief.markdown || '', {
@@ -1201,6 +1353,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       setCopyBadge(ok ? 'brief' : 'error');
     },
     copyHandoffPrompt: async () => {
+      flushPendingHandoffGreetingSync(false);
       const ok = await copyCurrentHandoff(
         'brief',
         (brief) => buildSemanticHandoffPrompt(brief, state.locale, state.handoffGreeting),
@@ -1209,11 +1362,9 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       setCopyBadge(ok ? 'prompt' : 'error');
     },
     copyCompactCommand: async () => {
-      const ok = await copyCurrentHandoff(
-        'brief',
-        (brief) => buildCompactCommand(brief, state.locale),
-        { allowPinnedRescue: true }
-      );
+      const ok = await copyCurrentHandoff('brief', formatCompactForCopy, {
+        allowPinnedRescue: true,
+      });
       setCopyBadge(ok ? 'compact' : 'error');
     },
     refreshSafetyAudit: async () => {
@@ -1503,15 +1654,18 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     },
     quickCopyPopoutHandoff: async (kind) => {
       if (state.popoutQuickBusyKind) return;
+      if (kind === 'prompt') {
+        flushPendingHandoffGreetingSync(false);
+      }
       patch({ popoutQuickBusyKind: kind });
       try {
         const copied = await copyCurrentHandoff(
           'brief',
-          (brief) =>
+          (brief, compactCmd) =>
             kind === 'prompt'
               ? buildSemanticHandoffPrompt(brief, state.locale, state.handoffGreeting)
               : kind === 'compact'
-                ? buildCompactCommand(brief, state.locale)
+                ? formatCompactForCopy(brief, compactCmd)
                 : brief.markdown,
           { allowPinnedRescue: false, pinRescue: false }
         );

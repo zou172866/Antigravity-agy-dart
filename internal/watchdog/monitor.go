@@ -128,18 +128,18 @@ const (
 )
 
 type UserAction struct {
-	Kind           UserActionKind
-	ConversationID identity.ConvID
-	SnoozeSec      int
-	Reason         string
-	Source         string
-	SkipOSFocus    bool
-	Enabled        *bool
-	MaxCount       *int
-	IntervalSec    *int
-	FollowGlobal   bool
-	ResetCount     bool
-	UIAppearance   *store.UIAppearance
+	Kind              UserActionKind
+	ConversationID    identity.ConvID
+	SnoozeSec         int
+	Reason            string
+	Source            string
+	SkipOSFocus       bool
+	Enabled           *bool
+	MaxCount          *int
+	IntervalSec       *int
+	FollowGlobal      bool
+	ResetCount        bool
+	UIAppearancePatch *store.UIAppearancePatch
 }
 
 type ActionResult struct {
@@ -1420,19 +1420,23 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 		return ActionResult{OK: true}, nil
 
 	case ActionSetUIAppearance:
-		if m.deps.DB == nil || a.UIAppearance == nil {
-			return ActionResult{OK: false, Error: "Store and UIAppearance required"}, errors.New("invalid uiAppearance action")
+		if m.deps.DB == nil || a.UIAppearancePatch == nil {
+			return ActionResult{OK: false, Error: "Store and UIAppearancePatch required"}, errors.New("invalid uiAppearance action")
 		}
-		if err := store.SetMeta(m.deps.DB.Q, store.KeyUIAppearance(), *a.UIAppearance); err != nil {
+		if _, err := store.UpdateUIAppearance(ctx, m.deps.DB, *a.UIAppearancePatch); err != nil {
 			return ActionResult{OK: false, Error: err.Error()}, err
 		}
 		return ActionResult{OK: true}, nil
 
 	case ActionSetUILang:
-		if m.deps.DB == nil || a.UIAppearance == nil || a.UIAppearance.Lang == "" {
+		var lang string
+		if a.UIAppearancePatch != nil && a.UIAppearancePatch.Lang != nil {
+			lang = *a.UIAppearancePatch.Lang
+		}
+		if m.deps.DB == nil || lang == "" {
 			return ActionResult{OK: false, Error: "Store and UIAppearance.Lang required"}, errors.New("invalid uiLang action")
 		}
-		if err := store.SetMeta(m.deps.DB.Q, store.KeyUIAppearance(), *a.UIAppearance); err != nil {
+		if _, err := store.UpdateUIAppearance(ctx, m.deps.DB, store.UIAppearancePatch{Lang: &lang}); err != nil {
 			return ActionResult{OK: false, Error: err.Error()}, err
 		}
 		return ActionResult{OK: true}, nil

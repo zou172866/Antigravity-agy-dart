@@ -1055,8 +1055,7 @@ func TestWatchdogActionSetUIAppearanceAndLang(t *testing.T) {
 		Watchdog: wd,
 	})
 	appearanceFn := func() (store.UIAppearance, bool) {
-		app, ok, err := store.GetMeta(db.Q, store.KeyUIAppearance())
-		return app, err == nil && ok
+		return store.LoadUIAppearance(db.Q)
 	}
 	h := NewHandler(svc.Routes(), StandaloneFront(tok), assets, page, appearanceFn)
 
@@ -1070,6 +1069,54 @@ func TestWatchdogActionSetUIAppearanceAndLang(t *testing.T) {
 		return rec
 	}
 
+	// Saving ONLY handoffGreeting on an empty DB must NOT persist synthetic default theme/palette.
+	recGreetOnly := postAction(`{"action":"setUiAppearance","handoffGreeting":"{\"mode\":\"custom\",\"custom\":\"雅儿贝德\"}"}`)
+	if recGreetOnly.Code != http.StatusOK {
+		t.Fatalf("POST setUiAppearance greeting-only: got %d (%s), want 200", recGreetOnly.Code, recGreetOnly.Body.String())
+	}
+	rawOnly, okOnly, err := store.GetMeta(db.Q, store.KeyUIAppearance())
+	if err != nil || !okOnly || rawOnly.Theme != "" || rawOnly.Palette != "" || !strings.Contains(rawOnly.HandoffGreeting, "雅儿贝德") {
+		t.Fatalf("greeting-only save clobbered theme/palette defaults: %+v ok=%v err=%v", rawOnly, okOnly, err)
+	}
+
+	// Legacy Node v1.22.x key ui:handoff_greeting must hydrate SSR HTML when ui:appearance lacks handoffGreeting.
+	if err := store.DelMeta(db.Q, store.KeyUIAppearance()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMeta(db.Q, store.KeyHandoffGreeting(), `{"mode":"custom","custom":"雅儿贝德"}`); err != nil {
+		t.Fatal(err)
+	}
+	reqPage := httptest.NewRequest("GET", "/?token="+tok, nil)
+	reqPage.Host = "127.0.0.1:8765"
+	recPage := httptest.NewRecorder()
+	h.ServeHTTP(recPage, reqPage)
+	if recPage.Code != http.StatusOK || !strings.Contains(recPage.Body.String(), `data-saved-handoff-greeting=`) || !strings.Contains(recPage.Body.String(), `雅儿贝德`) {
+		t.Fatalf("SSR HTML missing legacy ui:handoff_greeting hydration: status=%d body=%.300s", recPage.Code, recPage.Body.String())
+	}
+
+	// Explicit reset to baby persists non-empty JSON and overrides legacy ui:handoff_greeting.
+	recReset := postAction(`{"action":"setUiAppearance","handoffGreeting":"baby"}`)
+	if recReset.Code != http.StatusOK {
+		t.Fatalf("POST setUiAppearance reset baby: got %d (%s), want 200", recReset.Code, recReset.Body.String())
+	}
+	if loaded, ok := store.LoadUIAppearance(db.Q); !ok || !strings.Contains(loaded.HandoffGreeting, `"mode":"baby"`) {
+		t.Fatalf("reset baby did not override legacy greeting: %+v ok=%v", loaded, ok)
+	}
+
+	// /api/maintenance uiAppearance also validates and persists handoffGreeting while preserving omitted fields.
+	reqMaint := httptest.NewRequest("POST", "/api/maintenance", strings.NewReader(`{"action":"uiAppearance","handoffGreeting":"wingman"}`))
+	reqMaint.Host = "127.0.0.1:8765"
+	reqMaint.Header.Set("X-Agy-Dart-Token", tok)
+	reqMaint.Header.Set("Content-Type", "application/json")
+	recMaint := httptest.NewRecorder()
+	h.ServeHTTP(recMaint, reqMaint)
+	if recMaint.Code != http.StatusOK || !strings.Contains(recMaint.Body.String(), `wingman`) {
+		t.Fatalf("POST /api/maintenance uiAppearance greeting: status=%d body=%s", recMaint.Code, recMaint.Body.String())
+	}
+	if badGreet := postAction(`{"action":"setUiAppearance","handoffGreeting":"not_a_mode"}`); badGreet.Code != http.StatusBadRequest {
+		t.Fatalf("invalid handoffGreeting: got %d, want 400", badGreet.Code)
+	}
+
 	rec := postAction(`{"action":"setUiAppearance","themeMode":"mocha","palette":"sakura","effectiveTheme":"mocha"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST setUiAppearance: got %d (%s), want 200", rec.Code, rec.Body.String())
@@ -1077,14 +1124,15 @@ func TestWatchdogActionSetUIAppearanceAndLang(t *testing.T) {
 	var appResp struct {
 		OK           bool `json:"ok"`
 		UIAppearance struct {
-			ThemeMode string `json:"themeMode"`
-			Palette   string `json:"palette"`
+			ThemeMode       string `json:"themeMode"`
+			Palette         string `json:"palette"`
+			HandoffGreeting string `json:"handoffGreeting"`
 		} `json:"uiAppearance"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &appResp); err != nil {
 		t.Fatal(err)
 	}
-	if !appResp.OK || appResp.UIAppearance.ThemeMode != "mocha" || appResp.UIAppearance.Palette != "sakura" {
+	if !appResp.OK || appResp.UIAppearance.ThemeMode != "mocha" || appResp.UIAppearance.Palette != "sakura" || !strings.Contains(appResp.UIAppearance.HandoffGreeting, `"wingman"`) {
 		t.Fatalf("unexpected setUiAppearance response: %s", rec.Body.String())
 	}
 
@@ -1097,8 +1145,8 @@ func TestWatchdogActionSetUIAppearanceAndLang(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetMeta ui:appearance failed: ok=%v err=%v", ok, err)
 	}
-	if saved.Theme != "mocha" || saved.Palette != "sakura" || saved.Lang != "en" {
-		t.Fatalf("persisted UIAppearance = %+v, want theme=mocha palette=sakura lang=en", saved)
+	if saved.Theme != "mocha" || saved.Palette != "sakura" || saved.Lang != "en" || !strings.Contains(saved.HandoffGreeting, `"wingman"`) {
+		t.Fatalf("persisted UIAppearance = %+v, want theme=mocha palette=sakura lang=en greeting=wingman", saved)
 	}
 
 	if badRec := postAction(`{"action":"setUiAppearance","themeMode":"invalid"}`); badRec.Code != http.StatusBadRequest {

@@ -1,5 +1,6 @@
 import type { JSX } from 'preact';
-import { t } from '../../shared/i18n';
+import type { CacheDiagTurnDTO } from '../../generated/api-contract';
+import { t, type Locale } from '../../shared/i18n';
 import {
   fmtSec,
   formatBytes,
@@ -23,23 +24,6 @@ interface KvCacheBandProps {
   store: DashboardStore;
 }
 
-interface TurnCacheEntry {
-  cacheHitPct?: number;
-  busted?: boolean;
-}
-
-interface OptionalCacheMetrics {
-  model?: string;
-  idleSec?: number;
-  cacheHitRatePct?: number;
-  bustCount?: number;
-  rePrefillWasteTokens?: number;
-  latestBustReason?: string;
-  estimatedGhostPct?: number;
-  recentTurns?: TurnCacheEntry[];
-  compositionBreakdown?: Record<string, number>;
-}
-
 const COMP_SEGMENTS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'thinking', label: 'Thinking' },
   { key: 'file_reads', label: 'Files' },
@@ -50,25 +34,62 @@ const COMP_SEGMENTS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'media', label: 'Media' },
 ];
 
+function formatBustReason(
+  locale: Locale,
+  reason: string | undefined,
+  bustCount: number | null | undefined
+): string {
+  const code = (reason ?? '').trim();
+  if (code) {
+    if (code === 'compaction' || code === 'compaction_or_truncation') {
+      return t(locale, 'bustCauseCompaction');
+    }
+    if (code === 'ttl_idle_expiry') {
+      return t(locale, 'bustCauseTtlExpiry');
+    }
+    if (code === 'prefix_bust' || code === 'prefix_drift') {
+      return t(locale, 'bustCausePrefix');
+    }
+    return t(locale, 'bustCauseOther', { reason: code });
+  }
+  if (typeof bustCount === 'number' && Number.isFinite(bustCount) && bustCount === 0) {
+    return t(locale, 'bustNoneObserved');
+  }
+  return t(locale, 'bustAwaiting');
+}
+
 export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
   const { locale } = state;
-  const diag = state.cacheDiag;
-  const diagExtra = diag as (typeof diag & OptionalCacheMetrics) | null;
   const island = state.island;
   const stats = state.stats?.stats;
 
-  const ctxTokens = island?.contextTokens ?? 0;
-  const windowTokens = island?.windowTokens ?? diag?.modelProfile?.windowTokens ?? 200_000;
+  const activeConvId =
+    (!state.autoFollow && state.lockedConversationId.trim()) ||
+    island?.activeConversationId?.trim() ||
+    '';
+  const islandConvId = island?.activeConversationId?.trim() || '';
+  const scopedIsland =
+    island && (!activeConvId || !islandConvId || islandConvId === activeConvId)
+      ? island
+      : null;
+  const rawDiag = state.cacheDiag;
+  const diag =
+    rawDiag && (!activeConvId || !rawDiag.sessionId || rawDiag.sessionId === activeConvId)
+      ? rawDiag
+      : null;
+
+  const ctxTokens = scopedIsland?.contextTokens ?? 0;
+  const windowTokens = scopedIsland?.windowTokens ?? diag?.modelProfile?.windowTokens ?? 200_000;
   const rawPct =
-    typeof island?.contextPct === 'number'
-      ? island.contextPct
+    typeof scopedIsland?.contextPct === 'number'
+      ? scopedIsland.contextPct
       : windowTokens > 0
         ? (ctxTokens / windowTokens) * 100
         : 0;
   const ctxPct = Math.max(0, Math.min(100, Math.round(rawPct)));
   const ghostPct = ctxPct;
 
-  const watermark = island?.watermark ?? diag?.watermark ?? 'ok';
+  const watermark = scopedIsland?.watermark ?? diag?.watermark ?? 'ok';
   const wmIsCritical = watermark === 'critical';
   const wmIsHigh = watermark === 'warn' || watermark === 'high';
   const wmClass = wmIsCritical ? 'is-critical' : wmIsHigh ? 'is-warn' : '';
@@ -82,18 +103,46 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
         : 'HIGH'
       : t(locale, 'wmOk');
 
-  const activeConvId = island?.activeConversationId?.trim() ?? '';
   const activeModel =
     (activeConvId
       ? island?.sessions?.find((s) => s.conversationId === activeConvId)?.model?.trim()
       : '') || '';
 
-  const ttlMax = island?.ttlMaxSec ?? diag?.cacheTtlSec ?? 300;
-  const ttlRem = island?.ttlRemainingSec ?? diag?.estimatedTtlSec ?? 0;
-  const isTurnActive = Boolean(island?.isBusy);
+  const islandTtlRem =
+    typeof scopedIsland?.ttlRemainingSec === 'number' && scopedIsland.ttlRemainingSec >= 0
+      ? scopedIsland.ttlRemainingSec
+      : null;
+  const diagIdleSec =
+    typeof diag?.idleSec === 'number' && Number.isFinite(diag.idleSec) && diag.idleSec >= 0
+      ? Math.round(diag.idleSec)
+      : null;
+  const islandTtlMax =
+    typeof scopedIsland?.ttlMaxSec === 'number' &&
+    Number.isFinite(scopedIsland.ttlMaxSec) &&
+    scopedIsland.ttlMaxSec > 0
+      ? scopedIsland.ttlMaxSec
+      : null;
+  const diagTtlMax =
+    typeof diag?.cacheTtlSec === 'number' &&
+    Number.isFinite(diag.cacheTtlSec) &&
+    diag.cacheTtlSec > 0
+      ? diag.cacheTtlSec
+      : null;
+  // Keep TTL max paired with the same source as TTL remaining (never mix island 300s with diag idleSec).
+  const ttlMax =
+    islandTtlRem !== null
+      ? (islandTtlMax ?? diagTtlMax ?? 300)
+      : (diagTtlMax ?? islandTtlMax ?? 300);
+  const ttlRem =
+    islandTtlRem !== null
+      ? islandTtlRem
+      : diagIdleSec !== null
+        ? Math.max(0, ttlMax - diagIdleSec)
+        : 0;
+  const isTurnActive = Boolean(scopedIsland?.isBusy);
   const ttlTemp = ttlRem > ttlMax * 0.4 ? 'hot' : ttlRem > 0 ? 'warm' : 'cold';
   const ttlPct = ttlMax > 0 ? Math.max(0, Math.min(100, Math.round((ttlRem / ttlMax) * 100))) : 0;
-  const idleSec = diagExtra?.idleSec ?? 0;
+  const idleSec = diagIdleSec ?? 0;
 
   const ttlBadgeText = isTurnActive
     ? t(locale, 'ttlActiveBadge')
@@ -118,15 +167,25 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
   const savedBytes = stats?.keptOutBytes ?? 0;
 
   const cacheHitRate =
-    typeof diagExtra?.cacheHitRatePct === 'number'
-      ? `${Math.round(diagExtra.cacheHitRatePct)}%`
+    typeof diag?.cacheHitRatePct === 'number' && Number.isFinite(diag.cacheHitRatePct)
+      ? `${Math.round(diag.cacheHitRatePct)}%`
       : '--%';
   const showTtlBar =
-    isTurnActive || ttlRem > 0 || ctxTokens > 0 || Boolean(island?.hasUsage);
-  const cacheBustCount = diagExtra?.bustCount ?? '--';
-  const rePrefillWaste = typeof diagExtra?.rePrefillWasteTokens === 'number'
-    ? formatTokensCompact(diagExtra.rePrefillWasteTokens)
-    : '--';
+    isTurnActive ||
+    ttlRem > 0 ||
+    ctxTokens > 0 ||
+    Boolean(scopedIsland?.hasUsage) ||
+    Boolean(diag?.turnsWithUsage) ||
+    idleSec > 0;
+  const cacheBustCount =
+    typeof diag?.bustCount === 'number' && Number.isFinite(diag.bustCount)
+      ? diag.bustCount
+      : '--';
+  const rePrefillWaste =
+    typeof diag?.rePrefillWasteTokens === 'number' && Number.isFinite(diag.rePrefillWasteTokens)
+      ? formatTokensCompact(diag.rePrefillWasteTokens)
+      : '--';
+  const bustReasonText = formatBustReason(locale, diag?.latestBustReason, diag?.bustCount);
 
   const quotaSnap =
     state.quota && 'quota' in state.quota ? state.quota.quota : state.island?.quota;
@@ -198,8 +257,8 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
           : t(locale, 'errorViewerNoExcerptNoCode'))
     : '';
 
-  const turns: TurnCacheEntry[] = diagExtra?.recentTurns ?? [];
-  const compBreakdown: Record<string, number> = diagExtra?.compositionBreakdown ?? {};
+  const turns: CacheDiagTurnDTO[] = diag?.recentTurns ?? [];
+  const compBreakdown: Record<string, number> = diag?.compositionBreakdown ?? {};
   const compTotal: number = Object.values(compBreakdown).reduce(
     (acc: number, v: number) => acc + Number(v || 0),
     0
@@ -690,7 +749,6 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
           <span id="kv-kpi-hit" class="kv-kpi-value tabular">
             {cacheHitRate}
           </span>
-          {turns.length > 0 && <span class="kv-kpi-sub tabular">{turns.length} turns</span>}
         </div>
 
         <div class="kv-kpi-cell" title={savingsTitle}>
@@ -716,8 +774,8 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
         </div>
       </div>
 
-      <div class="bust-causes" data-popout-hide="true">
-        {diagExtra?.latestBustReason || t(locale, 'bustAwaiting')}
+      <div id="kv-bust-causes" class="bust-causes" data-popout-hide="true">
+        {bustReasonText}
       </div>
 
       {/* Composition & Recent Turns */}
@@ -762,6 +820,9 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
         {turns.length > 0 && (
           <div>
             <div class="kv-ttl-head">
+              <strong id="kv-turns-count" class="tabular">
+                {t(locale, 'recentTurnsSub', { n: Math.min(turns.length, 24) })}
+              </strong>
               <span>{t(locale, state.palette === 'sakura' ? 'turnsLegendSakura' : 'turnsLegend')}</span>
             </div>
             <div class="kv-turns-strip">

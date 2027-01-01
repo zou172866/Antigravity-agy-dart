@@ -124,11 +124,7 @@ func Main(ctx context.Context, stdio proc.Stdio, env config.Env, opts Options) i
 		if db == nil {
 			return store.UIAppearance{}, false
 		}
-		app, ok, err := store.GetMeta(db.Q, store.KeyUIAppearance())
-		if err != nil || !ok {
-			return store.UIAppearance{}, false
-		}
-		return app, true
+		return store.LoadUIAppearance(db.Q)
 	}
 
 	var svc *Service

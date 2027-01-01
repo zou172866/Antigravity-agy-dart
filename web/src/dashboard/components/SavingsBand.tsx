@@ -1,5 +1,6 @@
 import type { JSX } from 'preact';
-import { t } from '../../shared/i18n';
+import type { SearchScope } from '../../generated/api-contract';
+import { t, type I18nKey } from '../../shared/i18n';
 import { formatBytes, formatTokensCompact, resolveSavingsPct } from '../format';
 import type { DashboardState, DashboardStore } from '../store';
 
@@ -87,6 +88,20 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
         }))
     : [];
 
+  const statsLoaded = Boolean(state.stats?.ok);
+  const showScopeBar = statsLoaded && (state.scope !== 'conversation' || savingsPct === null);
+  const scopeButtons: ReadonlyArray<[SearchScope, I18nKey, I18nKey]> =
+    state.scope === 'conversation' && savingsPct === null
+      ? [
+          ['app', 'scopeApp', 'scopeAppTip'],
+          ['lifetime', 'scopeLifetime', 'scopeLifetimeTip'],
+        ]
+      : [
+          ['conversation', 'scopeConv', 'scopeConvTip'],
+          ['app', 'scopeApp', 'scopeAppTip'],
+          ['lifetime', 'scopeLifetime', 'scopeLifetimeTip'],
+        ];
+
   return (
     <section
       id="savings-breakdown-card"
@@ -120,6 +135,31 @@ export function SavingsBand({ state, store }: SavingsBandProps): JSX.Element {
           />
         </div>
       </div>
+
+      {showScopeBar && (
+        <div id="savings-scope-hint" class="scope-label-group" style={{ marginTop: '8px', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+          <span class="scope-label">
+            {state.scope === 'conversation' && savingsPct === null
+              ? t(locale, 'savingsEmptySwitchHint')
+              : t(locale, 'showingStatsFor')}
+          </span>
+          <div class="seg-toggle" role="group" aria-label={t(locale, 'showingStatsFor')}>
+            {scopeButtons.map(([sc, labelKey, tipKey]) => (
+              <button
+                key={sc}
+                id={`savings-scope-${sc}-btn`}
+                type="button"
+                class={`seg-btn ${state.scope === sc ? 'is-active' : ''}`}
+                aria-pressed={state.scope === sc}
+                title={t(locale, tipKey)}
+                onClick={() => void store.setScope(sc)}
+              >
+                {t(locale, labelKey)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div class="metrics-grid">
         <div class="metric-tile" title={t(locale, 'metricReductionTip')}>

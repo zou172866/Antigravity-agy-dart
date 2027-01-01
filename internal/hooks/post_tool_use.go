@@ -22,7 +22,6 @@ var (
 	applyPatchPathRE         = lazyre.New(`(?im)^\*\*\*\s+(?:(?:Add|Update|Delete)\s+File|Move\s+to):\s*(.+)$`)
 	runChecksHeaderRE        = lazyre.New(`^Checks:\s*(\d+)/(\d+)\s+passed(?:,\s*(\d+)\s+failed)?`)
 	applyEditsVerifyBannerRE = lazyre.New(`(?i)Verify\s+\[?(PASS|FAIL|TIMEOUT)(?:\b|[^\]\n]*)\]?[^\n]*:`)
-	savingsToolRE            = lazyre.New(`^(?:mcp_+agy[-_]dart(?:_(?:fast|context|unified|agy[-_]dart))?_+)?(batch_search|read_slices|apply_edits|run_checks|ctx_execute|ctx_batch|ctx_index|ctx_search)$`)
 )
 
 type postToolUseHandler struct{}
@@ -126,45 +125,6 @@ func (postToolUseHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[PostTo
 	}
 
 	return foldCommandOutput(rt, c, db)
-}
-
-func savingsTool(c Call) (string, map[string]any, bool) {
-	if c.Dialect != Antigravity || c.Result == nil || c.Result.Output == "" || c.ID.Direct.IsDefaultOrEmpty() {
-		return "", nil, false
-	}
-	name, args := stripHostNamespace(c.Tool.Name), c.Tool.Args
-	if name == "call_mcp_tool" {
-		server := firstNonEmptyStr(args, "ServerName", "serverName")
-		name = "mcp_" + server + "_" + firstNonEmptyStr(args, "ToolName", "toolName")
-		args = wrappedMCPArgs(args)
-	}
-	if match := savingsToolRE.FindStringSubmatch(name); match != nil {
-		return match[1], args, true
-	}
-	return "", nil, false
-}
-
-func claimToolSavings(q store.Q, c Call, tool string, args map[string]any, now int64) {
-	owner := identity.SanitizeConvID(identity.ExtractBag(c.Raw).ConversationID)
-	if owner == "" || c.Cwd == "" {
-		return
-	}
-	root, err := pathutil.Real(c.Cwd)
-	if err != nil {
-		return
-	}
-	dir := root
-	if p := firstNonEmptyStr(args, "cwd"); p != "" {
-		abs, err := pathutil.Resolve(string(c.Cwd), p)
-		if err != nil {
-			return
-		}
-		dir, err = pathutil.Real(abs)
-		if err != nil || !pathutil.Contains(root, dir) {
-			return
-		}
-	}
-	_ = q.ClaimReplyStats(owner, string(dir), tool, c.Result.Output, now)
 }
 
 func recordToolVerification(db *store.DB, c Call, bare string) {

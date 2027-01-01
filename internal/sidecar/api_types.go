@@ -283,10 +283,11 @@ type PurgeRequest struct {
 }
 
 type MaintenanceRequest struct {
-	Action  string      `json:"action,omitempty"`
-	Theme   UIThemeMode `json:"theme,omitempty"`
-	Palette UIPalette   `json:"palette,omitempty"`
-	Lang    UILocale    `json:"lang,omitempty"`
+	Action          string      `json:"action,omitempty"`
+	Theme           UIThemeMode `json:"theme,omitempty"`
+	Palette         UIPalette   `json:"palette,omitempty"`
+	Lang            UILocale    `json:"lang,omitempty"`
+	HandoffGreeting string      `json:"handoffGreeting,omitempty"`
 }
 
 type ToggleEnabledRequest struct {
@@ -296,19 +297,20 @@ type ToggleEnabledRequest struct {
 }
 
 type WatchdogActionRequest struct {
-	Action         watchdog.UserActionKind `json:"action"`
-	ConversationID string                  `json:"conversationId,omitempty"`
-	SnoozeSec      *int                    `json:"snoozeSec,omitempty"`
-	ThemeMode      UIThemeMode             `json:"themeMode,omitempty"`
-	Theme          UIThemeMode             `json:"theme,omitempty"`
-	Palette        UIPalette               `json:"palette,omitempty"`
-	EffectiveTheme EffectiveTheme          `json:"effectiveTheme,omitempty"`
-	Lang           UILocale                `json:"lang,omitempty"`
-	Enabled        *bool                   `json:"enabled,omitempty"`
-	MaxCount       *int                    `json:"maxCount,omitempty"`
-	IntervalSec    *int                    `json:"intervalSec,omitempty"`
-	FollowGlobal   *bool                   `json:"followGlobal,omitempty"`
-	ResetCount     *bool                   `json:"resetCount,omitempty"`
+	Action          watchdog.UserActionKind `json:"action"`
+	ConversationID  string                  `json:"conversationId,omitempty"`
+	SnoozeSec       *int                    `json:"snoozeSec,omitempty"`
+	ThemeMode       UIThemeMode             `json:"themeMode,omitempty"`
+	Theme           UIThemeMode             `json:"theme,omitempty"`
+	Palette         UIPalette               `json:"palette,omitempty"`
+	EffectiveTheme  EffectiveTheme          `json:"effectiveTheme,omitempty"`
+	Lang            UILocale                `json:"lang,omitempty"`
+	HandoffGreeting string                  `json:"handoffGreeting,omitempty"`
+	Enabled         *bool                   `json:"enabled,omitempty"`
+	MaxCount        *int                    `json:"maxCount,omitempty"`
+	IntervalSec     *int                    `json:"intervalSec,omitempty"`
+	FollowGlobal    *bool                   `json:"followGlobal,omitempty"`
+	ResetCount      *bool                   `json:"resetCount,omitempty"`
 }
 
 type RemoteNotifyRequest struct {
@@ -483,17 +485,29 @@ type TranscriptSamplingDTO struct {
 	DroppedSteps  int    `json:"droppedSteps"`
 }
 
+type CacheDiagTurnDTO struct {
+	CacheHitPct float64 `json:"cacheHitPct"`
+	Busted      bool    `json:"busted"`
+}
+
 type CacheDiagResponse struct {
-	OK                 bool                    `json:"ok"`
-	SessionID          string                  `json:"sessionId"`
-	CacheTTLSec        int                     `json:"cacheTtlSec"`
-	EstimatedTTLSec    int                     `json:"estimatedTtlSec"`
-	Watermark          string                  `json:"watermark"`
-	ModelProfile       CacheDiagModelProfile   `json:"modelProfile"`
-	TranscriptFound    bool                    `json:"transcriptFound,omitempty"`
-	TurnsWithUsage     int                     `json:"turnsWithUsage,omitempty"`
-	CheckStatus        *transcript.CheckStatus `json:"checkStatus,omitempty"`
-	TranscriptSampling *TranscriptSamplingDTO  `json:"transcriptSampling,omitempty"`
+	OK                   bool                    `json:"ok"`
+	SessionID            string                  `json:"sessionId"`
+	CacheTTLSec          int                     `json:"cacheTtlSec"`
+	EstimatedTTLSec      int                     `json:"estimatedTtlSec"`
+	Watermark            string                  `json:"watermark"`
+	ModelProfile         CacheDiagModelProfile   `json:"modelProfile"`
+	TranscriptFound      bool                    `json:"transcriptFound,omitempty"`
+	TurnsWithUsage       int                     `json:"turnsWithUsage,omitempty"`
+	IdleSec              *int                    `json:"idleSec,omitempty"`
+	CacheHitRatePct      *float64                `json:"cacheHitRatePct,omitempty"`
+	BustCount            *int                    `json:"bustCount,omitempty"`
+	RePrefillWasteTokens *int                    `json:"rePrefillWasteTokens,omitempty"`
+	LatestBustReason     string                  `json:"latestBustReason,omitempty"`
+	RecentTurns          []CacheDiagTurnDTO      `json:"recentTurns,omitempty"`
+	CompositionBreakdown map[string]int          `json:"compositionBreakdown,omitempty"`
+	CheckStatus          *transcript.CheckStatus `json:"checkStatus,omitempty"`
+	TranscriptSampling   *TranscriptSamplingDTO  `json:"transcriptSampling,omitempty"`
 }
 
 type HandoffStallContextDTO struct {
@@ -749,9 +763,10 @@ type ToggleEnabledResponse struct {
 }
 
 type UIAppearancePayload struct {
-	ThemeMode string `json:"themeMode"`
-	Palette   string `json:"palette"`
-	Source    string `json:"source"`
+	ThemeMode       string `json:"themeMode"`
+	Palette         string `json:"palette"`
+	HandoffGreeting string `json:"handoffGreeting,omitempty"`
+	Source          string `json:"source"`
 }
 
 type WatchdogUIAppearanceResponse struct {

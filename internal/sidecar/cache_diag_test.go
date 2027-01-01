@@ -696,3 +696,69 @@ func TestCacheDiagWorkerCheckFollowsConversation(t *testing.T) {
 		t.Fatal("job-b inherited a check from job-a")
 	}
 }
+
+func TestCacheDiagReturnsKPIsIdleSecTurnsAndComposition(t *testing.T) {
+	home := t.TempDir()
+	h := makeCacheDiagTestHandler(t, home)
+	convID := "conv-kpi-diag-1"
+	now := time.Now().UTC()
+	t0 := now.Add(-15 * time.Minute).Format(time.RFC3339)
+	t1 := now.Add(-14 * time.Minute).Format(time.RFC3339)
+	t2 := now.Add(-3 * time.Minute).Format(time.RFC3339)
+
+	rows := []map[string]any{
+		{"step_index": 1, "type": "USER_INPUT", "created_at": t0, "content": "<USER_REQUEST>Check cache KPIs</USER_REQUEST>"},
+		{
+			"step_index": 2, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "created_at": t0,
+			"content": "reading",
+			"tool_calls": []map[string]any{
+				{"id": "r1", "name": "read_file", "args": map[string]any{"Path": "a.go"}},
+				{"id": "c1", "name": "run_command", "args": map[string]any{"CommandLine": "go test ./..."}},
+			},
+			"usage": map[string]any{"input_tokens": 50000, "cache_read_tokens": 0, "output_tokens": 100, "thinking_tokens": 800},
+		},
+		{"step_index": 3, "type": "TOOL_RESULT", "tool_call_id": "r1", "created_at": t0, "content": strings.Repeat("a", 800)},
+		{"step_index": 4, "type": "TOOL_RESULT", "tool_call_id": "c1", "created_at": t0, "content": strings.Repeat("b", 400)},
+		{
+			"step_index": 5, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "created_at": t1,
+			"content": "warm hit",
+			"usage":   map[string]any{"input_tokens": 4000, "cache_read_tokens": 56000, "output_tokens": 100},
+		},
+		{
+			"step_index": 6, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "created_at": t2,
+			"content": "ttl cold miss",
+			"usage":   map[string]any{"input_tokens": 65000, "cache_read_tokens": 0, "output_tokens": 100},
+		},
+	}
+	logs := filepath.Join(home, ".gemini", "antigravity", "brain", convID, ".system_generated", "logs")
+	writeJSONLRows(t, filepath.Join(logs, "transcript_full.jsonl"), rows)
+
+	diag := postCacheDiag(t, h, convID)
+	if !diag.TranscriptFound || diag.TurnsWithUsage != 3 {
+		t.Fatalf("unexpected transcript status: %+v", diag)
+	}
+	if diag.CacheHitRatePct == nil || *diag.CacheHitRatePct <= 0 {
+		t.Fatalf("expected positive cacheHitRatePct, got %+v", diag.CacheHitRatePct)
+	}
+	if diag.BustCount == nil || *diag.BustCount != 1 {
+		t.Fatalf("expected bustCount=1, got %+v", diag.BustCount)
+	}
+	if diag.RePrefillWasteTokens == nil || *diag.RePrefillWasteTokens != 60000 {
+		t.Fatalf("expected rePrefillWasteTokens=60000, got %+v", diag.RePrefillWasteTokens)
+	}
+	if diag.LatestBustReason != "ttl_idle_expiry" {
+		t.Fatalf("expected latestBustReason=ttl_idle_expiry, got %q", diag.LatestBustReason)
+	}
+	if diag.IdleSec == nil || *diag.IdleSec < 120 {
+		t.Fatalf("expected idleSec >= 120 from last planner timestamp, got %+v", diag.IdleSec)
+	}
+	if len(diag.RecentTurns) != 3 || !diag.RecentTurns[2].Busted {
+		t.Fatalf("unexpected recentTurns: %+v", diag.RecentTurns)
+	}
+	if diag.CompositionBreakdown["file_reads"] != 200 || diag.CompositionBreakdown["tool_results"] != 100 || diag.CompositionBreakdown["thinking"] != 800 {
+		t.Fatalf("unexpected compositionBreakdown: %+v", diag.CompositionBreakdown)
+	}
+	if _, leaked := diag.CompositionBreakdown["other"]; leaked {
+		t.Fatalf("unexpected non-UI key in compositionBreakdown: %+v", diag.CompositionBreakdown)
+	}
+}

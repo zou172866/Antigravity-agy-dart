@@ -103,6 +103,23 @@ func TestSQLiteSchemaV3AndNodeSqliteInterop(t *testing.T) {
 	if err != nil || !ok || ui.Theme != "mocha" || ui.Palette != "macaron" {
 		t.Fatalf("Go GetMeta ui:appearance=%+v ok=%v err=%v", ui, ok, err)
 	}
+	// Legacy Node v1.22.x format: ui:appearance uses "themeMode", greeting lives in ui:handoff_greeting.
+	if _, err := db.raw.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('ui:appearance', '{"themeMode":"light","palette":"classic"}')`); err != nil {
+		t.Fatalf("seed legacy ui:appearance: %v", err)
+	}
+	if _, err := db.raw.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('ui:handoff_greeting', '{"mode":"custom","custom":"雅儿贝德"}')`); err != nil {
+		t.Fatalf("seed legacy ui:handoff_greeting: %v", err)
+	}
+	loadedLegacy, okLegacy := LoadUIAppearance(db.Q)
+	if !okLegacy || loadedLegacy.Theme != "light" || loadedLegacy.Palette != "classic" || !strings.Contains(loadedLegacy.HandoffGreeting, "雅儿贝德") {
+		t.Fatalf("LoadUIAppearance legacy interop mismatch: %+v ok=%v", loadedLegacy, okLegacy)
+	}
+	if err := SetMeta(db.Q, KeyUIAppearance(), UIAppearance{Theme: "mocha", Palette: "macaron"}); err != nil {
+		t.Fatalf("restore ui:appearance: %v", err)
+	}
+	if err := DelMeta(db.Q, KeyHandoffGreeting()); err != nil {
+		t.Fatalf("cleanup ui:handoff_greeting: %v", err)
+	}
 	dup, err := db.FindDuplicateRead(ReadKey{
 		SessionID: "conv-go", FilePath: pathutil.Abs(sampleFile), StartLine: 1, EndLine: 2, MtimeMs: 123456, FileSize: 17,
 	}, DedupWindow{})

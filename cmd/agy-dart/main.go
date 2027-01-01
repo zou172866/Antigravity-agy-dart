@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	agydart "agy-dart"
 	"agy-dart/internal/buildinfo"
@@ -212,30 +213,57 @@ func newFastRuntime(toolEnv config.Env) *fastRuntime {
 	}
 	ws.SetExistingStore(existingStoreFn)
 
+	type queuedEvent struct {
+		ev   store.Event
+		done chan struct{}
+	}
 	var (
 		evMu     sync.Mutex
 		evClosed bool
-		evCh     = make(chan store.Event, 64)
+		evCh     = make(chan queuedEvent, 64)
 		evWG     sync.WaitGroup
 	)
 	evWG.Add(1)
 	go func() {
 		defer evWG.Done()
-		for ev := range evCh {
+		for item := range evCh {
 			if opened, err := storeFn(); err == nil && opened != nil {
-				_, _ = opened.RecordEvent(ev)
+				_, _ = opened.RecordEvent(item.ev)
+			}
+			if item.done != nil {
+				close(item.done)
 			}
 		}
 	}()
+	const eventFlushWait = 600 * time.Millisecond
 	recordEventAsync := func(ev store.Event) {
+		var done chan struct{}
+		if ev.ClaimFingerprint != "" {
+			done = make(chan struct{})
+		}
+		queued := false
 		evMu.Lock()
 		if !evClosed {
 			select {
-			case evCh <- ev:
+			case evCh <- queuedEvent{ev: ev, done: done}:
+				queued = true
 			default:
 			}
 		}
 		evMu.Unlock()
+		if queued && done != nil {
+			timer := time.NewTimer(eventFlushWait)
+			select {
+			case <-done:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+			}
+		}
 	}
 
 	closeFn := func() {

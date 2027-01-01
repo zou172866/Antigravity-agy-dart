@@ -511,8 +511,7 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 		home = s.deps.Env.Home()
 		geminiDir, _ = s.deps.Env.Lookup("ANTIGRAVITY_GEMINI_DIR")
 	}
-	txPath, sibCompact, err := transcript.LocateTranscriptForCacheDiagWithEnv(identity.ConvID(sess), home, geminiDir)
-	if err != nil {
+	applyLeaseFallback := func() {
 		if leaseModel != "" {
 			pol := transcript.ResolveContextPolicy(transcript.ContextPolicyInput{
 				Model:                leaseModel,
@@ -530,10 +529,16 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 			resp.CacheTTLSec = effTTL
 			resp.EstimatedTTLSec = effTTL
 		}
+		resp.IdleSec = computeCacheDiagIdleSec(hasLease, l, resp.CacheTTLSec, 0, nowMs)
+	}
+	txPath, sibCompact, err := transcript.LocateTranscriptForCacheDiagWithEnv(identity.ConvID(sess), home, geminiDir)
+	if err != nil {
+		applyLeaseFallback()
 		return resp, nil
 	}
 	loaded, err := transcript.LoadTranscriptStepsForCacheDiag(txPath, sibCompact)
 	if err != nil {
+		applyLeaseFallback()
 		return resp, nil
 	}
 	wsCwd := ""
@@ -563,6 +568,31 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 		resp.CacheTTLSec = effTTL
 		resp.EstimatedTTLSec = effTTL
 	}
+	resp.IdleSec = computeCacheDiagIdleSec(hasLease, l, resp.CacheTTLSec, diag.LastPlannerAtMs, nowMs)
+	if diag.ReportedInputTokens > 0 {
+		hitPct := math.Round(diag.WeightedHitRate*1000) / 10
+		resp.CacheHitRatePct = &hitPct
+	}
+	if diag.ContextOwnedCacheTurns > 0 {
+		busts := diag.CacheBusts
+		waste := diag.RePrefillWasteTokens
+		resp.BustCount = &busts
+		resp.RePrefillWasteTokens = &waste
+		resp.LatestBustReason = diag.LatestBustCause
+		if len(diag.RecentTurns) > 0 {
+			turns := make([]CacheDiagTurnDTO, len(diag.RecentTurns))
+			for i, t := range diag.RecentTurns {
+				turns[i] = CacheDiagTurnDTO{
+					CacheHitPct: t.CacheHitPct,
+					Busted:      t.Busted,
+				}
+			}
+			resp.RecentTurns = turns
+		}
+	}
+	if comp := buildCompositionBreakdown(diag.ContextComposition); len(comp) > 0 {
+		resp.CompositionBreakdown = comp
+	}
 	resp.CheckStatus = &cs
 	resp.TranscriptSampling = &TranscriptSamplingDTO{
 		Mode:          loaded.Sampling.Mode,
@@ -572,6 +602,48 @@ func (s *Service) handleCacheDiag(_ context.Context, _ *http.Request, data map[s
 		DroppedSteps:  loaded.Sampling.DroppedSteps,
 	}
 	return resp, nil
+}
+
+func computeCacheDiagIdleSec(hasLease bool, l lease.Lease, effTTL int, lastPlannerAtMs, nowMs int64) *int {
+	if hasLease {
+		if l.Phase != lease.Idle {
+			zero := 0
+			return &zero
+		}
+		timing := keepalive.ComputeTiming(l, effTTL, nowMs)
+		if timing.Valid {
+			v := max(0, timing.IdleSec)
+			return &v
+		}
+	}
+	if lastPlannerAtMs > 0 && nowMs >= lastPlannerAtMs {
+		v := int((nowMs - lastPlannerAtMs) / 1000)
+		return &v
+	}
+	return nil
+}
+
+func buildCompositionBreakdown(c transcript.ContextComposition) map[string]int {
+	out := make(map[string]int, 6)
+	if c.Thinking > 0 {
+		out["thinking"] = c.Thinking
+	}
+	if c.FileReads > 0 {
+		out["file_reads"] = c.FileReads
+	}
+	if c.ToolResults > 0 {
+		out["tool_results"] = c.ToolResults
+	}
+	if c.AssistantText > 0 {
+		out["assistant"] = c.AssistantText
+	}
+	if c.UserPrompts > 0 {
+		out["user"] = c.UserPrompts
+	}
+	if c.ToolCalls > 0 {
+		out["tool_calls"] = c.ToolCalls
+	}
+	return out
 }
 
 func (s *Service) handleHandoff(ctx context.Context, r *http.Request, data map[string]any) (any, error) {
@@ -1429,40 +1501,48 @@ func (s *Service) handlePurge(ctx context.Context, _ *http.Request, data map[str
 }
 
 func (s *Service) handleMaintenance(ctx context.Context, _ *http.Request, data map[string]any) (any, error) {
-	if err := validateStringFields(data, "action", "theme", "palette", "lang"); err != nil {
+	if err := validateStringFields(data, "action", "theme", "palette", "lang", "handoffGreeting"); err != nil {
 		return nil, err
 	}
 	action := strField(data, "action")
 	if action == "uiAppearance" {
-		app := s.currentUIAppearance()
+		var patch store.UIAppearancePatch
 		if data["theme"] != nil {
 			theme := strings.ToLower(strField(data, "theme"))
 			if !validUIThemeModes[theme] {
 				return nil, badRequest("Invalid 'theme' value: expected one of auto, light, mocha")
 			}
-			app.Theme = theme
+			patch.Theme = &theme
 		}
 		if data["palette"] != nil {
 			palette := strings.ToLower(strField(data, "palette"))
 			if !validUIPalettes[palette] {
 				return nil, badRequest("Invalid 'palette' value: expected a supported palette")
 			}
-			app.Palette = palette
+			patch.Palette = &palette
 		}
 		if data["lang"] != nil {
 			lang := strings.ToLower(strField(data, "lang"))
 			if !validUILocales[lang] {
 				return nil, badRequest("Invalid 'lang' value: expected 'zh' or 'en'")
 			}
-			app.Lang = lang
+			patch.Lang = &lang
+		}
+		if data["handoffGreeting"] != nil {
+			greeting, err := parseAndNormalizeHandoffGreeting(strField(data, "handoffGreeting"))
+			if err != nil {
+				return nil, err
+			}
+			patch.HandoffGreeting = &greeting
 		}
 		if s.deps.DB == nil {
 			return nil, &apiError{status: http.StatusServiceUnavailable, message: "Database unavailable; UI appearance changes were not persisted"}
 		}
-		if err := store.SetMeta(s.deps.DB.Q, store.KeyUIAppearance(), app); err != nil {
+		merged, err := store.UpdateUIAppearance(ctx, s.deps.DB, patch)
+		if err != nil {
 			return nil, err
 		}
-		return MaintenanceUIAppearanceResponse{OK: true, Appearance: app}, nil
+		return MaintenanceUIAppearanceResponse{OK: true, Appearance: withDisplayUIAppearanceDefaults(merged)}, nil
 	}
 	if s.deps.DB == nil {
 		return nil, &apiError{status: http.StatusServiceUnavailable, message: "Database unavailable; maintenance changes were not persisted"}
@@ -1475,25 +1555,72 @@ func (s *Service) handleMaintenance(ctx context.Context, _ *http.Request, data m
 }
 
 var (
-	enumReg              = EnumValues()
-	validUIThemeModes    = stringSet(enumReg.UIThemeModes)
-	validEffectiveThemes = stringSet(enumReg.EffectiveThemes)
-	validUIPalettes      = stringSet(enumReg.UIPalettes)
-	validUILocales       = stringSet(enumReg.UILocales)
+	enumReg                   = EnumValues()
+	validUIThemeModes         = stringSet(enumReg.UIThemeModes)
+	validEffectiveThemes      = stringSet(enumReg.EffectiveThemes)
+	validUIPalettes           = stringSet(enumReg.UIPalettes)
+	validUILocales            = stringSet(enumReg.UILocales)
+	validHandoffGreetingModes = stringSet([]string{"baby", "partner", "wingman", "none", "custom"})
 )
+
+func parseAndNormalizeHandoffGreeting(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 256 {
+		return "", badRequest("Invalid 'handoffGreeting' value: expected mode or JSON object (1..256 bytes)")
+	}
+	var pref handoff.GreetingPref
+	if strings.HasPrefix(trimmed, "{") {
+		var wire struct {
+			Mode   string `json:"mode"`
+			Custom string `json:"custom"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &wire); err != nil {
+			return "", badRequest("Invalid 'handoffGreeting' JSON")
+		}
+		mode := strings.ToLower(strings.TrimSpace(wire.Mode))
+		if !validHandoffGreetingModes[mode] {
+			return "", badRequest("Invalid 'handoffGreeting' mode: expected one of baby, partner, wingman, none, custom")
+		}
+		if len([]rune(wire.Custom)) > 120 {
+			return "", badRequest("Invalid 'handoffGreeting' custom value: expected at most 120 characters")
+		}
+		pref = handoff.NormalizeGreetingPref(handoff.GreetingPref{Mode: mode, Custom: wire.Custom})
+	} else {
+		mode := strings.ToLower(trimmed)
+		if !validHandoffGreetingModes[mode] {
+			return "", badRequest("Invalid 'handoffGreeting' mode: expected one of baby, partner, wingman, none, custom")
+		}
+		pref = handoff.NormalizeGreetingPref(handoff.GreetingPref{Mode: mode})
+	}
+	encoded, err := json.Marshal(struct {
+		Mode   string `json:"mode"`
+		Custom string `json:"custom"`
+	}{
+		Mode:   pref.Mode,
+		Custom: pref.Custom,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func withDisplayUIAppearanceDefaults(app store.UIAppearance) store.UIAppearance {
+	if strings.TrimSpace(app.Theme) == "" {
+		app.Theme = "auto"
+	}
+	if strings.TrimSpace(app.Palette) == "" {
+		app.Palette = "macaron"
+	}
+	return app
+}
 
 func (s *Service) currentUIAppearance() store.UIAppearance {
 	var app store.UIAppearance
 	if s.deps.DB != nil {
-		if existing, ok, err := store.GetMeta(s.deps.DB.Q, store.KeyUIAppearance()); err == nil && ok {
+		if existing, ok := store.LoadUIAppearance(s.deps.DB.Q); ok {
 			app = existing
 		}
 	}
-	if app.Theme == "" {
-		app.Theme = "auto"
-	}
-	if app.Palette == "" {
-		app.Palette = "macaron"
-	}
-	return app
+	return withDisplayUIAppearanceDefaults(app)
 }

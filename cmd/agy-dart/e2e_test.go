@@ -776,7 +776,7 @@ func TestE2EBinary(t *testing.T) {
 	})
 
 	t.Run("AnonymousSearchSavingsFollowHostReceipt", func(t *testing.T) {
-		tmp, ws := t.TempDir(), t.TempDir()
+		tmp, ws, otherWS := t.TempDir(), t.TempDir(), t.TempDir()
 		dbPath := filepath.Join(tmp, "context.db")
 		env := isolatedEnv(tmp, dbPath, filepath.Join(tmp, "config.json"), "AGY_DART_DISABLE_STALL_WATCHDOG=1")
 		if err := os.WriteFile(filepath.Join(ws, "result.txt"), []byte(strings.Repeat("needle "+strings.Repeat("x", 120)+"\n", 120)), 0600); err != nil {
@@ -785,18 +785,13 @@ func TestE2EBinary(t *testing.T) {
 		pc := startMCPBinary(t, bin, env, ws, false, "mcp", "fast")
 		args := map[string]any{"cwd": ws, "maxChars": 1200, "queries": []any{map[string]any{"type": "text", "pattern": "needle", "maxResults": 100}}}
 		result, failed, _ := pc.callTool("batch_search", args)
-		pc.closeAndAssertZeroStderr()
 		if failed || !strings.Contains(result, "needle") {
+			pc.closeAndAssertZeroStderr()
 			t.Fatal(result)
 		}
-		post := func(conv, dir, body string) {
+		postPayload := func(dir string, payload map[string]any) {
 			t.Helper()
-			raw, err := json.Marshal(map[string]any{
-				"conversationId": conv, "cwd": dir, "result": body,
-				"toolCall": map[string]any{"name": "call_mcp_tool", "args": map[string]any{
-					"ServerName": "agy-dart_fast", "ToolName": "batch_search", "Arguments": args,
-				}},
-			})
+			raw, err := json.Marshal(payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -806,26 +801,114 @@ func TestE2EBinary(t *testing.T) {
 				t.Fatalf("post-tool-use: %s %v", out, err)
 			}
 		}
+		post := func(conv, dir, body string) {
+			postPayload(dir, map[string]any{
+				"conversationId": conv, "cwd": dir, "result": body,
+				"toolCall": map[string]any{"name": "call_mcp_tool", "args": map[string]any{
+					"ServerName": "agy-dart_fast", "ToolName": "batch_search", "Arguments": args,
+				}},
+			})
+		}
+		// Run PostToolUse BEFORE closing persistent mcp fast (verifies B1 flush synchronization).
 		post("unrelated", tmp, result)
 		post("unrelated", ws, result+" changed")
 		post("owner", ws, result)
 		post("unrelated", ws, result)
+
+		// Second call claimed via toolOutput + multi-root workspacePaths while MCP stays alive.
+		args2 := map[string]any{"cwd": ws, "maxChars": 1100, "queries": []any{map[string]any{"type": "text", "pattern": "needle", "maxResults": 100}}}
+		result2, failed2, _ := pc.callTool("batch_search", args2)
+		if failed2 || !strings.Contains(result2, "needle") {
+			pc.closeAndAssertZeroStderr()
+			t.Fatal(result2)
+		}
+		postPayload(otherWS, map[string]any{
+			"conversationId": "owner-multi", "cwd": otherWS, "workspacePaths": []string{otherWS, ws},
+			"toolOutput": result2,
+			"toolCall": map[string]any{"name": "call_mcp_tool", "args": map[string]any{
+				"ServerName": "agy-dart_fast", "ToolName": "batch_search", "Arguments": args2,
+			}},
+		})
+
+		// Third call where PostToolUse omits tool output -> claimed via PreInvocation transcript fallback.
+		args3 := map[string]any{"cwd": ws, "maxChars": 1000, "queries": []any{map[string]any{"type": "text", "pattern": "needle", "maxResults": 100}}}
+		result3, failed3, _ := pc.callTool("batch_search", args3)
+		pc.closeAndAssertZeroStderr()
+		if failed3 || !strings.Contains(result3, "needle") {
+			t.Fatal(result3)
+		}
+		// Also run anonymous ctx_execute to verify executionReceipt claiming from transcript.
+		ctxPC := startMCPBinary(t, bin, env, ws, false, "mcp", "context")
+		execRes, execFailed, _ := ctxPC.callTool("ctx_execute", map[string]any{
+			"cwd":      ws,
+			"language": "node",
+			"code":     `console.log("receipt-test " + "y".repeat(4000))`,
+		})
+		ctxPC.closeAndAssertZeroStderr()
+		if execFailed || !strings.Contains(execRes, `"executionReceipt":"`) {
+			t.Fatalf("expected anonymous ctx_execute with executionReceipt, got err=%v: %s", execFailed, execRes)
+		}
+
+		txPath := filepath.Join(tmp, "tx-claim.jsonl")
+		nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+		args3JSON, _ := json.Marshal(args3)
+		txRows := []map[string]any{
+			{
+				"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": nowISO,
+				"tool_calls": []map[string]any{
+					{"id": "tc-fast3", "name": "call_mcp_tool", "args": map[string]any{"ServerName": "agy-dart_fast", "ToolName": "batch_search", "Arguments": string(args3JSON)}},
+					{"id": "tc-ctx1", "name": "call_mcp_tool", "args": map[string]any{"ServerName": "agy-dart_context", "ToolName": "ctx_execute", "Arguments": `{"cwd":` + strconv.Quote(ws) + `}`}},
+				},
+			},
+			{"step_index": 2, "type": "GENERIC", "tool_call_id": "tc-fast3", "created_at": nowISO, "content": "Created At: " + nowISO + "\nCompleted At: " + nowISO + "\n" + result3},
+			{"step_index": 3, "type": "GENERIC", "tool_call_id": "tc-ctx1", "content": "Created At: " + nowISO + "\n" + execRes},
+		}
+		var txBuf strings.Builder
+		for _, r := range txRows {
+			b, _ := json.Marshal(r)
+			txBuf.Write(b)
+			txBuf.WriteByte('\n')
+		}
+		if err := os.WriteFile(txPath, []byte(txBuf.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		preRaw, _ := json.Marshal(map[string]any{
+			"conversationId": "owner-tx", "cwd": ws, "transcriptPath": txPath,
+		})
+		preCmd := exec.Command(bin, "hook", "pre-invocation")
+		preCmd.Env, preCmd.Dir, preCmd.Stdin = env, ws, bytes.NewReader(preRaw)
+		if out, err := preCmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "{}" {
+			t.Fatalf("pre-invocation: %s %v", out, err)
+		}
+
 		db, err := store.Open(pathutil.Abs(dbPath), store.MustExist, store.ServerProfile)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		for _, id := range []identity.SessionID{"unrelated", "owner", "all"} {
-			s, err := db.Stats(id, 0)
+		for _, tc := range []struct {
+			id       identity.SessionID
+			calls    int64
+			returned int64
+		}{
+			{"unrelated", 0, 0},
+			{"owner", 1, int64(len(result))},
+			{"owner-multi", 1, int64(len(result2))},
+			{"owner-tx", 2, -1},
+			{"all", 4, -1},
+		} {
+			s, err := db.Stats(tc.id, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if id == "unrelated" {
-				if s.Calls != 0 {
-					t.Fatalf("wrong conversation claimed the search: %+v", s)
-				}
-			} else if s.Calls != 1 || s.TotalReturnedBytes != int64(len(result)) || s.SavingsPercent <= 0 {
-				t.Fatalf("missing or duplicated search for %s: %+v", id, s)
+			if s.Calls != tc.calls {
+				t.Fatalf("stats calls for %s = %d, want %d (full=%+v)", tc.id, s.Calls, tc.calls, s)
+			}
+			if tc.returned >= 0 && s.TotalReturnedBytes != tc.returned {
+				t.Fatalf("stats returned bytes for %s = %d, want %d (full=%+v)", tc.id, s.TotalReturnedBytes, tc.returned, s)
+			}
+			if tc.calls > 0 && s.SavingsPercent <= 0 {
+				t.Fatalf("expected positive savings for %s: %+v", tc.id, s)
 			}
 		}
 	})

@@ -1,5 +1,6 @@
 import type {
   HandoffBriefDTO,
+  LocalizedTextDTO,
   UILocale,
   UnresolvedFailure,
   VerificationSlot,
@@ -131,8 +132,13 @@ export function normalizeHandoffGreetingPref(raw: unknown): HandoffGreetingPref 
 }
 
 export function readStoredHandoffGreetingPref(
-  storage: Pick<Storage, 'getItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null
+  storage: Pick<Storage, 'getItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null,
+  doc: Document | null = typeof document !== 'undefined' ? document : null
 ): HandoffGreetingPref {
+  const ssrRaw = doc?.documentElement?.getAttribute('data-saved-handoff-greeting')?.trim() ?? '';
+  if (ssrRaw) {
+    return normalizeHandoffGreetingPref(ssrRaw);
+  }
   try {
     const raw = storage?.getItem(HANDOFF_GREETING_STORAGE_KEY);
     if (raw) return normalizeHandoffGreetingPref(raw);
@@ -144,15 +150,38 @@ export function readStoredHandoffGreetingPref(
 
 export function persistHandoffGreetingPref(
   pref: HandoffGreetingPref,
-  storage: Pick<Storage, 'setItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null
+  storage: Pick<Storage, 'setItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null,
+  doc: Document | null = typeof document !== 'undefined' ? document : null
 ): HandoffGreetingPref {
   const norm = normalizeHandoffGreetingPref(pref);
+  const serialized = JSON.stringify(norm);
   try {
-    storage?.setItem(HANDOFF_GREETING_STORAGE_KEY, JSON.stringify(norm));
+    doc?.documentElement?.setAttribute('data-saved-handoff-greeting', serialized);
+  } catch {
+    // ignore DOM failures
+  }
+  try {
+    storage?.setItem(HANDOFF_GREETING_STORAGE_KEY, serialized);
   } catch {
     // ignore storage failures
   }
   return norm;
+}
+
+export function resolveServerCompactCommand(
+  compactCmd: LocalizedTextDTO | null | undefined,
+  lang: UILocale
+): string {
+  if (!compactCmd) return '';
+  const order: ReadonlyArray<UILocale> = lang === 'zh' ? ['zh', 'en'] : ['en', 'zh'];
+  for (const key of order) {
+    const raw = compactCmd[key];
+    if (typeof raw === 'string') {
+      const flat = raw.replace(/[\r\n]+/g, ' ').trim();
+      if (flat) return flat;
+    }
+  }
+  return '';
 }
 
 export function resolveHandoffGreetingText(pref: unknown, lang: UILocale | string): string {

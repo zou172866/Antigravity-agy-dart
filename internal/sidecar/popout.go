@@ -213,7 +213,7 @@ func (m *PopoutManager) resolveAppearanceLocked() (theme, palette, lang string) 
 	var app store.UIAppearance
 	var hasApp bool
 	if m.db != nil {
-		if existing, ok, err := store.GetMeta(m.db.Q, store.KeyUIAppearance()); err == nil && ok {
+		if existing, ok := store.LoadUIAppearance(m.db.Q); ok {
 			app = existing
 			hasApp = true
 		}

@@ -114,8 +114,20 @@ export interface CacheDiagResponse {
   modelProfile: CacheDiagModelProfile;
   transcriptFound?: boolean;
   turnsWithUsage?: number;
+  idleSec?: number | null;
+  cacheHitRatePct?: number | null;
+  bustCount?: number | null;
+  rePrefillWasteTokens?: number | null;
+  latestBustReason?: string;
+  recentTurns?: CacheDiagTurnDTO[];
+  compositionBreakdown?: Record<string, number>;
   checkStatus?: CheckStatus | null;
   transcriptSampling?: TranscriptSamplingDTO | null;
+}
+
+export interface CacheDiagTurnDTO {
+  cacheHitPct: number;
+  busted: boolean;
 }
 
 export interface CheckStatus {
@@ -411,6 +423,7 @@ export interface MaintenanceRequest {
   theme?: UIThemeMode;
   palette?: UIPalette;
   lang?: UILocale;
+  handoffGreeting?: string;
 }
 
 export interface MaintenanceResult {
@@ -849,6 +862,7 @@ export interface UIAppearance {
 export interface UIAppearancePayload {
   themeMode: string;
   palette: string;
+  handoffGreeting?: string;
   source: string;
 }
 
@@ -970,6 +984,7 @@ export interface WatchdogActionRequest {
   palette?: UIPalette;
   effectiveTheme?: EffectiveTheme;
   lang?: UILocale;
+  handoffGreeting?: string;
   enabled?: boolean | null;
   maxCount?: number | null;
   intervalSec?: number | null;

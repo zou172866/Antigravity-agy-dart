@@ -4,6 +4,7 @@ import (
 	"agy-dart/internal/config"
 	"agy-dart/internal/diag"
 	"agy-dart/internal/edit"
+	"agy-dart/internal/identity"
 	"agy-dart/internal/lease"
 	"agy-dart/internal/notify"
 	"agy-dart/internal/pathutil"
@@ -460,17 +461,171 @@ func TestPreInvocationTerminateAnchorUIAlertAndSealedSingleEmit(t *testing.T) {
 }
 
 func TestSavingsReceiptToolNames(t *testing.T) {
-	for _, tc := range []struct{ name, server, want string }{
-		{"call_mcp_tool", "agy-dart_agy-dart", "batch_search"},
-		{"call_mcp_tool", "other", ""},
-		{"mcp__agy-dart_unified__batch_search", "", "batch_search"},
-		{"mcp__other_agy-dart_fast__batch_search", "", ""},
+	for _, tc := range []struct {
+		dialect Dialect
+		name    string
+		server  string
+		want    string
+	}{
+		{Antigravity, "call_mcp_tool", "agy-dart_agy-dart", "batch_search"},
+		{Antigravity, "call_mcp_tool", `"agy-dart_fast"`, "batch_search"},
+		{Antigravity, "call_mcp_tool", "other", ""},
+		{Antigravity, "mcp__agy-dart_unified__batch_search", "", "batch_search"},
+		{Antigravity, "mcp__other_agy-dart_fast__batch_search", "", ""},
+		{ClaudeCode, "mcp__agy-dart_fast__batch_search", "", "batch_search"},
+		{ClaudeCode, "batch_search", "", ""},
 	} {
-		c := Call{Tool: &ToolCall{Name: tc.name, Args: map[string]any{"ServerName": tc.server, "ToolName": "batch_search"}}, Result: &ToolResult{Output: "result"}}
+		c := Call{Dialect: tc.dialect, Tool: &ToolCall{Name: tc.name, Args: map[string]any{"ServerName": tc.server, "ToolName": "batch_search"}}, Result: &ToolResult{Output: "result"}}
 		c.ID.Direct = "owner"
 		if tool, _, _ := savingsTool(c); tool != tc.want {
-			t.Errorf("%s %s: got %q, want %q", tc.name, tc.server, tool, tc.want)
+			t.Errorf("dialect=%v %s %s: got %q, want %q", tc.dialect, tc.name, tc.server, tool, tc.want)
 		}
+	}
+}
+
+func TestClaimTranscriptSavingsReplayIsolationAndStepGuards(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realWs, err := pathutil.Real(pathutil.Abs(ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbAbs, _ := pathutil.Resolve("", filepath.Join(tmp, "context.db"))
+	db, err := store.Open(dbAbs, store.CreateIfMissing, store.HookProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	anon := identity.AnonymousSession(string(realWs))
+	addAnon := func(body string) {
+		t.Helper()
+		ev := store.Event{
+			SessionID: anon, Worktree: string(realWs), Kind: "fast_search",
+			Tool: "batch_search", Bytes: 12000, SandboxBytes: 12000, ReturnedBytes: len(body), OK: true,
+		}
+		ev.BindReply(body)
+		if _, err := db.RecordEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	mkSteps := func(stepConv, body string) []json.RawMessage {
+		planner := map[string]any{
+			"step_index": 1,
+			"type":       "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			"created_at": nowISO,
+			"tool_calls": []map[string]any{
+				{"id": "tc-1", "name": "mcp__agy-dart_fast__batch_search", "args": map[string]any{"cwd": string(realWs)}},
+			},
+		}
+		result := map[string]any{
+			"step_index":   2,
+			"type":         "CORTEX_STEP_TYPE_GENERIC",
+			"tool_call_id": "tc-1",
+			"created_at":   nowISO,
+			"content":      "Created At: " + nowISO + "\nCompleted At: " + nowISO + "\n" + body,
+		}
+		if stepConv != "" {
+			planner["conversationId"] = stepConv
+			result["conversationId"] = stepConv
+		}
+		b1, _ := json.Marshal(planner)
+		b2, _ := json.Marshal(result)
+		return []json.RawMessage{b1, b2}
+	}
+
+	callFor := func(owner identity.ConvID) Call {
+		c := Call{Cwd: realWs}
+		c.ID.Direct = owner
+		return c
+	}
+
+	// 1. Session A claims its own CORTEX_STEP_TYPE_-prefixed step.
+	addAnon("shared-search-hit")
+	stepsA := mkSteps("", "shared-search-hit")
+	claimTranscriptSavings(db.Q, callFor("conv-a"), stepsA, "")
+
+	// 2. Session B creates an identical event in the same workspace and second; A replays its transcript.
+	addAnon("shared-search-hit")
+	claimTranscriptSavings(db.Q, callFor("conv-a"), stepsA, "")
+
+	// 3. Session B claims its own step (must not be stolen by A).
+	stepsB := mkSteps("", "shared-search-hit")
+	claimTranscriptSavings(db.Q, callFor("conv-b"), stepsB, "")
+
+	// 4. Regular step tagged with a foreign conversationId must be skipped even without worker flags.
+	addAnon("foreign-step-hit")
+	foreignSteps := mkSteps("conv-other", "foreign-step-hit")
+	claimTranscriptSavings(db.Q, callFor("conv-a"), foreignSteps, "")
+
+	if stA, err := db.Stats("conv-a", 0); err != nil || stA.Calls != 1 {
+		t.Fatalf("conv-a calls = %d (want 1), err=%v", stA.Calls, err)
+	}
+	if stB, err := db.Stats("conv-b", 0); err != nil || stB.Calls != 1 {
+		t.Fatalf("conv-b calls = %d (want 1), err=%v", stB.Calls, err)
+	}
+
+	// 5. Cross-directory replay isolation: conv-x call #1 had candidate roots [ws, ws2] and
+	//    landed in ws2; call #2 specified cwd=ws; sibling conv-y also ran in ws. Replaying
+	//    conv-x's 2-step transcript must keep conv-x=2 and conv-y=1 (never 3/0).
+	ws2 := filepath.Join(tmp, "ws2")
+	if err := os.MkdirAll(ws2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realWs2, err := pathutil.Real(pathutil.Abs(ws2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anon2 := identity.AnonymousSession(string(realWs2))
+	addAnonIn := func(sid identity.SessionID, wt, body string) {
+		t.Helper()
+		ev := store.Event{
+			SessionID: sid, Worktree: wt, Kind: "fast_search",
+			Tool: "batch_search", Bytes: 12000, SandboxBytes: 12000, ReturnedBytes: len(body), OK: true,
+		}
+		ev.BindReply(body)
+		if _, err := db.RecordEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pMulti, _ := json.Marshal(map[string]any{
+		"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": nowISO,
+		"tool_calls": []map[string]any{
+			{"id": "tc-m1", "name": "mcp__agy-dart_fast__batch_search", "args": map[string]any{}},
+			{"id": "tc-m2", "name": "mcp__agy-dart_fast__batch_search", "args": map[string]any{"cwd": string(realWs)}},
+		},
+	})
+	rMulti1, _ := json.Marshal(map[string]any{
+		"step_index": 2, "type": "GENERIC", "tool_call_id": "tc-m1", "created_at": nowISO,
+		"content": "Completed At: " + nowISO + "\ncross-root-hit",
+	})
+	rMulti2, _ := json.Marshal(map[string]any{
+		"step_index": 3, "type": "GENERIC", "tool_call_id": "tc-m2", "created_at": nowISO,
+		"content": "Completed At: " + nowISO + "\ncross-root-hit",
+	})
+	multiSteps := []json.RawMessage{pMulti, rMulti1, rMulti2}
+	callX := Call{Cwd: realWs, Workspaces: []pathutil.Abs{realWs, realWs2}}
+	callX.ID.Direct = "conv-x"
+
+	addAnonIn(anon2, string(realWs2), "cross-root-hit")
+	claimTranscriptSavings(db.Q, callX, multiSteps[:2], "")
+	addAnonIn(anon, string(realWs), "cross-root-hit")
+	claimTranscriptSavings(db.Q, callX, multiSteps, "")
+	// Sibling conv-y creates an identical anonymous event in ws; conv-x replays its transcript.
+	addAnonIn(anon, string(realWs), "cross-root-hit")
+	claimTranscriptSavings(db.Q, callX, multiSteps, "")
+	claimTranscriptSavings(db.Q, callFor("conv-y"), mkSteps("", "cross-root-hit"), "")
+
+	if stX, err := db.Stats("conv-x", 0); err != nil || stX.Calls != 2 {
+		t.Fatalf("conv-x cross-dir calls = %d (want 2), err=%v", stX.Calls, err)
+	}
+	if stY, err := db.Stats("conv-y", 0); err != nil || stY.Calls != 1 {
+		t.Fatalf("conv-y cross-dir calls = %d (want 1), err=%v", stY.Calls, err)
 	}
 }
 

@@ -2696,4 +2696,414 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     expect(document.getElementById('version-update-banner')).toBeNull();
   });
+
+  it('hydrates SSR greeting, syncs mode/custom changes to backend, and prefers server compactCommand on drawer and popout', async () => {
+    localStorage.setItem(LANG_STORAGE_KEY, 'zh');
+    document.documentElement.setAttribute(
+      'data-saved-handoff-greeting',
+      JSON.stringify({ mode: 'custom', custom: '雅儿贝德' })
+    );
+
+    const copied: string[] = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied.push(text);
+        },
+      },
+    });
+
+    const recorded: Array<{ path: string; body: Record<string, unknown>; keepalive?: boolean; aborted?: boolean }> = [];
+    let persistedGreeting = '';
+    let holdFirstGreetingReq = false;
+    let releaseFirstGreetingReq: (() => void) | null = null;
+    let holdNextKeepaliveGreetingReq = false;
+    let releaseKeepaliveGreetingReq: (() => void) | null = null;
+    const baseFetch = createMockBackend([]);
+    const customFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(url, 'http://127.0.0.1');
+      const bodyObj = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      const entry = { path: u.pathname, body: bodyObj, keepalive: init?.keepalive, aborted: false };
+      recorded.push(entry);
+      if (u.pathname === '/api/watchdog/action' && bodyObj.action === 'setUiAppearance' && typeof bodyObj.handoffGreeting === 'string') {
+        if (holdFirstGreetingReq) {
+          holdFirstGreetingReq = false;
+          await new Promise<void>((resolve) => {
+            releaseFirstGreetingReq = resolve;
+            init?.signal?.addEventListener?.('abort', () => {
+              entry.aborted = true;
+            });
+          });
+          if (!entry.aborted) {
+            persistedGreeting = bodyObj.handoffGreeting;
+          }
+          return jsonResp({ ok: true, action: 'setUiAppearance' });
+        }
+        if (holdNextKeepaliveGreetingReq && init?.keepalive) {
+          holdNextKeepaliveGreetingReq = false;
+          await new Promise<void>((resolve) => {
+            releaseKeepaliveGreetingReq = resolve;
+          });
+          persistedGreeting = bodyObj.handoffGreeting;
+          return jsonResp({ ok: true, action: 'setUiAppearance' });
+        }
+        persistedGreeting = bodyObj.handoffGreeting;
+        return jsonResp({ ok: true, action: 'setUiAppearance' });
+      }
+      if (u.pathname === '/api/handoff') {
+        const sid = String(bodyObj.sessionId || 'sess-p2-1');
+        return jsonResp({
+          ok: true,
+          scope: 'conversation',
+          conversationId: sid,
+          sessionId: sid,
+          mode: String(bodyObj.mode || 'brief'),
+          markdown: '# Server Brief',
+          summary: 'Summary',
+          bytes: 14,
+          truncated: false,
+          compactCommand: {
+            zh: '/compact 保留：已改文件：a.go；当前待办：修 #61\n压缩后调用 ctx_resume({}) 继续当前任务。',
+            en: '/compact Preserve: Modified: a.go; call ctx_resume({}).',
+          },
+          brief: {
+            sessionId: sid,
+            workspace: '/tmp/ws',
+            branch: 'main',
+            gitDiffStat: '',
+            stallContext: null,
+            checkpoint: { modifiedFiles: ['a.go'], modifiedFileCount: 1 },
+            recentSources: [],
+            userConstraints: [],
+            openTasks: ['修 #61'],
+            summary: 'Summary',
+            markdown: '# Server Brief',
+            redactedSecrets: 0,
+            truncated: false,
+          },
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const api = new ApiClient({ fetchImpl: customFetch, doc: document, locationSearch: '' });
+    const store = createDashboardStore({
+      api,
+      doc: document,
+      win: window,
+      storage: localStorage,
+      pollIntervalMs: 60_000,
+    });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    // Hydrated from SSR attribute.
+    expect(store.getState().handoffGreeting).toEqual({ mode: 'custom', custom: '雅儿贝德' });
+
+    // Race repro: req #1 ('partner') is held in flight -> switch to 'custom' (clears to '')
+    // -> type '夏提雅' (debounced) -> pagehide flushes keepalive -> req #1 resolves later.
+    // Final persisted server state MUST stay '夏提雅' and stale 'custom: ""' must never be sent!
+    recorded.length = 0;
+    holdFirstGreetingReq = true;
+    store.setHandoffGreetingMode('partner');
+    store.setHandoffGreetingMode('custom');
+    store.setHandoffGreetingCustom('夏提雅');
+    window.dispatchEvent(new Event('pagehide'));
+    await flushUi();
+    expect(releaseFirstGreetingReq).not.toBeNull();
+    releaseFirstGreetingReq!();
+    releaseFirstGreetingReq = null;
+    await flushUi();
+
+    const greetingReqs = recorded.filter(
+      (r) => r.path === '/api/watchdog/action' && r.body.action === 'setUiAppearance'
+    );
+    expect(greetingReqs).toHaveLength(2);
+    expect(greetingReqs[0]?.aborted).toBe(true);
+    expect(String(greetingReqs[1]?.body.handoffGreeting || '')).toContain('夏提雅');
+    expect(greetingReqs[1]?.keepalive).toBe(true);
+    expect(
+      greetingReqs.some((r) => String(r.body.handoffGreeting || '').includes('"mode":"custom","custom":"雅儿贝德"'))
+    ).toBe(false);
+    expect(JSON.parse(persistedGreeting)).toEqual({ mode: 'custom', custom: '夏提雅' });
+
+    // After bfcache/normal resume while keepalive is STILL in flight, switching to 'partner'
+    // must serialize AFTER keepalive finishes so the delayed keepalive never overwrites 'partner'.
+    recorded.length = 0;
+    holdNextKeepaliveGreetingReq = true;
+    store.setHandoffGreetingCustom('安兹');
+    window.dispatchEvent(new Event('pagehide'));
+    await flushUi();
+    expect(releaseKeepaliveGreetingReq).not.toBeNull();
+    // Page restores before keepalive settles, user switches to 'partner': must stay queued behind keepalive.
+    store.setHandoffGreetingMode('partner');
+    await flushUi();
+    const duringKeepalive = recorded.filter(
+      (r) => r.path === '/api/watchdog/action' && r.body.action === 'setUiAppearance'
+    );
+    expect(duringKeepalive).toHaveLength(1);
+    expect(duringKeepalive[0]?.keepalive).toBe(true);
+    // Release keepalive -> queued 'partner' now dispatches and becomes the final persisted server value.
+    releaseKeepaliveGreetingReq!();
+    releaseKeepaliveGreetingReq = null;
+    await flushUi();
+    const afterKeepalive = recorded.filter(
+      (r) => r.path === '/api/watchdog/action' && r.body.action === 'setUiAppearance'
+    );
+    expect(afterKeepalive).toHaveLength(2);
+    expect(JSON.parse(persistedGreeting)).toEqual({ mode: 'partner', custom: '安兹' });
+
+    // Both drawer copyCompactCommand and popout quickCopyPopoutHandoff('compact') use server compactCommand[zh] flattened to single line.
+    await store.copyCompactCommand();
+    await store.quickCopyPopoutHandoff('compact');
+    expect(copied).toEqual([
+      '/compact 保留：已改文件：a.go；当前待办：修 #61 压缩后调用 ctx_resume({}) 继续当前任务。',
+      '/compact 保留：已改文件：a.go；当前待办：修 #61 压缩后调用 ctx_resume({}) 继续当前任务。',
+    ]);
+    document.documentElement.removeAttribute('data-saved-handoff-greeting');
+  });
+
+  it('renders /api/cache-diag KPIs, expired idle TTL, composition, recent turns, and empty-savings scope switcher', async () => {
+    localStorage.setItem(LANG_STORAGE_KEY, 'zh');
+    const seenScopes: string[] = [];
+    const baseFetch = createMockBackend([]);
+    const customFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(url, 'http://127.0.0.1');
+      const bodyObj = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      const islandSnap = {
+        ok: true,
+        status: { ok: true, alwaysOnTop: false, alwaysOnTopSupported: true, popoutUrl: '', windowTitle: '', showQuota: true, hostOnly: true, autoLaunch: false, prefsSeq: 1, focusSeq: 0 },
+        autoFollow: true,
+        activeConversationId: 'sess-p2-1',
+        activeConversationTitle: 'KPI Conv',
+        activePhase: 'idle',
+        isBusy: false,
+        hasUsage: true,
+        contextTokens: 65000,
+        windowTokens: 200000,
+        contextPct: 33,
+        watermark: 'ok',
+        ttlRemainingSec: 0,
+        ttlMaxSec: 660,
+        keepalive: { enabled: false, usedCount: 0, maxCount: 1 },
+        quota: { available: false, stale: false, refreshing: false, manualOnly: false, fetchedAt: 0 },
+        sessions: [],
+      };
+      if (u.pathname === '/api/island-stream') {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode(`data: ${JSON.stringify(islandSnap)}\n\n`));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (u.pathname === '/api/island-state') {
+        return jsonResp(islandSnap);
+      }
+      if (u.pathname === '/api/cache-diag') {
+        return jsonResp({
+          ok: true,
+          sessionId: 'sess-p2-1',
+          cacheTtlSec: 660,
+          estimatedTtlSec: 660,
+          watermark: 'ok',
+          modelProfile: { windowTokens: 200000 },
+          transcriptFound: true,
+          turnsWithUsage: 3,
+          idleSec: 720,
+          cacheHitRatePct: 82.4,
+          bustCount: 1,
+          rePrefillWasteTokens: 60000,
+          latestBustReason: 'ttl_idle_expiry',
+          recentTurns: [
+            { cacheHitPct: 0, busted: false },
+            { cacheHitPct: 93.3, busted: false },
+            { cacheHitPct: 0, busted: true },
+          ],
+          compositionBreakdown: { thinking: 800, file_reads: 4000, tool_results: 1200 },
+        });
+      }
+      if (u.pathname === '/api/stats') {
+        const sc = String(bodyObj.scope || 'conversation');
+        seenScopes.push(sc);
+        const hasData = sc !== 'conversation';
+        return jsonResp({
+          ok: true,
+          scope: sc,
+          sessionId: sc === 'conversation' ? 'sess-p2-1' : sc,
+          version: '2.0.11',
+          stats: {
+            calls: hasData ? 3 : 0,
+            totalRawBytes: hasData ? 100000 : 0,
+            totalReturnedBytes: hasData ? 10000 : 0,
+            keptOutBytes: hasData ? 90000 : 0,
+            netBytes: hasData ? 90000 : 0,
+            tokensKeptOut: hasData ? 22500 : 0,
+            savingsPercent: hasData ? 90 : 0,
+            chunksCount: 0,
+            sourcesCount: 0,
+            breakdown: {},
+          },
+          featureRoi: { features: [] },
+          netRoi: { trackedSessions: 0 },
+          quota: { available: false, stale: false, refreshing: false, manualOnly: false, fetchedAt: 0 },
+          paused: false,
+          cliFilter: true,
+          readDedup: true,
+          cutoffBytes: 46080,
+          customExtensions: [],
+          activeCategories: [],
+          autoUpdateEnabled: false,
+          autoUpdateAvailable: false,
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const api = new ApiClient({ fetchImpl: customFetch, doc: document, locationSearch: '' });
+    const store = createDashboardStore({
+      api,
+      doc: document,
+      win: window,
+      storage: localStorage,
+      pollIntervalMs: 60_000,
+    });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    expect(document.getElementById('kv-kpi-hit')?.textContent).toBe('82%');
+    // All-turn hit-rate KPI cell must not be mislabeled with the recent-N-turns chart subtitle.
+    expect(document.getElementById('kv-kpi-hit')?.parentElement?.textContent).not.toContain('近 3 轮');
+    expect(document.getElementById('kv-turns-count')?.textContent).toContain('近 3 轮');
+    expect(document.getElementById('kv-kpi-busts')?.textContent).toBe('1');
+    expect(document.getElementById('kv-kpi-waste')?.textContent).toBe('60k');
+    expect(document.getElementById('kv-ttl-badge')?.textContent).toContain('12m');
+    expect(document.getElementById('kv-bust-causes')?.textContent).toContain('空闲超过缓存 TTL');
+    expect(document.querySelectorAll('.kv-turn-bar').length).toBe(3);
+    expect(document.querySelectorAll('.kv-comp-legend-item').length).toBe(3);
+
+    // Empty conversation scope surfaces switch buttons to app / lifetime, and allows switching back.
+    const lifeBtn = document.getElementById('savings-scope-lifetime-btn') as HTMLButtonElement;
+    expect(lifeBtn).not.toBeNull();
+    lifeBtn.click();
+    await flushUi();
+    expect(seenScopes).toContain('lifetime');
+    expect(document.getElementById('metric-reduction-rate')?.textContent).toBe('90%');
+    const backConvBtn = document.getElementById('savings-scope-conversation-btn') as HTMLButtonElement;
+    expect(backConvBtn).not.toBeNull();
+    backConvBtn.click();
+    await flushUi();
+    expect(store.getState().scope).toBe('conversation');
+
+    // Regression: when island reports unknown ttlRemainingSec (-1) with ttlMaxSec=300 while
+    // cache-diag has cacheTtlSec=600 & idleSec=360, TTL fallback must pair diag's 600s with
+    // diag's 360s (= 4m remaining, NOT expired), and ignore stale island snapshots from another session.
+    store.stop();
+    render(null, container);
+    let islandConvId = 'sess-p2-1';
+    let islandRem = -1;
+    let islandMax = 300;
+    const diagRequestedSessions: string[] = [];
+    const ttlFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(url, 'http://127.0.0.1');
+      const snap = {
+        ok: true,
+        status: { ok: true, alwaysOnTop: false, alwaysOnTopSupported: true, popoutUrl: '', windowTitle: '', showQuota: true, hostOnly: true, autoLaunch: false, prefsSeq: 1, focusSeq: 0 },
+        autoFollow: true,
+        activeConversationId: islandConvId,
+        activeConversationTitle: 'TTL Conv',
+        activePhase: 'idle',
+        isBusy: false,
+        hasUsage: true,
+        contextTokens: 20000,
+        windowTokens: 200000,
+        contextPct: 10,
+        watermark: 'ok',
+        ttlRemainingSec: islandRem,
+        ttlMaxSec: islandMax,
+        keepalive: { enabled: false, usedCount: 0, maxCount: 1 },
+        quota: { available: false, stale: false, refreshing: false, manualOnly: false, fetchedAt: 0 },
+        sessions: [],
+      };
+      if (u.pathname === '/api/island-stream') {
+        return new Response(`data: ${JSON.stringify(snap)}\n\n`, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (u.pathname === '/api/island-state') {
+        return jsonResp(snap);
+      }
+      if (u.pathname === '/api/cache-diag') {
+        const bodyObj = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        const sid = String(bodyObj.sessionId || 'sess-p2-1');
+        diagRequestedSessions.push(sid);
+        return jsonResp({
+          ok: true,
+          sessionId: sid,
+          cacheTtlSec: 600,
+          estimatedTtlSec: 600,
+          watermark: 'ok',
+          modelProfile: { windowTokens: 200000 },
+          transcriptFound: true,
+          turnsWithUsage: 4,
+          idleSec: 360,
+          cacheHitRatePct: 88,
+          bustCount: 0,
+          rePrefillWasteTokens: 0,
+          latestBustReason: '',
+          recentTurns: [{ cacheHitPct: 88, busted: false }],
+        });
+      }
+      return customFetch(input, init);
+    };
+    const ttlStore = createDashboardStore({
+      api: new ApiClient({ fetchImpl: ttlFetch, doc: document, locationSearch: '' }),
+      doc: document,
+      win: window,
+      storage: localStorage,
+      pollIntervalMs: 60_000,
+    });
+    activeStore = ttlStore;
+    render(<App store={ttlStore} />, container);
+    ttlStore.start();
+    await flushUi();
+    expect(document.getElementById('kv-ttl-badge')?.textContent).toBe('TTL 约剩 4m');
+    expect((document.querySelector('#kv-ttl-bar .kv-ttl-fill') as HTMLElement | null)?.style.width).toBe('40%');
+
+    // Lock to a different conversation while stale island snapshot still echoes autoFollow:true
+    // and conv-old with 250s (4m10s / 83%) remaining: lock must hold, TTL must stay 4m / 40%,
+    // and subsequent /api/cache-diag requests must target conv-locked-new (never conv-old).
+    islandConvId = 'conv-old';
+    islandRem = 250;
+    islandMax = 300;
+    diagRequestedSessions.length = 0;
+    await ttlStore.selectWatchdogSession('conv-locked-new');
+    await flushUi();
+    expect(ttlStore.getState().autoFollow).toBe(false);
+    expect(ttlStore.getState().lockedConversationId).toBe('conv-locked-new');
+    expect(document.getElementById('kv-ttl-badge')?.textContent).toBe('TTL 约剩 4m');
+    expect(document.getElementById('kv-ttl-badge')?.textContent).not.toContain('4m10s');
+    expect((document.querySelector('#kv-ttl-bar .kv-ttl-fill') as HTMLElement | null)?.style.width).toBe('40%');
+    expect(diagRequestedSessions.length).toBeGreaterThan(0);
+    expect(diagRequestedSessions.every((sid) => sid === 'conv-locked-new')).toBe(true);
+  });
 });

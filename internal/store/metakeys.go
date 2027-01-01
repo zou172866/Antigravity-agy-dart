@@ -2,6 +2,7 @@ package store
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -320,6 +321,39 @@ type UIAppearance struct {
 	HandoffGreeting string `json:"handoffGreeting,omitempty"`
 }
 
+// UnmarshalJSON accepts both Go's "theme" and legacy Node v1's "themeMode" key.
+func (a *UIAppearance) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Theme           string `json:"theme,omitempty"`
+		ThemeMode       string `json:"themeMode,omitempty"`
+		Palette         string `json:"palette,omitempty"`
+		Lang            string `json:"lang,omitempty"`
+		HandoffGreeting string `json:"handoffGreeting,omitempty"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	theme := w.Theme
+	if strings.TrimSpace(theme) == "" {
+		theme = w.ThemeMode
+	}
+	*a = UIAppearance{
+		Theme:           theme,
+		Palette:         w.Palette,
+		Lang:            w.Lang,
+		HandoffGreeting: w.HandoffGreeting,
+	}
+	return nil
+}
+
+type UIAppearancePatch struct {
+	Theme           *string
+	Palette         *string
+	Lang            *string
+	HandoffGreeting *string
+}
+
 type RemoteNotifyConfig struct {
 	Enabled     bool   `json:"enabled"`
 	Webhook     string `json:"webhook,omitempty"`
@@ -450,6 +484,73 @@ func KeyCutoffSession(s identity.SessionID) MetaKey[int] {
 
 func KeyUIAppearance() MetaKey[UIAppearance] {
 	return jsonOf[UIAppearance]("ui:appearance")
+}
+
+func KeyHandoffGreeting() MetaKey[string] {
+	return raw("ui:handoff_greeting")
+}
+
+// LoadUIAppearance reads ui:appearance (accepting legacy "themeMode") and falls back
+// to legacy Node v1 key ui:handoff_greeting when ui:appearance.handoffGreeting is empty.
+// It returns raw stored fields without injecting synthetic display defaults.
+func LoadUIAppearance(q Q) (UIAppearance, bool) {
+	if q.qe == nil {
+		return UIAppearance{}, false
+	}
+	var app UIAppearance
+	hasApp := false
+	if existing, ok, err := GetMeta(q, KeyUIAppearance()); err == nil && ok {
+		app = existing
+		hasApp = true
+	}
+	hasLegacyGreeting := false
+	if strings.TrimSpace(app.HandoffGreeting) == "" {
+		if legacy, ok, err := GetMeta(q, KeyHandoffGreeting()); err == nil && ok && strings.TrimSpace(legacy) != "" {
+			app.HandoffGreeting = strings.TrimSpace(legacy)
+			hasLegacyGreeting = true
+		}
+	}
+	return app, hasApp || hasLegacyGreeting
+}
+
+// MergeUIAppearance atomically reads, merges only explicitly supplied patch fields,
+// and writes ui:appearance inside the caller's write transaction.
+func MergeUIAppearance(tx *Tx, patch UIAppearancePatch) (UIAppearance, error) {
+	if tx == nil {
+		return UIAppearance{}, errors.New("store: MergeUIAppearance requires non-nil Tx")
+	}
+	cur, _ := LoadUIAppearance(tx.Q)
+	if patch.Theme != nil {
+		cur.Theme = *patch.Theme
+	}
+	if patch.Palette != nil {
+		cur.Palette = *patch.Palette
+	}
+	if patch.Lang != nil {
+		cur.Lang = *patch.Lang
+	}
+	if patch.HandoffGreeting != nil {
+		cur.HandoffGreeting = *patch.HandoffGreeting
+	}
+	if err := SetMeta(tx.Q, KeyUIAppearance(), cur); err != nil {
+		return UIAppearance{}, err
+	}
+	return cur, nil
+}
+
+// UpdateUIAppearance transactionally merges patch into ui:appearance so concurrent
+// updates to theme, palette, lang, and handoffGreeting do not clobber each other.
+func UpdateUIAppearance(ctx context.Context, db *DB, patch UIAppearancePatch) (UIAppearance, error) {
+	if db == nil {
+		return UIAppearance{}, errors.New("store: UpdateUIAppearance requires non-nil DB")
+	}
+	var merged UIAppearance
+	err := db.Update(ctx, func(tx *Tx) error {
+		var mErr error
+		merged, mErr = MergeUIAppearance(tx, patch)
+		return mErr
+	})
+	return merged, err
 }
 
 func KeyRemoteNotifyConfig() MetaKey[RemoteNotifyConfig] {

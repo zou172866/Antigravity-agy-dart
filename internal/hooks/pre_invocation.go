@@ -179,6 +179,12 @@ func (preInvocationHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[PreI
 	baseKeepaliveTurn := isKeepaliveTurn
 	syntheticTurn := baseKeepaliveTurn
 	isCompactCmd := !syntheticTurn && isSlashCompact
+	var preBoundWorkspace string
+	if convID != "default" {
+		if sw, ok, err := store.GetMeta(db.Q, store.KeySessionWorkspace(convID)); err == nil && ok {
+			preBoundWorkspace = sw.Dir()
+		}
+	}
 	_ = db.Update(rt.Ctx, func(tx *store.Tx) error {
 		kaTurn := baseKeepaliveTurn
 		bgWakeup := false
@@ -312,6 +318,10 @@ func (preInvocationHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[PreI
 		}
 		return nil
 	})
+
+	if convID != "default" && len(tail.Steps) > 0 {
+		claimTranscriptSavings(db.Q, c, tail.Steps, preBoundWorkspace)
+	}
 
 	if sig.Kind != "" {
 		episodeKey := computeEpisodeKey(sig)

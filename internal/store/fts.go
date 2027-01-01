@@ -1551,24 +1551,192 @@ func (e *Event) BindReply(text string) {
 	e.ClaimFingerprint = replyFingerprint(text)
 }
 
-func replyFingerprint(text string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(text)))
+// StripTimestampHeaders normalizes line endings to LF and removes leading
+// host transcript timestamp headers ("Created At:" / "Completed At:").
+func StripTimestampHeaders(text string) string {
+	s := strings.ReplaceAll(text, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	for {
+		if !strings.HasPrefix(s, "Created At:") && !strings.HasPrefix(s, "Completed At:") {
+			return s
+		}
+		nl := strings.IndexByte(s, '\n')
+		if nl < 0 {
+			return s
+		}
+		s = s[nl+1:]
+	}
+}
+
+func normalizeReplyForFingerprint(text string) string {
+	return strings.TrimSpace(StripTimestampHeaders(text))
+}
+
+func fingerprintNormalizedReply(norm string) string {
+	sum := sha256.Sum256([]byte(norm))
 	return fmt.Sprintf("reply:%x", sum)
+}
+
+// ReplyFingerprint returns the canonical SHA-256 claim fingerprint for text after
+// normalizing line endings and stripping host transcript timestamp headers.
+// Returns "" when the normalized body is empty.
+func ReplyFingerprint(text string) string {
+	norm := normalizeReplyForFingerprint(text)
+	if norm == "" {
+		return ""
+	}
+	return fingerprintNormalizedReply(norm)
+}
+
+func replyFingerprint(text string) string {
+	return fingerprintNormalizedReply(normalizeReplyForFingerprint(text))
+}
+
+func isReplyFingerprint(fp string) bool {
+	if len(fp) != len("reply:")+64 || !strings.HasPrefix(fp, "reply:") {
+		return false
+	}
+	for i := len("reply:"); i < len(fp); i++ {
+		c := fp[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func dedupAnonSessions(realDirs []string) []identity.SessionID {
+	seen := make(map[identity.SessionID]struct{}, len(realDirs))
+	out := make([]identity.SessionID, 0, len(realDirs))
+	for _, dir := range realDirs {
+		if dir == "" {
+			continue
+		}
+		sid := identity.AnonymousSession(dir)
+		if _, dup := seen[sid]; dup {
+			continue
+		}
+		seen[sid] = struct{}{}
+		out = append(out, sid)
+	}
+	return out
+}
+
+func isHex32Receipt(receipt string) bool {
+	if len(receipt) != 32 {
+		return false
+	}
+	for i := 0; i < len(receipt); i++ {
+		c := receipt[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // Claim only the counters. The original event, its source and any private
 // recovery data keep their original access scope. Ambiguous matches stay put.
 func (q Q) ClaimReplyStats(owner identity.ConvID, realDir, tool, text string, now int64) error {
-	if owner.IsDefaultOrEmpty() || realDir == "" || text == "" {
+	if realDir == "" {
 		return nil
 	}
-	_, err := q.qe.Exec(`
+	return q.ClaimReplyStatsInDirs(owner, []string{realDir}, tool, text, now)
+}
+
+// ClaimReplyStatsInDirs attributes a single unambiguous anonymous MCP reply across
+// all verified workspace directories of owner in one atomic uniqueness check.
+func (q Q) ClaimReplyStatsInDirs(owner identity.ConvID, realDirs []string, tool, text string, now int64) error {
+	return q.claimFingerprintStatsInDirs(owner, realDirs, tool, ReplyFingerprint(text), now, 0)
+}
+
+// ClaimReplayFingerprintStatsInDirs is the replay-safe variant for transcript scans:
+// it accepts a precomputed ReplyFingerprint and caps owner's already-attributed matching
+// events across all directories within the superset window [-2m, +2s] to maxOwned so
+// replaying older steps (including cross-root or 60s-boundary steps) cannot steal a
+// sibling session's anonymous event.
+func (q Q) ClaimReplayFingerprintStatsInDirs(owner identity.ConvID, realDirs []string, tool, fp string, now int64, maxOwned int) error {
+	if maxOwned <= 0 {
+		return nil
+	}
+	return q.claimFingerprintStatsInDirs(owner, realDirs, tool, fp, now, maxOwned)
+}
+
+func (q Q) claimFingerprintStatsInDirs(owner identity.ConvID, realDirs []string, tool, fp string, now int64, maxOwned int) error {
+	if owner.IsDefaultOrEmpty() || tool == "" || !isReplyFingerprint(fp) {
+		return nil
+	}
+	anons := dedupAnonSessions(realDirs)
+	if len(anons) == 0 {
+		return nil
+	}
+	nowSec := now / 1000
+	anonPlaceholders := strings.Repeat("?,", len(anons))
+	anonPlaceholders = anonPlaceholders[:len(anonPlaceholders)-1]
+	args := make([]any, 0, 2*len(anons)+13)
+	args = append(args, owner)
+	for _, sid := range anons {
+		args = append(args, sid)
+	}
+	args = append(args, fp)
+	for _, sid := range anons {
+		args = append(args, sid)
+	}
+	args = append(args, owner, tool, nowSec, nowSec)
+
+	replayGuard := ""
+	if maxOwned > 0 {
+		// Any candidate counted in [nowSec-60, nowSec+1] can only match a DB row whose
+		// created_at lies in [nowSec-120, nowSec+2]. Counting owner's attributed rows
+		// across all directories over [-2m, +2s] ensures alreadyOwned never undercounts
+		// relative to transcript expectedCount.
+		replayGuard = `
+		  AND (
+			SELECT COUNT(*) FROM events
+			WHERE claim_fingerprint = ? AND tool = ?
+			  AND (claimed_conv = ? OR session_id = ?)
+			  AND julianday(created_at) BETWEEN julianday(?, 'unixepoch', '-2 minutes') AND julianday(?, 'unixepoch', '+2 seconds')
+		  ) < ?`
+		args = append(args, fp, tool, owner, owner, nowSec, nowSec, maxOwned)
+	}
+
+	query := fmt.Sprintf(`
 		UPDATE events SET claimed_conv = ?
-		WHERE session_id = ? AND claimed_conv IS NULL AND seq = (
+		WHERE session_id IN (%s) AND claimed_conv IS NULL AND seq = (
 			SELECT CASE WHEN COUNT(*) = 1 THEN MAX(seq) END FROM events
-			WHERE claim_fingerprint = ? AND session_id IN (?, ?) AND tool = ? AND claimed_conv IS NULL
+			WHERE claim_fingerprint = ? AND session_id IN (%s, ?) AND tool = ? AND claimed_conv IS NULL
 			  AND julianday(created_at) BETWEEN julianday(?, 'unixepoch', '-1 minute') AND julianday(?, 'unixepoch', '+1 second')
-		)`, owner, identity.AnonymousSession(realDir), replyFingerprint(text), identity.AnonymousSession(realDir), owner, tool, now/1000, now/1000)
+		)%s`, anonPlaceholders, anonPlaceholders, replayGuard)
+	_, err := q.qe.Exec(query, args...)
+	return err
+}
+
+// ClaimExecutionReceiptStats attributes an anonymous context tool execution/index/batch
+// event by its unique 32-hex executionReceipt for stats only, preserving session_id
+// isolation and refusing already-purged rows (claim_fingerprint IS NULL).
+func (q Q) ClaimExecutionReceiptStats(owner identity.ConvID, realDirs []string, receipt string) error {
+	if owner.IsDefaultOrEmpty() || !isHex32Receipt(receipt) {
+		return nil
+	}
+	anons := dedupAnonSessions(realDirs)
+	if len(anons) == 0 {
+		return nil
+	}
+	anonPlaceholders := strings.Repeat("?,", len(anons))
+	anonPlaceholders = anonPlaceholders[:len(anonPlaceholders)-1]
+	args := make([]any, 0, len(anons)+2)
+	args = append(args, owner, receipt)
+	for _, sid := range anons {
+		args = append(args, sid)
+	}
+	query := fmt.Sprintf(`
+		UPDATE events SET claimed_conv = ?
+		WHERE execution_receipt = ?
+		  AND session_id IN (%s)
+		  AND tool IN ('ctx_execute', 'ctx_index', 'ctx_batch')
+		  AND claimed_conv IS NULL
+		  AND claim_fingerprint IS NOT NULL`, anonPlaceholders)
+	_, err := q.qe.Exec(query, args...)
 	return err
 }
 

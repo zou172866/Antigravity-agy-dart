@@ -136,8 +136,7 @@ func newContractHarness(t *testing.T, mode Mode, withOptionalDeps bool) *contrac
 	}
 	if db != nil {
 		appearanceFn = func() (store.UIAppearance, bool) {
-			app, ok, err := store.GetMeta(db.Q, store.KeyUIAppearance())
-			return app, err == nil && ok
+			return store.LoadUIAppearance(db.Q)
 		}
 	}
 

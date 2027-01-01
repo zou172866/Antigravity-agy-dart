@@ -109,7 +109,7 @@ func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance 
 		buf.Write(seg.before)
 		switch seg.kind {
 		case pagePartHTMLOpen:
-			hasAttrs := popout || (hasSQLiteAppearance && (appearance.Theme != "" || appearance.Palette != ""))
+			hasAttrs := popout || (hasSQLiteAppearance && (appearance.Theme != "" || appearance.Palette != "" || appearance.HandoffGreeting != ""))
 			if !hasAttrs {
 				buf.WriteString(htmlOpenMarker)
 			} else {
@@ -126,6 +126,11 @@ func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance 
 					if appearance.Palette != "" {
 						buf.WriteString(` data-saved-palette="`)
 						buf.WriteString(html.EscapeString(appearance.Palette))
+						buf.WriteByte('"')
+					}
+					if appearance.HandoffGreeting != "" {
+						buf.WriteString(` data-saved-handoff-greeting="`)
+						buf.WriteString(html.EscapeString(appearance.HandoffGreeting))
 						buf.WriteByte('"')
 					}
 				}
