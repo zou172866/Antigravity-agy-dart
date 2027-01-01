@@ -408,63 +408,28 @@ func chunkCSSLines(lines []string, maxBytes int) []Chunk {
 }
 
 func chunkLogLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	triggerScope := func(line string) string {
-		return utf8cap.Truncate(strings.TrimSpace(line), 80)
-	}
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-		curScope = ""
-	}
-
+	c := lineChunker{lines: lines}
 	softThreshold := maxBytes / 2
 	if softThreshold < 1024 {
 		softThreshold = maxBytes
 	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	scope := ""
+	for i, line := range lines {
 		lb := len(line) + 1
 		isTrigger := logEntryStartRE.MatchString(line)
-
 		// Keep multi-line stack traces attached to their trigger line; only split
 		// on a new trigger line (when threshold reached) or at hard maxBytes ceiling.
-		if isTrigger && len(cur) > 0 && (curBytes >= softThreshold || curBytes+lb > maxBytes) {
-			flush(lineNum - 1)
-			curStart = lineNum
-			curScope = triggerScope(line)
-		} else if len(cur) == 0 && isTrigger {
-			curStart = lineNum
-			curScope = triggerScope(line)
-		} else if curBytes+lb > maxBytes && len(cur) > 0 {
-			flush(lineNum - 1)
-			curStart = lineNum
+		if i > c.start && (c.size+lb > maxBytes || (isTrigger && c.size >= softThreshold)) {
+			c.flush(i, scope)
+			scope = ""
 		}
-
-		if len(cur) == 0 {
-			curStart = lineNum
+		if i == c.start && isTrigger {
+			scope = utf8cap.Truncate(strings.TrimSpace(line), 80)
 		}
-		cur = append(cur, line)
-		curBytes += lb
+		c.size += lb
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkDiffLines(lines []string, maxBytes int) []Chunk {
@@ -492,54 +457,29 @@ func chunkDiffLines(lines []string, maxBytes int) []Chunk {
 }
 
 func chunkProseLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
 	topic := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     topic,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-		topic = ""
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	for i, line := range lines {
 		lb := len(line) + 1
 		trimmed := strings.TrimSpace(line)
 		if topic == "" && trimmed != "" && len(lines) > 1 {
 			// Only set topic scope if document will be split or has multiple paragraphs
 			topic = utf8cap.Truncate(trimmed, 80)
 		}
-		if curBytes+lb > maxBytes && trimmed == "" && len(cur) > 0 {
-			flush(lineNum - 1)
-			curStart = lineNum + 1
-			continue
+		if i > c.start && c.size+lb > maxBytes {
+			c.flush(i, topic)
+			topic = ""
+			if trimmed == "" {
+				c.start = i + 1
+				continue
+			}
 		}
-		if curBytes+lb > maxBytes && len(cur) > 0 {
-			flush(lineNum - 1)
-			curStart = lineNum
-		}
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += lb
+		c.size += lb
 	}
-	flush(len(lines))
-	if len(chunks) == 1 {
+	c.flush(len(lines), topic)
+	if len(c.chunks) == 1 {
 		// Single-chunk plain text doesn't need an artificial topic scope.
-		chunks[0].Scope = ""
+		c.chunks[0].Scope = ""
 	}
-	return chunks
+	return c.chunks
 }
