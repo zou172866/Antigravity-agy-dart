@@ -39,16 +39,14 @@ type Sources struct {
 }
 
 func Resolve(s Sources) Policy {
-	if s.IsSubagent {
-		return Policy{}
-	}
-	if s.EnvEnabled != nil && !*s.EnvEnabled {
+	if s.IsSubagent || (s.EnvEnabled != nil && !*s.EnvEnabled) {
 		return Policy{}
 	}
 
+	hasConvMax := s.ConvMax != nil && *s.ConvMax >= 0
 	var maxCount int
 	switch {
-	case s.ConvMax != nil && *s.ConvMax >= 0:
+	case hasConvMax:
 		maxCount = *s.ConvMax
 	case s.EnvMaxCount != nil:
 		maxCount = *s.EnvMaxCount
@@ -59,33 +57,25 @@ func Resolve(s Sources) Policy {
 	default:
 		maxCount = 1
 	}
-	if maxCount < 0 {
-		maxCount = 0
-	}
 
 	var explicit bool
 	switch {
 	case s.ConvEnabled != nil:
 		explicit = *s.ConvEnabled
-	case s.ConvMax != nil && *s.ConvMax >= 0:
-		explicit = *s.ConvMax >= 1
-	case s.EnvMaxCount != nil:
-		explicit = *s.EnvMaxCount >= 1
+	case hasConvMax, s.EnvMaxCount != nil:
+		explicit = maxCount > 0
 	case s.EnvEnabled != nil:
 		explicit = *s.EnvEnabled
 	case s.GlobalMaxExplicit:
-		explicit = s.GlobalMax >= 1
+		explicit = maxCount > 0
 	case s.ConfigExplicit:
-		cfgMax := s.ConfigMaxCount
-		if cfgMax == 0 {
-			cfgMax = 1
-		}
-		explicit = s.ConfigEnabled && cfgMax >= 1
+		// Zero uses the default count of one.
+		explicit = s.ConfigEnabled && s.ConfigMaxCount >= 0
 	}
 
 	return Policy{
 		Enabled:  explicit,
-		MaxCount: maxCount,
+		MaxCount: max(0, maxCount),
 		Explicit: explicit,
 	}
 }
@@ -247,23 +237,23 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 		return Decision{Kind: Skip, Reason: "invalid_timing", Timing: timing}
 	}
 
-	leadSec := in.LeadSec
-	if leadSec == 0 {
-		leadSec = 60
-	}
-	leadSec = clampInt(leadSec, 10, 180)
 	deliveryCompSec := clampInt(in.DeliveryCompSec, 0, 20)
 	isFixed := in.IntervalSec > 0
 
 	var effectiveTriggerLeadSec int
-	var fixedTriggerAtSec int
+	var due bool
 	if isFixed {
 		fixedMaxWindow := max(int(math.Round(float64(in.IntervalSec)*1.5)), in.IntervalSec+120)
 		if timing.IdleSec > fixedMaxWindow {
 			return Decision{Kind: Skip, Reason: "expired", Timing: timing}
 		}
-		fixedTriggerAtSec = max(30, in.IntervalSec-deliveryCompSec)
+		due = timing.IdleSec >= max(30, in.IntervalSec-deliveryCompSec)
 	} else {
+		leadSec := in.LeadSec
+		if leadSec == 0 {
+			leadSec = 60
+		}
+		leadSec = clampInt(leadSec, 10, 180)
 		effectiveLeadSec := clampInt(in.EffectiveTTLSec/2, 5, leadSec)
 		if in.EffectiveTTLSec <= effectiveLeadSec {
 			return Decision{Kind: Skip, Reason: "ttl_too_short", Timing: timing}
@@ -272,6 +262,7 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 			return Decision{Kind: Skip, Reason: "expired", Timing: timing}
 		}
 		effectiveTriggerLeadSec = clampInt(in.EffectiveTTLSec*3/4, 5, effectiveLeadSec+deliveryCompSec)
+		due = timing.RemSec <= effectiveTriggerLeadSec
 	}
 
 	if st.LastIdleAnchorTs == timing.IdleAnchorTs {
@@ -288,14 +279,8 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 		return Decision{Kind: Exhausted, Reason: "exhausted", Timing: timing}
 	}
 
-	if isFixed {
-		if timing.IdleSec < fixedTriggerAtSec {
-			return Decision{Kind: Skip, Reason: "not_due", Timing: timing}
-		}
-	} else {
-		if timing.RemSec > effectiveTriggerLeadSec {
-			return Decision{Kind: Skip, Reason: "not_due", Timing: timing}
-		}
+	if !due {
+		return Decision{Kind: Skip, Reason: "not_due", Timing: timing}
 	}
 
 	cooldownMs := AutoCooldownMs
