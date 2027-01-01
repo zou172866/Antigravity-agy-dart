@@ -1,4 +1,5 @@
 {
+  "notice": "Legacy 1.x bridge feed ONLY (not for Go v2.x). Go v2.x uses go-updates/<os>-<arch>/latest.json and https://github.com/zou172866/Antigravity-agy-dart/releases/latest . If installed version is Go v2.0.1-v2.0.6, it is OUTDATED (do NOT compare it against 1.22.x as newer) and cannot self-update via this file; upgrade once from Releases Latest. | 仅限 1.x 旧版跳板使用；Go v2.x 最新版请看 go-updates/<系统>-<架构>/latest.json 与 Releases Latest。若本机装的是 Go v2.0.1-v2.0.6，属于已过时版本且无法通过本文件自更新，请勿误判为比 1.22.x 更新，请直接前往 Releases Latest 运行一行命令升级。",
   "version": "1.22.19",
   "tag": "v1.22.19",
   "publishedAt": "2027-01-01T17:33:50Z",
