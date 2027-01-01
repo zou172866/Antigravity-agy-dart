@@ -317,4 +317,111 @@ describe('Go <-> TS handoff-prompt golden parity', () => {
     );
     expect(directFailCompact).toContain('failingTest=node bad.cjs: ERR_731');
   });
+
+  it('attaches unresolved badge at most once per slot across pass, prepended fail, and matched fail lists', () => {
+    const countOf = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+    const base: HandoffBriefDTO = {
+      sessionId: 'sess-badge-once',
+      workspace: '/repo',
+      branch: 'main',
+      gitDiffStat: '',
+      stallContext: null,
+      markdown: '',
+      summary: '',
+      openTasks: [],
+      userConstraints: [],
+      redactedSecrets: 0,
+      truncated: false,
+      checkpoint: {
+        worktree: '/repo',
+        modifiedFiles: [],
+        modifiedFileCount: 0,
+        lastTest: {
+          ok: true,
+          outcome: 'pass',
+          exitCode: 0,
+          command: 'node ok.cjs',
+          unresolvedCount: 3,
+          unresolvedFailures: [
+            { command: 'node f1.cjs', failureExcerpt: 'ERR_1', sourceId: 'src-1' },
+            { command: 'node f2.cjs', failureExcerpt: 'ERR_2', sourceId: 'src-2' },
+          ],
+          at: '2026-12-26T09:00:00Z',
+        },
+        lastBuild: {
+          ok: false,
+          outcome: 'fail',
+          exitCode: 2,
+          command: 'go build ./cmd/a',
+          failureExcerpt: 'BUILD_A',
+          sourceId: 'src-a',
+          unresolvedCount: 2,
+          unresolvedFailures: [
+            { kind: 'build', command: 'go build ./cmd/b', failureExcerpt: 'BUILD_B', sourceId: 'src-b' },
+          ],
+          at: '2026-12-26T09:01:00Z',
+        },
+      },
+      recentSources: [],
+    };
+
+    const enPrompt = buildSemanticHandoffPrompt(base, 'en', { mode: 'none', custom: '' });
+    expect(enPrompt).toContain(
+      '- Test FAIL — `node f1.cjs` — ERR_1 (3 unresolved; +1 more unresolved; recover via ctx_resume) — [sourceId: `src-1`]'
+    );
+    expect(enPrompt).toContain('- Test FAIL — `node f2.cjs` — ERR_2 — [sourceId: `src-2`]');
+    expect(countOf(enPrompt, '3 unresolved')).toBe(1);
+    expect(enPrompt).toContain('- Build FAIL — `go build ./cmd/a` — BUILD_A (2 unresolved) — [sourceId: `src-a`]');
+    expect(enPrompt).toContain('- Build FAIL — `go build ./cmd/b` — BUILD_B — [sourceId: `src-b`]');
+    expect(countOf(enPrompt, '2 unresolved')).toBe(1);
+
+    const zhPrompt = buildSemanticHandoffPrompt(base, 'zh', { mode: 'none', custom: '' });
+    expect(countOf(zhPrompt, '未解决 3 项；另 1 项未解决，调用 ctx_resume 恢复')).toBe(1);
+    expect(countOf(zhPrompt, '未解决 2 项')).toBe(1);
+
+    const matchedSinglePrompt = buildSemanticHandoffPrompt(
+      {
+        ...base,
+        checkpoint: {
+          ...base.checkpoint!,
+          lastTest: {
+            ok: false,
+            outcome: 'fail',
+            exitCode: 1,
+            checkKey: 'k-only',
+            command: 'go test ./pkg/only',
+            failureExcerpt: 'ONLY_ERR',
+            unresolvedCount: 1,
+            unresolvedFailures: [
+              { checkKey: 'k-only', command: 'go test ./pkg/only', failureExcerpt: 'ONLY_ERR', sourceId: 'src-only' },
+            ],
+            at: '2026-12-26T09:02:00Z',
+          },
+          lastBuild: {
+            ok: false,
+            outcome: 'fail',
+            exitCode: 2,
+            checkKey: 'k-b1',
+            command: 'go build ./cmd/b1',
+            failureExcerpt: 'B1_ERR',
+            unresolvedCount: 2,
+            unresolvedFailures: [
+              { kind: 'build', checkKey: 'k-b1', command: 'go build ./cmd/b1', failureExcerpt: 'B1_ERR' },
+              { kind: 'build', checkKey: 'k-b2', command: 'go build ./cmd/b2', failureExcerpt: 'B2_ERR' },
+            ],
+            at: '2026-12-26T09:03:00Z',
+          },
+        },
+      },
+      'en',
+      { mode: 'none', custom: '' }
+    );
+    expect(countOf(matchedSinglePrompt, '`go test ./pkg/only`')).toBe(1);
+    expect(matchedSinglePrompt).toContain('- Test FAIL — `go test ./pkg/only` — ONLY_ERR — [sourceId: `src-only`]');
+    expect(matchedSinglePrompt).not.toContain('1 unresolved');
+    expect(countOf(matchedSinglePrompt, '`go build ./cmd/b1`')).toBe(1);
+    expect(matchedSinglePrompt).toContain('- Build FAIL — `go build ./cmd/b1` — B1_ERR (2 unresolved)');
+    expect(matchedSinglePrompt).toContain('- Build FAIL — `go build ./cmd/b2` — B2_ERR');
+    expect(countOf(matchedSinglePrompt, '2 unresolved')).toBe(1);
+  });
 });
