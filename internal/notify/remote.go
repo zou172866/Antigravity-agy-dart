@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -83,7 +84,7 @@ func NewRemoteWithOptions(cfg RemoteConfig, allowPrivateForTest bool, tlsCfg *tl
 	if lim == nil {
 		lim = NewLimiter()
 	}
-	timeout := clampDurationMs(cfg.TimeoutMs, MinTimeoutMs, MaxTimeoutMs, DefaultTimeoutMs)
+	timeout := clampDuration(cfg.TimeoutMs, MinTimeoutMs, MaxTimeoutMs, DefaultTimeoutMs, time.Millisecond)
 	transport := &http.Transport{
 		DialContext: security.Dial(security.NetPolicy{
 			AllowPrivate: allowPrivateForTest,
@@ -131,7 +132,7 @@ func (r *remoteNotifier) dispatch(ctx context.Context, m Message, isTest bool) e
 		if ev == "" {
 			ev = EventStall
 		}
-		if !containsEvent(r.cfg.Events, ev) {
+		if !slices.Contains(r.cfg.Events, ev) {
 			return ErrUnsubscribed
 		}
 	}
@@ -149,7 +150,7 @@ func (r *remoteNotifier) dispatch(ctx context.Context, m Message, isTest bool) e
 		return err
 	}
 
-	cooldown := clampDurationSec(r.cfg.CooldownSec, MinCooldownSec, MaxCooldownSec, DefaultCooldownSec)
+	cooldown := clampDuration(r.cfg.CooldownSec, MinCooldownSec, MaxCooldownSec, DefaultCooldownSec, time.Second)
 	release, err := r.limiter.acquire(payload.Event, string(m.Conv), cooldown, isTest)
 	if err != nil {
 		return err
@@ -179,15 +180,6 @@ func (r *remoteNotifier) dispatch(ctx context.Context, m Message, isTest bool) e
 
 	release(true, "")
 	return nil
-}
-
-func containsEvent(list []EventKind, ev EventKind) bool {
-	for _, item := range list {
-		if item == ev {
-			return true
-		}
-	}
-	return false
 }
 
 func isChannelConfigComplete(cfg RemoteConfig) bool {
@@ -725,28 +717,9 @@ func metricString(m map[string]any, key, fallback string) string {
 	return fallback
 }
 
-func clampDurationMs(val, minMs, maxMs, defMs int) time.Duration {
+func clampDuration(val, low, high, fallback int, unit time.Duration) time.Duration {
 	if val <= 0 {
-		val = defMs
+		val = fallback
 	}
-	if val < minMs {
-		val = minMs
-	}
-	if val > maxMs {
-		val = maxMs
-	}
-	return time.Duration(val) * time.Millisecond
-}
-
-func clampDurationSec(val, minSec, maxSec, defSec int) time.Duration {
-	if val <= 0 {
-		val = defSec
-	}
-	if val < minSec {
-		val = minSec
-	}
-	if val > maxSec {
-		val = maxSec
-	}
-	return time.Duration(val) * time.Second
+	return time.Duration(min(max(val, low), high)) * unit
 }
