@@ -957,20 +957,16 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 		name   string
 		indent int
 	}
-	var chunks []Chunk
-	var cur []string
-	var pending []string
-	pendingStart := -1
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
+	pending, pendingBytes := 0, 0
 	inDef := false
 	defIndent := 0
 	var classStack []pyClass
 
 	scopeFor := func(fn string) string {
 		parts := make([]string, 0, len(classStack)+1)
-		for _, c := range classStack {
-			parts = append(parts, c.name)
+		for _, cl := range classStack {
+			parts = append(parts, cl.name)
 		}
 		if fn != "" {
 			parts = append(parts, "def "+fn)
@@ -979,30 +975,13 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 	}
 	curScope := ""
 
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
 	for idx, line := range lines {
-		lineNum := idx + 1
 		trimmed := strings.TrimSpace(line)
 		ind := indentWidth(line)
 
 		if !inDef && (strings.HasPrefix(trimmed, "@") || strings.HasPrefix(trimmed, "#")) {
-			if len(pending) == 0 {
-				pendingStart = lineNum
-			}
-			pending = append(pending, line)
+			pending++
+			pendingBytes += len(line) + 1
 			continue
 		}
 
@@ -1016,13 +995,10 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 		clsM := pyClassRE.FindStringSubmatch(trimmed)
 
 		if len(defM) == 2 || len(clsM) == 2 {
-			if inDef {
-				flush(lineNum - 1)
+			if inDef || len(clsM) == 2 || c.size >= maxBytes/2 {
+				c.flush(idx-pending, curScope)
 				inDef = false
-			} else if len(cur) > 0 && (len(clsM) == 2 || curBytes >= maxBytes/2) {
-				flush(lineNum - 1 - len(pending))
 			}
-
 			if len(clsM) == 2 {
 				classStack = append(classStack, pyClass{name: "class " + clsM[1], indent: ind})
 				curScope = scopeFor("")
@@ -1031,62 +1007,22 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 				defIndent = ind
 				curScope = scopeFor(defM[1])
 			}
-
-			if len(pending) > 0 {
-				if len(cur) == 0 {
-					curStart = pendingStart
-				}
-				for _, pl := range pending {
-					cur = append(cur, pl)
-					curBytes += len(pl) + 1
-				}
-				pending = nil
-				pendingStart = -1
-			} else if len(cur) == 0 {
-				curStart = lineNum
-			}
-			cur = append(cur, line)
-			curBytes += len(line) + 1
-			continue
-		}
-
-		if inDef && trimmed != "" && ind <= defIndent && !strings.HasPrefix(trimmed, "#") {
-			flush(lineNum - 1)
+		} else if inDef && trimmed != "" && ind <= defIndent && !strings.HasPrefix(trimmed, "#") {
+			c.flush(idx, curScope)
 			inDef = false
 			curScope = scopeFor("")
 		}
 
-		if len(pending) > 0 {
-			if len(cur) == 0 {
-				curStart = pendingStart
-			}
-			for _, pl := range pending {
-				cur = append(cur, pl)
-				curBytes += len(pl) + 1
-			}
-			pending = nil
-			pendingStart = -1
-		}
+		c.size += pendingBytes + len(line) + 1
+		pending, pendingBytes = 0, 0
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
-		if !inDef && curBytes >= maxBytes && trimmed == "" {
-			flush(lineNum)
+		if !inDef && c.size >= maxBytes && trimmed == "" {
+			c.flush(idx+1, curScope)
 		}
 	}
 
-	if len(pending) > 0 {
-		if len(cur) == 0 {
-			curStart = pendingStart
-		}
-		cur = append(cur, pending...)
-	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), curScope)
+	return c.chunks
 }
 
 func chunkRubyLines(lines []string, maxBytes int) []Chunk {
