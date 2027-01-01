@@ -309,10 +309,9 @@ func (agyTarget) Desired(l Layout, o Options) []Artifact {
 		SrcPrefix: "skills",
 	})
 	artifacts = append(artifacts, Tree{
-		Dst:           pathutil.Abs(filepath.Join(string(l.PluginRoot), "rules")),
-		Src:           bundle,
-		SrcPrefix:     "rules",
-		PreserveGlobs: []string{"*.local.md"},
+		Dst:       pathutil.Abs(filepath.Join(string(l.PluginRoot), "rules")),
+		Src:       bundle,
+		SrcPrefix: "rules",
 	})
 
 	rulesDir := filepath.Join(string(l.PluginRoot), "rules")

@@ -58,7 +58,6 @@ const (
 
 type Artifact interface {
 	isArtifact()
-	artifactPath() pathutil.Abs
 }
 
 type File struct {
@@ -68,26 +67,22 @@ type File struct {
 	PreserveIfExists bool
 }
 
-func (File) isArtifact()                  {}
-func (f File) artifactPath() pathutil.Abs { return f.Path }
+func (File) isArtifact() {}
 
 type Tree struct {
-	Dst           pathutil.Abs
-	Src           fs.FS
-	SrcPrefix     string
-	PreserveGlobs []string
+	Dst       pathutil.Abs
+	Src       fs.FS
+	SrcPrefix string
 }
 
-func (Tree) isArtifact()                  {}
-func (t Tree) artifactPath() pathutil.Abs { return t.Dst }
+func (Tree) isArtifact() {}
 
 type Binary struct {
 	Dst     pathutil.Abs
 	SrcPath string
 }
 
-func (Binary) isArtifact()                  {}
-func (b Binary) artifactPath() pathutil.Abs { return b.Dst }
+func (Binary) isArtifact() {}
 
 type JSONEntry struct {
 	// JSONC editors round-trip comments and whitespace instead of re-marshalling the document.
@@ -101,8 +96,7 @@ type JSONEntry struct {
 	Precondition func(fileBytes []byte) error
 }
 
-func (JSONEntry) isArtifact()                  {}
-func (j JSONEntry) artifactPath() pathutil.Abs { return j.Path }
+func (JSONEntry) isArtifact() {}
 
 type Block struct {
 	Path         pathutil.Abs
@@ -115,8 +109,7 @@ type Block struct {
 	Remove       func(fileBytes []byte, undo *BlockUndo) ([]byte, error)
 }
 
-func (Block) isArtifact()                  {}
-func (b Block) artifactPath() pathutil.Abs { return b.Path }
+func (Block) isArtifact() {}
 
 type BlockUndo struct {
 	Edits              []BlockUndo `json:"edits,omitempty"`
@@ -159,7 +152,6 @@ type Change struct {
 	SrcBinary string
 	OwnedNew  bool
 	BlockUndo *BlockUndo
-	Preserve  bool
 }
 
 type JournalEntry struct {
@@ -428,10 +420,6 @@ func flattenArtifacts(desired []Artifact) ([]File, []Binary, map[string][]JSONEn
 		}
 	}
 	return files, bins, jsonByPath, blocks, jsonOrder, nil
-}
-
-func Diff(desired []Artifact, owned *Journal, readFile func(pathutil.Abs) ([]byte, error)) ([]Change, error) {
-	return diffWithScope(desired, owned, readFile, nil)
 }
 
 func diffWithScope(desired []Artifact, owned *Journal, readFile func(pathutil.Abs) ([]byte, error), inScope func(pathutil.Abs) bool) ([]Change, error) {
