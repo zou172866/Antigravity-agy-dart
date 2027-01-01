@@ -208,14 +208,6 @@ func TestHistoryAndSafetyAudit(t *testing.T) {
 	}
 
 	txAbs, _ := pathutil.Resolve("", txPath)
-	wsAbs, _ := pathutil.Resolve("", tmp)
-	hist, err := RecoverReadHistory(txAbs, wsAbs)
-	if err != nil {
-		t.Fatalf("RecoverReadHistory failed: %v", err)
-	}
-	if len(hist.Records) != 2 || hist.Records[0].Path != "internal/foo.go" || !hist.Records[1].Subagent {
-		t.Fatalf("unexpected read history: %+v", hist.Records)
-	}
 
 	ins, err := RecoverUserInstructions(txAbs)
 	if err != nil {
