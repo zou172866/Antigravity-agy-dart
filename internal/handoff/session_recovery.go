@@ -9,6 +9,7 @@ import (
 	"agy-dart/internal/transcript"
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"os"
@@ -654,6 +655,7 @@ func parsePlan(call map[string]any) *nativePlanSnapshot {
 		return &nativePlanSnapshot{partial: true, found: true}
 	}
 	plan := &nativePlanSnapshot{found: true}
+	tail := sha256.New()
 	for _, raw := range rows {
 		row, _ := raw.(map[string]any)
 		status := strAny(row["status"])
@@ -667,6 +669,7 @@ func parsePlan(call map[string]any) *nativePlanSnapshot {
 		}
 		plan.total++
 		if len(plan.tasks) >= 5 {
+			tail.Write([]byte(status + "\x00" + title + "\n"))
 			plan.partial = true
 			continue
 		}
@@ -676,10 +679,14 @@ func parsePlan(call map[string]any) *nativePlanSnapshot {
 		}
 		plan.tasks = append(plan.tasks, marker+title)
 	}
+	if plan.total > len(plan.tasks) {
+		tail.Sum(plan.tail[:0])
+	}
 	return plan
 }
 
 type nativePlanSnapshot struct {
+	tail    [sha256.Size]byte
 	total   int
 	tasks   []string
 	partial bool
@@ -886,6 +893,11 @@ func readRecoveryStepsFromFile(txPath pathutil.Abs, convID string) (steps []reco
 	return steps, incomplete, scanTruncated
 }
 
+// Matching previews can be displayed, but only a shared history can order a later update.
+func samePlanOrigin(a, b *recoveryStep) bool {
+	return planSnapshotsEqual(a, b) && a.plan.tail == b.plan.tail
+}
+
 func planSnapshotsEqual(a, b *recoveryStep) bool {
 	if a == nil || b == nil || a.plan == nil || b.plan == nil {
 		return false
@@ -1005,7 +1017,7 @@ func reconcileMirroredTranscripts(primary, full pathutil.Abs, convID string) rec
 			if liveLatestPlan == nil {
 				cp := st
 				liveLatestPlan = &cp
-			} else if archiveLatestPlan != nil && (st.hasIdx || st.hasTs) && planSnapshotsEqual(&st, archiveLatestPlan) {
+			} else if archiveLatestPlan != nil && (st.hasIdx || st.hasTs) && samePlanOrigin(&st, archiveLatestPlan) {
 				resolvedPlan = liveLatestPlan.plan
 				return
 			}
@@ -1013,7 +1025,7 @@ func reconcileMirroredTranscripts(primary, full pathutil.Abs, convID string) rec
 			if archiveLatestPlan == nil {
 				cp := st
 				archiveLatestPlan = &cp
-			} else if liveLatestPlan != nil && (st.hasIdx || st.hasTs) && planSnapshotsEqual(&st, liveLatestPlan) {
+			} else if liveLatestPlan != nil && (st.hasIdx || st.hasTs) && samePlanOrigin(&st, liveLatestPlan) {
 				resolvedPlan = archiveLatestPlan.plan
 				return
 			}

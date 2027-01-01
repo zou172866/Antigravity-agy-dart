@@ -1038,6 +1038,29 @@ func TestBuildBriefUsesReconciledOpenTasksAndPreservesExplicitEmptyPlan(t *testi
 		}
 	})
 
+	t.Run("completion_requires_a_shared_plan_beyond_the_preview", func(t *testing.T) {
+		prefix := `{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[` +
+			strings.Repeat(`{"title":"common","status":"pending"},`, 5)
+		const tail = `{"title":"review","status":"pending"}]}}]}`
+		const completed = `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"review","status":"done"}]}}]}`
+		for _, tc := range []struct {
+			last    string
+			partial bool
+		}{
+			{strings.Replace(tail, "review", "publish", 1), true},
+			{strings.Replace(tail, "pending", "in_progress", 1), true},
+			{" " + tail, false},
+		} {
+			tx := writeConv(t, "conv-history", []string{prefix + tail}, []string{prefix + tc.last, completed}, "")
+			b := BuildBrief(context.Background(), store.Q{}, BriefOptions{
+				SessionID: "conv-history", TranscriptPath: tx, ConversationConfirmed: &confirmed,
+			})
+			if len(b.OpenTasks) != 0 || strings.Contains(b.Markdown, "Partial task list.") != tc.partial {
+				t.Errorf("last step %s: expected partial=%t without disputed tasks, got %s", tc.last, tc.partial, b.Markdown)
+			}
+		}
+	})
+
 	t.Run("explicit_empty_plan_never_resurrects_caller_tasks", func(t *testing.T) {
 		tx := writeConv(t, "conv-brief-empty-plan",
 			[]string{
