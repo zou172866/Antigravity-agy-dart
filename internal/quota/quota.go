@@ -316,7 +316,6 @@ type Fetcher struct {
 type fetchCall struct {
 	done chan struct{}
 	snap Snapshot
-	err  error
 }
 
 func NewFetcher(opts ...Option) *Fetcher {
@@ -408,7 +407,7 @@ func (f *Fetcher) Fetch(ctx context.Context, refresh bool) (Snapshot, error) {
 		f.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.snap, call.err
+			return call.snap, nil
 		case <-ctx.Done():
 			return Snapshot{}, ctx.Err()
 		}
@@ -449,19 +448,17 @@ func (f *Fetcher) Fetch(ctx context.Context, refresh bool) (Snapshot, error) {
 	gen := f.resetGen
 	f.mu.Unlock()
 
-	snap, err := f.executeOnce(ctx, refresh, gen)
+	f.executeOnce(ctx, refresh, gen)
 
 	f.mu.Lock()
 	if f.inFlight == call {
 		f.inFlight = nil
 	}
-	snap = f.buildSnapshotLocked()
-	call.snap = snap
-	call.err = err
+	call.snap = f.buildSnapshotLocked()
 	close(call.done)
 	f.mu.Unlock()
 
-	return snap, err
+	return call.snap, nil
 }
 
 func (f *Fetcher) isAutoProbeLatchedLocked() bool {
@@ -490,12 +487,11 @@ func (f *Fetcher) requiredGapLocked() int64 {
 	}
 }
 
-func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (Snapshot, error) {
+func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) {
 	f.mu.Lock()
 	if f.resetGen != gen {
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
-		return snap, nil
+		return
 	}
 	f.lastAttemptAt = f.nowFn().UnixMilli()
 	binPath := f.binPath
@@ -509,9 +505,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 	if binPath == "" {
 		f.mu.Lock()
 		if f.resetGen != gen {
-			snap := f.buildSnapshotLocked()
 			f.mu.Unlock()
-			return snap, nil
+			return
 		}
 		f.manualOnly = false
 		f.status = "not_installed"
@@ -519,9 +514,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 		f.consecutiveErrors = 0
 		f.consecutiveTimeouts = 0
 		f.stale = hasActivePoolBucket(f.gemini)
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
-		return snap, nil
+		return
 	}
 
 	usageArgs := defaultUsageArgs
@@ -535,17 +529,15 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 		if preflightCheckedFalse {
 			f.mu.Lock()
 			if f.resetGen != gen {
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			}
 			f.manualOnly = true
 			if !isManual {
 				f.status = "unavailable"
 				f.stale = hasActivePoolBucket(f.gemini)
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			}
 			f.mu.Unlock()
 		}
@@ -557,9 +549,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 			case "not_installed":
 				f.mu.Lock()
 				if f.resetGen != gen {
-					snap := f.buildSnapshotLocked()
 					f.mu.Unlock()
-					return snap, nil
+					return
 				}
 				f.manualOnly = false
 				f.status = "not_installed"
@@ -567,15 +558,13 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 				f.consecutiveErrors = 0
 				f.consecutiveTimeouts = 0
 				f.stale = hasActivePoolBucket(f.gemini)
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			case "auth_required", "unavailable":
 				f.mu.Lock()
 				if f.resetGen != gen {
-					snap := f.buildSnapshotLocked()
 					f.mu.Unlock()
-					return snap, nil
+					return
 				}
 				f.manualOnly = false
 				f.status = "unavailable"
@@ -586,18 +575,16 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 				f.thirdParty = nil
 				f.fetchedAt = 0
 				f.stale = false
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
 				if f.cacheStore != nil {
 					_ = f.cacheStore.Clear(ctx)
 				}
-				return snap, nil
+				return
 			default:
 				f.mu.Lock()
 				if f.resetGen != gen {
-					snap := f.buildSnapshotLocked()
 					f.mu.Unlock()
-					return snap, nil
+					return
 				}
 				f.status = "error"
 				f.consecutiveErrors++
@@ -616,9 +603,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 					f.lastError = reason
 				}
 				f.stale = hasActivePoolBucket(f.gemini)
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			}
 		}
 	}
@@ -630,9 +616,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 	if parsed.OK {
 		f.mu.Lock()
 		if f.resetGen != gen {
-			snap := f.buildSnapshotLocked()
 			f.mu.Unlock()
-			return snap, nil
+			return
 		}
 		f.manualOnly = preflightCheckedFalse
 		f.status = "ok"
@@ -648,13 +633,12 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 			Gemini:     f.gemini,
 			ThirdParty: f.thirdParty,
 		}
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
 
 		if f.cacheStore != nil {
 			_ = f.cacheStore.Save(ctx, cache)
 		}
-		return snap, nil
+		return
 	}
 
 	isNotFound := errors.Is(runErr, os.ErrNotExist)
@@ -664,9 +648,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 
 	f.mu.Lock()
 	if f.resetGen != gen {
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
-		return snap, nil
+		return
 	}
 	switch {
 	case isNotFound:
@@ -712,13 +695,11 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 		}
 		f.stale = hasActivePoolBucket(f.gemini)
 	}
-	snap := f.buildSnapshotLocked()
 	f.mu.Unlock()
 
 	if isUnavailable && f.cacheStore != nil {
 		_ = f.cacheStore.Clear(ctx)
 	}
-	return snap, nil
 }
 
 func (f *Fetcher) hydrateLocked(ctx context.Context) {
@@ -754,17 +735,15 @@ func (f *Fetcher) buildSnapshotLocked() Snapshot {
 	}
 	avail := hasActivePoolBucket(f.gemini)
 	status := f.status
+	var gem, tp *Pool
 	if avail {
+		gem = f.gemini
+		tp = f.thirdParty
 		if f.stale {
 			status = "stale"
 		} else {
 			status = "ok"
 		}
-	}
-	var gem, tp *Pool
-	if avail {
-		gem = f.gemini
-		tp = f.thirdParty
 	}
 	return Snapshot{
 		Available:  avail,
