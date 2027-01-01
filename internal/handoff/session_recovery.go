@@ -870,7 +870,7 @@ func planSnapshotsEqual(a, b *recoveryStep) bool {
 	if a == nil || b == nil || a.plan == nil || b.plan == nil {
 		return false
 	}
-	if a.plan.partial != b.plan.partial || len(a.plan.tasks) != len(b.plan.tasks) {
+	if a.plan.partial != b.plan.partial || a.plan.total != b.plan.total || len(a.plan.tasks) != len(b.plan.tasks) {
 		return false
 	}
 	for i := range a.plan.tasks {
