@@ -124,13 +124,7 @@ func Serve(ctx context.Context, opts Options) error {
 
 	if opts.IdleTimeout > 0 {
 		go func() {
-			interval := opts.IdleTimeout / 4
-			if interval < 25*time.Millisecond {
-				interval = 25 * time.Millisecond
-			}
-			if interval > 2*time.Second {
-				interval = 2 * time.Second
-			}
+			interval := min(max(opts.IdleTimeout/4, 25*time.Millisecond), 2*time.Second)
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -216,27 +210,17 @@ func handleConn(
 		return
 	}
 
-	switch strings.ToLower(strings.TrimSpace(req.Control)) {
-	case "status":
+	switch ctrl := strings.ToLower(strings.TrimSpace(req.Control)); ctrl {
+	case "status", "shutdown":
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_ = mcpipc.WriteLine(conn, mcpipc.HandshakeResponse{
 			OK:          true,
-			AckControl:  "status",
+			AckControl:  ctrl,
 			Version:     version,
 			PID:         pid,
 			ActiveConns: activeConns.Load(),
 		})
-		return
-	case "shutdown":
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = mcpipc.WriteLine(conn, mcpipc.HandshakeResponse{
-			OK:          true,
-			AckControl:  "shutdown",
-			Version:     version,
-			PID:         pid,
-			ActiveConns: activeConns.Load(),
-		})
-		if cancelServe != nil {
+		if ctrl == "shutdown" && cancelServe != nil {
 			cancelServe()
 		}
 		return
