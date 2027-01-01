@@ -980,11 +980,7 @@ func applyJSONEntries(before []byte, entries []JSONEntry) ([]byte, error) {
 		}
 	}
 
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(root)
 }
 
 // JSON host settings may contain integer IDs outside float64's precision.
@@ -1085,7 +1081,11 @@ func removeJSONEntries(raw []byte, entries []JSONEntry) ([]byte, error) {
 		}
 	}
 
-	out, err := json.MarshalIndent(root, "", "  ")
+	return marshalJSONIndentLF(root)
+}
+
+func marshalJSONIndentLF(v any) ([]byte, error) {
+	out, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return nil, err
 	}

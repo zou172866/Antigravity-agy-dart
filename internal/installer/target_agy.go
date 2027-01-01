@@ -1,7 +1,6 @@
 package installer
 
 import (
-	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -96,11 +95,7 @@ func BuildAgyHooksJSON(binPath string, mode ReadMode) ([]byte, error) {
 		},
 	}
 
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func buildEagerToolsMap(names []string) map[string]map[string]bool {
@@ -140,11 +135,7 @@ func BuildAgyMCPConfigJSON(binPath string, loading ToolLoading) ([]byte, error) 
 			"context": contextEntry,
 		},
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func BuildAgyUnifiedMCPConfigJSON(binPath string, loading ToolLoading) ([]byte, error) {
@@ -173,11 +164,7 @@ func BuildAgyUnifiedMCPConfigJSON(binPath string, loading ToolLoading) ([]byte, 
 			"agy-dart": entry,
 		},
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func BuildAgySidecarJSON(binPath string) ([]byte, error) {
@@ -202,11 +189,7 @@ func BuildAgySidecarJSON(binPath string) ([]byte, error) {
 			},
 		},
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func (agyTarget) Desired(l Layout, o Options) []Artifact {
