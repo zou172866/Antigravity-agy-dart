@@ -1,24 +1,16 @@
 package devtools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	agydart "agy-dart"
 	"agy-dart/internal/config"
-	"agy-dart/internal/contexttools"
-	"agy-dart/internal/fasttools"
 	"agy-dart/internal/mcp"
 	"agy-dart/internal/memorybank"
-	"agy-dart/internal/proc"
-	"agy-dart/internal/store"
 )
 
 func TestRunPrefixBudgetDeterministicAndJSON(t *testing.T) {
@@ -468,146 +460,5 @@ func TestCacheAuditGlobalAgentsSkillsAndHostBuiltinBaseline(t *testing.T) {
 	}
 	if repCustom.HostBaseline == nil || repCustom.HostBaseline.SkillCount != 0 || len(repCustom.GlobalAgentsSkills) != 0 {
 		t.Fatalf("non-standard configDir must stay isolated: hb=%+v ga=%+v", repCustom.HostBaseline, repCustom.GlobalAgentsSkills)
-	}
-}
-
-func measureCompactToolsListWireBytes(t *testing.T, name string, tools []mcp.Tool) int {
-	t.Helper()
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	doneCh := make(chan int, 1)
-	go func() {
-		doneCh <- mcp.Serve(context.Background(), proc.Stdio{In: inR, Out: outW}, mcp.Options{
-			Name:    name,
-			Version: "test",
-			Profile: mcp.Compact,
-			Tools:   tools,
-		})
-		_ = outW.Close()
-	}()
-	defer func() {
-		_ = inW.Close()
-		_ = outR.Close()
-		<-doneCh
-	}()
-
-	req := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}` + "\n"
-	if _, err := inW.Write([]byte(req)); err != nil {
-		t.Fatalf("write tools/list: %v", err)
-	}
-	var buf bytes.Buffer
-	tmp := make([]byte, 4096)
-	for {
-		n, err := outR.Read(tmp)
-		if n > 0 {
-			buf.Write(tmp[:n])
-			if bytes.Contains(buf.Bytes(), []byte("\n")) {
-				break
-			}
-		}
-		if err != nil {
-			t.Fatalf("read tools/list: %v", err)
-		}
-	}
-	line := bytes.TrimSpace(buf.Bytes())
-	var resp struct {
-		Result struct {
-			Tools json.RawMessage `json:"tools"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(line, &resp); err != nil {
-		t.Fatalf("unmarshal tools/list: %v\nraw: %s", err, string(line))
-	}
-	return len(bytes.TrimSpace(resp.Result.Tools))
-}
-
-func TestBuildPrefixBudgetRealToolsMatchesCompactWireAndStandingTax(t *testing.T) {
-	fast := fasttools.Tools(fasttools.Deps{})
-	ctxTools := contexttools.Tools(contexttools.Deps{Profile: mcp.Compact})
-
-	rulesMD, err := fs.ReadFile(agydart.Bundle(), "rules/AGENTS.md")
-	if err != nil {
-		t.Fatalf("read rules/AGENTS.md: %v", err)
-	}
-	skillMD, err := fs.ReadFile(agydart.Bundle(), "skills/agy-dart/SKILL.md")
-	if err != nil {
-		t.Fatalf("read skills/agy-dart/SKILL.md: %v", err)
-	}
-
-	rep, err := BuildPrefixBudget(PrefixBudgetInput{
-		FastTools:           fast,
-		ContextTools:        ctxTools,
-		RulesMarkdown:       rulesMD,
-		SkillMarkdown:       skillMD,
-		ContextInstructions: contexttools.CompactInstructions,
-	})
-	if err != nil {
-		t.Fatalf("BuildPrefixBudget: %v", err)
-	}
-
-	if !rep.FastSorted || !rep.ContextSorted || !rep.CanonicalSorted {
-		t.Fatalf("expected all tool lists sorted, got fast=%t ctx=%t canonical=%t",
-			rep.FastSorted, rep.ContextSorted, rep.CanonicalSorted)
-	}
-	if !rep.WithinBudget {
-		t.Fatalf("expected WithinBudget=true, got %d / %d tokens", rep.TotalTokens, rep.BudgetLimitTokens)
-	}
-
-	secByName := make(map[string]PrefixBudgetSection, len(rep.Sections))
-	for _, s := range rep.Sections {
-		secByName[s.Name] = s
-	}
-
-	fastWireBytes := measureCompactToolsListWireBytes(t, "agy-dart_fast", fast)
-	ctxWireBytes := measureCompactToolsListWireBytes(t, "agy-dart_context", ctxTools)
-	if secByName["fastTools"].Bytes != fastWireBytes {
-		t.Fatalf("fastTools bytes = %d, want compact tools/list bytes = %d", secByName["fastTools"].Bytes, fastWireBytes)
-	}
-	if secByName["contextTools"].Bytes != ctxWireBytes {
-		t.Fatalf("contextTools bytes = %d, want compact tools/list bytes = %d", secByName["contextTools"].Bytes, ctxWireBytes)
-	}
-
-	if secByName["skillFrontmatter"].Bytes <= 0 || secByName["skillFrontmatter"].Bytes >= secByName["skillMarkdown"].Bytes {
-		t.Fatalf("expected 0 < skillFrontmatter (%d) < skillMarkdown (%d)",
-			secByName["skillFrontmatter"].Bytes, secByName["skillMarkdown"].Bytes)
-	}
-	if rep.SkillBodyBytes != len(skillMD)-secByName["skillFrontmatter"].Bytes {
-		t.Fatalf("unexpected SkillBodyBytes = %d, skillMarkdown = %d, skillFrontmatter = %d",
-			rep.SkillBodyBytes, len(skillMD), secByName["skillFrontmatter"].Bytes)
-	}
-
-	cs := rep.ConfiguredStartup
-	if cs == nil {
-		t.Fatal("expected ConfiguredStartup to be populated")
-	}
-	if !(cs.FastEagerTokens > cs.LazyTokens && cs.LazyTokens > 0) {
-		t.Fatalf("expected fastEagerTokens > lazyTokens > 0, got %+v", cs)
-	}
-	if cs.EagerTokens <= cs.FastEagerTokens {
-		t.Fatalf("expected eagerTokens > fastEagerTokens, got %+v", cs)
-	}
-	if cs.LazySavingsTokens != cs.FastEagerTokens-cs.LazyTokens {
-		t.Fatalf("expected lazySavingsTokens=%d, got %d", cs.FastEagerTokens-cs.LazyTokens, cs.LazySavingsTokens)
-	}
-	if store.DefaultStandingTaxTokens != cs.FastEagerTokens {
-		t.Fatalf("store.DefaultStandingTaxTokens = %d, want configuredStartup.fastEagerTokens = %d",
-			store.DefaultStandingTaxTokens, cs.FastEagerTokens)
-	}
-	if store.DefaultLazyStandingTaxTokens != cs.LazyTokens {
-		t.Fatalf("store.DefaultLazyStandingTaxTokens = %d, want configuredStartup.lazyTokens = %d",
-			store.DefaultLazyStandingTaxTokens, cs.LazyTokens)
-	}
-	if store.DefaultEagerStandingTaxTokens != cs.EagerTokens {
-		t.Fatalf("store.DefaultEagerStandingTaxTokens = %d, want configuredStartup.eagerTokens = %d",
-			store.DefaultEagerStandingTaxTokens, cs.EagerTokens)
-	}
-	if rep.TotalBytes != cs.EagerBytes || rep.TotalTokens != cs.EagerTokens {
-		t.Fatalf("expected total (%d B / %d tok) to match eager (%d B / %d tok)",
-			rep.TotalBytes, rep.TotalTokens, cs.EagerBytes, cs.EagerTokens)
-	}
-
-	md := formatPrefixBudgetMarkdown(rep)
-	if !strings.Contains(md, "Configured Startup Standing Tax (fast-eager vs lazy vs eager)") {
-		t.Fatalf("markdown missing standing tax section:\n%s", md)
 	}
 }

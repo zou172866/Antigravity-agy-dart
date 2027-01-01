@@ -1,0 +1,63 @@
+{
+  "fastFingerprint": "ce196b3c74c5fa0a5ad94c7c6d270ef302782325c53dcb8a65157ed2c8e70db3",
+  "contextFingerprint": "9788bb05db2bc48c63faf889871c01de1d186c1cbcc8f50935312e2ece849cee",
+  "toolsFingerprint": "fc7a67794625130d76aaaa1268afbda697b04fc0e497ee6418b139864002cdf1",
+  "fastSorted": true,
+  "contextSorted": true,
+  "canonicalSorted": true,
+  "fastToolCount": 4,
+  "contextToolCount": 8,
+  "sections": [
+    {
+      "name": "fastTools",
+      "bytes": 2849,
+      "tokens": 713
+    },
+    {
+      "name": "contextTools",
+      "bytes": 2644,
+      "tokens": 661
+    },
+    {
+      "name": "rulesMarkdown",
+      "bytes": 1462,
+      "tokens": 366
+    },
+    {
+      "name": "skillFrontmatter",
+      "bytes": 123,
+      "tokens": 31
+    },
+    {
+      "name": "skillMarkdown",
+      "bytes": 4910,
+      "tokens": 1228
+    },
+    {
+      "name": "contextInstructions",
+      "bytes": 95,
+      "tokens": 24
+    }
+  ],
+  "totalBytes": 7173,
+  "totalTokens": 1795,
+  "skillBodyBytes": 4787,
+  "skillBodyTokens": 1197,
+  "configuredStartup": {
+    "rulesBytes": 1462,
+    "rulesTokens": 366,
+    "skillFrontmatterBytes": 123,
+    "skillFrontmatterTokens": 31,
+    "contextInstructionsBytes": 95,
+    "contextInstructionsTokens": 24,
+    "fastEagerBytes": 4529,
+    "fastEagerTokens": 1134,
+    "lazyBytes": 1680,
+    "lazyTokens": 421,
+    "eagerBytes": 7173,
+    "eagerTokens": 1795,
+    "lazySavingsTokens": 713
+  },
+  "budgetLimitTokens": 4000,
+  "withinBudget": true
+}

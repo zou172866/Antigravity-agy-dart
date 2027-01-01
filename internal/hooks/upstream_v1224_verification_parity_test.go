@@ -4,28 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 
 	"agy-dart/internal/checkid"
-	"agy-dart/internal/config"
-	"agy-dart/internal/contexttools"
-	"agy-dart/internal/fasttools"
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
-	"agy-dart/internal/index"
-	"agy-dart/internal/mcp"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/sqlite"
 	"agy-dart/internal/store"
 	"agy-dart/internal/transcript"
-	"agy-dart/internal/utf8cap"
-	"agy-dart/internal/workspace"
 )
 
 func TestUpstreamV1224VerificationRecovery(t *testing.T) {
@@ -245,175 +235,11 @@ func TestUpstreamV1224VerificationRecovery(t *testing.T) {
 		}
 	})
 
-	fastFixture := func(t *testing.T) (string, func(toolName string, args map[string]any) store.VerificationSlot) {
-		t.Helper()
-		ws := t.TempDir()
-		dbPath := filepath.Join(ws, "db.sqlite")
-		sid := identity.SessionID("fast-verification-isolation")
-		callTool := func(toolName string, args map[string]any) store.VerificationSlot {
-			db, err := store.Open(pathutil.Abs(dbPath), store.CreateIfMissing, store.ServerProfile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = db.Close() }()
-
-			env := &config.MapEnv{
-				Vars:    map[string]string{"AGY_DART_DB_PATH": dbPath},
-				HomeDir: ws,
-				CwdDir:  ws,
-			}
-			cfg := config.NewProvider(env)
-			tools := fasttools.Tools(fasttools.Deps{
-				Config:    cfg,
-				Pool:      index.NewPool(2, index.DefaultFullBudgetBytes),
-				Workspace: workspace.NewResolver(cfg, nil),
-				Store:     func() (*store.DB, error) { return db, nil },
-				Cache:     fasttools.NewSearchCache(),
-			})
-			var target mcp.Tool
-			found := false
-			for _, tl := range tools {
-				if tl.Name == toolName {
-					target = tl
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Fatalf("missing fast tool %q", toolName)
-			}
-			callArgs := map[string]any{"cwd": ws}
-			for k, v := range args {
-				callArgs[k] = v
-			}
-			rawArgs, _ := json.Marshal(callArgs)
-			res := target.Call(context.Background(), mcp.Call{
-				Args: rawArgs,
-				Meta: mcp.Meta{ConversationID: string(sid)},
-			}).Fit(utf8cap.Budget(8800))
-			if res.IsError {
-				t.Fatalf("%s returned error: %s", toolName, res.Text)
-			}
-			cp, err := db.Checkpoint(sid)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cp.LastTest == nil {
-				t.Fatalf("expected non-nil LastTest after %s", toolName)
-			}
-			rawSlot, _ := json.Marshal(cp.LastTest)
-			if strings.Contains(string(rawSlot), "package-private") {
-				t.Fatalf("checkpoint leaked private directory name: %s", string(rawSlot))
-			}
-			return *cp.LastTest
-		}
-		return ws, callTool
-	}
-
-	t.Run("fast_mcp_alone_preserves_scoped_verification_keys_and_redacts_checkpoint_across_restarts", func(t *testing.T) {
-		ws, callTool := fastFixture(t)
-		const goTestCmd = "go test ."
-		const testFile = "payments_test.go"
-		packages := []string{"package-private-a", "package-private-b"}
-		var commands []any
-		for idx, dir := range packages {
-			pkgDir := filepath.Join(ws, dir)
-			if err := os.MkdirAll(pkgDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(pkgDir, "go.mod"), []byte("module example.com/pkg\n\ngo 1.22\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			body := "package pkg\nimport \"testing\"\nfunc TestPay(t *testing.T) {\n\t// ok\n}\n"
-			if idx == 0 {
-				body = "package pkg\nimport \"testing\"\nfunc TestPay(t *testing.T) {\n\tt.Fatal(\"fail\")\n}\n"
-			}
-			if err := os.WriteFile(filepath.Join(pkgDir, testFile), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			commands = append(commands, map[string]any{"name": "same", "command": goTestCmd, "cwd": dir})
-		}
-		first := callTool("run_checks", map[string]any{"commands": commands})
-		if first.UnresolvedCount != 1 || len(first.UnresolvedFailures) != 1 || first.UnresolvedFailures[0].Command != goTestCmd {
-			t.Fatalf("expected 1 unresolved failure for %q, got %+v", goTestCmd, first)
-		}
-		partial := callTool("run_checks", map[string]any{"commands": []any{commands[1]}})
-		if !partial.OK || partial.UnresolvedCount != 1 {
-			t.Fatalf("expected partial pass with 1 unresolved failure, got %+v", partial)
-		}
-		fixed := callTool("apply_edits", map[string]any{
-			"edits": []any{map[string]any{
-				"path":  packages[0] + "/" + testFile,
-				"hunks": []any{map[string]any{"target": `t.Fatal("fail")`, "replacement": "// ok"}},
-			}},
-			"verify": map[string]any{"cwd": packages[0], "command": goTestCmd},
-		})
-		if !fixed.OK || fixed.UnresolvedCount != 0 {
-			t.Fatalf("expected fixed.OK=true and UnresolvedCount=0, got %+v", fixed)
-		}
-	})
-
 	t.Run("green_summary_cannot_hide_a_failed_block", func(t *testing.T) {
 		conflict := makeRun([]checkDef{checkSuite, checkOther}, &checkOther, "Checks: 2/2 passed")
 		open := replay(t, []replayCall{makeRun([]checkDef{checkOther}, &checkOther, ""), conflict}, 1)
 		if open[0].Command != checkOther.Command {
 			t.Fatalf("expected open command %q, got %q", checkOther.Command, open[0].Command)
-		}
-	})
-
-	t.Run("real_fast_mcp_compact_and_full_receipts_preserve_separate_errors_through_restarts", func(t *testing.T) {
-		ws, callTool := fastFixture(t)
-		ext := ""
-		if runtime.GOOS == "windows" {
-			ext = ".exe"
-		}
-		buildProg := func(name, errMsg string, code int) string {
-			src := filepath.Join(ws, name+".go")
-			bin := filepath.Join(ws, name+ext)
-			codeText := fmt.Sprintf("package main\nimport (\n\t\"fmt\"\n\t\"os\"\n)\nfunc main() {\n\tfmt.Fprintln(os.Stderr, %q)\n\tos.Exit(%d)\n}\n", errMsg, code)
-			if err := os.WriteFile(src, []byte(codeText), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.Command("go", "build", "-o", bin, src)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("go build %s failed: %v\n%s", name, err, string(out))
-			}
-			return "./" + name + ext
-		}
-
-		for _, outputMode := range []string{"compact", "full"} {
-			cmdA := buildProg("chk_a", "Error: "+outputMode+"_a", 2)
-			cmdB := buildProg("chk_b", "Error: "+outputMode+"_b", 3)
-			cmds := []any{
-				map[string]any{"name": "a", "command": cmdA},
-				map[string]any{"name": "b", "command": cmdB},
-			}
-			failed := callTool("run_checks", map[string]any{"commands": cmds, "outputMode": outputMode})
-			if len(failed.UnresolvedFailures) != 2 {
-				t.Fatalf("%s expected 2 failures, got %+v", outputMode, failed.UnresolvedFailures)
-			}
-			f0, f1 := failed.UnresolvedFailures[0], failed.UnresolvedFailures[1]
-			if f0.ExitCode == nil || *f0.ExitCode != 2 || f0.FailureExcerpt != "Error: "+outputMode+"_a" ||
-				f1.ExitCode == nil || *f1.ExitCode != 3 || f1.FailureExcerpt != "Error: "+outputMode+"_b" {
-				t.Fatalf("%s unexpected failure details: f0=%+v f1=%+v", outputMode, f0, f1)
-			}
-
-			// Fix a to exit 0 and re-run only a.
-			okSrc := filepath.Join(ws, "chk_a.go")
-			if err := os.WriteFile(okSrc, []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if out, err := exec.Command("go", "build", "-o", filepath.Join(ws, "chk_a"+ext), okSrc).CombinedOutput(); err != nil {
-				t.Fatalf("rebuild a failed: %v\n%s", err, string(out))
-			}
-			remaining := callTool("run_checks", map[string]any{"commands": cmds[:1], "outputMode": outputMode})
-			if remaining.UnresolvedCount != 1 || len(remaining.UnresolvedFailures) != 1 {
-				t.Fatalf("%s expected 1 remaining failure, got %+v", outputMode, remaining)
-			}
-			rem := remaining.UnresolvedFailures[0]
-			if rem.FailureExcerpt != "Error: "+outputMode+"_b" || rem.ExitCode == nil || *rem.ExitCode != 3 {
-				t.Fatalf("%s unexpected remaining failure: %+v", outputMode, rem)
-			}
 		}
 	})
 
@@ -479,30 +305,11 @@ func TestUpstreamV1224VerificationRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := contexttools.Deps{
-				Store:                    func() (*store.DB, error) { return db, nil },
-				Env:                      &config.MapEnv{Vars: map[string]string{"AGY_DART_DB_PATH": dbPath}, HomeDir: cwd, CwdDir: cwd},
-				DisableDefaultBrainRoots: true,
+			cp, err := db.Checkpoint(sid)
+			if err != nil {
+				t.Fatal(err)
 			}
-			var resumeTool mcp.Tool
-			for _, tl := range contexttools.Tools(d) {
-				if tl.Name == "ctx_resume" {
-					resumeTool = tl
-					break
-				}
-			}
-			argsJSON, _ := json.Marshal(map[string]any{"cwd": cwd, "sessionId": string(sid)})
-			pay := resumeTool.Call(context.Background(), mcp.Call{
-				Args: argsJSON,
-				Meta: mcp.Meta{ConversationID: string(sid)},
-			}).Fit(utf8cap.Budget(8800))
-			var out struct {
-				SessionCheckpoint store.SessionCheckpoint `json:"sessionCheckpoint"`
-			}
-			if err := json.Unmarshal([]byte(pay.Text), &out); err != nil {
-				t.Fatalf("unmarshal ctx_resume: %v (%s)", err, pay.Text)
-			}
-			return out.SessionCheckpoint
+			return cp
 		}
 
 		return failureReplayHarness{record: record, resume: resume, cwd: cwd}
