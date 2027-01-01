@@ -13,45 +13,14 @@ import type {
   SafetyAuditResponse,
   SearchScope,
   StatsResponse,
-  UILocale,
   UIPalette,
   UIThemeMode,
   VersionResponse,
-  WatchdogAction,
   WatchdogResponse,
 } from '../generated/api-contract';
 import { ApiClient } from '../shared/api-client';
-import {
-  detectInitialLocale,
-  saveLocale,
-  t,
-  type Locale,
-} from '../shared/i18n';
-import {
-  applyPaletteMode,
-  applyThemeMode,
-  initThemeSync,
-  resolveEffectiveTheme,
-  syncThemeColorMeta,
-} from '../shared/theme';
-import {
-  copyTextToClipboard,
-  readMetaVersion,
-} from './format';
-import {
-  buildCompactCommand,
-  buildSemanticHandoffPrompt,
-  persistHandoffGreetingPref,
-  readStoredHandoffGreetingPref,
-  sanitizeHandoffGreetingCustom,
-  type HandoffGreetingMode,
-  type HandoffGreetingPref,
-} from './handoff-prompt';
-import {
-  buildResizeMessage,
-  getFramelessNativeBridge,
-  postFramelessIslandMessage,
-} from './macos-bridge';
+import type { Locale } from '../shared/i18n';
+import type { HandoffGreetingMode, HandoffGreetingPref } from './handoff-prompt';
 
 import type { EffectiveTheme } from '../generated/api-contract';
 export type { EffectiveTheme };
@@ -239,13 +208,10 @@ export interface DashboardStoreDeps {
 }
 
 export const UPDATE_SOURCE_KEY = 'agy-dart-update-source';
-export const AUTO_UPDATE_KEY = 'agy-dart-auto-update';
 export const TTL_NOTIFY_KEY = 'agy-dart-ttl-notify';
 export const SAFETY_BURN_ALERT_KEY = 'agy-dart-safety-burn-alert';
 export const WD_DESKTOP_NOTIFY_KEY = 'agy-dart-wd-desktop-notify';
 export const WARM_MIN_CTX_KEY = 'agy-dart-warm-min-ctx-pct';
-export const EXEMPT_CATEGORIES_KEY = 'agy-dart-exempt-categories';
-export const EXEMPT_CUSTOM_KEY = 'agy-dart-exempt-custom';
 export const REMOTE_NOTIFY_UI_KEY = 'agy-dart-remote-notify-ui';
 
 export function readBoolPref(storage: Storage | null, key: string, fallback = false): boolean {
@@ -280,21 +246,6 @@ export function readIntPref(storage: Storage | null, key: string, fallback: numb
     // ignore
   }
   return fallback;
-}
-
-export function readStringListPref(storage: Storage | null, key: string, fallback: readonly string[]): string[] {
-  try {
-    const raw = storage?.getItem(key);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed.filter((x): x is string => typeof x === 'string');
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return [...fallback];
 }
 
 export function readUpdateSource(storage: Storage | null): UpdateSourceMode {
