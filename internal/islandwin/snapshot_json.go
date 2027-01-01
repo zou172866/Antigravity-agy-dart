@@ -159,15 +159,6 @@ func (p *snapParser) parseRoot(ps *parsedSnapshot) bool {
 		if !ok {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
-			return false
-		}
-		p.pos++
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
 		if !p.parseRootField(ps, key) {
 			return false
 		}
@@ -330,15 +321,6 @@ func (p *snapParser) parseStatus(st *parsedStatus) bool {
 		if !ok {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
-			return false
-		}
-		p.pos++
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
 		switch key {
 		case "alwaysOnTop":
 			b, isBool, ok := p.readBoolOrSkip()
@@ -440,15 +422,6 @@ func (p *snapParser) parseKeepalive(ka *parsedKeepalive) bool {
 		if !ok {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
-			return false
-		}
-		p.pos++
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
 		switch key {
 		case "enabled":
 			b, isBool, ok := p.readBoolOrSkip()
@@ -508,15 +481,6 @@ func (p *snapParser) parseQuota(q *parsedQuota) bool {
 	for {
 		key, ok := p.parseKey()
 		if !ok {
-			return false
-		}
-		p.skipWS()
-		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
-			return false
-		}
-		p.pos++
-		p.skipWS()
-		if p.pos >= len(p.s) {
 			return false
 		}
 		switch key {
@@ -604,15 +568,6 @@ func (p *snapParser) parseGemini(q *parsedQuota) bool {
 		if !ok {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
-			return false
-		}
-		p.pos++
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
 		switch key {
 		case "fiveHour":
 			q.fiveHour = parsedQuotaBucket{}
@@ -674,15 +629,6 @@ func (p *snapParser) parseQuotaBucket(b *parsedQuotaBucket) bool {
 		if !ok {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
-			return false
-		}
-		p.pos++
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
 		switch key {
 		case "disabled":
 			val, isBool, ok := p.readBoolOrSkip()
@@ -735,7 +681,17 @@ func (p *snapParser) parseQuotaBucket(b *parsedQuotaBucket) bool {
 
 func (p *snapParser) parseKey() (string, bool) {
 	p.skipWS()
-	return p.parseString()
+	key, ok := p.parseString()
+	if !ok {
+		return "", false
+	}
+	p.skipWS()
+	if p.pos >= len(p.s) || p.s[p.pos] != ':' {
+		return "", false
+	}
+	p.pos++
+	p.skipWS()
+	return key, p.pos < len(p.s)
 }
 
 func (p *snapParser) readBoolOrSkip() (val bool, isBool bool, ok bool) {
