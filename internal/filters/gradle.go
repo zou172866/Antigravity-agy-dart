@@ -301,15 +301,14 @@ func truncateRunesHead(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= maxRunes {
+	if len(s) <= maxRunes {
 		return s
 	}
-	count := 0
 	for idx := range s {
-		if count == maxRunes {
+		if maxRunes == 0 {
 			return s[:idx]
 		}
-		count++
+		maxRunes--
 	}
 	return s
 }
@@ -318,17 +317,15 @@ func truncateRunesTail(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
 	}
-	total := utf8.RuneCountInString(s)
-	if total <= maxRunes {
+	if len(s) <= maxRunes {
 		return s
 	}
-	skip := total - maxRunes
-	count := 0
+	skip := utf8.RuneCountInString(s) - maxRunes
 	for idx := range s {
-		if count == skip {
+		if skip <= 0 {
 			return s[idx:]
 		}
-		count++
+		skip--
 	}
 	return ""
 }
@@ -344,11 +341,7 @@ func fitBuildOutputEndsWithChars(text string, maxBytes, maxChars int) string {
 		return text
 	}
 	marker := "\n... [middle build output omitted] ...\n"
-	limit := maxBytes
-	if maxChars < limit {
-		limit = maxChars
-	}
-	if limit < 240 {
+	if min(maxBytes, maxChars) < 240 {
 		marker = "..."
 	}
 	markerRunes := utf8.RuneCountInString(marker)

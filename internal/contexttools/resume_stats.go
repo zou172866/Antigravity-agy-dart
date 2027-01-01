@@ -444,24 +444,17 @@ func buildStatsReport(sessionID identity.SessionID, s store.DBStats, ghost store
 	}
 	lines = append(lines,
 		"",
-		fmt.Sprintf("  Without agy-dart       %s  %s", renderBar(1.0, 28), formatBytes(s.TotalRawBytes)),
-		fmt.Sprintf("  With agy-dart          %s  %s", renderBar(ratio, 28), formatBytes(s.TotalReturnedBytes)),
+		fmt.Sprintf("  Without agy-dart       %s  %s", renderBar(1.0), formatBytes(s.TotalRawBytes)),
+		fmt.Sprintf("  With agy-dart          %s  %s", renderBar(ratio), formatBytes(s.TotalReturnedBytes)),
 		strings.Repeat("─", 80),
 	)
 	return strings.Join(lines, "\n")
 }
 
-func renderBar(ratio float64, width int) string {
-	if ratio < 0 {
-		ratio = 0
-	}
-	if ratio > 1 {
-		ratio = 1
-	}
-	filled := int(math.Round(ratio * float64(width)))
-	if filled > width {
-		filled = width
-	}
+func renderBar(ratio float64) string {
+	const width = 28
+	ratio = max(0, min(1, ratio))
+	filled := int(math.Round(ratio * width))
 	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 }
 

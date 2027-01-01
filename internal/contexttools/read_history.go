@@ -220,11 +220,6 @@ type rhDeliveredItem struct {
 	contentLabel string
 	kind         string
 	body         string
-	paths        []string
-	noOccurrence bool
-	timeMs       int64
-	step         int
-	hasStep      bool
 }
 
 func rhSha256Hex(parts ...[]byte) string {

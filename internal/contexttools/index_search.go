@@ -581,7 +581,7 @@ func (d Deps) indexDirectory(
 			fields = append(fields, stablejson.Field{Key: "truncatedByBytes", Value: true})
 		}
 		if truncatedByMaxFiles || truncatedByBytes {
-			if oversized := topOversizedDirs(dirStats, maxOversizedDirsOut); len(oversized) > 0 {
+			if oversized := topOversizedDirs(dirStats); len(oversized) > 0 {
 				fields = append(fields, stablejson.Field{Key: "oversizedDirs", Value: oversized})
 			}
 		}
@@ -797,19 +797,13 @@ func (d Deps) callSearch(ctx context.Context, c mcp.Call) mcp.Reply {
 		around := 0
 		if args.ContextChunks != nil {
 			around = *args.ContextChunks
-			if around < 0 {
-				around = 0
-			}
-			if around > 3 {
-				around = 3
-			}
 		}
 
 		var win *store.ChunkWindowResult
 		includeDefault := !d.DisableDefaultBrainRoots && os.Getenv("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS") != "1"
 		if isReadHistorySource {
 			if directConvID != "" {
-				win, _ = expandReadHistoryWindow(db, directConvID, string(cr.Logical()), sourceID, *args.Ord, around, d.BrainRoots, includeDefault)
+				win = expandReadHistoryWindow(db, directConvID, string(cr.Logical()), sourceID, *args.Ord, around, d.BrainRoots, includeDefault)
 			}
 		} else if isInstructionSource {
 			if src := d.instructionSource(directConvID, string(cr.Logical()), sourceID, includeDefault); src != nil {
@@ -1361,7 +1355,7 @@ func (d Deps) jitIndexTargets(
 	}
 
 	if anyDirTruncated {
-		oversized = topOversizedDirs(dirStats, maxOversizedDirsOut)
+		oversized = topOversizedDirs(dirStats)
 	}
 	return sourceIDs, oversized, indexedFresh, nil
 }
@@ -1502,14 +1496,7 @@ func clampScanDepth(depthArg *int) int {
 	if depthArg == nil {
 		return defaultScanDepth
 	}
-	d := *depthArg
-	if d < 0 {
-		return 0
-	}
-	if d > maxIndexDepth {
-		return maxIndexDepth
-	}
-	return d
+	return max(0, min(*depthArg, maxIndexDepth))
 }
 
 func recordDirStat(stats map[string]*dirOversizeEntry, relPosix string, size int64) {
@@ -1526,8 +1513,8 @@ func recordDirStat(stats map[string]*dirOversizeEntry, relPosix string, size int
 	ent.Bytes += size
 }
 
-func topOversizedDirs(stats map[string]*dirOversizeEntry, limit int) []dirOversizeEntry {
-	if len(stats) == 0 || limit <= 0 {
+func topOversizedDirs(stats map[string]*dirOversizeEntry) []dirOversizeEntry {
+	if len(stats) == 0 {
 		return nil
 	}
 	out := make([]dirOversizeEntry, 0, len(stats))
@@ -1543,20 +1530,7 @@ func topOversizedDirs(stats map[string]*dirOversizeEntry, limit int) []dirOversi
 		}
 		return out[i].Dir < out[j].Dir
 	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out
-}
-
-func matchesAnyQuery(text string, queries []string) bool {
-	lower := strings.ToLower(text)
-	for _, q := range queries {
-		if strings.Contains(lower, strings.ToLower(q)) {
-			return true
-		}
-	}
-	return false
+	return out[:min(len(out), maxOversizedDirsOut)]
 }
 
 func isUnsafeBroadDir(realDir pathutil.Abs, home string) bool {

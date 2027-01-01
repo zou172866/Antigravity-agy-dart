@@ -529,29 +529,19 @@ type HandoffBriefDTO struct {
 	Truncated       bool                    `json:"truncated"`
 }
 
+// nonNilSlice ensures empty lists encode as [] in dashboard responses.
+func nonNilSlice[T any](values []T) []T {
+	if values == nil {
+		return []T{}
+	}
+	return values
+}
+
 func handoffBriefFromDomain(b handoff.Brief) HandoffBriefDTO {
 	cp := store.RedactSessionCheckpoint(b.Checkpoint)
-	if cp.ModifiedFiles == nil {
-		cp.ModifiedFiles = []string{}
-	}
-	sources := b.RecentSources
-	if sources == nil {
-		sources = []store.SourceSummary{}
-	}
-	constraints := b.UserConstraints
-	if constraints == nil {
-		constraints = []string{}
-	}
-	tasks := b.OpenTasks
-	if tasks == nil {
-		tasks = []string{}
-	}
+	cp.ModifiedFiles = nonNilSlice(cp.ModifiedFiles)
 	var stall *HandoffStallContextDTO
 	if b.StallContext != nil {
-		tips := b.StallContext.Tips
-		if tips == nil {
-			tips = []string{}
-		}
 		stall = &HandoffStallContextDTO{
 			Severity:          b.StallContext.Severity,
 			Phase:             b.StallContext.Phase,
@@ -566,7 +556,7 @@ func handoffBriefFromDomain(b handoff.Brief) HandoffBriefDTO {
 			LastCompletedTool: b.StallContext.LastCompletedTool,
 			ActiveToolSummary: b.StallContext.ActiveToolSummary,
 			LastUserInput:     b.StallContext.LastUserInput,
-			Tips:              tips,
+			Tips:              nonNilSlice(b.StallContext.Tips),
 		}
 	}
 	return HandoffBriefDTO{
@@ -576,9 +566,9 @@ func handoffBriefFromDomain(b handoff.Brief) HandoffBriefDTO {
 		GitDiffStat:     b.GitDiffStat,
 		StallContext:    stall,
 		Checkpoint:      cp,
-		RecentSources:   sources,
-		UserConstraints: constraints,
-		OpenTasks:       tasks,
+		RecentSources:   nonNilSlice(b.RecentSources),
+		UserConstraints: nonNilSlice(b.UserConstraints),
+		OpenTasks:       nonNilSlice(b.OpenTasks),
 		Summary:         b.Summary,
 		Markdown:        b.Markdown,
 		RedactedSecrets: b.RedactedSecrets,

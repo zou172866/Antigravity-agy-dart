@@ -468,10 +468,7 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 	}
 	rawLines := strings.Split(normalized, "\n")
 	n := len(rawLines)
-	minLines := safeMinLineCount
-	if prod := safeMinBlock * safeMinBlockCount; prod < minLines {
-		minLines = prod
-	}
+	minLines := min(safeMinLineCount, safeMinBlock*safeMinBlockCount)
 	if n < minLines {
 		return empty
 	}
@@ -480,7 +477,6 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 	normIDs := make([]uint32, n)
 	idMap := make(map[string]uint32, n/4+16)
 	idFreq := make([]int, 1, n/4+16)
-	nextID := uint32(1)
 
 	for i, raw := range rawLines {
 		total := (hasTestTotalPrefix(raw) && testTotalLineRE.MatchString(raw)) || IsTapDirectiveResultLine(raw)
@@ -490,8 +486,7 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 		if norm != "" {
 			id, ok := idMap[norm]
 			if !ok {
-				id = nextID
-				nextID++
+				id = uint32(len(idFreq))
 				idMap[norm] = id
 				idFreq = append(idFreq, 0)
 			}
@@ -516,10 +511,7 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 	blockSuppressedOccurrences := 0
 	blockSuppressedLines := 0
 
-	type blockKey struct {
-		n   uint8
-		ids [safeMaxBlock]uint32
-	}
+	type blockKey [safeMaxBlock]uint32
 	type blockBucket struct {
 		starts  []int
 		lastEnd int
@@ -543,7 +535,6 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 				valid := true
 				nonEmptyCount := 0
 				var key blockKey
-				key.n = uint8(L)
 				for j := 0; j < L; j++ {
 					idx := i + j
 					if blockAction[idx] != 0 || isTotal[idx] {
@@ -558,7 +549,7 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 						}
 						nonEmptyCount++
 					}
-					key.ids[j] = id
+					key[j] = id
 				}
 				if !valid || nonEmptyCount < 2 {
 					continue
@@ -687,55 +678,42 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 
 	// Pass 2: Non-contiguous single-line template clustering (occurrences >= safeMinLineCount)
 	tplBuckets := make(map[uint32][]int)
-	var tplOrder []uint32
 	for i, item := range stage1 {
 		if item.locked || item.isTotal || item.normID == 0 || idFreq[item.normID] < safeMinLineCount {
 			continue
-		}
-		if _, exists := tplBuckets[item.normID]; !exists {
-			tplOrder = append(tplOrder, item.normID)
 		}
 		tplBuckets[item.normID] = append(tplBuckets[item.normID], i)
 	}
 
 	suppressIdx := make([]bool, len(stage1))
-	insertAfter := make(map[int][]string)
-	insertBefore := make(map[int][]string)
+	insertAfter := make(map[int]string)
+	insertBefore := make(map[int]string)
 	lineGroupsFolded := 0
 	singleLinesSuppressed := 0
 
-	for _, key := range tplOrder {
-		idxs := tplBuckets[key]
+	// Buckets have disjoint indices. The final pass emits markers in line order.
+	for _, idxs := range tplBuckets {
 		if len(idxs) < safeMinLineCount {
 			continue
 		}
 		firstIdx := idxs[0]
 		lastIdx := idxs[len(idxs)-1]
 		keepLast := stage1[lastIdx].raw != stage1[firstIdx].raw
-		keptCount := 1
+		folded := idxs[1:]
 		if keepLast {
-			keptCount = 2
+			folded = folded[:len(folded)-1]
 		}
-		foldedInGroup := len(idxs) - keptCount
-		if foldedInGroup <= 0 {
-			continue
-		}
-
-		for k := 1; k < len(idxs); k++ {
-			idx := idxs[k]
-			if keepLast && idx == lastIdx {
-				continue
-			}
+		for _, idx := range folded {
 			suppressIdx[idx] = true
 		}
-		marker := fmt.Sprintf("... [×%d similar lines folded]", foldedInGroup)
+		marker := fmt.Sprintf("... [×%d similar lines folded]", len(folded))
 		if keepLast {
-			insertBefore[lastIdx] = append(insertBefore[lastIdx], marker)
+			insertBefore[lastIdx] = marker
 		} else {
-			insertAfter[firstIdx] = append(insertAfter[firstIdx], marker)
+			insertAfter[firstIdx] = marker
 		}
 		lineGroupsFolded++
-		singleLinesSuppressed += foldedInGroup
+		singleLinesSuppressed += len(folded)
 	}
 
 	totalFoldedItems := blockSuppressedOccurrences + singleLinesSuppressed
@@ -752,14 +730,14 @@ func CollapseRepetitiveLogTemplates(text string) TemplateFoldResult {
 			continue
 		}
 		if hasBefore {
-			if pre := insertBefore[i]; len(pre) > 0 {
-				outLines = append(outLines, pre...)
+			if pre, ok := insertBefore[i]; ok {
+				outLines = append(outLines, pre)
 			}
 		}
 		outLines = append(outLines, item.raw)
 		if hasAfter {
-			if post := insertAfter[i]; len(post) > 0 {
-				outLines = append(outLines, post...)
+			if post, ok := insertAfter[i]; ok {
+				outLines = append(outLines, post)
 			}
 		}
 	}

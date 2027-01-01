@@ -167,46 +167,11 @@ func parseMarkdownFence(line string) (marker, rest string, ok bool) {
 }
 
 func isMarkdownContent(text, label string) bool {
-	ext, base := extractLabelExtAndBase(label)
-	if mdExtRE.MatchString(ext) {
-		return true
-	}
-	if _, ok := nonMDExtMap[ext]; ok {
-		return false
-	}
-	if _, ok := nonMDBaseMap[base]; ok {
-		return false
-	}
-	if strings.HasPrefix(base, "dockerfile.") || strings.HasPrefix(base, "makefile.") {
-		return false
-	}
-
 	normalized := strings.TrimPrefix(strings.ReplaceAll(text, "\r\n", "\n"), "\xef\xbb\xbf")
-	lines := strings.Split(normalized, "\n")
-	return isMarkdownLines(lines)
-}
-
-func isMarkdownContentWithLines(lines []string, label string) bool {
-	ext, base := extractLabelExtAndBase(label)
-	if mdExtRE.MatchString(ext) {
-		return true
-	}
-	if _, ok := nonMDExtMap[ext]; ok {
-		return false
-	}
-	if _, ok := nonMDBaseMap[base]; ok {
-		return false
-	}
-	if strings.HasPrefix(base, "dockerfile.") || strings.HasPrefix(base, "makefile.") {
-		return false
-	}
-	return isMarkdownLines(lines)
+	return detectContentFormat(normalized, strings.Split(normalized, "\n"), label, nil) == fmtMarkdown
 }
 
 func isMarkdownLines(lines []string) bool {
-	if len(lines) == 0 {
-		return false
-	}
 	lineAt := func(idx int) string {
 		if idx == 0 {
 			return strings.TrimPrefix(lines[0], "\xef\xbb\xbf")
@@ -337,31 +302,17 @@ func isMarkdownLines(lines []string) bool {
 		}
 	}
 
-	if hasTabRecipe && hasYamlHeader {
-		return false
-	}
-	if kvSignals >= 2 {
-		return false
-	}
-	if headings >= 2 {
-		return true
-	}
-	if headings >= 1 && (hasCompleteFence || mdSignals >= 2) {
-		return true
-	}
-	return false
+	return headings >= 2 || (headings == 1 && (hasCompleteFence || mdSignals >= 2))
 }
 
 func detectContentFormat(text string, lines []string, label string, isMarkdown *bool) contentFormat {
-	if isMarkdown != nil {
-		if *isMarkdown {
-			return fmtMarkdown
-		}
-	} else if isMarkdownContentWithLines(lines, label) {
+	if isMarkdown != nil && *isMarkdown {
 		return fmtMarkdown
 	}
-
 	ext, base := extractLabelExtAndBase(label)
+	if isMarkdown == nil && mdExtRE.MatchString(ext) {
+		return fmtMarkdown
+	}
 	if f, ok := nonMDExtMap[ext]; ok {
 		return f
 	}
@@ -372,7 +323,10 @@ func detectContentFormat(text string, lines []string, label string, isMarkdown *
 		return fmtShell
 	}
 
-	// Content-based heuristics when label gives no extension.
+	// Content-based heuristics when the label gives no recognized format.
+	if isMarkdown == nil && isMarkdownLines(lines) {
+		return fmtMarkdown
+	}
 	head := text
 	if len(head) > 2048 {
 		head = head[:2048]
@@ -382,10 +336,7 @@ func detectContentFormat(text string, lines []string, label string, isMarkdown *
 		return fmtProse
 	}
 
-	firstLine := trimmedHead
-	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
-		firstLine = firstLine[:nl]
-	}
+	firstLine, _, _ := strings.Cut(trimmedHead, "\n")
 	if strings.HasPrefix(firstLine, "#!") {
 		fl := strings.ToLower(firstLine)
 		switch {
@@ -402,9 +353,10 @@ func detectContentFormat(text string, lines []string, label string, isMarkdown *
 	if strings.HasPrefix(trimmedHead, "diff --git ") || strings.HasPrefix(trimmedHead, "--- a/") {
 		return fmtDiff
 	}
-	if strings.HasPrefix(strings.ToLower(trimmedHead), "<!doctype html") ||
-		strings.HasPrefix(strings.ToLower(trimmedHead), "<html") ||
-		strings.HasPrefix(strings.ToLower(trimmedHead), "<?xml") {
+	lowerHead := strings.ToLower(trimmedHead)
+	if strings.HasPrefix(lowerHead, "<!doctype html") ||
+		strings.HasPrefix(lowerHead, "<html") ||
+		strings.HasPrefix(lowerHead, "<?xml") {
 		return fmtHTMLXML
 	}
 	if logEntryStartRE.MatchString(trimmedHead) {
@@ -1250,180 +1202,94 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 }
 
 func chunkRubyLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
 	var stack []string
-
-	flush := func(endLine int, sc string) {
-		if len(cur) == 0 {
-			return
-		}
-		if sc == "" && len(stack) > 0 {
-			sc = strings.Join(stack, " > ")
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     sc,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if m := rubyClassModRE.FindStringSubmatch(trimmed); len(m) == 2 {
 			stack = append(stack, m[1])
 		} else if m := rubyDefRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum-1, "")
+			if c.size >= maxBytes/2 {
+				c.flush(i, strings.Join(stack, " > "))
 			}
 			stack = append(stack, "def "+m[1])
 		}
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
+		c.size += len(line) + 1
 		if trimmed == "end" && len(stack) > 0 {
-			closing := strings.Join(stack, " > ")
-			stack = stack[:len(stack)-1]
-			if len(stack) <= 1 && curBytes >= maxBytes/4 {
-				flush(lineNum, closing)
-				curStart = lineNum + 1
+			if len(stack) <= 2 && c.size >= maxBytes/4 {
+				c.flush(i+1, strings.Join(stack, " > "))
 			}
-		} else if trimmed == "" && curBytes >= maxBytes {
-			flush(lineNum, "")
-			curStart = lineNum + 1
+			stack = stack[:len(stack)-1]
+		} else if trimmed == "" && c.size >= maxBytes {
+			c.flush(i+1, strings.Join(stack, " > "))
 		}
 	}
-	flush(len(lines), "")
-	return chunks
+	c.flush(len(lines), strings.Join(stack, " > "))
+	return c.chunks
 }
 
 func chunkShellLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curScope := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	scope := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-
-		if m := shellFnRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/4 {
-				flush(lineNum - 1)
+		fn := shellFnRE.FindStringSubmatch(trimmed)
+		if fn == nil {
+			fn = shellFnKwRE.FindStringSubmatch(trimmed)
+		}
+		if len(fn) == 2 {
+			if c.size >= maxBytes/4 {
+				c.flush(i, scope)
 			}
-			curScope = "function " + m[1]
-		} else if m := shellFnKwRE.FindStringSubmatch(trimmed); len(m) == 2 {
-			if len(cur) > 0 && curBytes >= maxBytes/4 {
-				flush(lineNum - 1)
-			}
-			curScope = "function " + m[1]
+			scope = "function " + fn[1]
 		} else if m := dockerfileStageRE.FindStringSubmatch(trimmed); len(m) >= 2 {
-			if len(cur) > 0 {
-				flush(lineNum - 1)
-			}
+			c.flush(i, scope)
 			if len(m) >= 3 && m[2] != "" {
-				curScope = "FROM " + m[1] + " AS " + m[2]
+				scope = "FROM " + m[1] + " AS " + m[2]
 			} else {
-				curScope = "FROM " + m[1]
+				scope = "FROM " + m[1]
 			}
 		} else if makefileTargetRE.MatchString(trimmed) && !strings.HasPrefix(line, "\t") {
-			if len(cur) > 0 && curBytes >= maxBytes/2 {
-				flush(lineNum - 1)
+			if c.size >= maxBytes/2 {
+				c.flush(i, scope)
 			}
 			target := strings.TrimSuffix(strings.Fields(trimmed)[0], ":")
-			curScope = "target " + target
+			scope = "target " + target
 		}
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
-		if trimmed == "}" || (trimmed == "" && curBytes >= maxBytes) {
-			flush(lineNum)
-			curStart = lineNum + 1
-			curScope = ""
+		c.size += len(line) + 1
+		if trimmed == "}" || (trimmed == "" && c.size >= maxBytes) {
+			c.flush(i+1, scope)
+			scope = ""
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), scope)
+	return c.chunks
 }
 
 func chunkSQLLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	curStart := 1
-	curBytes := 0
-	curStmt := ""
-
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curStmt,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-		curStmt = ""
-	}
-
-	for idx, line := range lines {
-		lineNum := idx + 1
+	c := lineChunker{lines: lines}
+	stmt := ""
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-
-		if curStmt == "" && trimmed != "" && !strings.HasPrefix(trimmed, "--") && !strings.HasPrefix(trimmed, "/*") {
+		if stmt == "" && trimmed != "" && !strings.HasPrefix(trimmed, "--") && !strings.HasPrefix(trimmed, "/*") {
 			if m := sqlStmtRE.FindStringSubmatch(trimmed); len(m) >= 2 {
-				stmt := strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))
+				stmt = strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))
 				if len(m) >= 3 && m[2] != "" {
 					stmt += " " + m[2]
 				}
-				curStmt = stmt
 			}
 		}
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
+		c.size += len(line) + 1
 		if strings.HasSuffix(trimmed, ";") || strings.EqualFold(trimmed, "GO") {
-			if curStmt != "" || curBytes >= maxBytes/2 {
-				flush(lineNum)
-				curStart = lineNum + 1
+			if stmt != "" || c.size >= maxBytes/2 {
+				c.flush(i+1, stmt)
+				stmt = ""
 			}
 		}
 	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), stmt)
+	return c.chunks
 }

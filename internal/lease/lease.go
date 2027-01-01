@@ -2,6 +2,7 @@ package lease
 
 import (
 	"agy-dart/internal/lazyre"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -314,12 +315,9 @@ func ClassifyTool(name string, args ToolArgs) ToolClass {
 func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolClass {
 	effectiveName := strings.TrimSpace(name)
 	effectiveArgs := args
-	if effectiveArgs == nil {
-		effectiveArgs = ToolArgs{}
-	}
 
-	rawBare := ExtractBareToolName(effectiveName)
-	wasCallMcpTool := rawBare == "call_mcp_tool"
+	bare := ExtractBareToolName(effectiveName)
+	wasCallMcpTool := bare == "call_mcp_tool"
 	if wasCallMcpTool {
 		mcpTool := unwrapQuoted(argStr(effectiveArgs, "ToolName", "toolName"))
 		mcpServer := unwrapQuoted(argStr(effectiveArgs, "ServerName", "serverName"))
@@ -332,6 +330,7 @@ func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolC
 		default:
 			effectiveName = "call_mcp_tool"
 		}
+		bare = ExtractBareToolName(effectiveName)
 	}
 
 	colonIdx := strings.LastIndex(effectiveName, ":")
@@ -342,8 +341,6 @@ func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolC
 	isNamespacedMcp := wasCallMcpTool ||
 		strings.HasPrefix(strings.ToLower(effectiveName), "mcp_") ||
 		(colonIdx > 0 && !hostNamespaceRE.MatchString(colonPrefix))
-
-	bare := ExtractBareToolName(effectiveName)
 
 	if !isNamespacedMcp && bare == "run_command" {
 		cmd := argStr(effectiveArgs, "CommandLine", "commandLine", "command")
@@ -374,14 +371,7 @@ func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolC
 	isSwarmBg := strings.EqualFold(bare, "swarm") && swarmBgActionRE.MatchString(action)
 	if isSwarmBg || subagentToolRE.MatchString(bare) || subagentSuffixRE.MatchString(bare) {
 		desc := argStr(effectiveArgs, "TaskId", "taskId", "Prompt", "prompt", "description", "workflow", "name", "code", "Action", "action")
-		outName := bare
-		if outName == "" {
-			outName = effectiveName
-		}
-		if outName == "" {
-			outName = "subagent"
-		}
-		return makeToolClass(outName, "subagent", true, flattenText(desc, 140))
+		return makeToolClass(bare, "subagent", true, flattenText(desc, 140))
 	}
 
 	if bare == "apply_edits" {
@@ -398,12 +388,9 @@ func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolC
 	if longMcpToolRE.MatchString(bare) {
 		var desc string
 		if bare == "ctx_execute" {
-			desc = argStr(effectiveArgs, "intent", "summary", "description")
+			desc = argStr(effectiveArgs, "intent", "summary", "description", "file")
 		} else {
-			desc = argStr(effectiveArgs, "intent")
-		}
-		if desc == "" {
-			desc = argStr(effectiveArgs, "file")
+			desc = argStr(effectiveArgs, "intent", "file")
 		}
 		if desc == "" {
 			desc = formatCommandsSummary(effectiveArgs["commands"])
@@ -420,13 +407,7 @@ func ClassifyToolWithBypass(name string, args ToolArgs, asyncBypassMs int) ToolC
 	if isMcpTool {
 		kind = "mcp"
 	}
-	outName := bare
-	if outName == "" {
-		outName = effectiveName
-	}
-	if outName == "" {
-		outName = "tool"
-	}
+	outName := cmp.Or(bare, effectiveName, "tool")
 	return makeToolClass(outName, kind, false, flattenText(fallbackDesc, 140))
 }
 
@@ -445,7 +426,7 @@ func makeToolClass(name, kind string, isBg bool, summary string) ToolClass {
 }
 
 func Transition(old Lease, ev Event, nowMs int64) (Lease, bool) {
-	next := cloneLease(old)
+	next := nextLease(old)
 	if next.V == 0 {
 		next.V = 1
 	}
@@ -573,28 +554,9 @@ func transitionPreToolUse(old, next Lease, ev PreToolUse, nowMs int64) (Lease, b
 
 	switch {
 	case preserveLowerTierParallel:
-		next.Phase = old.Phase
-		next.Subphase = old.Subphase
-		next.ActiveTool = old.ActiveTool
-		next.ActiveToolKind = old.ActiveToolKind
-		next.ActiveToolSummary = old.ActiveToolSummary
-		next.ActiveToolCallID = old.ActiveToolCallID
 		next.PendingSlowCalls = recentPendingSlow
-		next.PhaseChangedTs = old.PhaseChangedTs
 	case len(otherSlowOnDeny) > 0:
-		keep := pickSlowCall(otherSlowOnDeny, old.ActiveToolCallID)
-		next.Phase = ToolRunning
-		next.Subphase = orDefault(keep.Subphase, "sync_cmd")
-		next.ActiveTool = keep.ActiveTool
-		next.ActiveToolKind = keep.ActiveToolKind
-		next.ActiveToolSummary = keep.ActiveToolSummary
-		next.ActiveToolCallID = keep.ID
-		next.PendingSlowCalls = otherSlowOnDeny
-		if keep.PhaseChangedTs > 0 {
-			next.PhaseChangedTs = keep.PhaseChangedTs
-		} else {
-			next.PhaseChangedTs = old.PhaseChangedTs
-		}
+		resumeSlowTool(&next, otherSlowOnDeny, "sync_cmd")
 	case !ev.Allowed:
 		next.Phase = LLMInflight
 		next.Subphase = DeriveLLMSubphase(next.ContextTokens, next.MediaCount, next.IsCompactCmd, next.Model)
@@ -606,7 +568,6 @@ func transitionPreToolUse(old, next Lease, ev PreToolUse, nowMs int64) (Lease, b
 		if ev.Tool.IsBackground {
 			next.Phase = SubagentBG
 			next.Subphase = truncStr(ev.Tool.Kind, 48)
-			next.PendingSlowCalls = []SlowCall{}
 		} else {
 			next.Phase = ToolRunning
 			if ev.Tool.Kind == "sync_cmd" || ev.Tool.Kind == "mcp_long" {
@@ -628,8 +589,6 @@ func transitionPreToolUse(old, next Lease, ev PreToolUse, nowMs int64) (Lease, b
 					filtered = filtered[len(filtered)-MaxPendingSlowCalls:]
 				}
 				next.PendingSlowCalls = filtered
-			} else {
-				next.PendingSlowCalls = []SlowCall{}
 			}
 		}
 		if old.StartedTs == 0 || old.Phase == Idle {
@@ -703,11 +662,7 @@ func transitionPostToolUse(old, next Lease, ev PostToolUse, nowMs int64) (Lease,
 		return old, false
 	}
 
-	completedTool := ev.Tool.Name
-	if completedTool == "" {
-		completedTool = old.ActiveTool
-	}
-	next.LastCompletedTool = truncStr(completedTool, 80)
+	next.LastCompletedTool = truncStr(cmp.Or(ev.Tool.Name, old.ActiveTool), 80)
 	next.LastCompletedToolTs = nowMs
 	next.IdleAnchorTs = nowMs
 
@@ -729,31 +684,11 @@ func transitionPostToolUse(old, next Lease, ev PostToolUse, nowMs int64) (Lease,
 			next.ActiveToolSummary = flattenText(ev.Tool.Summary, 180)
 		}
 		next.ActiveToolCallID = toolCallID
-		next.PendingSlowCalls = []SlowCall{}
 		next.PhaseChangedTs = nowMs
 	case preserveByPendingID:
-		keep := pickSlowCall(remainingPendingSlow, old.ActiveToolCallID)
-		next.Phase = ToolRunning
-		next.Subphase = orDefault(keep.Subphase, orDefault(old.Subphase, "sync_cmd"))
-		next.ActiveTool = keep.ActiveTool
-		next.ActiveToolKind = keep.ActiveToolKind
-		next.ActiveToolSummary = keep.ActiveToolSummary
-		next.ActiveToolCallID = keep.ID
-		next.PendingSlowCalls = remainingPendingSlow
-		if keep.PhaseChangedTs > 0 {
-			next.PhaseChangedTs = keep.PhaseChangedTs
-		} else {
-			next.PhaseChangedTs = old.PhaseChangedTs
-		}
+		resumeSlowTool(&next, remainingPendingSlow, cmp.Or(old.Subphase, "sync_cmd"))
 	case preserveExistingSlowTool:
-		next.Phase = old.Phase
-		next.Subphase = old.Subphase
-		next.ActiveTool = old.ActiveTool
-		next.ActiveToolKind = old.ActiveToolKind
-		next.ActiveToolSummary = old.ActiveToolSummary
-		next.ActiveToolCallID = old.ActiveToolCallID
 		next.PendingSlowCalls = remainingPendingSlow
-		next.PhaseChangedTs = old.PhaseChangedTs
 	default:
 		next.Phase = LLMInflight
 		next.Subphase = DeriveLLMSubphase(next.ContextTokens, next.MediaCount, next.IsCompactCmd, next.Model)
@@ -830,9 +765,9 @@ func transitionSidecarHeal(old, next Lease, ev SidecarHeal, nowMs int64) (Lease,
 		return old, false
 	}
 	next.Phase = Idle
-	next.Subphase = orDefault(ev.Subphase, "self_healed")
+	next.Subphase = cmp.Or(ev.Subphase, "self_healed")
 	clearActiveTool(&next)
-	next.StopReason = flattenText(orDefault(ev.StopReason, "transcript_terminal_self_heal"), 120)
+	next.StopReason = flattenText(cmp.Or(ev.StopReason, "transcript_terminal_self_heal"), 120)
 	if ev.TranscriptPath != "" {
 		next.TranscriptPath = truncStr(ev.TranscriptPath, 512)
 	}
@@ -873,7 +808,7 @@ func transitionStaleRetire(old, next Lease, ev StaleRetire, nowMs int64) (Lease,
 	clearActiveTool(&next)
 	next.TranscriptSize = 0
 	next.TranscriptMtimeMs = 0
-	next.StopReason = flattenText(orDefault(ev.Cause, "stale_lease_expired"), 120)
+	next.StopReason = flattenText(cmp.Or(ev.Cause, "stale_lease_expired"), 120)
 	next.PhaseChangedTs = nowMs
 	next.UpdatedTs = nowMs
 	next.LastHeartbeatTs = nowMs
@@ -948,10 +883,10 @@ func extractLivePendingSlowCalls(l Lease, nowMs, maxAgeMs int64) []SlowCall {
 		if _, exists := byID[l.ActiveToolCallID]; !exists {
 			upsert(SlowCall{
 				ID:                l.ActiveToolCallID,
-				ActiveTool:        orDefault(l.ActiveTool, "run_command"),
+				ActiveTool:        cmp.Or(l.ActiveTool, "run_command"),
 				ActiveToolKind:    l.ActiveToolKind,
 				ActiveToolSummary: l.ActiveToolSummary,
-				Subphase:          orDefault(l.Subphase, "sync_cmd"),
+				Subphase:          cmp.Or(l.Subphase, "sync_cmd"),
 				PhaseChangedTs:    l.PhaseChangedTs,
 			})
 		}
@@ -976,13 +911,23 @@ func filterSlowCallsExcluding(calls []SlowCall, excludeID string) []SlowCall {
 	return out
 }
 
-func pickSlowCall(calls []SlowCall, preferID string) SlowCall {
+// resumeSlowTool restores a nonempty list from extractLivePendingSlowCalls.
+func resumeSlowTool(next *Lease, calls []SlowCall, fallbackSubphase string) {
+	keep := calls[len(calls)-1]
 	for _, c := range calls {
-		if c.ID == preferID {
-			return c
+		if c.ID == next.ActiveToolCallID {
+			keep = c
+			break
 		}
 	}
-	return calls[len(calls)-1]
+	next.Phase = ToolRunning
+	next.Subphase = cmp.Or(keep.Subphase, fallbackSubphase)
+	next.ActiveTool = keep.ActiveTool
+	next.ActiveToolKind = keep.ActiveToolKind
+	next.ActiveToolSummary = keep.ActiveToolSummary
+	next.ActiveToolCallID = keep.ID
+	next.PendingSlowCalls = calls
+	next.PhaseChangedTs = keep.PhaseChangedTs
 }
 
 func clearActiveTool(l *Lease) {
@@ -1004,7 +949,7 @@ func stampHeartbeat(l *Lease, prevHb, nowMs int64, hookEvent string) {
 	l.AckedUntilTs = 0
 }
 
-func cloneLease(l Lease) Lease {
+func nextLease(l Lease) Lease {
 	cp := l
 	if l.InvocationNum != nil {
 		v := *l.InvocationNum
@@ -1014,12 +959,8 @@ func cloneLease(l Lease) Lease {
 		v := *l.InitialNumSteps
 		cp.InitialNumSteps = &v
 	}
-	if l.PendingSlowCalls != nil {
-		cp.PendingSlowCalls = make([]SlowCall, len(l.PendingSlowCalls))
-		copy(cp.PendingSlowCalls, l.PendingSlowCalls)
-	} else {
-		cp.PendingSlowCalls = []SlowCall{}
-	}
+	// Each transition rebuilds pending calls from the live entries in the old lease.
+	cp.PendingSlowCalls = []SlowCall{}
 	return cp
 }
 
@@ -1037,9 +978,6 @@ func unwrapQuoted(s string) string {
 
 func parseArgsObj(vals ...any) ToolArgs {
 	for _, v := range vals {
-		if v == nil {
-			continue
-		}
 		if m, ok := v.(ToolArgs); ok && m != nil {
 			return m
 		}
@@ -1058,12 +996,9 @@ func parseArgsObj(vals ...any) ToolArgs {
 
 func argStr(args ToolArgs, keys ...string) string {
 	for _, k := range keys {
-		if v, ok := args[k]; ok && v != nil {
-			if s, ok := v.(string); ok {
-				if t := strings.TrimSpace(s); t != "" {
-					return t
-				}
-			}
+		s, _ := args[k].(string)
+		if t := strings.TrimSpace(s); t != "" {
+			return t
 		}
 	}
 	return ""
@@ -1080,11 +1015,7 @@ func argBool(args ToolArgs, keys ...string) bool {
 
 func argInt(args ToolArgs, keys ...string) (int, bool) {
 	for _, k := range keys {
-		v, exists := args[k]
-		if !exists || v == nil {
-			continue
-		}
-		switch tv := v.(type) {
+		switch tv := args[k].(type) {
 		case int:
 			return tv, true
 		case int64:
@@ -1140,14 +1071,7 @@ func flattenText(raw string, maxBytes int) string {
 	b.Grow(len(raw))
 	prevSpace := false
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			if !prevSpace {
-				b.WriteByte(' ')
-				prevSpace = true
-			}
-			continue
-		}
-		if r == ' ' {
+		if r <= ' ' || r == 0x7f {
 			if !prevSpace {
 				b.WriteByte(' ')
 				prevSpace = true
@@ -1179,23 +1103,6 @@ func truncStr(s string, maxBytes int) string {
 		cut = i
 	}
 	return s[:cut]
-}
-
-func orDefault(s, def string) string {
-	if s != "" {
-		return s
-	}
-	return def
-}
-
-func max64(vals ...int64) int64 {
-	var m int64
-	for _, v := range vals {
-		if v > m {
-			m = v
-		}
-	}
-	return m
 }
 
 func (s SlowCall) String() string {

@@ -3,6 +3,7 @@ package outline
 import (
 	"agy-dart/internal/lazyre"
 	"agy-dart/internal/utf8cap"
+	"cmp"
 	"fmt"
 	"regexp"
 	"sort"
@@ -23,12 +24,7 @@ var (
 
 func scanShellLine(line string, st *shellScanState) (code string, oB, cB, oP, cP int, wasInQuoteOrHD bool) {
 	if len(st.heredocs) > 0 {
-		cur := st.heredocs[0]
-		cand := strings.TrimRight(line, " \t\r")
-		if cur.indented {
-			cand = strings.TrimSpace(line)
-		}
-		if cand == cur.delim {
+		if st.heredocs[0].endsAt(line) {
 			st.heredocs = st.heredocs[1:]
 		}
 		return "", 0, 0, 0, 0, true
@@ -103,22 +99,10 @@ func scanShellLine(line string, st *shellScanState) (code string, oB, cB, oP, cP
 			}
 			end := min(len(line), i+128)
 			if hm := shellHeredocRE.FindStringSubmatch(line[i:end]); hm != nil {
-				delim := hm[2]
-				if delim == "" {
-					delim = hm[3]
-				}
-				if delim == "" {
-					delim = hm[4]
-				}
-				if delim != "" {
-					st.heredocs = append(st.heredocs, struct {
-						delim    string
-						indented bool
-					}{delim: delim, indented: hm[1] == "-"})
-					b.WriteString("<<")
-					i += len(hm[0])
-					continue
-				}
+				st.heredocs = append(st.heredocs, heredoc{delim: cmp.Or(hm[2], hm[3], hm[4]), indented: hm[1] == "-"})
+				b.WriteString("<<")
+				i += len(hm[0])
+				continue
 			}
 		}
 		b.WriteByte(ch)
@@ -181,10 +165,7 @@ func extractShell(lines []string) []Symbol {
 			continue
 		}
 		if m := shellSameFnRE.FindStringSubmatch(code); m != nil {
-			fnName := m[1]
-			if fnName == "" {
-				fnName = m[2]
-			}
+			fnName := cmp.Or(m[1], m[2])
 			if fnName != "" && !shellReserved[fnName] {
 				syms = append(syms, Symbol{
 					Kind:      "function",
@@ -196,10 +177,7 @@ func extractShell(lines []string) []Symbol {
 			}
 		}
 		if m := shellHeaderFnRE.FindStringSubmatch(code); m != nil {
-			fnName := m[1]
-			if fnName == "" {
-				fnName = m[2]
-			}
+			fnName := cmp.Or(m[1], m[2])
 			if fnName != "" && !shellReserved[fnName] {
 				for k := i + 1; k < len(lines) && k < i+5; k++ {
 					nt := strings.TrimSpace(lines[k])
@@ -637,17 +615,7 @@ func stripLeadingWSCols(line string, strip int) string {
 }
 
 func extractCommentLandmark(inner string) string {
-	isDecor := func(b byte) bool {
-		return strings.ContainsRune("=-*#:~ \t\r\n", rune(b))
-	}
-	s, e := 0, len(inner)
-	for s < e && isDecor(inner[s]) {
-		s++
-	}
-	for e > s && isDecor(inner[e-1]) {
-		e--
-	}
-	cleaned := inner[s:e]
+	cleaned := strings.Trim(inner, "=-*#:~ \t\r\n")
 	if len(cleaned) < 2 || len(cleaned) > 60 {
 		return ""
 	}
@@ -709,7 +677,7 @@ func parseHTMLAttrs(attrText string) (attrs map[string]string, vueSlot string) {
 						i++
 					}
 				} else if ch == '{' {
-					eb := findMatchingBrace(attrText, i, 2000)
+					eb := findMatchingBrace(attrText, i)
 					if eb >= 0 {
 						val = attrText[i : eb+1]
 						i = eb + 1
@@ -736,20 +704,17 @@ func parseHTMLAttrs(attrText string) (attrs map[string]string, vueSlot string) {
 	return attrs, vueSlot
 }
 
-func findMatchingBrace(text string, start, maxLookahead int) int {
-	lim := min(len(text), start+maxLookahead)
+const templateLookahead = 2000
+
+func findMatchingBrace(text string, start int) int {
+	lim := min(len(text), start+templateLookahead)
 	depth := 0
 	var q byte
-	esc := false
 	for i := start; i < lim; i++ {
 		ch := text[i]
-		if esc {
-			esc = false
-			continue
-		}
 		if q != 0 {
 			if ch == '\\' {
-				esc = true
+				i++ // skip the escaped byte
 			} else if ch == q {
 				q = 0
 			}
@@ -769,19 +734,14 @@ func findMatchingBrace(text string, start, maxLookahead int) int {
 	return -1
 }
 
-func findClosingMustache(text string, start, maxLookahead int) int {
-	lim := min(len(text), start+maxLookahead)
+func findClosingMustache(text string, start int) int {
+	lim := min(len(text), start+templateLookahead)
 	var q byte
-	esc := false
 	for i := start + 2; i+1 < lim; i++ {
 		ch := text[i]
-		if esc {
-			esc = false
-			continue
-		}
 		if q != 0 {
 			if ch == '\\' {
-				esc = true
+				i++ // skip the escaped byte
 			} else if ch == q {
 				q = 0
 			}
@@ -976,14 +936,11 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 	}
 
 	type openFrame struct {
-		lowerTag  string
-		startLine int
-		emitted   bool
-		symPtr    *Symbol
+		lowerTag string
+		emitted  bool
 	}
-
-	var roots []Symbol
 	var stack []openFrame
+	var roots []Symbol
 	tagCounts := make(map[string]int)
 
 	// Append helper that attaches to the nearest emitted ancestor on stack,
@@ -1013,35 +970,20 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		return symPath{rootIdx: parentPath.rootIdx, childIdx: cp}
 	}
 
-	type framePath struct {
-		lowerTag  string
-		startLine int
-		emitted   bool
-		path      symPath
-		hasPath   bool
-	}
-	var fStack []framePath
-	_ = stack
-
-	pushF := func(f framePath) {
-		fStack = append(fStack, f)
-		tagCounts[f.lowerTag]++
-		if f.emitted && f.hasPath {
-			emittedPaths = append(emittedPaths, f.path)
-		}
-	}
-	popF := func() framePath {
-		f := fStack[len(fStack)-1]
-		fStack = fStack[:len(fStack)-1]
+	closeFrame := func(endLine int) {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		if tagCounts[f.lowerTag] <= 1 {
 			delete(tagCounts, f.lowerTag)
 		} else {
 			tagCounts[f.lowerTag]--
 		}
-		if f.emitted && f.hasPath && len(emittedPaths) > 0 {
-			emittedPaths = emittedPaths[:len(emittedPaths)-1]
+		if f.emitted && len(emittedPaths) > 0 {
+			last := len(emittedPaths) - 1
+			p := resolvePtr(emittedPaths[last])
+			p.EndLine = max(p.EndLine, endLine)
+			emittedPaths = emittedPaths[:last]
 		}
-		return f
 	}
 
 	noCloseSingle, noCloseDouble := false, false
@@ -1061,7 +1003,7 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		if mode == "svelte" && !noCloseBrace {
 			if relBr := strings.IndexByte(text[i:lt], '{'); relBr >= 0 {
 				bp := i + relBr
-				if endBr := findMatchingBrace(text, bp, 2000); endBr >= 0 {
+				if endBr := findMatchingBrace(text, bp); endBr >= 0 {
 					i = endBr + 1
 					continue
 				}
@@ -1075,7 +1017,7 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		} else if mode == "vue" && !noCloseMustache {
 			if relM := strings.Index(text[i:lt], "{{"); relM >= 0 {
 				mp := i + relM
-				if endM := findClosingMustache(text, mp, 2000); endM >= 0 {
+				if endM := findClosingMustache(text, mp); endM >= 0 {
 					i = endM + 2
 					continue
 				}
@@ -1186,34 +1128,16 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 			}
 			closeLine := offsetToLineIdx(max(i, j-1)) + 1
 			if tagCounts[closeLower] > 0 {
-				matchIdx := -1
-				for s := len(fStack) - 1; s >= 0; s-- {
-					if fStack[s].lowerTag == closeLower {
-						matchIdx = s
-						break
+				for s := len(stack) - 1; s >= 0; s-- {
+					if stack[s].lowerTag != closeLower {
+						continue
 					}
-				}
-				if matchIdx >= 0 {
-					for s := len(fStack) - 1; s > matchIdx; s-- {
-						unc := popF()
-						if unc.emitted && unc.hasPath {
-							p := resolvePtr(unc.path)
-							end := unc.startLine
-							if closeLine > unc.startLine {
-								end = closeLine - 1
-							}
-							if end > p.EndLine {
-								p.EndLine = end
-							}
-						}
+					// Intervening tags close before this line, never before their opening tag ends.
+					for len(stack)-1 > s {
+						closeFrame(closeLine - 1)
 					}
-					matched := popF()
-					if matched.emitted && matched.hasPath {
-						p := resolvePtr(matched.path)
-						if closeLine > p.EndLine {
-							p.EndLine = closeLine
-						}
-					}
+					closeFrame(closeLine)
+					break
 				}
 			}
 			i = j
@@ -1476,26 +1400,17 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 			}
 		}
 		if !selfClosing && !isVoid {
-			pushF(framePath{
-				lowerTag:  lowerTag,
-				startLine: startLine,
-				emitted:   shouldEmit,
-				path:      sp,
-				hasPath:   shouldEmit,
-			})
+			stack = append(stack, openFrame{lowerTag: lowerTag, emitted: shouldEmit})
+			tagCounts[lowerTag]++
+			if shouldEmit {
+				emittedPaths = append(emittedPaths, sp)
+			}
 		}
 		i = gtPos + 1
 	}
 
-	eofLine := len(lines)
-	for len(fStack) > 0 {
-		f := popF()
-		if f.emitted && f.hasPath {
-			p := resolvePtr(f.path)
-			if eofLine > p.EndLine {
-				p.EndLine = eofLine
-			}
-		}
+	for len(stack) > 0 {
+		closeFrame(len(lines))
 	}
 	return roots
 }
@@ -1542,10 +1457,7 @@ func extractSwift(lines []string) []Symbol {
 				}
 				cCode := stripSwiftAttrs(lines[j])
 				if fm := swiftFuncRE.FindStringSubmatch(cCode); fm != nil {
-					name := fm[1]
-					if name == "" {
-						name = fm[2]
-					}
+					name := cmp.Or(fm[1], fm[2])
 					fEnd := findBraceEnd(lines, j)
 					if !hasBraceSoon(lines, j) {
 						fEnd = j + 1
@@ -1584,10 +1496,7 @@ func extractSwift(lines []string) []Symbol {
 			continue
 		}
 		if m := swiftFuncRE.FindStringSubmatch(code); m != nil {
-			name := m[1]
-			if name == "" {
-				name = m[2]
-			}
+			name := cmp.Or(m[1], m[2])
 			end := findBraceEnd(lines, i)
 			if !hasBraceSoon(lines, i) {
 				end = i + 1

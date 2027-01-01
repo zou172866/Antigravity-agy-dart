@@ -51,56 +51,6 @@ var cacheDiagFullRelPaths = [][]string{
 	{"transcript.jsonl"},
 }
 
-// LocateTranscriptForCacheDiag locates the richest available transcript for a conversation,
-// preferring transcript_full.jsonl and returning any sibling compact transcript.jsonl.
-func LocateTranscriptForCacheDiag(convID identity.ConvID, extraRoots ...pathutil.Abs) (primary pathutil.Abs, siblingCompact pathutil.Abs, err error) {
-	safeID := identity.SanitizeConvID(string(convID))
-	if safeID == "" {
-		return "", "", errors.New("transcript: invalid conversation id")
-	}
-	roots := buildBrainRoots(extraRoots)
-	for _, root := range roots {
-		realRoot, err := pathutil.Real(root)
-		if err != nil {
-			continue
-		}
-		convDir, err := pathutil.Resolve(string(realRoot), string(safeID))
-		if err != nil || !pathutil.Contains(realRoot, convDir) {
-			continue
-		}
-		realConv, err := pathutil.Real(convDir)
-		if err != nil || !pathutil.Contains(realRoot, realConv) {
-			continue
-		}
-		for _, segs := range cacheDiagFullRelPaths {
-			rel := filepath.Join(segs...)
-			cand, err := pathutil.Resolve(string(realConv), rel)
-			if err != nil || !pathutil.Contains(realConv, cand) {
-				continue
-			}
-			realCand, err := pathutil.Real(cand)
-			if err != nil || !pathutil.Contains(realConv, realCand) {
-				continue
-			}
-			st, err := os.Stat(string(realCand))
-			if err == nil && st.Mode().IsRegular() {
-				if filepath.Base(string(realCand)) == "transcript_full.jsonl" {
-					sibCand, err := pathutil.Resolve(filepath.Dir(string(realCand)), "transcript.jsonl")
-					if err == nil && pathutil.Contains(realConv, sibCand) {
-						if realSib, err := pathutil.Real(sibCand); err == nil && pathutil.Contains(realConv, realSib) {
-							if sst, err := os.Stat(string(realSib)); err == nil && sst.Mode().IsRegular() {
-								siblingCompact = realSib
-							}
-						}
-					}
-				}
-				return realCand, siblingCompact, nil
-			}
-		}
-	}
-	return "", "", os.ErrNotExist
-}
-
 // LocateTranscriptForCacheDiagWithEnv locates the richest transcript using an explicit home/env dir
 // so isolated tests never inspect the real ~/.gemini/ directory.
 func LocateTranscriptForCacheDiagWithEnv(convID identity.ConvID, homeDir, geminiEnvDir string) (primary pathutil.Abs, siblingCompact pathutil.Abs, err error) {
@@ -571,10 +521,10 @@ func RestoreTailReceipts(steps, tailSteps []StepRecord, compactSourceBytes int64
 	return restored
 }
 
-func readJSONLRecordsStream(path pathutil.Abs, compactOversized bool, maxLineBytes int) (records []StepRecord, totalLines int, dropped int, err error) {
+func readJSONLRecordsStream(path pathutil.Abs, compactOversized bool) (records []StepRecord, dropped int, err error) {
 	f, err := os.Open(string(path))
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
@@ -582,7 +532,6 @@ func readJSONLRecordsStream(path pathutil.Abs, compactOversized bool, maxLineByt
 	oversized := false
 	flush := func() {
 		if oversized {
-			totalLines++
 			stubRaw := json.RawMessage(`{"type":"GENERIC","_oversizedStub":true}`)
 			records = append(records, StepRecord{Raw: stubRaw, OversizedStub: true})
 			oversized = false
@@ -594,13 +543,11 @@ func readJSONLRecordsStream(path pathutil.Abs, compactOversized bool, maxLineByt
 		if len(trimmed) == 0 {
 			return
 		}
-		totalLines++
 		if trimmed[0] != '{' || !json.Valid(trimmed) {
 			dropped++
 			return
 		}
-		cp := make([]byte, len(trimmed))
-		copy(cp, trimmed)
+		cp := bytes.Clone(trimmed)
 		if compactOversized {
 			records = append(records, CompactOversizedStep(json.RawMessage(cp), compactOversizedDefaultChars))
 		} else {
@@ -609,24 +556,16 @@ func readJSONLRecordsStream(path pathutil.Abs, compactOversized bool, maxLineByt
 	}
 	for {
 		frag, readErr := r.ReadSlice('\n')
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			if !oversized {
-				if lineBuf.Len()+len(frag) > maxLineBytes {
-					oversized = true
-					lineBuf.Reset()
-				} else {
-					lineBuf.Write(frag)
-				}
-			}
-			continue
-		}
 		if len(frag) > 0 && !oversized {
-			if lineBuf.Len()+len(frag) > maxLineBytes {
+			if lineBuf.Len()+len(frag) > CacheDiagMaxLineBytes {
 				oversized = true
 				lineBuf.Reset()
 			} else {
 				lineBuf.Write(frag)
 			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
 		}
 		if readErr == nil {
 			flush()
@@ -636,9 +575,9 @@ func readJSONLRecordsStream(path pathutil.Abs, compactOversized bool, maxLineByt
 			flush()
 			break
 		}
-		return nil, 0, 0, readErr
+		return nil, 0, readErr
 	}
-	return records, totalLines, dropped, nil
+	return records, dropped, nil
 }
 
 // LoadTranscriptStepsForCacheDiag loads transcript steps using the upstream tiered strategy:
@@ -654,32 +593,31 @@ func LoadTranscriptStepsForCacheDiag(transcriptPath, siblingCompact pathutil.Abs
 	}
 	fileSize := st.Size()
 
-	buildRaw := func(recs []StepRecord) []json.RawMessage {
+	fullResult := func(mode string, recs []StepRecord, dropped int) LoadedTranscript {
 		raw := make([]json.RawMessage, len(recs))
 		for i, r := range recs {
 			raw[i] = r.Raw
 		}
-		return raw
-	}
-
-	if fileSize <= CacheDiagFullReadMaxBytes {
-		recs, _, dropped, err := readJSONLRecordsStream(transcriptPath, false, CacheDiagMaxLineBytes)
-		if err != nil {
-			return LoadedTranscript{}, err
-		}
 		return LoadedTranscript{
 			Path:          transcriptPath,
 			Records:       recs,
-			RawSteps:      buildRaw(recs),
+			RawSteps:      raw,
 			SourceModTime: st.ModTime(),
 			Sampling: TranscriptSampling{
-				Mode:          "full",
-				IsTailSampled: false,
+				Mode:          mode,
 				SourceBytes:   fileSize,
 				RetainedSteps: len(recs),
 				DroppedSteps:  dropped,
 			},
-		}, nil
+		}
+	}
+
+	if fileSize <= CacheDiagFullReadMaxBytes {
+		recs, dropped, err := readJSONLRecordsStream(transcriptPath, false)
+		if err != nil {
+			return LoadedTranscript{}, err
+		}
+		return fullResult("full", recs, dropped), nil
 	}
 
 	tail, _ := readTailWithLimit(transcriptPath, CacheDiagTailBytes, CacheDiagTailBytes)
@@ -687,22 +625,10 @@ func LoadTranscriptStepsForCacheDiag(transcriptPath, siblingCompact pathutil.Abs
 
 	if siblingCompact != "" {
 		if sst, err := os.Stat(string(siblingCompact)); err == nil && sst.Mode().IsRegular() && sst.Size() <= CacheDiagCompactSiblingMaxBytes {
-			if compactRecs, _, dropped, err := readJSONLRecordsStream(siblingCompact, false, CacheDiagMaxLineBytes); err == nil && len(compactRecs) > 0 {
+			if compactRecs, dropped, err := readJSONLRecordsStream(siblingCompact, false); err == nil && len(compactRecs) > 0 {
 				if stitched := stitchNewerTailSteps(compactRecs, tailRecs); stitched != nil {
 					if restored := RestoreTailReceipts(stitched, tailRecs, fileSize); restored != nil {
-						return LoadedTranscript{
-							Path:          transcriptPath,
-							Records:       restored,
-							RawSteps:      buildRaw(restored),
-							SourceModTime: st.ModTime(),
-							Sampling: TranscriptSampling{
-								Mode:          "compact_full",
-								IsTailSampled: false,
-								SourceBytes:   fileSize,
-								RetainedSteps: len(restored),
-								DroppedSteps:  dropped,
-							},
-						}, nil
+						return fullResult("compact_full", restored, dropped), nil
 					}
 				}
 			}
@@ -710,22 +636,10 @@ func LoadTranscriptStepsForCacheDiag(transcriptPath, siblingCompact pathutil.Abs
 	}
 
 	if fileSize <= CacheDiagStreamFullMaxBytes {
-		streamRecs, _, dropped, err := readJSONLRecordsStream(transcriptPath, true, CacheDiagMaxLineBytes)
+		streamRecs, dropped, err := readJSONLRecordsStream(transcriptPath, true)
 		if err == nil && (len(streamRecs) > 0 || len(tailRecs) == 0) {
 			restored := RestoreTailReceipts(streamRecs, tailRecs, 0)
-			return LoadedTranscript{
-				Path:          transcriptPath,
-				Records:       restored,
-				RawSteps:      buildRaw(restored),
-				SourceModTime: st.ModTime(),
-				Sampling: TranscriptSampling{
-					Mode:          "stream_full",
-					IsTailSampled: false,
-					SourceBytes:   fileSize,
-					RetainedSteps: len(restored),
-					DroppedSteps:  dropped,
-				},
-			}, nil
+			return fullResult("stream_full", restored, dropped), nil
 		}
 	}
 

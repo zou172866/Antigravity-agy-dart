@@ -39,110 +39,51 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-func findContiguousRunes(haystack, needle []rune) int {
-	if len(needle) == 0 {
-		return 0
-	}
-	if len(needle) > len(haystack) {
-		return -1
-	}
-	limit := len(haystack) - len(needle)
-	for i := 0; i <= limit; i++ {
-		match := true
-		for j := 0; j < len(needle); j++ {
-			if haystack[i+j] != needle[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return i
-		}
-	}
-	return -1
-}
-
 func subsequenceCost(needle, haystack string) (int, bool) {
 	if needle == "" {
 		return 2147483647, true
 	}
 	if isASCII(needle) && isASCII(haystack) {
-		q := asciiLower(needle)
-		h := asciiLower(haystack)
+		q, h := asciiLower(needle), asciiLower(haystack)
 		if idx := strings.Index(h, q); idx >= 0 {
-			if idx == 0 {
-				return -100, true
-			}
-			gap := idx
-			if gap > 25 {
-				gap = 25
-			}
-			return -60 + gap, true
+			return contiguousCost(idx), true
 		}
-		cursor := 0
-		first := -1
-		last := -1
-		for i := 0; i < len(q); i++ {
-			target := q[i]
-			for cursor < len(h) && h[cursor] != target {
-				cursor++
-			}
-			if cursor == len(h) {
-				return 0, false
-			}
-			if first < 0 {
-				first = cursor
-			}
-			last = cursor
-			cursor++
-		}
-		cost := last - first + 1 - len(q)
-		if cost < 0 {
-			cost = 0
-		}
-		if first == 0 {
-			cost -= 20
-		}
-		return cost, true
+		return gapCost([]byte(q), []byte(h))
 	}
-
-	qRunes := []rune(strings.ToLower(needle))
-	hRunes := []rune(strings.ToLower(haystack))
 	if !utf8.ValidString(needle) || !utf8.ValidString(haystack) {
 		return 0, false
 	}
-	if idx := findContiguousRunes(hRunes, qRunes); idx >= 0 {
-		if idx == 0 {
-			return -100, true
-		}
-		gap := idx
-		if gap > 25 {
-			gap = 25
-		}
-		return -60 + gap, true
+	q, h := strings.ToLower(needle), strings.ToLower(haystack)
+	if idx := strings.Index(h, q); idx >= 0 {
+		return contiguousCost(utf8.RuneCountInString(h[:idx])), true
 	}
-	cursor := 0
-	first := -1
-	last := -1
-	for _, ch := range qRunes {
-		for cursor < len(hRunes) && hRunes[cursor] != ch {
+	return gapCost([]rune(q), []rune(h))
+}
+
+func contiguousCost(offset int) int {
+	if offset == 0 {
+		return -100
+	}
+	return -60 + min(offset, 25)
+}
+
+// ASCII bytes and Unicode runes both count one position per character.
+func gapCost[T byte | rune](needle, haystack []T) (int, bool) {
+	cost, cursor := 0, 0
+	for i, target := range needle {
+		start := cursor
+		for cursor < len(haystack) && haystack[cursor] != target {
 			cursor++
 		}
-		if cursor == len(hRunes) {
+		if cursor == len(haystack) {
 			return 0, false
 		}
-		if first < 0 {
-			first = cursor
+		if i > 0 {
+			cost += cursor - start
+		} else if cursor == 0 {
+			cost -= 20
 		}
-		last = cursor
 		cursor++
-	}
-	cost := last - first + 1 - len(qRunes)
-	if cost < 0 {
-		cost = 0
-	}
-	if first == 0 {
-		cost -= 20
 	}
 	return cost, true
 }
@@ -152,11 +93,7 @@ func scoreSubsequence(query, target string) int {
 	if !ok {
 		return -1
 	}
-	s := 1000 - cost
-	if s < 1 {
-		return 1
-	}
-	return s
+	return max(1, 1000-cost)
 }
 
 func fuzzyQueryTokens(query string) []string {

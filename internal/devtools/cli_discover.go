@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -150,7 +147,6 @@ type discoverLine struct {
 }
 
 type discoverParsedCall struct {
-	bare       string
 	isShell    bool
 	cmd        string
 	cwd        string
@@ -212,24 +208,7 @@ func AuditCLIDiscover(_ context.Context, env config.Env, opts CLIAuditOptions) C
 	}
 	cfg := config.Load(env)
 
-	safeDays := opts.Days
-	if safeDays < 1 {
-		safeDays = DefaultDiscoverDays
-	} else if safeDays > 365 {
-		safeDays = 365
-	}
-	safeRecent := opts.Recent
-	if safeRecent < 1 {
-		safeRecent = DefaultDiscoverRecent
-	} else if safeRecent > 200 {
-		safeRecent = 200
-	}
-	safeBudgetMs := opts.MaxBudgetMs
-	if safeBudgetMs < 100 {
-		safeBudgetMs = DefaultDiscoverMaxBudgetMs
-	} else if safeBudgetMs > 10000 {
-		safeBudgetMs = 10000
-	}
+	safeDays, safeRecent, safeBudgetMs := auditScanLimits(opts.Days, opts.Recent, opts.MaxBudgetMs)
 	deadline := start.Add(time.Duration(safeBudgetMs) * time.Millisecond)
 
 	nowMs := opts.NowMs
@@ -249,12 +228,8 @@ func AuditCLIDiscover(_ context.Context, env config.Env, opts CLIAuditOptions) C
 	}
 
 	roots := resolveRetroBrainRoots(env, opts.BrainRoots)
-	extraBuf := 0
-	if resolvedWorkspace != "" {
-		extraBuf = safeRecent
-	}
 	candidates, totalDiscovered, budgetTruncated := discoverTranscriptsWithSubpaths(
-		roots, windowStartMs, safeRecent, deadline, extraBuf, discoverPreferredSubpaths,
+		roots, windowStartMs, safeRecent, deadline, resolvedWorkspace != "", discoverPreferredSubpaths,
 	)
 
 	summary := CLIDiscoverSummary{
@@ -348,63 +323,11 @@ func AuditCLIDiscover(_ context.Context, env config.Env, opts CLIAuditOptions) C
 	}
 }
 
-func retroWorkspaceMatches(wsInfo retroWorkspaceInfo, resolvedWorkspace string) bool {
-	for _, p := range wsInfo.explicitRaw {
-		if isPathInsideOrEqual(p, resolvedWorkspace) {
-			return true
-		}
-	}
-	for _, p := range wsInfo.toolCwdRaw {
-		if isPathInsideOrEqual(p, resolvedWorkspace) {
-			return true
-		}
-	}
-	for _, p := range wsInfo.touchedPaths {
-		if isPathInsideOrEqual(p, resolvedWorkspace) {
-			return true
-		}
-	}
-	return false
-}
-
 func readDiscoverTranscriptLinesBounded(filePath string, maxBytes int64, deadline time.Time) ([]discoverLine, bool, bool) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, false, false
+	rawLines, tailTruncated := readAuditTranscriptLines(filePath, maxBytes)
+	if rawLines == nil {
+		return nil, tailTruncated, false
 	}
-	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, false, false
-	}
-
-	tailTruncated := false
-	var chunk []byte
-	if st.Size() <= maxBytes {
-		chunk, err = io.ReadAll(f)
-		if err != nil {
-			return nil, false, false
-		}
-	} else {
-		tailTruncated = true
-		start := st.Size() - maxBytes - 1
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return nil, true, false
-		}
-		buf := make([]byte, maxBytes+1)
-		n, rErr := io.ReadFull(f, buf)
-		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
-			return nil, true, false
-		}
-		chunk = buf[:n]
-		if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 {
-			chunk = chunk[nl+1:]
-		} else {
-			chunk = nil
-		}
-	}
-
-	rawLines := bytes.Split(chunk, []byte{'\n'})
 	out := make([]discoverLine, 0, len(rawLines))
 	for idx, line := range rawLines {
 		if idx&63 == 0 && time.Now().After(deadline) {
@@ -804,10 +727,8 @@ func evaluatePairedDiscoverResult(step map[string]any, pairingMode string, preCh
 		return pairedDiscoverOutcome{category: "missed", observedBytes: int64(len(parsed.body))}
 	}
 	if pairingMode == "id" {
-		if rawText == "" {
-			if !hasExit && status == "" {
-				return pairedDiscoverOutcome{category: "insufficient", reason: "empty_unconfirmed_result"}
-			}
+		if rawText == "" && !hasExit && status == "" {
+			return pairedDiscoverOutcome{category: "insufficient", reason: "empty_unconfirmed_result"}
 		}
 		return pairedDiscoverOutcome{category: "missed", observedBytes: int64(len(rawText))}
 	}
@@ -818,7 +739,6 @@ type parsedHarnessBody struct {
 	hasHeaderExit      bool
 	headerExitCode     int
 	hasHarnessBoundary bool
-	isNoOutput         bool
 	isBackgroundLaunch bool
 	isTruncatedOrSpill bool
 	bodyStart          int
@@ -827,76 +747,46 @@ type parsedHarnessBody struct {
 
 func parseDiscoverHarnessBody(rawText string) parsedHarnessBody {
 	var res parsedHarnessBody
-	if rawText == "" {
-		return res
-	}
-	pos := 0
-	n := len(rawText)
-	sawAnyHeader := false
-	for lineIdx := 0; pos < n && lineIdx < 16; lineIdx++ {
-		lineEnd := strings.IndexByte(rawText[pos:], '\n')
-		var line string
-		nextPos := n
-		if lineEnd >= 0 {
-			line = rawText[pos : pos+lineEnd]
-			nextPos = pos + lineEnd + 1
-		} else {
-			line = rawText[pos:]
-		}
-		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
-
-		if trimmed == "" {
-			if sawAnyHeader {
-				pos = nextPos
-				continue
-			}
+	remaining := rawText
+	for lineIdx := 0; remaining != "" && lineIdx < 16; lineIdx++ {
+		line, rest, _ := strings.Cut(remaining, "\n")
+		remaining = rest
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" && lineIdx == 0 {
 			break
 		}
-		if discoverHeaderMetaRE.MatchString(trimmed) {
-			sawAnyHeader = true
-			pos = nextPos
+		if trimmed == "" || discoverHeaderMetaRE.MatchString(trimmed) {
 			continue
 		}
 		if discoverBgLaunchLineRE.MatchString(trimmed) {
 			res.isBackgroundLaunch = true
 			return res
 		}
-		if strings.HasPrefix(strings.ToLower(trimmed), "the tool's output was truncated due to being too long.") ||
-			strings.HasPrefix(strings.ToLower(trimmed), "here is a preview with the middle of the output truncated:") {
-			sawAnyHeader = true
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "the tool's output was truncated due to being too long.") ||
+			strings.HasPrefix(lower, "here is a preview with the middle of the output truncated:") {
 			res.isTruncatedOrSpill = true
-			pos = nextPos
 			continue
 		}
 		if m := discoverHeaderExitRE.FindStringSubmatch(trimmed); len(m) == 2 {
 			if code, err := strconv.Atoi(m[1]); err == nil {
 				res.hasHeaderExit = true
 				res.headerExitCode = code
-				sawAnyHeader = true
-				pos = nextPos
 				continue
 			}
 		}
 		if discoverHeaderNoOutRE.MatchString(trimmed) {
-			rest := strings.TrimSpace(rawText[nextPos:])
-			if rest == "" {
-				res.hasHarnessBoundary = true
-				res.isNoOutput = true
-				res.bodyStart = nextPos
-				res.body = ""
-				return res
+			if strings.TrimSpace(rest) != "" {
+				break
 			}
+		} else if discoverHeaderOutLabelRE.MatchString(trimmed) {
+			res.body = rest
+		} else {
 			break
 		}
-		if discoverHeaderOutLabelRE.MatchString(trimmed) {
-			res.hasHarnessBoundary = true
-			res.bodyStart = nextPos
-			if nextPos <= n {
-				res.body = rawText[nextPos:]
-			}
-			return res
-		}
-		break
+		res.hasHarnessBoundary = true
+		res.bodyStart = len(rawText) - len(rest)
+		return res
 	}
 	return res
 }
@@ -1005,46 +895,9 @@ func extractDiscoverCalls(step map[string]any) []discoverParsedCall {
 	out := make([]discoverParsedCall, 0, len(raw))
 	for _, item := range raw {
 		cm, _ := item.(map[string]any)
-		if cm == nil {
+		bare, args, ok := parseAuditToolCall(cm, decodeDiscoverCommandArg)
+		if !ok {
 			continue
-		}
-		name := strings.TrimSpace(discoverStrField(cm, "name"))
-		var argsVal any
-		if v, exists := cm["args"]; exists {
-			argsVal = v
-		} else if v, exists := cm["arguments"]; exists {
-			argsVal = v
-		} else {
-			argsVal = cm["input"]
-		}
-		args := parseMaybeJSONMap(argsVal)
-		if name == "" {
-			if fn, ok := cm["function"].(map[string]any); ok {
-				name = strings.TrimSpace(discoverStrField(fn, "name"))
-				if v, exists := fn["arguments"]; exists {
-					args = parseMaybeJSONMap(v)
-				} else {
-					args = parseMaybeJSONMap(fn["args"])
-				}
-			}
-		}
-		if name == "" {
-			continue
-		}
-		if name == "call_mcp_tool" {
-			innerName := decodeDiscoverCommandArg(firstNonNil(args["ToolName"], args["toolName"], args["tool_name"]))
-			if innerName != "" {
-				name = innerName
-				args = parseMaybeJSONMap(firstNonNil(args["Arguments"], args["arguments"]))
-			}
-		}
-		bare := strings.ToLower(name)
-		for {
-			next := retroToolPrefixRE.ReplaceAllString(bare, "")
-			if next == bare {
-				break
-			}
-			bare = next
 		}
 		callID, idConflict := extractDiscoverCallID(cm)
 		isShell := discoverShellTools[bare]
@@ -1055,7 +908,6 @@ func extractDiscoverCalls(step map[string]any) []discoverParsedCall {
 			cwd = decodeDiscoverCommandArg(firstNonNil(args["Cwd"], args["cwd"]))
 		}
 		out = append(out, discoverParsedCall{
-			bare:       bare,
 			isShell:    isShell,
 			cmd:        cmd,
 			cwd:        cwd,

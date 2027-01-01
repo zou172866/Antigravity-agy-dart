@@ -39,16 +39,14 @@ type Sources struct {
 }
 
 func Resolve(s Sources) Policy {
-	if s.IsSubagent {
-		return Policy{}
-	}
-	if s.EnvEnabled != nil && !*s.EnvEnabled {
+	if s.IsSubagent || (s.EnvEnabled != nil && !*s.EnvEnabled) {
 		return Policy{}
 	}
 
+	hasConvMax := s.ConvMax != nil && *s.ConvMax >= 0
 	var maxCount int
 	switch {
-	case s.ConvMax != nil && *s.ConvMax >= 0:
+	case hasConvMax:
 		maxCount = *s.ConvMax
 	case s.EnvMaxCount != nil:
 		maxCount = *s.EnvMaxCount
@@ -59,33 +57,25 @@ func Resolve(s Sources) Policy {
 	default:
 		maxCount = 1
 	}
-	if maxCount < 0 {
-		maxCount = 0
-	}
 
 	var explicit bool
 	switch {
 	case s.ConvEnabled != nil:
 		explicit = *s.ConvEnabled
-	case s.ConvMax != nil && *s.ConvMax >= 0:
-		explicit = *s.ConvMax >= 1
-	case s.EnvMaxCount != nil:
-		explicit = *s.EnvMaxCount >= 1
+	case hasConvMax, s.EnvMaxCount != nil:
+		explicit = maxCount > 0
 	case s.EnvEnabled != nil:
 		explicit = *s.EnvEnabled
 	case s.GlobalMaxExplicit:
-		explicit = s.GlobalMax >= 1
+		explicit = maxCount > 0
 	case s.ConfigExplicit:
-		cfgMax := s.ConfigMaxCount
-		if cfgMax == 0 {
-			cfgMax = 1
-		}
-		explicit = s.ConfigEnabled && cfgMax >= 1
+		// Zero uses the default count of one.
+		explicit = s.ConfigEnabled && s.ConfigMaxCount >= 0
 	}
 
 	return Policy{
 		Enabled:  explicit,
-		MaxCount: maxCount,
+		MaxCount: max(0, maxCount),
 		Explicit: explicit,
 	}
 }
@@ -180,7 +170,7 @@ func ComputeTiming(l lease.Lease, effectiveTTLSec int, nowMs int64) Timing {
 		return Timing{
 			Valid:           false,
 			IdleAnchorTs:    anchor,
-			EffectiveTTLSec: maxInt(0, effectiveTTLSec),
+			EffectiveTTLSec: max(0, effectiveTTLSec),
 		}
 	}
 	originTs := ResolveCacheOriginTs(l, anchor)
@@ -203,15 +193,7 @@ func EffectiveMinRemainSec(minRemainSec, deliveryCompSec, effectiveTriggerLeadSe
 		return 0
 	}
 	safeDelivery := clampInt(deliveryCompSec, 0, 20)
-	safeLead := maxInt(0, effectiveTriggerLeadSec)
-	v := baseMin + safeDelivery
-	if halfLead := safeLead / 2; halfLead < v {
-		v = halfLead
-	}
-	if safeDelivery > v {
-		return safeDelivery
-	}
-	return v
+	return clampInt(effectiveTriggerLeadSec/2, safeDelivery, baseMin+safeDelivery)
 }
 
 func IsPendingAckActive(st State, nowMs int64) bool {
@@ -255,34 +237,32 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 		return Decision{Kind: Skip, Reason: "invalid_timing", Timing: timing}
 	}
 
-	leadSec := in.LeadSec
-	if leadSec == 0 {
-		leadSec = 60
-	}
-	leadSec = clampInt(leadSec, 10, 180)
 	deliveryCompSec := clampInt(in.DeliveryCompSec, 0, 20)
 	isFixed := in.IntervalSec > 0
 
 	var effectiveTriggerLeadSec int
-	var fixedTriggerAtSec int
+	var due bool
 	if isFixed {
-		fixedMaxWindow := int(math.Round(float64(in.IntervalSec) * 1.5))
-		if in.IntervalSec+120 > fixedMaxWindow {
-			fixedMaxWindow = in.IntervalSec + 120
-		}
+		fixedMaxWindow := max(int(math.Round(float64(in.IntervalSec)*1.5)), in.IntervalSec+120)
 		if timing.IdleSec > fixedMaxWindow {
 			return Decision{Kind: Skip, Reason: "expired", Timing: timing}
 		}
-		fixedTriggerAtSec = maxInt(30, in.IntervalSec-deliveryCompSec)
+		due = timing.IdleSec >= max(30, in.IntervalSec-deliveryCompSec)
 	} else {
-		effectiveLeadSec := minInt(leadSec, maxInt(5, in.EffectiveTTLSec/2))
-		if !(in.EffectiveTTLSec > effectiveLeadSec) {
+		leadSec := in.LeadSec
+		if leadSec == 0 {
+			leadSec = 60
+		}
+		leadSec = clampInt(leadSec, 10, 180)
+		effectiveLeadSec := clampInt(in.EffectiveTTLSec/2, 5, leadSec)
+		if in.EffectiveTTLSec <= effectiveLeadSec {
 			return Decision{Kind: Skip, Reason: "ttl_too_short", Timing: timing}
 		}
 		if timing.RemSec <= 0 {
 			return Decision{Kind: Skip, Reason: "expired", Timing: timing}
 		}
-		effectiveTriggerLeadSec = minInt(maxInt(5, (in.EffectiveTTLSec*3)/4), effectiveLeadSec+deliveryCompSec)
+		effectiveTriggerLeadSec = clampInt(in.EffectiveTTLSec*3/4, 5, effectiveLeadSec+deliveryCompSec)
+		due = timing.RemSec <= effectiveTriggerLeadSec
 	}
 
 	if st.LastIdleAnchorTs == timing.IdleAnchorTs {
@@ -299,24 +279,15 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 		return Decision{Kind: Exhausted, Reason: "exhausted", Timing: timing}
 	}
 
-	if isFixed {
-		if timing.IdleSec < fixedTriggerAtSec {
-			return Decision{Kind: Skip, Reason: "not_due", Timing: timing}
-		}
-	} else {
-		if timing.RemSec > effectiveTriggerLeadSec {
-			return Decision{Kind: Skip, Reason: "not_due", Timing: timing}
-		}
+	if !due {
+		return Decision{Kind: Skip, Reason: "not_due", Timing: timing}
 	}
 
 	cooldownMs := AutoCooldownMs
 	if in.Manual {
 		cooldownMs = ManualCooldownMs
 	}
-	lastCooldownTs := st.LastSentTs
-	if st.LastAttemptTs > lastCooldownTs {
-		lastCooldownTs = st.LastAttemptTs
-	}
+	lastCooldownTs := max(st.LastSentTs, st.LastAttemptTs)
 	if lastCooldownTs > 0 && nowMs-lastCooldownTs < cooldownMs {
 		return Decision{Kind: Skip, Reason: "cooldown", Timing: timing}
 	}
@@ -332,25 +303,5 @@ func Decide(st State, in Inputs, nowMs int64) Decision {
 }
 
 func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return min(max(v, lo), hi)
 }

@@ -267,24 +267,7 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 	}
 	snap := config.Load(env)
 
-	safeDays := opts.Days
-	if safeDays < 1 {
-		safeDays = DefaultRetroDays
-	} else if safeDays > 365 {
-		safeDays = 365
-	}
-	safeRecent := opts.Recent
-	if safeRecent < 1 {
-		safeRecent = DefaultRetroRecent
-	} else if safeRecent > 200 {
-		safeRecent = 200
-	}
-	safeBudgetMs := opts.MaxBudgetMs
-	if safeBudgetMs < 100 {
-		safeBudgetMs = DefaultRetroMaxBudgetMs
-	} else if safeBudgetMs > 10000 {
-		safeBudgetMs = 10000
-	}
+	safeDays, safeRecent, safeBudgetMs := auditScanLimits(opts.Days, opts.Recent, opts.MaxBudgetMs)
 	deadline := start.Add(time.Duration(safeBudgetMs) * time.Millisecond)
 
 	nowMs := opts.NowMs
@@ -306,11 +289,9 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 	}
 
 	roots := resolveRetroBrainRoots(env, opts.BrainRoots)
-	extraBuf := 0
-	if workspaceFilterKey != "" {
-		extraBuf = safeRecent
-	}
-	candidates, totalDiscovered, budgetHit := discoverRetroTranscripts(roots, windowStartMs, safeRecent, deadline, extraBuf)
+	candidates, totalDiscovered, budgetHit := discoverTranscriptsWithSubpaths(
+		roots, windowStartMs, safeRecent, deadline, workspaceFilterKey != "", retroPreferredSubpaths,
+	)
 
 	projectAreaCounts := make(map[string]int)
 	modelStats := make(map[string]*RetroModelStat)
@@ -373,33 +354,8 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 		areaLabel := shortRetroWorkspaceLabel(wsInfo.primary)
 		projectAreaCounts[areaLabel]++
 
-		if workspaceFilterKey != "" {
-			matchesWs := false
-			for _, p := range wsInfo.explicitRaw {
-				if isPathInsideOrEqual(p, resolvedWorkspace) {
-					matchesWs = true
-					break
-				}
-			}
-			if !matchesWs {
-				for _, p := range wsInfo.toolCwdRaw {
-					if isPathInsideOrEqual(p, resolvedWorkspace) {
-						matchesWs = true
-						break
-					}
-				}
-			}
-			if !matchesWs {
-				for _, p := range wsInfo.touchedPaths {
-					if isPathInsideOrEqual(p, resolvedWorkspace) {
-						matchesWs = true
-						break
-					}
-				}
-			}
-			if !matchesWs {
-				continue
-			}
+		if workspaceFilterKey != "" && !retroWorkspaceMatches(wsInfo, resolvedWorkspace) {
+			continue
 		}
 
 		sessionsMatched++
@@ -495,24 +451,24 @@ func AuditRetro(opts RetroAuditOptions) RetroAuditReport {
 			}
 
 			// 3. Tool results / check failures
-			errInfo := extractRetroErrorInfo(step)
-			if len(errInfo.signatures) > 0 {
-				for _, sig := range errInfo.signatures {
-					rec := errorMap[sig]
-					if rec == nil {
-						rec = &errAcc{signature: sig, sessions: make(map[string]struct{})}
-						errorMap[sig] = rec
-					}
-					rec.count++
-					rec.sessions[cand.convID] = struct{}{}
+			if !isRetroToolResultOrErrorStep(step) {
+				continue
+			}
+			if sig, isReadGuard := retroResultError(step); sig != "" {
+				rec := errorMap[sig]
+				if rec == nil {
+					rec = &errAcc{signature: sig, sessions: make(map[string]struct{})}
+					errorMap[sig] = rec
 				}
-				if !errInfo.isReadGuardDenial {
+				rec.count++
+				rec.sessions[cand.convID] = struct{}{}
+				if !isReadGuard {
 					sessionFailedChecks++
 					for f := range recentEditedInSession {
 						sessionFileFails[f]++
 					}
 				}
-			} else if isRetroToolResultOrErrorStep(step) {
+			} else {
 				resText := extractRetroStepText(firstNonNil(step["tool_result"], step["output"], step["content"]))
 				if retroPassResultRE.MatchString(resText) {
 					clear(recentEditedInSession)

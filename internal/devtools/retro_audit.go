@@ -457,15 +457,54 @@ func extractRetroStepText(v any) string {
 }
 
 type retroToolCall struct {
-	name string
 	bare string
 	args map[string]any
 }
 
-func extractRetroToolCalls(step map[string]any) []retroToolCall {
-	if step == nil {
-		return nil
+// Discovery preserves shell quoting and retro accepts looser wrappers.
+// Only the inner tool name needs the caller's decoder.
+func parseAuditToolCall(call map[string]any, decodeName func(any) string) (string, map[string]any, bool) {
+	name, _ := call["name"].(string)
+	name = strings.TrimSpace(name)
+	var raw any
+	if name == "" {
+		fn, _ := call["function"].(map[string]any)
+		name, _ = fn["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return "", nil, false
+		}
+		if v, ok := fn["arguments"]; ok {
+			raw = v
+		} else {
+			raw = fn["args"]
+		}
+	} else if v, ok := call["args"]; ok {
+		raw = v
+	} else if v, ok := call["arguments"]; ok {
+		raw = v
+	} else {
+		raw = call["input"]
 	}
+
+	args := parseMaybeJSONMap(raw)
+	if name == "call_mcp_tool" {
+		if inner := decodeName(firstNonNil(args["ToolName"], args["toolName"], args["tool_name"])); inner != "" {
+			name = inner
+			args = parseMaybeJSONMap(firstNonNil(args["Arguments"], args["arguments"]))
+		}
+	}
+	bare := strings.ToLower(name)
+	for {
+		prefix := retroToolPrefixRE.FindString(bare)
+		if prefix == "" {
+			return bare, args, true
+		}
+		bare = bare[len(prefix):]
+	}
+}
+
+func extractRetroToolCalls(step map[string]any) []retroToolCall {
 	raw, ok := step["tool_calls"].([]any)
 	if !ok {
 		raw, _ = step["toolCalls"].([]any)
@@ -476,51 +515,11 @@ func extractRetroToolCalls(step map[string]any) []retroToolCall {
 	out := make([]retroToolCall, 0, len(raw))
 	for _, item := range raw {
 		call, _ := item.(map[string]any)
-		if call == nil {
+		bare, args, ok := parseAuditToolCall(call, unquoteArg)
+		if !ok {
 			continue
 		}
-		name, _ := call["name"].(string)
-		name = strings.TrimSpace(name)
-		var argsVal any
-		if v, exists := call["args"]; exists {
-			argsVal = v
-		} else if v, exists := call["arguments"]; exists {
-			argsVal = v
-		} else {
-			argsVal = call["input"]
-		}
-		args := parseMaybeJSONMap(argsVal)
-		if name == "" {
-			if fn, ok := call["function"].(map[string]any); ok {
-				if fnName, ok := fn["name"].(string); ok {
-					name = strings.TrimSpace(fnName)
-				}
-				if v, exists := fn["arguments"]; exists {
-					args = parseMaybeJSONMap(v)
-				} else {
-					args = parseMaybeJSONMap(fn["args"])
-				}
-			}
-		}
-		if name == "" {
-			continue
-		}
-		if name == "call_mcp_tool" {
-			innerName := unquoteArg(firstNonNil(args["ToolName"], args["toolName"], args["tool_name"]))
-			if innerName != "" {
-				name = innerName
-				args = parseMaybeJSONMap(firstNonNil(args["Arguments"], args["arguments"]))
-			}
-		}
-		bare := strings.ToLower(name)
-		for {
-			next := retroToolPrefixRE.ReplaceAllString(bare, "")
-			if next == bare {
-				break
-			}
-			bare = next
-		}
-		out = append(out, retroToolCall{name: name, bare: bare, args: args})
+		out = append(out, retroToolCall{bare: bare, args: args})
 	}
 	return out
 }
@@ -776,40 +775,28 @@ func normalizeRetroErrorSignature(rawLine string) string {
 	return strings.TrimSpace(utf8cap.Truncate(clean, 120))
 }
 
-func stepExitCode(step map[string]any) (int, bool) {
+func stepExitCode(step map[string]any) int {
 	for _, k := range []string{"exitCode", "exit_code"} {
-		v, ok := step[k]
-		if !ok || v == nil {
-			continue
-		}
-		switch x := v.(type) {
+		switch x := step[k].(type) {
 		case float64:
-			return int(x), true
+			return int(x)
 		case int:
-			return x, true
+			return x
 		case json.Number:
 			if n, err := x.Int64(); err == nil {
-				return int(n), true
+				return int(n)
 			}
 		case string:
 			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
-				return n, true
+				return n
 			}
 		}
 	}
-	return 0, false
+	return 0
 }
 
-type retroStepErrorInfo struct {
-	signatures        []string
-	isReadGuardDenial bool
-}
-
-func extractRetroErrorInfo(step map[string]any) retroStepErrorInfo {
-	if !isRetroToolResultOrErrorStep(step) {
-		return retroStepErrorInfo{}
-	}
-	exitCode, _ := stepExitCode(step)
+func retroResultError(step map[string]any) (signature string, isReadGuardDenial bool) {
+	exitCode := stepExitCode(step)
 	var parts []string
 	if s, ok := step["error"].(string); ok && strings.TrimSpace(s) != "" {
 		parts = append(parts, s)
@@ -823,27 +810,23 @@ func extractRetroErrorInfo(step map[string]any) retroStepErrorInfo {
 	}
 	combined := strings.TrimSpace(strings.Join(parts, "\n"))
 	if combined == "" && exitCode <= 0 {
-		return retroStepErrorInfo{}
+		return "", false
 	}
 	if exitCode <= 0 && retroReadOnlyToolOutputRE.MatchString(combined) &&
 		!strings.HasPrefix(strings.ToLower(combined), "encountered error") &&
 		!strings.HasPrefix(strings.ToLower(combined), "tool call denied") {
-		return retroStepErrorInfo{}
+		return "", false
 	}
 
 	isReadGuard := retroReadGuardDenialRE.MatchString(combined) && exitCode <= 0
-	rawLines := splitLinesCRLF(combined)
-	var lines []string
-	for _, l := range rawLines {
-		if t := strings.TrimSpace(l); t != "" {
-			lines = append(lines, t)
-		}
-	}
-	primarySig := ""
-	genericExitSig := ""
-	for _, line := range lines {
-		if retroPassingOrSourceRE.MatchString(line) {
+	var genericExitSig, fallback string
+	for raw := range strings.Lines(combined) {
+		line := strings.TrimSpace(raw)
+		if line == "" || retroPassingOrSourceRE.MatchString(line) {
 			continue
+		}
+		if fallback == "" && len(line) >= 6 {
+			fallback = line
 		}
 		if retroGenericExitFailRE.MatchString(line) {
 			if genericExitSig == "" {
@@ -852,32 +835,21 @@ func extractRetroErrorInfo(step map[string]any) retroStepErrorInfo {
 			continue
 		}
 		if retroSpecificErrorLineRE.MatchString(line) {
-			sig := normalizeRetroErrorSignature(line)
-			if len(sig) >= 6 {
-				primarySig = sig
-				break
+			if sig := normalizeRetroErrorSignature(line); len(sig) >= 6 {
+				return sig, isReadGuard
 			}
 		}
-	}
-	if primarySig != "" {
-		return retroStepErrorInfo{signatures: []string{primarySig}, isReadGuardDenial: isReadGuard}
 	}
 	if genericExitSig != "" {
-		return retroStepErrorInfo{signatures: []string{genericExitSig}, isReadGuardDenial: isReadGuard}
+		return genericExitSig, isReadGuard
 	}
-	if exitCode > 0 {
-		fallback := fmt.Sprintf("exit code %d", exitCode)
-		for _, l := range lines {
-			if len(l) >= 6 && !retroPassingOrSourceRE.MatchString(l) {
-				fallback = l
-				break
-			}
-		}
-		if sig := normalizeRetroErrorSignature(fallback); sig != "" {
-			return retroStepErrorInfo{signatures: []string{sig}, isReadGuardDenial: isReadGuard}
-		}
+	if exitCode <= 0 {
+		return "", false
 	}
-	return retroStepErrorInfo{}
+	if fallback == "" {
+		fallback = fmt.Sprintf("exit code %d", exitCode)
+	}
+	return normalizeRetroErrorSignature(fallback), isReadGuard
 }
 
 type retroWorkspaceInfo struct {
@@ -885,6 +857,17 @@ type retroWorkspaceInfo struct {
 	explicitRaw  []string
 	toolCwdRaw   []string
 	touchedPaths []string
+}
+
+func retroWorkspaceMatches(wsInfo retroWorkspaceInfo, resolvedWorkspace string) bool {
+	for _, paths := range [][]string{wsInfo.explicitRaw, wsInfo.toolCwdRaw, wsInfo.touchedPaths} {
+		for _, p := range paths {
+			if isPathInsideOrEqual(p, resolvedWorkspace) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func inferRetroSessionWorkspaces(steps []map[string]any) retroWorkspaceInfo {
@@ -1023,26 +1006,20 @@ type retroTranscriptCandidate struct {
 	convID   string
 	filePath string
 	mtimeMs  int64
-	size     int64
-	root     string
 }
 
-func findSafeRetroTranscriptInConvDir(realRoot, convID string) (filePath string, mtimeMs int64, size int64, ok bool) {
-	return findSafeTranscriptInConvDirWithSubpaths(realRoot, convID, retroPreferredSubpaths)
-}
-
-func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredSubpaths [][]string) (filePath string, mtimeMs int64, size int64, ok bool) {
+func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredSubpaths [][]string) (filePath string, mtimeMs int64, ok bool) {
 	if identity.SanitizeConvID(convID) == "" {
-		return "", 0, 0, false
+		return "", 0, false
 	}
 	convDir := filepath.Join(realRoot, convID)
 	lst, err := os.Lstat(convDir)
 	if err != nil || lst.Mode()&os.ModeSymlink != 0 || !lst.IsDir() {
-		return "", 0, 0, false
+		return "", 0, false
 	}
 	realConvDir, err := resolveCanonicalLocal(convDir)
 	if err != nil || isUNCPath(realConvDir) || !isStrictPathInside(realConvDir, realRoot) {
-		return "", 0, 0, false
+		return "", 0, false
 	}
 	for _, segs := range preferredSubpaths {
 		cand := filepath.Join(append([]string{realConvDir}, segs...)...)
@@ -1058,16 +1035,25 @@ func findSafeTranscriptInConvDirWithSubpaths(realRoot, convID string, preferredS
 		if sErr != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 			continue
 		}
-		return realCand, st.ModTime().UnixMilli(), st.Size(), true
+		return realCand, st.ModTime().UnixMilli(), true
 	}
-	return "", 0, 0, false
+	return "", 0, false
 }
 
-func discoverRetroTranscripts(brainRoots []string, windowStartMs int64, recent int, deadline time.Time, extraBuffer int) ([]retroTranscriptCandidate, int, bool) {
-	return discoverTranscriptsWithSubpaths(brainRoots, windowStartMs, recent, deadline, extraBuffer, retroPreferredSubpaths)
+func auditScanLimits(days, recent, budgetMs int) (int, int, int) {
+	if days < 1 {
+		days = DefaultRetroDays
+	}
+	if recent < 1 {
+		recent = DefaultRetroRecent
+	}
+	if budgetMs < 100 {
+		budgetMs = DefaultRetroMaxBudgetMs
+	}
+	return min(days, 365), min(recent, 200), min(budgetMs, 10000)
 }
 
-func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, recent int, deadline time.Time, extraBuffer int, preferredSubpaths [][]string) ([]retroTranscriptCandidate, int, bool) {
+func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, recent int, deadline time.Time, filterByWorkspace bool, preferredSubpaths [][]string) ([]retroTranscriptCandidate, int, bool) {
 	var candidates []retroTranscriptCandidate
 	seenConvIDs := make(map[string]struct{})
 	const mtimeSlackMs = int64(120000)
@@ -1102,7 +1088,7 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 			if _, dup := seenConvIDs[name]; dup {
 				continue
 			}
-			fp, mtimeMs, size, found := findSafeTranscriptInConvDirWithSubpaths(realRoot, name, preferredSubpaths)
+			fp, mtimeMs, found := findSafeTranscriptInConvDirWithSubpaths(realRoot, name, preferredSubpaths)
 			if !found {
 				continue
 			}
@@ -1114,8 +1100,6 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 				convID:   name,
 				filePath: fp,
 				mtimeMs:  mtimeMs,
-				size:     size,
-				root:     realRoot,
 			})
 		}
 	}
@@ -1128,53 +1112,55 @@ func discoverTranscriptsWithSubpaths(brainRoots []string, windowStartMs int64, r
 	})
 
 	totalDiscovered := len(candidates)
-	limit := recent + extraBuffer
-	if limit < 1 {
-		limit = 1
+	// Scan extra candidates when unrelated workspaces can be filtered out.
+	if filterByWorkspace {
+		recent *= 2
 	}
-	if len(candidates) > limit {
+	if limit := max(1, recent); len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
 	return candidates, totalDiscovered, budgetHit
 }
 
-func readRetroTranscriptStepsBounded(filePath string, maxBytes int64) ([]json.RawMessage, []map[string]any) {
+// readAuditTranscriptLines returns the raw lines and whether the file exceeded
+// the window. A failed or empty input has no lines.
+func readAuditTranscriptLines(filePath string, maxBytes int64) ([][]byte, bool) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return nil, nil
+		return nil, false
 	}
-	defer func() { _ = f.Close() }()
+	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, nil
+		return nil, false
 	}
-	var chunk []byte
 	if st.Size() <= maxBytes {
-		chunk, err = io.ReadAll(f)
+		data, err := io.ReadAll(f)
 		if err != nil {
-			return nil, nil
+			return nil, false
 		}
-	} else {
-		start := st.Size() - maxBytes - 1
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return nil, nil
-		}
-		buf := make([]byte, maxBytes+1)
-		n, rErr := io.ReadFull(f, buf)
-		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
-			return nil, nil
-		}
-		chunk = buf[:n]
-		if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 {
-			chunk = chunk[nl+1:]
-		} else {
-			chunk = nil
-		}
+		return bytes.Split(data, []byte{'\n'}), false
 	}
 
+	// Include the byte before the window so a line starting exactly at the
+	// limit survives. Without a newline the tail has no complete record.
+	if _, err := f.Seek(st.Size()-maxBytes-1, io.SeekStart); err != nil {
+		return nil, true
+	}
+	buf := make([]byte, maxBytes+1)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, true
+	}
+	_, tail, _ := bytes.Cut(buf[:n], []byte{'\n'})
+	return bytes.Split(tail, []byte{'\n'}), true
+}
+
+func readRetroTranscriptStepsBounded(filePath string, maxBytes int64) ([]json.RawMessage, []map[string]any) {
+	lines, _ := readAuditTranscriptLines(filePath, maxBytes)
 	var raws []json.RawMessage
 	var parsed []map[string]any
-	for _, line := range bytes.Split(chunk, []byte{'\n'}) {
+	for _, line := range lines {
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			continue
@@ -1183,9 +1169,7 @@ func readRetroTranscriptStepsBounded(filePath string, maxBytes int64) ([]json.Ra
 		if json.Unmarshal(trimmed, &m) != nil || m == nil {
 			continue
 		}
-		cp := make([]byte, len(trimmed))
-		copy(cp, trimmed)
-		raws = append(raws, json.RawMessage(cp))
+		raws = append(raws, bytes.Clone(trimmed))
 		parsed = append(parsed, m)
 	}
 	return raws, parsed

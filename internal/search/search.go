@@ -152,6 +152,13 @@ type FileMatch struct {
 	Lines    []LineMatch `json:"lines,omitempty"`
 }
 
+func newFileMatch(file, encoding string, count int, lines []LineMatch) FileMatch {
+	if encoding == "utf-8" {
+		encoding = ""
+	}
+	return FileMatch{File: file, Count: count, Encoding: encoding, Lines: lines}
+}
+
 type Result struct {
 	Files        []FileMatch `json:"files"`
 	TotalMatches int         `json:"totalMatches"`
@@ -160,17 +167,11 @@ type Result struct {
 	GitOutput    string      `json:"gitOutput,omitempty"`
 }
 
-func clampInt(v, def, minV, maxV int) int {
+func clampResultLimit(v int) int {
 	if v == 0 {
-		return def
+		return 40
 	}
-	if v < minV {
-		return minV
-	}
-	if v > maxV {
-		return maxV
-	}
-	return v
+	return min(max(v, 1), 200)
 }
 
 const maxContextLines = 20
@@ -876,7 +877,7 @@ func Run(ctx context.Context, ws *index.Workspace, root pathutil.Abs, q Query) (
 // Cross-file searches reserve room for later files. A symbol search in one
 // specific file can use the full budget to find definitions after many uses.
 func (q Query) resultLimits(targetsFile bool) (total, perFile int) {
-	total = clampInt(q.MaxResults, 40, 1, 200)
+	total = clampResultLimit(q.MaxResults)
 	if targetsFile && q.Kind == KindSymbol {
 		return total, total
 	}
@@ -958,22 +959,15 @@ func RunIndexed(ws *index.Workspace, q Query) (Result, error) {
 		if cnt == 0 {
 			continue
 		}
-		enc := ""
-		if freshRec.Encoding != "" && freshRec.Encoding != "utf-8" {
-			enc = freshRec.Encoding
+		if summary && len(res.Files) >= maxResults {
+			res.Truncated = true
+			break
 		}
+		res.Files = append(res.Files, newFileMatch(rec.RelPosix, freshRec.Encoding, cnt, lines))
 		if summary {
-			if len(res.Files) >= maxResults {
-				res.Truncated = true
-				break
-			}
-			res.Files = append(res.Files, FileMatch{File: rec.RelPosix, Count: cnt, Encoding: enc})
 			continue
 		}
-		if fileTrunc {
-			res.Truncated = true
-		}
-		res.Files = append(res.Files, FileMatch{File: rec.RelPosix, Count: cnt, Encoding: enc, Lines: lines})
+		res.Truncated = res.Truncated || fileTrunc
 		res.TotalMatches += cnt
 		if res.TotalMatches >= maxResults {
 			res.Truncated = true
@@ -1061,13 +1055,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 		fm        FileMatch
 		truncated bool
 	}
-	workers := runtime.NumCPU()
-	if workers > 8 {
-		workers = 8
-	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers := min(max(runtime.NumCPU(), 1), 8)
 	jobs := make(chan int, len(filtered))
 	for i := range filtered {
 		jobs <- i
@@ -1078,7 +1066,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 	var hits []hit
 	var timedOut atomic.Bool
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1105,15 +1093,12 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 				if cnt == 0 {
 					continue
 				}
-				enc := ""
-				if dec.Encoding != "" && dec.Encoding != "utf-8" {
-					enc = dec.Encoding
-				}
+				fm := newFileMatch(rel, dec.Encoding, cnt, lines)
 				mu.Lock()
 				hits = append(hits, hit{
 					idx:       idx,
 					mtime:     st.ModTime().UnixNano(),
-					fm:        FileMatch{File: rel, Count: cnt, Encoding: enc, Lines: lines},
+					fm:        fm,
 					truncated: fTrunc,
 				})
 				mu.Unlock()
@@ -1160,9 +1145,7 @@ func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
 				fm.Lines[i].IsMatch = false
 			}
 		}
-		if h.truncated {
-			res.Truncated = true
-		}
+		res.Truncated = res.Truncated || h.truncated
 		res.Files = append(res.Files, fm)
 		res.TotalMatches += fm.Count
 	}

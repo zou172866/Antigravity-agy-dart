@@ -110,10 +110,7 @@ func Unified(oldText, newText string, startLine int, contextLines int) string {
 }
 
 func Diff(oldLines, newLines []string, opt Options) []Hunk {
-	baseLine := opt.StartLine
-	if baseLine < 1 {
-		baseLine = 1
-	}
+	baseLine := max(1, opt.StartLine)
 	ctxLines := opt.ContextLines
 	if ctxLines < 0 {
 		ctxLines = defaultContextLines
@@ -128,10 +125,7 @@ func Diff(oldLines, newLines []string, opt Options) []Hunk {
 	}
 
 	prefixLen := 0
-	minLen := len(oldLines)
-	if len(newLines) < minLen {
-		minLen = len(newLines)
-	}
+	minLen := min(len(oldLines), len(newLines))
 	for prefixLen < minLen && oldLines[prefixLen] == newLines[prefixLen] {
 		prefixLen++
 	}
@@ -140,10 +134,7 @@ func Diff(oldLines, newLines []string, opt Options) []Hunk {
 	}
 
 	suffixLen := 0
-	maxSuffix := len(oldLines) - prefixLen
-	if len(newLines)-prefixLen < maxSuffix {
-		maxSuffix = len(newLines) - prefixLen
-	}
+	maxSuffix := minLen - prefixLen
 	for suffixLen < maxSuffix && oldLines[len(oldLines)-1-suffixLen] == newLines[len(newLines)-1-suffixLen] {
 		suffixLen++
 	}
@@ -164,14 +155,8 @@ func Diff(oldLines, newLines []string, opt Options) []Hunk {
 		midOps = normalizeChangeRuns(midOps)
 	}
 
-	leadCtx := ctxLines
-	if prefixLen < leadCtx {
-		leadCtx = prefixLen
-	}
-	trailCtx := ctxLines
-	if suffixLen < trailCtx {
-		trailCtx = suffixLen
-	}
+	leadCtx := min(ctxLines, prefixLen)
+	trailCtx := min(ctxLines, suffixLen)
 
 	segments := make([]rawOp, 0, len(midOps)+2)
 	if leadCtx > 0 {
@@ -399,8 +384,22 @@ type hunkBuilder struct {
 	newCount    int
 	firstOldIdx int
 	firstNewIdx int
-	prevOld     int
-	prevNew     int
+}
+
+func (b *hunkBuilder) add(seg rawOp) {
+	b.items = append(b.items, seg)
+	if seg.kind != OpInsert {
+		if b.oldCount == 0 {
+			b.firstOldIdx = seg.oldIdx
+		}
+		b.oldCount += seg.length
+	}
+	if seg.kind != OpDelete {
+		if b.newCount == 0 {
+			b.firstNewIdx = seg.newIdx
+		}
+		b.newCount += seg.length
+	}
 }
 
 func groupHunks(segments []rawOp, oldLines, newLines []string, baseLine, ctxLines int) []Hunk {
@@ -420,77 +419,32 @@ func groupHunks(segments []rawOp, oldLines, newLines []string, baseLine, ctxLine
 			if cur == nil {
 				continue
 			}
-			if i > lastChange || seg.length > 2*ctxLines {
-				trail := ctxLines
-				if seg.length < trail {
-					trail = seg.length
-				}
-				if trail > 0 {
-					if cur.firstOldIdx == -1 {
-						cur.firstOldIdx = seg.oldIdx
-					}
-					if cur.firstNewIdx == -1 {
-						cur.firstNewIdx = seg.newIdx
-					}
-					cur.items = append(cur.items, rawOp{kind: OpEqual, oldIdx: seg.oldIdx, newIdx: seg.newIdx, length: trail})
-					cur.oldCount += trail
-					cur.newCount += trail
-				}
-				builders = append(builders, *cur)
-				cur = nil
-			} else {
-				if cur.firstOldIdx == -1 {
-					cur.firstOldIdx = seg.oldIdx
-				}
-				if cur.firstNewIdx == -1 {
-					cur.firstNewIdx = seg.newIdx
-				}
-				cur.items = append(cur.items, seg)
-				cur.oldCount += seg.length
-				cur.newCount += seg.length
+			if i <= lastChange && seg.length <= 2*ctxLines {
+				cur.add(seg)
+				continue
 			}
+			if trail := min(ctxLines, seg.length); trail > 0 {
+				seg.length = trail
+				cur.add(seg)
+			}
+			builders = append(builders, *cur)
+			cur = nil
 			continue
 		}
 
 		if cur == nil {
-			cur = &hunkBuilder{
-				firstOldIdx: -1,
-				firstNewIdx: -1,
-				prevOld:     seg.oldIdx,
-				prevNew:     seg.newIdx,
-			}
+			cur = &hunkBuilder{firstOldIdx: seg.oldIdx, firstNewIdx: seg.newIdx}
 			if i > 0 && segments[i-1].kind == OpEqual {
-				prevEq := segments[i-1]
-				lead := ctxLines
-				if prevEq.length < lead {
-					lead = prevEq.length
-				}
-				if lead > 0 {
-					startOld := prevEq.oldIdx + prevEq.length - lead
-					startNew := prevEq.newIdx + prevEq.length - lead
-					cur.items = append(cur.items, rawOp{kind: OpEqual, oldIdx: startOld, newIdx: startNew, length: lead})
-					cur.firstOldIdx = startOld
-					cur.firstNewIdx = startNew
-					cur.oldCount += lead
-					cur.newCount += lead
-					cur.prevOld = startOld
-					cur.prevNew = startNew
+				prev := segments[i-1]
+				if lead := min(ctxLines, prev.length); lead > 0 {
+					prev.oldIdx += prev.length - lead
+					prev.newIdx += prev.length - lead
+					prev.length = lead
+					cur.add(prev)
 				}
 			}
 		}
-
-		cur.items = append(cur.items, seg)
-		if seg.kind == OpDelete {
-			if cur.firstOldIdx == -1 {
-				cur.firstOldIdx = seg.oldIdx
-			}
-			cur.oldCount++
-		} else {
-			if cur.firstNewIdx == -1 {
-				cur.firstNewIdx = seg.newIdx
-			}
-			cur.newCount++
-		}
+		cur.add(seg)
 	}
 	if cur != nil {
 		builders = append(builders, *cur)
@@ -498,13 +452,14 @@ func groupHunks(segments []rawOp, oldLines, newLines []string, baseLine, ctxLine
 
 	hunks := make([]Hunk, 0, len(builders))
 	for _, b := range builders {
-		oldStart := baseLine + b.prevOld - 1
-		if b.oldCount > 0 {
-			oldStart = baseLine + b.firstOldIdx
+		// An empty side is anchored just before the first change.
+		oldStart := baseLine + b.firstOldIdx
+		if b.oldCount == 0 {
+			oldStart--
 		}
-		newStart := baseLine + b.prevNew - 1
-		if b.newCount > 0 {
-			newStart = baseLine + b.firstNewIdx
+		newStart := baseLine + b.firstNewIdx
+		if b.newCount == 0 {
+			newStart--
 		}
 		ops := make([]LineOp, 0, b.oldCount+b.newCount)
 		for _, item := range b.items {

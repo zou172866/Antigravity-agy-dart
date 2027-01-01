@@ -436,10 +436,9 @@ func detectProjectSummary(dir string) []string {
 		}
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "module ") {
-				out = append(out, fmt.Sprintf("go.mod (%s)", strings.TrimSpace(strings.TrimPrefix(t, "module "))))
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if mod, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
+				out = append(out, fmt.Sprintf("go.mod (%s)", strings.TrimSpace(mod)))
 				break
 			}
 		}
@@ -478,75 +477,51 @@ func stripTOMLComment(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
-func parseTOMLStringField(cleanLine, key string) (string, bool) {
-	if !strings.HasPrefix(cleanLine, key) {
-		return "", false
+func parseTOMLName(cleanLine string) string {
+	key, value, ok := strings.Cut(cleanLine, "=")
+	if !ok || strings.TrimRight(key, " \t") != "name" {
+		return ""
 	}
-	rest := cleanLine[len(key):]
-	if rest == "" || (rest[0] != ' ' && rest[0] != '\t' && rest[0] != '=') {
-		return "", false
+	val := strings.TrimSpace(value)
+	if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
+		return val[1 : len(val)-1]
 	}
-	rest = strings.TrimLeft(rest, " \t")
-	if !strings.HasPrefix(rest, "=") {
-		return "", false
-	}
-	val := strings.TrimSpace(rest[1:])
-	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-		return val[1 : len(val)-1], true
-	}
-	return "", false
+	return ""
 }
 
 func matchTOMLTableHeader(cleanLine, prefix string) bool {
-	if !strings.HasPrefix(cleanLine, "[") {
+	inner, ok := strings.CutPrefix(cleanLine, "[")
+	if !ok {
 		return false
 	}
-	inner := cleanLine[1:]
-	if strings.HasPrefix(inner, "[") {
-		inner = inner[1:]
-	}
-	inner = strings.TrimLeft(inner, " \t")
-	if !strings.HasPrefix(inner, prefix) {
-		return false
-	}
-	tail := inner[len(prefix):]
-	return tail == "" || tail[0] == ']' || tail[0] == '.' || tail[0] == ' ' || tail[0] == '\t'
+	inner = strings.TrimLeft(strings.TrimPrefix(inner, "["), " \t")
+	tail, ok := strings.CutPrefix(inner, prefix)
+	return ok && (tail == "" || tail[0] == ']' || tail[0] == '.' || tail[0] == ' ' || tail[0] == '\t')
 }
 
 func parsePyprojectSummary(raw string) string {
-	section := ""
+	inProject := false
 	projName := ""
 	knownTools := []string{"pytest", "ruff", "mypy", "poetry", "uv"}
 	seenTool := make(map[string]bool)
 	var tools []string
 
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		clean := stripTOMLComment(line)
-		if clean == "" {
-			continue
-		}
 		if strings.HasPrefix(clean, "[") {
-			if matchTOMLTableHeader(clean, "project") {
-				section = "project"
-			} else {
-				section = "other"
-				for _, tool := range knownTools {
-					if matchTOMLTableHeader(clean, "tool."+tool) {
-						section = "tool"
-						if !seenTool[tool] {
-							seenTool[tool] = true
-							tools = append(tools, tool)
-						}
-						break
-					}
+			inProject = matchTOMLTableHeader(clean, "project")
+			if inProject {
+				continue
+			}
+			for _, tool := range knownTools {
+				if !seenTool[tool] && matchTOMLTableHeader(clean, "tool."+tool) {
+					seenTool[tool] = true
+					tools = append(tools, tool)
+					break
 				}
 			}
-			continue
-		}
-		if section == "project" && projName == "" {
-			if name, ok := parseTOMLStringField(clean, "name"); ok && name != "" {
-				projName = name
-			}
+		} else if inProject && projName == "" {
+			projName = parseTOMLName(clean)
 		}
 	}
 
@@ -564,31 +539,17 @@ func parsePyprojectSummary(raw string) string {
 }
 
 func parseCargoSummary(raw string) string {
-	section := ""
+	inPackage := false
 	isWorkspace := false
 	pkgName := ""
 
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		clean := stripTOMLComment(line)
-		if clean == "" {
-			continue
-		}
 		if strings.HasPrefix(clean, "[") {
-			switch {
-			case matchTOMLTableHeader(clean, "workspace"):
-				isWorkspace = true
-				section = "workspace"
-			case matchTOMLTableHeader(clean, "package"):
-				section = "package"
-			default:
-				section = "other"
-			}
-			continue
-		}
-		if section == "package" && pkgName == "" {
-			if name, ok := parseTOMLStringField(clean, "name"); ok && name != "" {
-				pkgName = name
-			}
+			inPackage = matchTOMLTableHeader(clean, "package")
+			isWorkspace = isWorkspace || matchTOMLTableHeader(clean, "workspace")
+		} else if inPackage && pkgName == "" {
+			pkgName = parseTOMLName(clean)
 		}
 	}
 

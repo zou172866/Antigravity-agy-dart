@@ -295,14 +295,7 @@ var StopAllow StopVerdict
 func (StopVerdict) neutral() bool                    { return false }
 func (StopVerdict) render(_ Dialect, _ *Call) []byte { return []byte(`{"decision":"allow"}`) }
 
-func quoteArgv(argv []string) string {
-	return quoteArgvForShell(argv, runtime.GOOS == "windows")
-}
-
 func quoteArgvForShell(argv []string, isPowerShell bool) string {
-	if len(argv) == 0 {
-		return ""
-	}
 	out := make([]string, len(argv))
 	for i, a := range argv {
 		if needsQuotes(a) {
@@ -315,11 +308,7 @@ func quoteArgvForShell(argv []string, isPowerShell bool) string {
 			out[i] = a
 		}
 	}
-	result := out[0]
-	for i := 1; i < len(out); i++ {
-		result += " " + out[i]
-	}
-	return result
+	return strings.Join(out, " ")
 }
 
 func needsQuotes(s string) bool {

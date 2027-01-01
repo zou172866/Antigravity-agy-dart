@@ -2,6 +2,7 @@ package hostapi
 
 import (
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	"encoding/json"
@@ -36,9 +37,10 @@ var (
 	ErrUnsupportedAPI = errors.New("hostapi: conversation service unsupported")
 )
 
+const metaCacheMaxEntries = 64
+
 type metaLRU struct {
 	mu    sync.Mutex
-	cap   int
 	items map[identity.ConvID]*list.Element
 	order *list.List
 }
@@ -48,13 +50,9 @@ type lruEntry struct {
 	val ConversationMeta
 }
 
-func newMetaLRU(capacity int) *metaLRU {
-	if capacity <= 0 {
-		capacity = 64
-	}
+func newMetaLRU() *metaLRU {
 	return &metaLRU{
-		cap:   capacity,
-		items: make(map[identity.ConvID]*list.Element, capacity),
+		items: make(map[identity.ConvID]*list.Element, metaCacheMaxEntries),
 		order: list.New(),
 	}
 }
@@ -77,21 +75,12 @@ func (l *metaLRU) put(k identity.ConvID, v ConversationMeta) {
 		l.order.MoveToFront(el)
 		return
 	}
-	if l.order.Len() >= l.cap {
-		back := l.order.Back()
-		if back != nil {
-			ent := l.order.Remove(back).(lruEntry)
-			delete(l.items, ent.key)
-		}
+	if l.order.Len() >= metaCacheMaxEntries {
+		ent := l.order.Remove(l.order.Back()).(lruEntry)
+		delete(l.items, ent.key)
 	}
 	el := l.order.PushFront(lruEntry{key: k, val: v})
 	l.items[k] = el
-}
-
-func (l *metaLRU) len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.order.Len()
 }
 
 type endpointBackoff struct {
@@ -370,7 +359,7 @@ func parseConversationMetaJSON(data []byte, requestedID identity.ConvID) (Conver
 	meta, _ := conv["metadata"].(map[string]any)
 	ann, _ := conv["annotations"].(map[string]any)
 	state, _ := conv["state"].(map[string]any)
-	runState := firstNonEmpty(strFromMap(state, "runState"), strFromMap(state, "run_state"),
+	runState := cmp.Or(strFromMap(state, "runState"), strFromMap(state, "run_state"),
 		strFromMap(conv, "runState"), strFromMap(conv, "run_state"))
 	bags := []map[string]any{conv, meta, ann, state}
 	killed := anyBoolFlag(bags, "killed")
@@ -387,8 +376,8 @@ func parseConversationMetaJSON(data []byte, requestedID identity.ConvID) (Conver
 
 	return ConversationMeta{
 		ID:                   requestedID,
-		Title:                truncateStr(firstNonEmpty(strFromMap(ann, "title"), strFromMap(state, "summary")), 120),
-		ProjectID:            firstNonEmpty(strFromMap(meta, "projectId"), strFromMap(meta, "project_id")),
+		Title:                truncateStr(cmp.Or(strFromMap(ann, "title"), strFromMap(state, "summary")), 120),
+		ProjectID:            cmp.Or(strFromMap(meta, "projectId"), strFromMap(meta, "project_id")),
 		ParentConversationID: identity.ConvID(bag.ParentConversationID),
 		RootConversationID:   identity.ConvID(bag.RootConversationID),
 		IsBattleMode:         bag.IsBattleMode,
@@ -398,7 +387,7 @@ func parseConversationMetaJSON(data []byte, requestedID identity.ConvID) (Conver
 		RunState:             runState,
 		IsRunning:            runState == "RUN_STATE_RUNNING",
 		IsCancelling:         runState == "RUN_STATE_CANCELLING",
-		UpdateTime:           firstNonEmpty(strFromMap(state, "updateTime"), strFromMap(state, "update_time")),
+		UpdateTime:           cmp.Or(strFromMap(state, "updateTime"), strFromMap(state, "update_time")),
 	}, nil
 }
 
@@ -486,7 +475,7 @@ func (c *client) Start(ctx context.Context, msg string, o StartOptions) (identit
 			return "", fmt.Errorf("hostapi: decode new-conversation output: %w", err)
 		}
 	}
-	cid := identity.SanitizeConvID(firstNonEmpty(out.ConversationID, out.ConversationIDSn, out.ID))
+	cid := identity.SanitizeConvID(cmp.Or(out.ConversationID, out.ConversationIDSn, out.ID))
 	return cid, nil
 }
 
@@ -496,15 +485,6 @@ func strFromMap(m map[string]any, key string) string {
 	}
 	s, _ := m[key].(string)
 	return strings.TrimSpace(s)
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func truncateStr(s string, maxLen int) string {
@@ -517,17 +497,8 @@ func anyBoolFlag(bags []map[string]any, keys ...string) bool {
 			continue
 		}
 		for _, k := range keys {
-			v, ok := b[k]
-			if !ok {
-				continue
-			}
-			if vb, ok := v.(bool); ok && vb {
-				return true
-			}
-			if vn, ok := v.(float64); ok && vn == 1 {
-				return true
-			}
-			if vs, ok := v.(string); ok && vs == "true" {
+			switch b[k] {
+			case true, float64(1), "true":
 				return true
 			}
 		}

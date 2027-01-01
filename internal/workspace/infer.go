@@ -133,9 +133,6 @@ func finiteTs(p *float64) (int64, bool) {
 // Strictly fail-open: returns nil on missing tables or invalid JSON.
 func ListMetaWorkspaceCandidates(q store.Q, sessionID string, sinceTs *int64) []MetaWorkspaceCandidate {
 	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
-		sid = "default"
-	}
 	isAll := sid == "all" || sid == "lifetime"
 	isApp := sid == "app" && sinceTs != nil
 	var sinceNum int64
@@ -208,18 +205,14 @@ func ListMetaWorkspaceCandidates(q store.Q, sessionID string, sinceTs *int64) []
 // InferWorkspaceFromStore infers a valid existing workspace directory from SQLite checkpoints,
 // indexed sources, recent events, or hook-persisted meta keys (session_workspace:* / watchdog_lease:*).
 func InferWorkspaceFromStore(q store.Q, sessionID string, sinceTs *int64, home string) string {
-	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
-		sid = "default"
-	}
-	for _, wt := range q.QueryWorkspaceWorktrees(sid, sinceTs, 3) {
+	for _, wt := range q.QueryWorkspaceWorktrees(sessionID, sinceTs, 3) {
 		if IsSafeWorkspaceDir(wt, home) {
 			if resolved, err := filepath.Abs(wt); err == nil {
 				return resolved
 			}
 		}
 	}
-	for _, cand := range ListMetaWorkspaceCandidates(q, sid, sinceTs) {
+	for _, cand := range ListMetaWorkspaceCandidates(q, sessionID, sinceTs) {
 		if IsSafeWorkspaceDir(cand.Cwd, home) {
 			if resolved, err := filepath.Abs(cand.Cwd); err == nil {
 				return resolved
@@ -232,10 +225,6 @@ func InferWorkspaceFromStore(q store.Q, sessionID string, sinceTs *int64, home s
 // CollectKnownWorktrees collects known safe workspace roots from SQLite checkpoints,
 // indexed sources, events, and hook-persisted meta keys.
 func CollectKnownWorktrees(q store.Q, sessionID string, sinceTs *int64, home string) []string {
-	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
-		sid = "default"
-	}
 	seen := make(map[string]bool)
 	var roots []string
 	add := func(raw string) {
@@ -255,10 +244,10 @@ func CollectKnownWorktrees(q store.Q, sessionID string, sinceTs *int64, home str
 		roots = append(roots, resolved)
 	}
 
-	for _, wt := range q.QueryWorkspaceWorktrees(sid, sinceTs, 20) {
+	for _, wt := range q.QueryWorkspaceWorktrees(sessionID, sinceTs, 20) {
 		add(wt)
 	}
-	for _, cand := range ListMetaWorkspaceCandidates(q, sid, sinceTs) {
+	for _, cand := range ListMetaWorkspaceCandidates(q, sessionID, sinceTs) {
 		add(cand.Cwd)
 	}
 	return roots

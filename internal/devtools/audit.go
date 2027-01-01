@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -167,7 +168,7 @@ func AuditCache(_ context.Context, env config.Env, opts CacheAuditOptions) (Cach
 
 	seenSkills := make(map[string]struct{})
 	if !opts.WorkspaceOnly && cfgDir != "" {
-		for _, item := range scanSkillDirItems(filepath.Join(cfgDir, "skills"), "global", "skill", seenSkills) {
+		for _, item := range scanSkillDirItems(filepath.Join(cfgDir, "skills"), "global", seenSkills) {
 			localTurn0Tokens += item.Tokens
 		}
 	}
@@ -183,7 +184,7 @@ func AuditCache(_ context.Context, env config.Env, opts CacheAuditOptions) (Cach
 			filepath.Join(wsDir, "skills"),
 		}
 		for _, sr := range wsSkillRoots {
-			for _, item := range scanSkillDirItems(sr, "workspace", "skill", seenSkills) {
+			for _, item := range scanSkillDirItems(sr, "workspace", seenSkills) {
 				localTurn0Tokens += item.Tokens
 			}
 		}
@@ -483,9 +484,6 @@ func listSkillFiles(skillsRoot string) []discoveredSkillFile {
 	if err != nil {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
 	var out []discoveredSkillFile
 	for _, ent := range entries {
 		name := ent.Name()
@@ -595,10 +593,6 @@ func inspectSkillAuxAssets(skillDir string) skillAuxStats {
 	if err != nil || !st.IsDir() {
 		return skillAuxStats{auxDirs: []string{}}
 	}
-	recognized := make(map[string]struct{}, len(skillAuxDirNames))
-	for _, n := range skillAuxDirNames {
-		recognized[n] = struct{}{}
-	}
 	foundDirs := make(map[string]struct{})
 	var fileCount, totalBytes, totalTokens int
 
@@ -611,9 +605,6 @@ func inspectSkillAuxAssets(skillDir string) skillAuxStats {
 		if rErr != nil {
 			return
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].Name() < entries[j].Name()
-		})
 		for _, ent := range entries {
 			name := ent.Name()
 			lower := strings.ToLower(name)
@@ -643,18 +634,13 @@ func inspectSkillAuxAssets(skillDir string) skillAuxStats {
 				continue
 			}
 			fileCount++
-			if topDir != "" {
-				if _, ok := recognized[topDir]; ok {
-					foundDirs[topDir] = struct{}{}
-				}
+			if slices.Contains(skillAuxDirNames, topDir) {
+				foundDirs[topDir] = struct{}{}
 			}
 			if lst.Size() <= 2*1024*1024 {
 				if buf, rdErr := os.ReadFile(full); rdErr == nil {
 					totalBytes += len(buf)
-					probe := buf
-					if len(probe) > 4096 {
-						probe = probe[:4096]
-					}
+					probe := buf[:min(len(buf), 4096)]
 					if bytes.IndexByte(probe, 0) >= 0 {
 						totalTokens += estimateTokens(len(buf))
 					} else {
@@ -683,48 +669,48 @@ func inspectSkillAuxAssets(skillDir string) skillAuxStats {
 	}
 }
 
-func scanSkillDirItems(skillsRoot, scope, kind string, seen map[string]struct{}) []SkillAssetItem {
-	found := listSkillFiles(skillsRoot)
-	if len(found) == 0 {
-		return nil
+func readSkillAsset(sf discoveredSkillFile, seen map[string]struct{}) (SkillAssetItem, bool) {
+	key := canonicalPathKey(sf.path)
+	if _, dup := seen[key]; dup {
+		return SkillAssetItem{}, false
 	}
+	seen[key] = struct{}{}
+	raw, err := os.ReadFile(sf.path)
+	if err != nil {
+		return SkillAssetItem{}, false
+	}
+	fm, body, hasFM := splitSkillFrontmatter(string(raw))
+	fmStats := measureTextStats(fm)
+	bodyStats := measureTextStats(body)
+	aux := inspectSkillAuxAssets(filepath.Dir(sf.path))
+	absPath, _ := filepath.Abs(sf.path)
+	return SkillAssetItem{
+		SkillName:      sf.skillName,
+		Path:           absPath,
+		Bytes:          fmStats.bytes,
+		Chars:          fmStats.chars,
+		CJKChars:       fmStats.cjkChars,
+		Tokens:         fmStats.tokens,
+		SHA256:         fmStats.sha256,
+		HasFrontmatter: hasFM,
+		BodyBytes:      bodyStats.bytes,
+		BodyTokens:     bodyStats.tokens,
+		AuxDirs:        aux.auxDirs,
+		AuxFileCount:   aux.auxFileCount,
+		AuxBytes:       aux.auxBytes,
+		AuxTokens:      aux.auxTokens,
+	}, true
+}
+
+func scanSkillDirItems(skillsRoot, scope string, seen map[string]struct{}) []SkillAssetItem {
 	var items []SkillAssetItem
-	for _, sf := range found {
-		key := canonicalPathKey(sf.path)
-		if seen != nil {
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
+	for _, sf := range listSkillFiles(skillsRoot) {
+		if item, ok := readSkillAsset(sf, seen); ok {
+			item.Kind = "skill"
+			item.Scope = scope
+			item.Name = fmt.Sprintf("%s/%s/%s", scope, sf.skillName, filepath.Base(sf.path))
+			items = append(items, item)
 		}
-		raw, err := os.ReadFile(sf.path)
-		if err != nil {
-			continue
-		}
-		fm, body, hasFM := splitSkillFrontmatter(string(raw))
-		fmStats := measureTextStats(fm)
-		bodyStats := measureTextStats(body)
-		aux := inspectSkillAuxAssets(filepath.Dir(sf.path))
-		absPath, _ := filepath.Abs(sf.path)
-		items = append(items, SkillAssetItem{
-			Kind:           kind,
-			Scope:          scope,
-			SkillName:      sf.skillName,
-			Name:           fmt.Sprintf("%s/%s/%s", scope, sf.skillName, filepath.Base(sf.path)),
-			Path:           absPath,
-			Bytes:          fmStats.bytes,
-			Chars:          fmStats.chars,
-			CJKChars:       fmStats.cjkChars,
-			Tokens:         fmStats.tokens,
-			SHA256:         fmStats.sha256,
-			HasFrontmatter: hasFM,
-			BodyBytes:      bodyStats.bytes,
-			BodyTokens:     bodyStats.tokens,
-			AuxDirs:        aux.auxDirs,
-			AuxFileCount:   aux.auxFileCount,
-			AuxBytes:       aux.auxBytes,
-			AuxTokens:      aux.auxTokens,
-		})
 	}
 	return items
 }
@@ -737,7 +723,7 @@ func scanGlobalAgentsSkills(configDir string, workspaceOnly bool, seen map[strin
 	if homeRoot == "" {
 		return nil
 	}
-	return scanSkillDirItems(filepath.Join(homeRoot, ".agents", "skills"), "global-agents", "skill", seen)
+	return scanSkillDirItems(filepath.Join(homeRoot, ".agents", "skills"), "global-agents", seen)
 }
 
 func scanHostBuiltinBaseline(configDir string, workspaceOnly bool) *HostBuiltinBaseline {
@@ -799,39 +785,12 @@ func scanHostBuiltinBaseline(configDir string, workspaceOnly bool) *HostBuiltinB
 	seenHost := make(map[string]struct{})
 	items := make([]SkillAssetItem, 0, len(matchedFiles))
 	for _, sf := range matchedFiles {
-		key := canonicalPathKey(sf.path)
-		if _, dup := seenHost[key]; dup {
-			continue
+		if item, ok := readSkillAsset(sf, seenHost); ok {
+			item.Kind = "host_builtin_skill"
+			item.Scope = "host-builtin:" + matchedSurface
+			item.Name = fmt.Sprintf("builtin/skills/%s/%s", sf.skillName, filepath.Base(sf.path))
+			items = append(items, item)
 		}
-		seenHost[key] = struct{}{}
-		raw, rErr := os.ReadFile(sf.path)
-		if rErr != nil {
-			continue
-		}
-		fm, body, hasFM := splitSkillFrontmatter(string(raw))
-		fmStats := measureTextStats(fm)
-		bodyStats := measureTextStats(body)
-		aux := inspectSkillAuxAssets(filepath.Dir(sf.path))
-		absPath, _ := filepath.Abs(sf.path)
-		items = append(items, SkillAssetItem{
-			Kind:           "host_builtin_skill",
-			Scope:          "host-builtin:" + matchedSurface,
-			SkillName:      sf.skillName,
-			Name:           fmt.Sprintf("builtin/skills/%s/%s", sf.skillName, filepath.Base(sf.path)),
-			Path:           absPath,
-			Bytes:          fmStats.bytes,
-			Chars:          fmStats.chars,
-			CJKChars:       fmStats.cjkChars,
-			Tokens:         fmStats.tokens,
-			SHA256:         fmStats.sha256,
-			HasFrontmatter: hasFM,
-			BodyBytes:      bodyStats.bytes,
-			BodyTokens:     bodyStats.tokens,
-			AuxDirs:        aux.auxDirs,
-			AuxFileCount:   aux.auxFileCount,
-			AuxBytes:       aux.auxBytes,
-			AuxTokens:      aux.auxTokens,
-		})
 	}
 
 	sort.Slice(items, func(i, j int) bool {

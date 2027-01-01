@@ -126,14 +126,8 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 	diag.CurrentModel = strings.TrimSpace(opts.Model)
 	var lastPlannerMs int64
 
-	type callSig struct {
-		sig      string
-		isEdit   bool
-		filePath string
-	}
-	pendingCalls := make(map[string]callSig)
 	var recentCallSigs []string
-	type fileOsc = fileOscStateAlias
+	pendingEdits := make(map[string]*fileOsc)
 	fileOscMap := make(map[string]*fileOsc)
 
 	var thinkingUSD float64
@@ -212,23 +206,14 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 			comp.ToolResults += estimateTextTokens(len(txt))
 			if ownsContext {
 				cid := firstNonEmptyStr(strField(m, "tool_call_id"), strField(m, "call_id"), strField(m, "toolCallId"))
-				if cs, ok := pendingCalls[cid]; ok {
-					delete(pendingCalls, cid)
-					if cs.isEdit && cs.filePath != "" {
-						st := fileOscMap[cs.filePath]
-						if st == nil {
-							st = &fileOsc{label: filepath.Base(cs.filePath)}
-							fileOscMap[cs.filePath] = st
-						}
-						if isFailedStepMap(m) {
-							if st.sawEdit {
-								st.sawFail = true
-								st.failCycles++
-							}
-						} else if st.sawFail {
-							st.oscCount++
-							st.sawFail = false
-						}
+				st := pendingEdits[cid]
+				delete(pendingEdits, cid)
+				if st != nil {
+					if isFailedStepMap(m) {
+						st.sawFail = true
+					} else if st.sawFail {
+						st.oscCount++
+						st.sawFail = false
 					}
 				}
 			}
@@ -258,14 +243,12 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 					}
 					comp.ToolCalls += estimateTextTokens(len(name)) + estimateTextTokens(len(rawArgs))
 					if ownsContext {
-						sig := name + ":" + string(rawArgs)
-						recentCallSigs = append(recentCallSigs, sig)
+						recentCallSigs = append(recentCallSigs, name+":"+string(rawArgs))
 
 						cid := firstNonEmptyStr(strField(cm, "id"), strField(cm, "tool_call_id"), strField(cm, "call_id"))
-						fp := extractEditTargetPath(name, cm)
-						isEd := isEditToolName(name)
-						if isEd && fp != "" {
-							st := fileOscMap[fp]
+						var st *fileOsc
+						if fp := extractEditTargetPath(cm); fp != "" && isEditToolName(name) {
+							st = fileOscMap[fp]
 							if st == nil {
 								st = &fileOsc{label: filepath.Base(fp)}
 								fileOscMap[fp] = st
@@ -274,10 +257,10 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 								st.oscCount++
 								st.sawFail = false
 							}
-							st.sawEdit = true
 						}
 						if cid != "" {
-							pendingCalls[cid] = callSig{sig: sig, isEdit: isEd, filePath: fp}
+							// A non-edit can also reuse a pending call ID.
+							pendingEdits[cid] = st
 						}
 					}
 				}
@@ -406,7 +389,7 @@ func analyzeSteps(steps []json.RawMessage, maps []map[string]any, opts AnalyzeOp
 	return diag
 }
 
-func computeLoopWatch(recentCallSigs []string, fileOscMap map[string]*fileOscStateAlias) LoopWatch {
+func computeLoopWatch(recentCallSigs []string, fileOscMap map[string]*fileOsc) LoopWatch {
 	const maxWindow = 20
 	window := recentCallSigs
 	if len(window) > maxWindow {
@@ -432,18 +415,14 @@ func computeLoopWatch(recentCallSigs []string, fileOscMap map[string]*fileOscSta
 	}
 
 	totalOsc := 0
-	type oscItem struct {
-		label string
-		osc   int
-	}
-	var oscItems []oscItem
+	var oscItems []*fileOsc
 	for _, st := range fileOscMap {
 		totalOsc += st.oscCount
 		if st.oscCount >= 2 {
-			oscItems = append(oscItems, oscItem{label: st.label, osc: st.oscCount})
+			oscItems = append(oscItems, st)
 		}
 	}
-	sort.Slice(oscItems, func(i, j int) bool { return oscItems[i].osc > oscItems[j].osc })
+	sort.Slice(oscItems, func(i, j int) bool { return oscItems[i].oscCount > oscItems[j].oscCount })
 	var oscFiles []string
 	for i := 0; i < len(oscItems) && i < 3; i++ {
 		oscFiles = append(oscFiles, oscItems[i].label)
@@ -488,12 +467,10 @@ func computeLoopWatch(recentCallSigs []string, fileOscMap map[string]*fileOscSta
 	}
 }
 
-type fileOscStateAlias struct {
-	label      string
-	sawEdit    bool
-	sawFail    bool
-	oscCount   int
-	failCycles int
+type fileOsc struct {
+	label    string
+	sawFail  bool
+	oscCount int
 }
 
 func isEditToolName(name string) bool {
@@ -501,7 +478,7 @@ func isEditToolName(name string) bool {
 	return strings.Contains(lower, "edit") || strings.Contains(lower, "write") || strings.Contains(lower, "replace")
 }
 
-func extractEditTargetPath(name string, cm map[string]any) string {
+func extractEditTargetPath(cm map[string]any) string {
 	for _, k := range []string{"arguments", "args", "input"} {
 		if m, ok := cm[k].(map[string]any); ok {
 			for _, pk := range []string{"Path", "path", "TargetFile", "target_file", "file_path", "filePath"} {
@@ -515,25 +492,19 @@ func extractEditTargetPath(name string, cm map[string]any) string {
 }
 
 func isFailedStepMap(m map[string]any) bool {
-	if m == nil {
-		return false
-	}
 	if hasExplicitToolError(m, "") {
 		return true
 	}
-	if b, _ := m["failed"].(bool); b {
-		return true
-	}
-	if s, ok := m["success"].(bool); ok && !s {
+	failed, _ := m["failed"].(bool)
+	success, hasSuccess := m["success"].(bool)
+	if failed || (hasSuccess && !success) {
 		return true
 	}
 	if code, ok := toNonNegInt(m["exit_code"]); ok && code != 0 {
 		return true
 	}
-	if code, ok := toNonNegInt(m["exitCode"]); ok && code != 0 {
-		return true
-	}
-	return false
+	code, ok := toNonNegInt(m["exitCode"])
+	return ok && code != 0
 }
 
 func stepConversationID(step map[string]any) string {

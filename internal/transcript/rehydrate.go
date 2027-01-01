@@ -166,17 +166,13 @@ const (
 )
 
 type parsedToolOp struct {
-	callID      string
 	kind        toolOpKind
-	rawPath     string
 	absPath     string
 	normKey     string
 	startLine   int
 	endLine     int
 	isFullRead  bool
 	isFullWrite bool
-	resolved    bool
-	succeeded   bool
 }
 
 type parsedToolCallGroup struct {
@@ -1130,31 +1126,29 @@ func extractToolCallGroup(tc rawToolCall, wsRoot, cwdDir string) *parsedToolCall
 	normName := normalizeToolName(name)
 	if normName == "update_steps" {
 		grp.hasSteps = true
-		if steps := unpackSliceArg(args["steps"]); len(steps) > 0 {
-			for _, item := range steps {
-				sm, ok := item.(map[string]any)
-				if !ok {
-					continue
+		for _, item := range unpackSliceArg(args["steps"]) {
+			sm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			status := strings.ToLower(strings.TrimSpace(firstAnyStr(sm, "status")))
+			title := strings.TrimSpace(firstAnyStr(sm, "title"))
+			if title != "" && (status == "in_progress" || status == "pending") {
+				if len(grp.openTasks) >= 4 {
+					grp.openTasksOmitted = true
+					break
 				}
-				status := strings.ToLower(strings.TrimSpace(firstAnyStr(sm, "status")))
-				title := strings.TrimSpace(firstAnyStr(sm, "title"))
-				if title != "" && (status == "in_progress" || status == "pending") {
-					if len(grp.openTasks) >= 4 {
-						grp.openTasksOmitted = true
-						break
-					}
-					grp.openTasks = append(grp.openTasks, title)
-				}
+				grp.openTasks = append(grp.openTasks, title)
 			}
 		}
 		return grp
 	}
 
-	grp.ops = extractOpsFromDecodedCall(callID, normName, args, wsRoot, cwdDir)
+	grp.ops = extractOpsFromDecodedCall(normName, args, wsRoot, cwdDir)
 	return grp
 }
 
-func extractOpsFromDecodedCall(callID, normName string, args map[string]any, wsRoot, cwdDir string) []*parsedToolOp {
+func extractOpsFromDecodedCall(normName string, args map[string]any, wsRoot, cwdDir string) []*parsedToolOp {
 	if normName == "call_mcp_tool" {
 		srv := unpackStringArg(args["ServerName"])
 		tname := unpackStringArg(args["ToolName"])
@@ -1166,13 +1160,7 @@ func extractOpsFromDecodedCall(callID, normName string, args map[string]any, wsR
 		}
 	}
 
-	baseCwd := unpackStringArg(args["cwd"])
-	if baseCwd == "" {
-		baseCwd = cwdDir
-	}
-	if baseCwd == "" {
-		baseCwd = wsRoot
-	}
+	baseCwd := firstNonEmptyStr(unpackStringArg(args["cwd"]), cwdDir, wsRoot)
 
 	var ops []*parsedToolOp
 	addOp := func(kind toolOpKind, rawPath string, startLine, endLine int, isFullRead, isFullWrite bool) {
@@ -1182,9 +1170,7 @@ func extractOpsFromDecodedCall(callID, normName string, args map[string]any, wsR
 		}
 		abs := resolveWithBase(p, baseCwd)
 		ops = append(ops, &parsedToolOp{
-			callID:      callID,
 			kind:        kind,
-			rawPath:     p,
 			absPath:     abs,
 			normKey:     canonicalPathKey(abs),
 			startLine:   startLine,
@@ -1216,38 +1202,32 @@ func extractOpsFromDecodedCall(callID, normName string, args map[string]any, wsR
 		addOp(toolOpRead, rawPath, startLine, endLine, isFull, false)
 
 	case "read_slices":
-		if lr := unpackSliceArg(args["lineRanges"]); len(lr) > 0 {
-			for _, item := range lr {
-				s, ok := item.(string)
-				if !ok {
-					continue
-				}
-				fp, st, en := splitLineRangeSpec(s)
-				if fp != "" {
-					addOp(toolOpRead, fp, st, en, false, false)
-				}
+		for _, item := range unpackSliceArg(args["lineRanges"]) {
+			s, ok := item.(string)
+			if !ok {
+				continue
 			}
-		}
-		if ol := unpackSliceArg(args["outlines"]); len(ol) > 0 {
-			for _, item := range ol {
-				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-					addOp(toolOpRead, s, 0, 0, false, false)
-				}
-			}
-		}
-		if sl := unpackSliceArg(args["slices"]); len(sl) > 0 {
-			for _, item := range sl {
-				sm, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				fp := firstAnyStr(sm, "path", "Path")
-				if fp == "" {
-					continue
-				}
-				st, en := extractSlicePairBounds(sm["ranges"])
+			fp, st, en := splitLineRangeSpec(s)
+			if fp != "" {
 				addOp(toolOpRead, fp, st, en, false, false)
 			}
+		}
+		for _, item := range unpackSliceArg(args["outlines"]) {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				addOp(toolOpRead, s, 0, 0, false, false)
+			}
+		}
+		for _, item := range unpackSliceArg(args["slices"]) {
+			sm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			fp := firstAnyStr(sm, "path", "Path")
+			if fp == "" {
+				continue
+			}
+			st, en := extractSlicePairBounds(sm["ranges"])
+			addOp(toolOpRead, fp, st, en, false, false)
 		}
 
 	case "edit_file", "replace_file_content", "multi_replace_file_content", "edit", "str_replace_editor":
@@ -1267,21 +1247,19 @@ func extractOpsFromDecodedCall(callID, normName string, args map[string]any, wsR
 		if firstArgBool(args, "dryRun", "dry_run") {
 			return nil
 		}
-		if edits := unpackSliceArg(args["edits"]); len(edits) > 0 {
-			for _, item := range edits {
-				em, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				fp := firstAnyStr(em, "path", "Path")
-				if fp == "" {
-					continue
-				}
-				createStr, _ := em["create"].(string)
-				hunks, _ := em["hunks"].([]any)
-				isFullWrite := createStr != "" && len(hunks) == 0
-				addOp(toolOpEdit, fp, 0, 0, false, isFullWrite)
+		for _, item := range unpackSliceArg(args["edits"]) {
+			em, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
+			fp := firstAnyStr(em, "path", "Path")
+			if fp == "" {
+				continue
+			}
+			createStr, _ := em["create"].(string)
+			hunks, _ := em["hunks"].([]any)
+			isFullWrite := createStr != "" && len(hunks) == 0
+			addOp(toolOpEdit, fp, 0, 0, false, isFullWrite)
 		}
 	}
 
@@ -1314,16 +1292,13 @@ func normalizeToolName(name string) string {
 }
 
 func decodeToolCallArgs(tc rawToolCall) map[string]any {
-	if len(tc.Args) > 0 {
-		out := make(map[string]any, len(tc.Args))
-		for k, v := range tc.Args {
-			out[k] = unpackRawArg(v)
-		}
-		return out
+	fields := tc.Args
+	if len(fields) == 0 {
+		fields = tc.Input
 	}
-	if len(tc.Input) > 0 {
-		out := make(map[string]any, len(tc.Input))
-		for k, v := range tc.Input {
+	if len(fields) > 0 {
+		out := make(map[string]any, len(fields))
+		for k, v := range fields {
 			out[k] = unpackRawArg(v)
 		}
 		return out

@@ -391,33 +391,23 @@ func parseNumRaw(raw any) (float64, bool) {
 }
 
 func posInt(minVal, maxVal int) func(any, bool) (any, bool) {
-	return func(raw any, _ bool) (any, bool) {
-		n, ok := parseNumRaw(raw)
-		if !ok || n <= 0 {
-			return nil, false
-		}
-		f := int(math.Floor(n))
-		if f < 1 {
-			return nil, false
-		}
-		if maxVal > 0 {
-			if f < minVal {
-				f = minVal
-			} else if f > maxVal {
-				f = maxVal
-			}
-		}
-		return f, true
-	}
+	return intParser(minVal, maxVal, false)
 }
 
 func nonNegInt(minVal, maxVal int) func(any, bool) (any, bool) {
+	return intParser(minVal, maxVal, true)
+}
+
+func intParser(minVal, maxVal int, allowZero bool) func(any, bool) (any, bool) {
 	return func(raw any, _ bool) (any, bool) {
 		n, ok := parseNumRaw(raw)
 		if !ok || n < 0 {
 			return nil, false
 		}
 		f := int(math.Floor(n))
+		if !allowZero && f < 1 {
+			return nil, false
+		}
 		if maxVal > 0 {
 			if f < minVal {
 				f = minVal
@@ -466,12 +456,14 @@ func boolPtrVal(raw any, isEnv bool) (any, bool) {
 	return &b, true
 }
 
+// Empty and non-string inputs match none of the named options.
+func enumValue(raw any) string {
+	s, _ := raw.(string)
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func parseReadGuardMode(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "soft", "2-strike", "warn", "balanced":
 		return "soft", true
 	case "strict", "hard", "deny", "block":
@@ -483,11 +475,7 @@ func parseReadGuardMode(raw any, _ bool) (any, bool) {
 }
 
 func parseGuardLevel(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "deny", "block", "strict":
 		return "deny", true
 	case "warn", "1", "true", "remind":
@@ -499,23 +487,15 @@ func parseGuardLevel(raw any, _ bool) (any, bool) {
 }
 
 func parseIdleWakeupGuard(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch mode := enumValue(raw); mode {
 	case "block", "observe", "off":
-		return strings.ToLower(s.(string)), true
+		return mode, true
 	}
 	return nil, false
 }
 
 func parseToolLoading(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "fast-eager", "fast_eager", "fasteager", "hybrid", "default":
 		return "fast-eager", true
 	case "lazy", "on-demand", "ondemand":
@@ -554,11 +534,7 @@ func parseKeepaliveInterval(raw any, _ bool) (any, bool) {
 }
 
 func parseRemoteChannel(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	l := strings.ToLower(s.(string))
+	l := enumValue(raw)
 	if l == "lark" {
 		return "feishu", true
 	}
@@ -570,11 +546,7 @@ func parseRemoteChannel(raw any, _ bool) (any, bool) {
 }
 
 func parseRemoteEvents(raw any, _ bool) (any, bool) {
-	items, fromString, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-		})
-	})
+	items, fromString, ok := splitStringOrSlice(raw, isListSeparator)
 	if !ok {
 		return nil, false
 	}
@@ -597,11 +569,7 @@ func parseRemoteEvents(raw any, _ bool) (any, bool) {
 }
 
 func parsePopoutBrowser(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	switch strings.ToLower(s.(string)) {
+	switch enumValue(raw) {
 	case "auto":
 		return "auto", true
 	case "island", "native", "wpf", "wpf-island":
@@ -638,11 +606,7 @@ func parsePopoutBrowserPath(raw any, _ bool) (any, bool) {
 }
 
 func parseUILang(raw any, _ bool) (any, bool) {
-	s, ok := parseStrVal(raw, false)
-	if !ok {
-		return nil, false
-	}
-	l := strings.ToLower(s.(string))
+	l := enumValue(raw)
 	if l == "zh" || l == "cn" || strings.HasPrefix(l, "zh-") || strings.HasPrefix(l, "zh_") {
 		return "zh", true
 	}
@@ -652,7 +616,11 @@ func parseUILang(raw any, _ bool) (any, bool) {
 	return nil, false
 }
 
-func splitStringOrSlice(raw any, split func(string) []string) (items []string, fromString bool, ok bool) {
+func isListSeparator(r rune) bool {
+	return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+}
+
+func splitStringOrSlice(raw any, isSeparator func(rune) bool) (items []string, fromString bool, ok bool) {
 	switch v := raw.(type) {
 	case []any:
 		for _, el := range v {
@@ -668,17 +636,13 @@ func splitStringOrSlice(raw any, split func(string) []string) (items []string, f
 		if t == "" {
 			return nil, true, false
 		}
-		return split(t), true, true
+		return strings.FieldsFunc(t, isSeparator), true, true
 	}
 	return nil, false, false
 }
 
 func parseExemptExtensions(raw any, _ bool) (any, bool) {
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-		})
-	})
+	items, _, ok := splitStringOrSlice(raw, isListSeparator)
 	if !ok {
 		return nil, false
 	}
@@ -705,10 +669,8 @@ func parseExemptExtensions(raw any, _ bool) (any, bool) {
 }
 
 func parseExemptPaths(raw any, _ bool) (any, bool) {
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == '\r' || r == '\n'
-		})
+	items, _, ok := splitStringOrSlice(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\r' || r == '\n'
 	})
 	if !ok {
 		return nil, false
@@ -739,13 +701,11 @@ func parseExemptPaths(raw any, _ bool) (any, bool) {
 }
 
 func parseSafetyLogPaths(raw any, _ bool) (any, bool) {
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			if runtime.GOOS == "windows" {
-				return r == ';' || r == '\r' || r == '\n'
-			}
-			return r == ':' || r == ';' || r == '\r' || r == '\n'
-		})
+	items, _, ok := splitStringOrSlice(raw, func(r rune) bool {
+		if runtime.GOOS == "windows" {
+			return r == ';' || r == '\r' || r == '\n'
+		}
+		return r == ':' || r == ';' || r == '\r' || r == '\n'
 	})
 	if !ok {
 		return nil, false
@@ -770,11 +730,7 @@ func parseEnvNameList(raw any, _ bool) (any, bool) {
 	if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
 		return []string{}, true
 	}
-	items, _, ok := splitStringOrSlice(raw, func(s string) []string {
-		return strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-		})
-	})
+	items, _, ok := splitStringOrSlice(raw, isListSeparator)
 	if !ok {
 		return nil, false
 	}

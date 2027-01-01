@@ -49,36 +49,32 @@ func encodePayload(s string) string {
 	return "b:" + base64.RawURLEncoding.EncodeToString([]byte(s))
 }
 
-func decodePayload(encoded string) (string, error) {
+// Missing and malformed payloads both mean absent. Never use a partial decode.
+func decodePayload(encoded string) string {
 	if encoded == "" {
-		return "", nil
+		return ""
 	}
-	if strings.HasPrefix(encoded, "b:") {
-		raw := strings.TrimPrefix(encoded, "b:")
-		b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
+	var b []byte
+	var err error
+	if raw, ok := strings.CutPrefix(encoded, "b:"); ok {
+		b, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
 		if err != nil {
 			b, err = base64.URLEncoding.DecodeString(raw)
-			if err != nil {
-				return "", err
-			}
 		}
-		return string(b), nil
-	}
-	b, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(encoded, "="))
+	} else {
+		b, err = base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
-			return "", err
+			b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(encoded, "="))
 		}
 	}
-	return string(b), nil
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 func (i Invocation) Argv(bin string) []string {
-	rule := i.Rule
-	if rule == "" {
-		rule = "generic"
-	}
+	rule := orDefault(i.Rule, "generic")
 	args := []string{bin, "cli-filter", "--rule", rule, "--b64", encodePayload(i.Command)}
 	if i.Original != "" && i.Original != i.Command {
 		args = append(args, "--orig-b64", encodePayload(i.Original))
@@ -94,58 +90,32 @@ func (i Invocation) Argv(bin string) []string {
 
 func ParseArgv(args []string) (Invocation, error) {
 	var inv Invocation
-	start := 0
-	if len(args) > 0 && args[0] == "cli-filter" {
-		start = 1
-	}
-
 	var cmdB64, origB64, sessB64, noteB64 string
-	for i := start; i < len(args); i++ {
-		if i+1 >= len(args) {
-			continue
-		}
+	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
 		case "--rule":
 			inv.Rule = args[i+1]
-			i++
 		case "--b64":
 			cmdB64 = args[i+1]
-			i++
 		case "--orig-b64":
 			origB64 = args[i+1]
-			i++
 		case "--session":
 			sessB64 = args[i+1]
-			i++
 		case "--note":
 			noteB64 = args[i+1]
-			i++
+		default:
+			continue
 		}
+		i++
 	}
 
-	var err error
-	inv.Command, err = decodePayload(cmdB64)
-	if err != nil || inv.Command == "" {
+	inv.Command = decodePayload(cmdB64)
+	if inv.Command == "" {
 		return Invocation{}, ErrMissingCommand
 	}
-	if origB64 != "" {
-		if orig, decErr := decodePayload(origB64); decErr == nil && orig != "" {
-			inv.Original = orig
-		}
-	}
-	if inv.Original == "" {
-		inv.Original = inv.Command
-	}
-	if sessB64 != "" {
-		if sess, decErr := decodePayload(sessB64); decErr == nil && sess != "" {
-			inv.Session = identity.SessionID(sess)
-		}
-	}
-	if noteB64 != "" {
-		if note, decErr := decodePayload(noteB64); decErr == nil {
-			inv.Note = note
-		}
-	}
+	inv.Original = orDefault(decodePayload(origB64), inv.Command)
+	inv.Session = identity.SessionID(decodePayload(sessB64))
+	inv.Note = decodePayload(noteB64)
 	return inv, nil
 }
 
@@ -402,13 +372,10 @@ func combineStreams(outText, errText string) string {
 }
 
 func stripTrailingTruncatedLine(text string, truncated bool) string {
-	if !truncated || text == "" || strings.HasSuffix(text, "\n") {
+	if !truncated {
 		return text
 	}
-	if idx := strings.LastIndexByte(text, '\n'); idx >= 0 {
-		return text[:idx+1]
-	}
-	return ""
+	return text[:strings.LastIndexByte(text, '\n')+1]
 }
 
 func resolveRule(ruleID, cmd, execCwd, callerCwd string, env config.Env) filters.Rule {
@@ -485,6 +452,22 @@ func isVerificationRule(ruleID, cmd string) (kind string, ok bool) {
 	}
 }
 
+func openFilterDB(cfg config.Snapshot, env config.Env) *store.DB {
+	rawDB := cfg.EffectiveDBPath(env)
+	if rawDB == "" {
+		return nil
+	}
+	dbPath, err := pathutil.Resolve("", rawDB)
+	if err != nil {
+		return nil
+	}
+	db, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
+	if err != nil {
+		return nil
+	}
+	return db
+}
+
 func indexRawBeforeFilter(
 	cfg config.Snapshot,
 	env config.Env,
@@ -500,16 +483,8 @@ func indexRawBeforeFilter(
 	if !needFTS && rawCombined == "" && !needVerify {
 		return nil, ""
 	}
-	rawDB := cfg.EffectiveDBPath(env)
-	if rawDB == "" {
-		return nil, ""
-	}
-	dbPath, err := pathutil.Resolve("", rawDB)
-	if err != nil {
-		return nil, ""
-	}
-	db, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
-	if err != nil {
+	db := openFilterDB(cfg, env)
+	if db == nil {
 		return nil, ""
 	}
 	var sourceID string
@@ -559,20 +534,11 @@ func recordTelemetry(
 ) {
 	vKind, needVerify := isVerificationRule(inv.Rule, safeOrig)
 	if db == nil {
-		rawDB := cfg.EffectiveDBPath(env)
-		if rawDB == "" {
+		db = openFilterDB(cfg, env)
+		if db == nil {
 			return
 		}
-		dbPath, err := pathutil.Resolve("", rawDB)
-		if err != nil {
-			return
-		}
-		opened, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
-		if err != nil {
-			return
-		}
-		defer func() { _ = opened.Close() }()
-		db = opened
+		defer func() { _ = db.Close() }()
 	}
 
 	ec := res.ExitCode
@@ -670,16 +636,10 @@ func recordTelemetry(
 
 func compactVerdict(filtered string, exitCode int) string {
 	lastClean := ""
-	end := len(filtered)
-	for end > 0 {
+	for end := len(filtered); end > 0; {
 		idx := strings.LastIndexByte(filtered[:end], '\n')
-		line := filtered[idx+1 : end]
-		if idx < 0 {
-			end = 0
-		} else {
-			end = idx
-		}
-		t := strings.TrimSpace(line)
+		t := strings.TrimSpace(filtered[idx+1 : end])
+		end = idx
 		if t == "" || strings.HasPrefix(t, "[agy-dart cli-filter:") {
 			continue
 		}

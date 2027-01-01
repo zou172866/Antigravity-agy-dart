@@ -382,9 +382,7 @@ func (s *Service) handleResume(_ context.Context, _ *http.Request, data map[stri
 			return nil, err
 		}
 		cp = store.RedactSessionCheckpoint(cp)
-		if cp.ModifiedFiles == nil {
-			cp.ModifiedFiles = []string{}
-		}
+		cp.ModifiedFiles = nonNilSlice(cp.ModifiedFiles)
 		cpPtr = &cp
 	}
 	var since int64
@@ -395,22 +393,16 @@ func (s *Service) handleResume(_ context.Context, _ *http.Request, data map[stri
 	if err != nil {
 		return nil, err
 	}
-	if sources == nil {
-		sources = []store.SourceSummary{}
-	}
 	events, err := s.deps.DB.Q.RecentEventsSince(sess, 15, since)
 	if err != nil {
 		return nil, err
-	}
-	if events == nil {
-		events = []store.EventRow{}
 	}
 	return ResumeResponse{
 		OK:                true,
 		SessionID:         string(sess),
 		SessionCheckpoint: cpPtr,
-		RecentSources:     sources,
-		RecentEvents:      events,
+		RecentSources:     nonNilSlice(sources),
+		RecentEvents:      nonNilSlice(events),
 	}, nil
 }
 
@@ -1232,23 +1224,15 @@ func (s *Service) handleSearch(_ context.Context, _ *http.Request, data map[stri
 	if err != nil {
 		return nil, err
 	}
-	hits := res.Hits
-	if hits == nil {
-		hits = []store.Hit{}
-	}
-	truncatedHits := res.TruncatedHits
-	if truncatedHits == nil {
-		truncatedHits = []bool{}
-	}
 	return SearchResponse{
 		OK:                   true,
-		Hits:                 hits,
+		Hits:                 nonNilSlice(res.Hits),
 		TotalMatches:         res.TotalMatches,
 		Returned:             res.Returned,
 		Offset:               res.Offset,
 		Limit:                res.Limit,
 		HasTruncatedSnippets: res.HasTruncatedSnippet,
-		TruncatedHits:        truncatedHits,
+		TruncatedHits:        nonNilSlice(res.TruncatedHits),
 	}, nil
 }
 

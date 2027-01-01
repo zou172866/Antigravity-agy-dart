@@ -89,9 +89,7 @@ func (p *Pool) Put(ws *Workspace) {
 	p.mu.Lock()
 	evicted := p.putLocked(key, ws)
 	p.mu.Unlock()
-	for _, old := range evicted {
-		old.Close()
-	}
+	evicted.Close()
 }
 
 func (p *Pool) EnableWatch() {
@@ -178,9 +176,9 @@ func (p *Pool) saveSnapshotAsync(ws *Workspace, snapDir, snapPath string) {
 	}()
 }
 
-func (p *Pool) startFlightLocked(key string, root pathutil.Abs) (*buildFlight, bool) {
+func (p *Pool) startFlightLocked(key string, root pathutil.Abs) *buildFlight {
 	if fl, ok := p.inflight[key]; ok {
-		return fl, false
+		return fl
 	}
 	fl := &buildFlight{done: make(chan struct{})}
 	p.inflight[key] = fl
@@ -240,9 +238,7 @@ func (p *Pool) startFlightLocked(key string, root pathutil.Abs) (*buildFlight, b
 				delete(p.inflight, key)
 				fl.ws = ws
 				p.mu.Unlock()
-				for _, old := range evicted {
-					old.Close()
-				}
+				evicted.Close()
 				close(fl.done)
 				return
 			}
@@ -260,13 +256,16 @@ func (p *Pool) startFlightLocked(key string, root pathutil.Abs) (*buildFlight, b
 		p.mu.Unlock()
 		close(fl.done)
 	}()
-	return fl, true
+	return fl
 }
 
-func (p *Pool) putLocked(key string, ws *Workspace) []*Workspace {
-	var evicted []*Workspace
-	if prev, exists := p.entries[key]; exists && prev != nil && prev != ws {
-		evicted = append(evicted, prev)
+func (p *Pool) putLocked(key string, ws *Workspace) *Workspace {
+	if p.revs == nil {
+		p.revs = make(map[string]uint64)
+	}
+	var evicted *Workspace
+	if prev, exists := p.entries[key]; exists && prev != ws {
+		evicted = prev
 	} else if !exists && len(p.entries) >= p.maxCount {
 		var oldestKey string
 		var oldestSeq uint64
@@ -277,21 +276,13 @@ func (p *Pool) putLocked(key string, ws *Workspace) []*Workspace {
 			}
 		}
 		if oldestKey != "" {
-			if old := p.entries[oldestKey]; old != nil {
-				evicted = append(evicted, old)
-			}
+			evicted = p.entries[oldestKey]
 			delete(p.entries, oldestKey)
-			if p.revs == nil {
-				p.revs = make(map[string]uint64)
-			}
 			p.revs[oldestKey]++
 		}
 	}
 	p.seq++
 	ws.lastSeq = p.seq
-	if p.revs == nil {
-		p.revs = make(map[string]uint64)
-	}
 	p.revs[key]++
 	p.entries[key] = ws
 	return evicted
@@ -345,7 +336,7 @@ func (p *Pool) WaitBrief(root pathutil.Abs, d time.Duration) *Workspace {
 		p.mu.Unlock()
 		return ws
 	}
-	fl, _ := p.startFlightLocked(key, root)
+	fl := p.startFlightLocked(key, root)
 	p.mu.Unlock()
 	if d <= 0 {
 		return nil
@@ -372,7 +363,7 @@ func (p *Pool) GetOrBuild(root pathutil.Abs) (*Workspace, error) {
 		p.mu.Unlock()
 		return ws, nil
 	}
-	fl, _ := p.startFlightLocked(key, root)
+	fl := p.startFlightLocked(key, root)
 	p.mu.Unlock()
 	<-fl.done
 	return fl.ws, fl.err

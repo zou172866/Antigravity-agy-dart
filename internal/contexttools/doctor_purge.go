@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
 	"agy-dart/internal/coexist"
@@ -243,9 +243,9 @@ func (d Deps) callDoctor(ctx context.Context, c mcp.Call) mcp.Reply {
 	var wsConfigObj map[string]any
 	var boundedWSRej []config.WorkspaceRejection
 	if snap.WorkspaceConfigPath != "" || snap.WorkspaceFileExists || snap.WorkspaceConfigError != "" || len(snap.WorkspaceRejections) > 0 {
-		wsApplied, appliedTruncated := boundWorkspaceApplied(snap.WorkspaceApplied, maxDoctorApplied, maxDoctorKeyLen)
+		wsApplied, appliedTruncated := boundWorkspaceApplied(snap.WorkspaceApplied)
 		var rejTruncated bool
-		boundedWSRej, rejTruncated = boundWorkspaceRejections(snap.WorkspaceRejections, maxDoctorRejections)
+		boundedWSRej, rejTruncated = boundWorkspaceRejections(snap.WorkspaceRejections)
 		wsConfigObj = map[string]any{
 			"path":          snap.WorkspaceConfigPath,
 			"exists":        snap.WorkspaceFileExists,
@@ -511,7 +511,7 @@ func truncateDoctorStr(s string, maxLen int) string {
 	return utf8cap.Truncate(s, maxLen-3) + "..."
 }
 
-func boundDoctorValue(v any, maxLen int) any {
+func boundDoctorValue(v any) any {
 	if v == nil {
 		return nil
 	}
@@ -519,33 +519,25 @@ func boundDoctorValue(v any, maxLen int) any {
 	case bool, float64, int, int64:
 		return tv
 	case string:
-		return truncateDoctorStr(tv, maxLen)
+		return truncateDoctorStr(tv, maxDoctorValLen)
 	default:
 		b, err := json.Marshal(tv)
 		if err != nil {
 			return "[unserializable]"
 		}
-		if len(b) <= maxLen {
+		if len(b) <= maxDoctorValLen {
 			return tv
 		}
-		return truncateDoctorStr(string(b), maxLen)
+		return truncateDoctorStr(string(b), maxDoctorValLen)
 	}
 }
 
-func boundWorkspaceApplied(applied []string, limit, maxKeyLen int) ([]string, bool) {
-	if len(applied) == 0 {
-		return []string{}, false
+func boundWorkspaceApplied(applied []string) ([]string, bool) {
+	out := make([]string, min(len(applied), maxDoctorApplied))
+	for i := range out {
+		out[i] = truncateDoctorStr(applied[i], maxDoctorKeyLen)
 	}
-	truncated := len(applied) > limit
-	n := len(applied)
-	if n > limit {
-		n = limit
-	}
-	out := make([]string, n)
-	for i := 0; i < n; i++ {
-		out[i] = truncateDoctorStr(applied[i], maxKeyLen)
-	}
-	return out, truncated
+	return out, len(applied) > len(out)
 }
 
 func workspaceRejectionTier(r config.WorkspaceRejection) int {
@@ -562,7 +554,7 @@ func workspaceRejectionTier(r config.WorkspaceRejection) int {
 	return 2
 }
 
-func boundWorkspaceRejections(rejections []config.WorkspaceRejection, limit int) ([]config.WorkspaceRejection, bool) {
+func boundWorkspaceRejections(rejections []config.WorkspaceRejection) ([]config.WorkspaceRejection, bool) {
 	if len(rejections) == 0 {
 		return []config.WorkspaceRejection{}, false
 	}
@@ -576,28 +568,21 @@ func boundWorkspaceRejections(rejections []config.WorkspaceRejection, limit int)
 		t := workspaceRejectionTier(r)
 		tiers[t] = append(tiers[t], r)
 	}
-	ordered := make([]config.WorkspaceRejection, 0, len(rejections))
-	for t := 0; t < len(tiers); t++ {
-		if len(tiers[t]) > 1 {
-			sort.SliceStable(tiers[t], func(i, j int) bool {
-				return tiers[t][i].Key < tiers[t][j].Key
+	out := make([]config.WorkspaceRejection, 0, min(len(rejections), maxDoctorRejections))
+	for _, tier := range tiers {
+		slices.SortStableFunc(tier, func(a, b config.WorkspaceRejection) int {
+			return strings.Compare(a.Key, b.Key)
+		})
+		for _, r := range tier {
+			if len(out) == maxDoctorRejections {
+				return out, true
+			}
+			out = append(out, config.WorkspaceRejection{
+				Key:    truncateDoctorStr(r.Key, maxDoctorKeyLen),
+				Value:  boundDoctorValue(r.Value),
+				Reason: truncateDoctorStr(r.Reason, maxDoctorReasonLen),
 			})
 		}
-		ordered = append(ordered, tiers[t]...)
 	}
-
-	truncated := len(ordered) > limit
-	n := len(ordered)
-	if n > limit {
-		n = limit
-	}
-	out := make([]config.WorkspaceRejection, n)
-	for i := 0; i < n; i++ {
-		out[i] = config.WorkspaceRejection{
-			Key:    truncateDoctorStr(ordered[i].Key, maxDoctorKeyLen),
-			Value:  boundDoctorValue(ordered[i].Value, maxDoctorValLen),
-			Reason: truncateDoctorStr(ordered[i].Reason, maxDoctorReasonLen),
-		}
-	}
-	return out, truncated
+	return out, false
 }

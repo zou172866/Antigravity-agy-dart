@@ -60,23 +60,18 @@ func Open(path string, o Options) (*sql.DB, error) {
 	if timeout <= 0 {
 		timeout = defaultBusyTimeout
 	}
-	timeoutMs := timeout.Milliseconds()
-	if timeoutMs <= 0 {
-		timeoutMs = 1
-	}
+	timeoutMs := max(timeout.Milliseconds(), 1)
+
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 
 	if o.ReadOnly {
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
 		if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;", timeoutMs)); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite: readonly pragmas: %w", err)
 		}
 		return db, nil
 	}
-
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
 
 	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 4000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;", timeoutMs)); err != nil {
 		_ = db.Close()

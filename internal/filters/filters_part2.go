@@ -368,18 +368,15 @@ func repeatedRunEnd(lines []string, start int) int {
 	return end
 }
 
-func truncateHeadTailUTF8Chars(text string, maxBytes, maxChars int, marker string) string {
+func truncateHeadTailUTF8Chars(text string, maxBytes, maxChars int) string {
 	if text == "" || maxBytes <= 0 || maxChars <= 0 {
 		return ""
 	}
 	if len(text) <= maxBytes && utf8.RuneCountInString(text) <= maxChars {
 		return text
 	}
-	if marker == "" {
-		marker = "\n... [middle output omitted] ...\n"
-	}
-	markerRunes := utf8.RuneCountInString(marker)
-	availBytes := maxBytes - len(marker)
+	markerRunes := utf8.RuneCountInString(middleOutputMarker)
+	availBytes := maxBytes - len(middleOutputMarker)
 	availRunes := maxChars - markerRunes
 	if availBytes < 200 || availRunes < 200 {
 		return truncateRunesTail(truncateTailUTF8(text, maxBytes), maxChars)
@@ -390,7 +387,7 @@ func truncateHeadTailUTF8Chars(text string, maxBytes, maxChars int, marker strin
 	tailRunes := availRunes - headRunes
 	head := strings.TrimRight(truncateRunesHead(utf8cap.Truncate(text, headBytes), headRunes), " \t\r\n")
 	tail := strings.TrimLeft(truncateRunesTail(truncateTailUTF8(text, tailBytes), tailRunes), " \t\r\n")
-	return head + marker + tail
+	return head + middleOutputMarker + tail
 }
 
 // CompactPassingTestOutput compacts passing test output while protecting TAP
@@ -457,7 +454,6 @@ func CompactPassingTestOutput(text string, maxBytes, maxChars int) string {
 			other = append(other, l)
 		}
 	}
-	const marker = "\n... [middle output omitted] ...\n"
 	availBytes := maxBytes - len(header)
 	availChars := maxChars - utf8.RuneCountInString(header)
 	otherText := strings.Join(other, "\n")
@@ -465,20 +461,14 @@ func CompactPassingTestOutput(text string, maxBytes, maxChars int) string {
 	if len(other) > 0 {
 		sepCost = 1
 	}
-	sumBytes := availBytes - len(otherText) - sepCost
-	if half := availBytes / 2; half > sumBytes {
-		sumBytes = half
-	}
-	sumChars := availChars - utf8.RuneCountInString(otherText) - sepCost
-	if half := availChars / 2; half > sumChars {
-		sumChars = half
-	}
-	summary := truncateHeadTailUTF8Chars(strings.Join(summaries, "\n"), sumBytes, sumChars, marker)
+	sumBytes := max(availBytes/2, availBytes-len(otherText)-sepCost)
+	sumChars := max(availChars/2, availChars-utf8.RuneCountInString(otherText)-sepCost)
+	summary := truncateHeadTailUTF8Chars(strings.Join(summaries, "\n"), sumBytes, sumChars)
 	tail := summary
 	if summary != "" && len(other) > 0 {
 		tail = "\n" + summary
 	}
-	body = truncateHeadTailUTF8Chars(otherText, availBytes-len(tail), availChars-utf8.RuneCountInString(tail), marker)
+	body = truncateHeadTailUTF8Chars(otherText, availBytes-len(tail), availChars-utf8.RuneCountInString(tail))
 	return header + body + tail
 }
 

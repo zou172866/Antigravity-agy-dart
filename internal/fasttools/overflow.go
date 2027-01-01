@@ -155,17 +155,6 @@ func withCheckTail(head, tail string) string {
 
 const overflowArchiveReserve = 128
 
-func archiveOverflowToStore(
-	ctx context.Context,
-	d Deps,
-	root pathutil.ConfirmedRoot,
-	sessID identity.SessionID,
-	label string,
-	rawContent string,
-) (footer string, ok bool) {
-	return archiveOverflowToStoreWithMode(ctx, d, root, sessID, label, rawContent, false)
-}
-
 func archiveOverflowToStoreWithMode(
 	ctx context.Context,
 	d Deps,
@@ -183,23 +172,11 @@ func archiveOverflowToStoreWithMode(
 		return "", false
 	}
 	redacted, _ := security.Redact(cleaned)
-	return storeOverflowContent(ctx, d, root, sessID, label, redacted, partialCapture)
-}
-
-func storeOverflowContent(
-	ctx context.Context,
-	d Deps,
-	root pathutil.ConfirmedRoot,
-	sessID identity.SessionID,
-	label string,
-	redacted string,
-	partialCapture bool,
-) (footer string, ok bool) {
-	if d.Store == nil || strings.TrimSpace(redacted) == "" {
+	if strings.TrimSpace(redacted) == "" {
 		return "", false
 	}
 	db, err := d.Store()
-	if err != nil || db == nil {
+	if err != nil {
 		return "", false
 	}
 	return storeOverflowContentWithDB(ctx, db, root, sessID, label, redacted, partialCapture)

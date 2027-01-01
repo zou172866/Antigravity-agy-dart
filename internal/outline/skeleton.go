@@ -34,11 +34,6 @@ type HubEntry struct {
 	InDegree int
 }
 
-const (
-	defaultMaxSourceFiles = 120
-	defaultMaxBFSDepth    = 8
-)
-
 var priorityRootRank = map[string]int{
 	"src":      0,
 	"lib":      1,
@@ -133,17 +128,14 @@ type bfsDir struct {
 	depth    int
 }
 
-func collectSourceFiles(root string, m *ignore.Matcher, maxFiles, maxDepth int) []string {
-	if maxFiles <= 0 || maxDepth < 0 {
-		return nil
-	}
+func collectSourceFiles(root string, m *ignore.Matcher) []string {
+	const (
+		maxFiles = 120
+		maxDepth = 8
+		maxDirs  = maxFiles * 4
+	)
 	var files []string
-	var qPrio, qNorm, qLow []bfsDir
-	maxDirs := maxFiles * 4
-	if maxDirs < 400 {
-		maxDirs = 400
-	}
-	dirsVisited := 0
+	var qPrio, qLow []bfsDir
 
 	sortDirs := func(s []bfsDir) {
 		sort.Slice(s, func(i, j int) bool {
@@ -159,15 +151,15 @@ func collectSourceFiles(root string, m *ignore.Matcher, maxFiles, maxDepth int) 
 		})
 	}
 
-	enqueue := func(absDir, relPrefix string, depth int, isLowQueue bool, sameTier, lowTier *[]bfsDir) {
+	enqueue := func(absDir, relPrefix string, depth int, isLowQueue bool) (sameTier []bfsDir) {
 		entries, err := os.ReadDir(absDir)
 		if err != nil {
-			return
+			return nil
 		}
 		// ReadDir is already name-sorted. Only priority tiers need reordering.
 		for _, e := range entries {
 			if len(files) >= maxFiles {
-				return
+				return sameTier
 			}
 			name := e.Name()
 			rel := name
@@ -183,15 +175,13 @@ func collectSourceFiles(root string, m *ignore.Matcher, maxFiles, maxDepth int) 
 				if depth == 1 {
 					if _, ok := priorityRootRank[lower]; ok {
 						qPrio = append(qPrio, item)
-					} else if lowPriorityDirs[lower] {
-						qLow = append(qLow, item)
-					} else {
-						qNorm = append(qNorm, item)
+						continue
 					}
-				} else if !isLowQueue && lowPriorityDirs[lower] {
-					*lowTier = append(*lowTier, item)
+				}
+				if !isLowQueue && lowPriorityDirs[lower] {
+					qLow = append(qLow, item)
 				} else {
-					*sameTier = append(*sameTier, item)
+					sameTier = append(sameTier, item)
 				}
 				continue
 			}
@@ -202,23 +192,22 @@ func collectSourceFiles(root string, m *ignore.Matcher, maxFiles, maxDepth int) 
 				files = append(files, rel)
 			}
 		}
+		return sameTier
 	}
 
-	dirsVisited++
-	enqueue(root, "", 1, false, nil, nil)
+	dirsVisited := 1 // root
+	qNorm := enqueue(root, "", 1, false)
 	sortDirs(qPrio)
 
 	drain := func(q *[]bfsDir, isLow bool) {
 		for head := 0; head < len(*q) && len(files) < maxFiles && dirsVisited < maxDirs; head++ {
 			cur := (*q)[head]
 			dirsVisited++
-			var nextSame, nextLow []bfsDir
-			enqueue(cur.abs, cur.relPosix, cur.depth+1, isLow, &nextSame, &nextLow)
+			nextSame := enqueue(cur.abs, cur.relPosix, cur.depth+1, isLow)
 			if len(nextSame) > 0 {
 				sortDirs(nextSame)
 				*q = append(*q, nextSame...)
 			}
-			qLow = append(qLow, nextLow...)
 		}
 	}
 
@@ -248,7 +237,7 @@ func CollectHubSources(absRoot string, m *ignore.Matcher) HubSources {
 	if m == nil {
 		m = ignore.Load(absRoot, ignore.ProfileWalk)
 	}
-	rels := collectSourceFiles(absRoot, m, defaultMaxSourceFiles, defaultMaxBFSDepth)
+	rels := collectSourceFiles(absRoot, m)
 	if len(rels) == 0 {
 		return HubSources{}
 	}

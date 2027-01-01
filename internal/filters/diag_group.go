@@ -2,6 +2,7 @@ package filters
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,13 +46,11 @@ type parsedDiag struct {
 }
 
 type diagGroup struct {
-	key        diagKey
 	firstOrder int
 	count      int
 	files      map[string]struct{}
 	locs       []string
-	locSeen    map[string]struct{}
-	firstDiag  parsedDiag
+	firstDiag  *parsedDiag
 }
 
 var (
@@ -83,7 +82,6 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 
 	rawBytes := len(norm)
 	rawEsc := utf8cap.EscapedLen(norm)
-	rawChars := utf8.RuneCountInString(norm)
 
 	renderBytes := budget.RenderBytes
 	if renderBytes <= 0 {
@@ -92,7 +90,7 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	renderChars := budget.RenderChars
 
 	exceedsTrigger := (budget.TriggerBytes > 0 && (rawBytes > budget.TriggerBytes || rawEsc > budget.TriggerBytes)) ||
-		(renderChars > 0 && rawChars > renderChars)
+		(renderChars > 0 && utf8.RuneCountInString(norm) > renderChars)
 
 	// Strip TAP directives before counting/parsing so skipped/TODO subtests never
 	// pollute the 20-diagnostic threshold or get miscounted as real errors.
@@ -110,20 +108,19 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	diags, criticalLines, anchorLines, summaryLines := parseDiagnostics(parseText)
-	if len(diags) == 0 {
+	if len(diags) == 0 || (!exceedsTrigger && len(diags) < diagGroupMinCount) {
 		return DiagGroupResult{}
 	}
 
 	groupsByKey := make(map[diagKey]*diagGroup, len(diags))
 	var groupOrder []*diagGroup
-	for idx, d := range diags {
+	for idx := range diags {
+		d := &diags[idx]
 		g, exists := groupsByKey[d.key]
 		if !exists {
 			g = &diagGroup{
-				key:        d.key,
 				firstOrder: idx,
 				files:      make(map[string]struct{}, 4),
-				locSeen:    make(map[string]struct{}, 4),
 				firstDiag:  d,
 			}
 			groupsByKey[d.key] = g
@@ -133,11 +130,8 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 		if d.file != "" {
 			g.files[d.file] = struct{}{}
 		}
-		if d.loc != "" {
-			if _, seen := g.locSeen[d.loc]; !seen {
-				g.locSeen[d.loc] = struct{}{}
-				g.locs = append(g.locs, d.loc)
-			}
+		if d.loc != "" && len(g.locs) < 3 && !slices.Contains(g.locs, d.loc) {
+			g.locs = append(g.locs, d.loc)
 		}
 	}
 
@@ -152,9 +146,6 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	if len(repeated) == 0 {
-		return DiagGroupResult{}
-	}
-	if !exceedsTrigger && len(diags) < diagGroupMinCount {
 		return DiagGroupResult{}
 	}
 
@@ -176,57 +167,33 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 	firstDiag := diags[firstIdx]
 
-	fits := func(s string) bool {
-		if renderBytes > 0 && (len(s) > renderBytes || utf8cap.EscapedLen(s) > renderBytes) {
-			return false
-		}
-		if renderChars > 0 && utf8.RuneCountInString(s) > renderChars {
-			return false
-		}
-		return true
+	fitsCounts := func(b, esc, ch int) bool {
+		return (renderBytes <= 0 || max(b, esc) <= renderBytes) && (renderChars <= 0 || ch <= renderChars)
+	}
+	// Include the leading newline in the raw, escaped and character counts.
+	lineCost := func(line string) (int, int, int) {
+		return len(line) + 1, utf8cap.EscapedLen(line) + 2, utf8.RuneCountInString(line) + 1
 	}
 
 	// Reserve tail space for critical notices (crash/timeout/incomplete) and any
 	// TAP directives stripped directly by GroupDiagnostics so they are not evicted.
-	criticalBlock := ""
-	if len(criticalLines) > 0 {
-		criticalBlock = strings.Join(criticalLines, "\n")
-	}
-	criticalCostBytes := 0
-	criticalCostEsc := 0
-	criticalCostChars := 0
+	criticalBlock := strings.Join(criticalLines, "\n")
+	var criticalCostBytes, criticalCostEsc, criticalCostChars int
 	if criticalBlock != "" {
-		criticalCostBytes = len(criticalBlock) + 1
-		criticalCostEsc = utf8cap.EscapedLen("\n" + criticalBlock)
-		criticalCostChars = utf8.RuneCountInString("\n" + criticalBlock)
+		criticalCostBytes, criticalCostEsc, criticalCostChars = lineCost(criticalBlock)
 	}
-	tapReserveBytes := 0
-	tapReserveChars := 0
+	directiveText := strings.Join(tapDirectives, "\n")
+	var directiveBytes, directiveEsc, directiveChars int
+	var tapReserveBytes, tapReserveChars int
 	if len(tapDirectives) > 0 {
-		dText := strings.Join(tapDirectives, "\n")
-		dEsc := utf8cap.EscapedLen("\n" + dText)
-		dChars := utf8.RuneCountInString("\n" + dText)
+		directiveBytes, directiveEsc, directiveChars = lineCost(directiveText)
 		if !exceedsTrigger {
-			tapReserveBytes = dEsc
-			tapReserveChars = dChars
+			tapReserveBytes = directiveEsc
+			tapReserveChars = directiveChars
 		} else {
-			if renderBytes > 450 {
-				tapReserveBytes = min(dEsc, min(renderBytes/5, renderBytes-450))
-			}
-			if renderChars > 450 {
-				tapReserveChars = min(dChars, min(renderChars/5, renderChars-450))
-			}
+			tapReserveBytes = max(0, min(directiveEsc, renderBytes/5, renderBytes-450))
+			tapReserveChars = max(0, min(directiveChars, renderChars/5, renderChars-450))
 		}
-	}
-
-	fitsCounts := func(b, esc, ch int) bool {
-		if renderBytes > 0 && (b > renderBytes || esc > renderBytes) {
-			return false
-		}
-		if renderChars > 0 && ch > renderChars {
-			return false
-		}
-		return true
 	}
 
 	header := fmt.Sprintf("Diagnostics grouped (%d matched: %d repeated, %d unique):", len(diags), len(repeated), len(uniques))
@@ -242,9 +209,7 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	truncated := false
 
 	appendLine := func(line string) bool {
-		addB := len(line) + 1
-		addE := utf8cap.EscapedLen(line) + 2
-		addC := utf8.RuneCountInString(line) + 1
+		addB, addE, addC := lineCost(line)
 		if !fitsCounts(usedBytes+addB+criticalCostBytes+tapReserveBytes, usedEsc+addE+criticalCostEsc+tapReserveBytes, usedChars+addC+criticalCostChars+tapReserveChars) {
 			return false
 		}
@@ -284,10 +249,9 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	// 3. Unique diagnostics (skip firstDiag if it was itself a unique diagnostic).
-	firstWasUnique := groupsByKey[firstDiag.key].count == 1
 	omittedUniques := 0
 	for _, g := range uniques {
-		if firstWasUnique && g.firstOrder == firstIdx {
+		if g.firstOrder == firstIdx {
 			continue
 		}
 		if !appendLine(g.firstDiag.single) {
@@ -324,11 +288,7 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 
 	// 7. TAP directives (when GroupDiagnostics itself stripped them).
 	if len(tapDirectives) > 0 {
-		directiveText := strings.Join(tapDirectives, "\n")
-		dB := len(directiveText) + 1
-		dE := utf8cap.EscapedLen(directiveText) + 2
-		dC := utf8.RuneCountInString(directiveText) + 1
-		if fitsCounts(usedBytes+dB, usedEsc+dE, usedChars+dC) {
+		if fitsCounts(usedBytes+directiveBytes, usedEsc+directiveEsc, usedChars+directiveChars) {
 			out.WriteByte('\n')
 			out.WriteString(directiveText)
 		} else {
@@ -337,16 +297,12 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 				return DiagGroupResult{}
 			}
 			const marker = "... [TAP directives omitted] ..."
-			mB := len(marker) + 1
-			mE := utf8cap.EscapedLen(marker) + 2
-			mC := utf8.RuneCountInString(marker) + 1
+			mB, mE, mC := lineCost(marker)
 			if fitsCounts(usedBytes+mB, usedEsc+mE, usedChars+mC) {
 				curB, curE, curC := usedBytes+mB, usedEsc+mE, usedChars+mC
 				var sample []string
 				for _, dLine := range tapDirectives {
-					lb := len(dLine) + 1
-					le := utf8cap.EscapedLen(dLine) + 2
-					lc := utf8.RuneCountInString(dLine) + 1
+					lb, le, lc := lineCost(dLine)
 					if !fitsCounts(curB+lb, curE+le, curC+lc) {
 						continue
 					}
@@ -368,10 +324,11 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 	}
 
 	result := out.String()
-	if !fits(result) {
+	resultEsc := utf8cap.EscapedLen(result)
+	if !fitsCounts(len(result), resultEsc, utf8.RuneCountInString(result)) {
 		return DiagGroupResult{}
 	}
-	if len(result) >= rawBytes || utf8cap.EscapedLen(result) >= rawEsc {
+	if len(result) >= rawBytes || resultEsc >= rawEsc {
 		return DiagGroupResult{}
 	}
 
@@ -386,28 +343,21 @@ func GroupDiagnostics(text string, budget DiagGroupBudget) DiagGroupResult {
 
 func formatRepeatedGroup(g *diagGroup) string {
 	fileCount := len(g.files)
-	if fileCount == 0 && g.firstDiag.file != "" {
-		fileCount = 1
-	}
 	fileUnit := "files"
 	if fileCount == 1 {
 		fileUnit = "file"
 	}
-	tag := formatDiagTag(g.key)
+	tag := formatDiagTag(g.firstDiag.key)
 	msg := g.firstDiag.displayMsg
 	if msg == "" {
-		msg = g.key.Message
+		msg = g.firstDiag.key.Message
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%dx (%d %s) [%s] %s", g.count, fileCount, fileUnit, tag, msg)
 	if len(g.locs) > 0 {
-		shown := g.locs
-		if len(shown) > 3 {
-			shown = shown[:3]
-		}
 		b.WriteString(" — e.g. ")
-		b.WriteString(strings.Join(shown, ", "))
-		if more := g.count - len(shown); more > 0 {
+		b.WriteString(strings.Join(g.locs, ", "))
+		if more := g.count - len(g.locs); more > 0 {
 			fmt.Fprintf(&b, " (+%d more)", more)
 		}
 	}

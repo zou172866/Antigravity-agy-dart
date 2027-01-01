@@ -213,7 +213,7 @@ func runBatchSearch(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 				if idx := strings.LastIndex(cachedText, "\n... [full output archived: ctx_search(sourceId: "); idx >= 0 {
 					return mcp.Payload{Text: appendArchiveFooterWithinBudget(cachedText[:idx], cachedText[idx:], int(b))}
 				}
-				return mcp.Payload{Text: fitSectionsWaterFill([]string{cachedText}, maxChars, b, "\n\n")}
+				return mcp.Payload{Text: fitSectionsWaterFillCustom([]string{cachedText}, nil, maxChars, b, "\n\n")}
 			})
 		}
 		cacheEpoch = d.Cache.Epoch()
@@ -322,7 +322,7 @@ func runBatchSearch(ctx context.Context, d Deps, c mcp.Call) mcp.Reply {
 		effLimit := sectionLimit(maxChars, b)
 		text := fullJoined
 		if !fitsToolBudget(fullJoined, effLimit, effLimit) {
-			footer, _ := archiveOverflowToStore(ctx, d, root, sessID, "batch_search", fullJoined)
+			footer, _ := archiveOverflowToStoreWithMode(ctx, d, root, sessID, "batch_search", fullJoined, false)
 			bodyLimit := effLimit - utf8cap.EscapedLen(footer)
 			if bodyLimit <= 120 {
 				footer, bodyLimit = "", effLimit

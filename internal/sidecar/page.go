@@ -33,10 +33,9 @@ type pageSegment struct {
 }
 
 type PageRenderer struct {
-	index   []byte
-	parts   [3]pageSegment
-	tail    []byte
-	version string
+	indexLen int
+	parts    [3]pageSegment
+	tail     []byte
 }
 
 func validateExactOnceMarkers(raw []byte, markers []string) error {
@@ -69,10 +68,7 @@ func NewPageRenderer(assets fs.FS, version string) (PageRenderer, error) {
 		1,
 	)
 
-	pr := PageRenderer{
-		index:   withVer,
-		version: version,
-	}
+	pr := PageRenderer{indexLen: len(withVer)}
 	type markerDef struct {
 		marker []byte
 		kind   pagePartKind
@@ -108,7 +104,7 @@ func NewPageRenderer(assets fs.FS, version string) (PageRenderer, error) {
 
 func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance bool, token Token, popout bool) []byte {
 	var buf bytes.Buffer
-	buf.Grow(len(p.index) + len(token) + 160)
+	buf.Grow(p.indexLen + len(token) + 160)
 	for _, seg := range p.parts {
 		buf.Write(seg.before)
 		switch seg.kind {

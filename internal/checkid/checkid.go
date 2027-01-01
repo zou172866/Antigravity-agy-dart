@@ -3,9 +3,11 @@ package checkid
 import (
 	"agy-dart/internal/lazyre"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -234,19 +236,16 @@ func uniqueSorted(in []string) []string {
 
 func cloneMapWithout(base map[string]bool, omit ...string) map[string]bool {
 	out := make(map[string]bool, len(base))
-	for k, v := range base {
-		if !slices.Contains(omit, k) {
-			out[k] = v
-		}
+	maps.Copy(out, base)
+	for _, k := range omit {
+		delete(out, k)
 	}
 	return out
 }
 
 func cloneMapWith(base map[string]bool, add ...string) map[string]bool {
 	out := make(map[string]bool, len(base)+len(add))
-	for k, v := range base {
-		out[k] = v
-	}
+	maps.Copy(out, base)
 	for _, k := range add {
 		out[k] = true
 	}
@@ -1021,7 +1020,8 @@ func ExtractCheckIdentityWithOptions(kind, name, cmd string, opts ExtractOptions
 			}
 			switch head {
 			case "vitest":
-				cfg.filterValueFlags = cloneMapWith(cloneMapWithout(defaultFilterValueFlags, "--run"), "--exclude")
+				cfg.filterValueFlags = cloneMapWithout(defaultFilterValueFlags, "--run")
+				cfg.filterValueFlags["--exclude"] = true
 			case "pytest":
 				cfg.filterValueFlags = cloneMapWith(defaultFilterValueFlags, "--deselect", "--ignore")
 				cfg.narrowingBoolFlags = cloneMapWith(defaultNarrowingBoolFlags, "--collect-only")
@@ -1074,14 +1074,8 @@ func ExtractCheckIdentityWithOptions(kind, name, cmd string, opts ExtractOptions
 		if cleanName != "" && !genericCheckNames[cleanName] {
 			id.Tool = "named"
 			id.ScopeSelectors = []string{"name:" + cleanName}
-			id.IsBroad = false
 		} else {
-			if cleanName != "" {
-				id.Tool = cleanName
-			} else {
-				id.Tool = safeKind
-			}
-			id.IsBroad = true
+			id.Tool = cmp.Or(cleanName, safeKind)
 		}
 	} else if len(id.PathTargets) == 0 && len(id.ScopeSelectors) == 0 && len(id.Filters) == 0 &&
 		cleanName != "" && !genericCheckNames[cleanName] && cleanName != id.Tool {
@@ -1091,31 +1085,17 @@ func ExtractCheckIdentityWithOptions(kind, name, cmd string, opts ExtractOptions
 		}
 	}
 
-	id.IsBroad = len(id.PathTargets) == 0 && len(id.ScopeSelectors) == 0 && len(id.Filters) == 0
-	if id.Tool == "pkg-script" {
-		id.IsBroad = false
-	}
+	id.IsBroad = id.Tool != "pkg-script" && len(id.PathTargets) == 0 && len(id.ScopeSelectors) == 0 && len(id.Filters) == 0
 
 	var targets []string
 	if preserveTargetOrder {
 		seen := make(map[string]bool)
-		scopeSorted := uniqueSorted(id.ScopeSelectors)
-		for _, item := range scopeSorted {
-			if item != "" && !seen[item] {
-				seen[item] = true
-				targets = append(targets, item)
-			}
-		}
-		for _, item := range orderedPositional {
-			if item != "" && !seen[item] {
-				seen[item] = true
-				targets = append(targets, item)
-			}
-		}
-		for _, item := range id.Filters {
-			if item != "" && !seen[item] {
-				seen[item] = true
-				targets = append(targets, item)
+		for _, group := range [][]string{uniqueSorted(id.ScopeSelectors), orderedPositional, id.Filters} {
+			for _, item := range group {
+				if item != "" && !seen[item] {
+					seen[item] = true
+					targets = append(targets, item)
+				}
 			}
 		}
 	} else {

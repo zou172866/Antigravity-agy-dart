@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -472,28 +473,11 @@ func envLookupFunc(env config.Env) func(string) (string, bool) {
 	return os.LookupEnv
 }
 
-func envBrainRootsAndDefault(env config.Env, inferred []pathutil.Abs) ([]pathutil.Abs, bool, func(string) (string, bool)) {
-	lookup := envLookupFunc(env)
-	roots := inferred
-	if envRoots, ok := lookup("AGY_DART_TEST_BRAIN_ROOTS"); ok && strings.TrimSpace(envRoots) != "" {
-		for _, part := range strings.Split(envRoots, string(filepath.ListSeparator)) {
-			if tr := strings.TrimSpace(part); tr != "" {
-				roots = append(roots, pathutil.Abs(tr))
-			}
-		}
-	}
-	dis, ok := lookup("AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS")
-	includeDefault := !(ok && dis == "1")
-	return roots, includeDefault, lookup
-}
-
 func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, maxBytes, inlineMaxTokens int, snapshotHashes map[string]string, env config.Env) string {
 	if maxBytes < 400 {
 		maxBytes = defaultAnchorMaxBytes
 	}
-	if maxBytes > maxAnchorMaxBytes {
-		maxBytes = maxAnchorMaxBytes
-	}
+	maxBytes = min(maxBytes, maxAnchorMaxBytes)
 
 	wsRoot := string(c.Cwd)
 	if wsRoot == "" && len(c.Workspaces) > 0 {
@@ -546,29 +530,16 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 
 	// Preserve literal spaces/tabs inside instructions; drop any rule > 160B from preview rather than truncating it.
 	var wholeConstraints []string
-	constraintsOmitted := rec.UserConstraintsOmitted
-	rawSource := rec.UserConstraints
-	totalRuleCount := len(rec.FullUserConstraints)
-	if len(rawSource) > totalRuleCount {
-		totalRuleCount = len(rawSource)
-	}
-	for _, rawInst := range rawSource {
+	// Compare the displayed count to both sources so that skipped rules also trigger the warning.
+	totalRuleCount := max(len(rec.FullUserConstraints), len(rec.UserConstraints))
+	for _, rawInst := range rec.UserConstraints {
 		if len(wholeConstraints) >= 3 {
-			constraintsOmitted = true
 			break
 		}
 		flat := handoff.InstructionLine(rawInst, 0)
-		if flat == "" {
-			continue
+		if flat != "" && len(flat) <= 160 {
+			wholeConstraints = append(wholeConstraints, flat)
 		}
-		if len(flat) > 160 {
-			constraintsOmitted = true
-			continue
-		}
-		wholeConstraints = append(wholeConstraints, flat)
-	}
-	if len(wholeConstraints) < totalRuleCount {
-		constraintsOmitted = true
 	}
 	constraintLabel := "Redlines"
 	if rec.HasUserDecision {
@@ -629,38 +600,22 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 		pushFailingItem := func(label, checkKey, cmd, name, rawErr string) {
 			rawName := strings.TrimSpace(name)
 			rawCmd := strings.TrimSpace(cmd)
-			combined := rawCmd
+			combined := cmp.Or(rawCmd, rawName, label)
 			if rawName != "" && rawCmd != "" && rawName != rawCmd {
 				combined = rawName + ": " + rawCmd
-			} else if combined == "" {
-				combined = rawName
 			}
-			if combined == "" {
-				combined = label
-			}
-			text := handoff.InstructionLine(combined, 0)
-			c := text
+			c := handoff.InstructionLine(combined, 0)
 			if len(c) > 80 {
-				c = utf8cap.CheckCommandPreview(text, 80, checkKey)
+				c = utf8cap.CheckCommandPreview(c, 80, checkKey)
 			}
-			if c == "" {
-				c = label
-			}
-			dedupeKey := label + ":" + checkKey
-			if checkKey == "" {
-				dedupeKey = label + ":" + c
-			}
+			c = cmp.Or(c, label)
+			dedupeKey := label + ":" + cmp.Or(checkKey, c)
 			if seenFailKeys[dedupeKey] {
 				return
 			}
 			seenFailKeys[dedupeKey] = true
-			firstLine := ""
-			for _, ln := range strings.Split(strings.ReplaceAll(rawErr, "\r\n", "\n"), "\n") {
-				if tr := strings.TrimSpace(ln); tr != "" {
-					firstLine = handoff.InstructionLine(tr, 140)
-					break
-				}
-			}
+			line, _, _ := strings.Cut(strings.TrimSpace(rawErr), "\n")
+			firstLine := handoff.InstructionLine(strings.TrimSpace(line), 140)
 			if firstLine != "" {
 				failing = append(failing, fmt.Sprintf("%s (%s): %s", label, c, firstLine))
 			} else {
@@ -678,30 +633,18 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 			if slot == nil {
 				continue
 			}
-			u := 0
+			failures := slot.UnresolvedFailures
+			u := max(slot.UnresolvedCount, len(failures))
 			if !slot.OK {
-				u = 1
-			}
-			if slot.UnresolvedCount > u {
-				u = slot.UnresolvedCount
-			}
-			if len(slot.UnresolvedFailures) > u {
-				u = len(slot.UnresolvedFailures)
-			}
-			unresolved += u
-			if !slot.OK {
+				u = max(u, 1)
 				rawErr := slot.Summary
 				slotCmd := slot.Command
 				slotName := slot.Name
 				if slot.CheckKey != "" {
-					for _, uf := range slot.UnresolvedFailures {
+					for _, uf := range failures {
 						if uf.CheckKey == slot.CheckKey {
-							if uf.Command != "" {
-								slotCmd = uf.Command
-							}
-							if uf.Name != "" {
-								slotName = uf.Name
-							}
+							slotCmd = cmp.Or(uf.Command, slotCmd)
+							slotName = cmp.Or(uf.Name, slotName)
 							if uf.FailureExcerpt != "" && uf.Summary == "" {
 								rawErr = uf.FailureExcerpt
 							}
@@ -709,15 +652,10 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 						}
 					}
 				}
-				if rawErr == "" {
-					rawErr = slot.FailureExcerpt
-				}
-				pushFailingItem(pair.label, slot.CheckKey, slotCmd, slotName, rawErr)
+				pushFailingItem(pair.label, slot.CheckKey, slotCmd, slotName, cmp.Or(rawErr, slot.FailureExcerpt))
 			}
-			for i, uf := range slot.UnresolvedFailures {
-				if i >= 2 {
-					break
-				}
+			unresolved += u
+			for _, uf := range failures[:min(len(failures), 2)] {
 				ufLabel := pair.label
 				if uf.Kind == "build" {
 					ufLabel = "build"
@@ -752,10 +690,7 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 	if len(rawOpenTasks) > 0 {
 		var parts []string
 		tasksOmitted := rawOpenOmitted || len(rawOpenTasks) > 4
-		for i, task := range rawOpenTasks {
-			if i >= 4 {
-				break
-			}
+		for _, task := range rawOpenTasks[:min(len(rawOpenTasks), 4)] {
 			flat := handoff.InstructionLine(task, 0)
 			if flat != "" {
 				if len(flat) > 100 || strings.HasSuffix(flat, "...") {
@@ -783,17 +718,11 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 		footer += " " + handoff.FamilyIncompleteHint
 	}
 
-	bodyBudget := maxBytes - len(header) - len(footer) - 2
-	if bodyBudget < 32 {
-		bodyBudget = 32
-	}
-
+	availBody := maxBytes - len(header) - len(footer) - 2
+	bodyBudget := max(32, availBody)
 	instructionBudget := bodyBudget
 	if failureNotice != "" {
-		instructionBudget -= len(failureNotice) + 5
-		if instructionBudget < 0 {
-			instructionBudget = 0
-		}
+		instructionBudget = max(0, bodyBudget-len(failureNotice)-5)
 	}
 
 	// Select whole constraints that fit without ever cutting an authorization mid-rule.
@@ -801,7 +730,7 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 	shortWarning := "- Some user constraints were omitted. Call ctx_resume before acting."
 	instructionsBlock := ""
 	for count := len(wholeConstraints); count >= 0; count-- {
-		omitted := constraintsOmitted || count < totalRuleCount
+		omitted := rec.UserConstraintsOmitted || count < totalRuleCount
 		var blockLines []string
 		if omitted {
 			blockLines = append(blockLines, fullWarning)
@@ -812,12 +741,8 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 		cand, _ := security.Redact(strings.Join(blockLines, "\n"))
 		cand = strings.TrimSpace(cand)
 		if omitted && len(cand) > instructionBudget {
-			var shortLines []string
-			shortLines = append(shortLines, shortWarning)
-			if count > 0 {
-				shortLines = append(shortLines, fmt.Sprintf("- %s: %s", constraintLabel, strings.Join(wholeConstraints[:count], " | ")))
-			}
-			cand, _ = security.Redact(strings.Join(shortLines, "\n"))
+			blockLines[0] = shortWarning
+			cand, _ = security.Redact(strings.Join(blockLines, "\n"))
 			cand = strings.TrimSpace(cand)
 		}
 		if len(cand) <= instructionBudget {
@@ -830,16 +755,8 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 	if instructionsBlock != "" {
 		remainingBudget--
 	}
-	var detailSections []string
-	for _, sec := range []string{failingLine, openTasksOmittedLine, skillsLine, hotFilesLine, openTasksLine} {
-		if sec != "" {
-			detailSections = append(detailSections, sec)
-		}
-	}
-	detailsBlock := ""
-	if remainingBudget > 0 && len(detailSections) > 0 {
-		detailsBlock = assemblePrioritySections(detailSections, remainingBudget)
-	}
+	detailSections := []string{failingLine, openTasksOmittedLine, skillsLine, hotFilesLine, openTasksLine}
+	detailsBlock := assemblePrioritySections(detailSections, remainingBudget)
 	var bodyParts []string
 	if instructionsBlock != "" {
 		bodyParts = append(bodyParts, instructionsBlock)
@@ -850,10 +767,11 @@ func buildAnchorForSessionWithEnv(db *store.DB, c Call, txPath pathutil.Abs, max
 	if len(bodyParts) == 0 {
 		return ""
 	}
-	anchor := header + "\n" + strings.Join(bodyParts, "\n") + "\n" + footer
+	body := strings.Join(bodyParts, "\n")
+	anchor := header + "\n" + body + "\n" + footer
 	if len(anchor) > maxBytes {
-		if availBody := maxBytes - len(header) - len(footer) - 2; availBody > 0 {
-			anchor = header + "\n" + utf8cap.Truncate(strings.Join(bodyParts, "\n"), availBody) + "\n" + footer
+		if availBody > 0 {
+			anchor = header + "\n" + utf8cap.Truncate(body, availBody) + "\n" + footer
 		} else {
 			anchor = utf8cap.Truncate(anchor, maxBytes)
 		}
@@ -964,7 +882,6 @@ func assemblePrioritySections(sections []string, budget int) string {
 		rem := budget - used - sep
 		if rem >= 24 {
 			kept = append(kept, utf8cap.Truncate(redacted, rem-3)+"...")
-			used = budget
 		}
 		break
 	}

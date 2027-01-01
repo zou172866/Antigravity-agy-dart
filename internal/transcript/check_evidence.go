@@ -93,7 +93,6 @@ var (
 	trustedCancelStatusRE = lazyre.New(`(?im)^\s*Status:\s*(?:CANCELED|CANCELLED|KILLED|ABORTED)\b`)
 	stripSysMsgTagRE      = lazyre.New(`(?i)</?SYSTEM_MESSAGE>`)
 	zeroMatchCmdRE        = lazyre.New(`(?i)^(?:grep|rg|ripgrep|ag|ack|findstr|select-string|diff|cmp)(?:\.exe)?(?:\s|$)`)
-	timeoutExit124RE      = lazyre.New(`(?i)\bexit\s+(\d+)\b`)
 	readOnlyTools         = map[string]bool{
 		"read_file": true, "view_file": true, "read_slices": true, "batch_search": true,
 		"grep_search": true, "find_by_name": true, "list_dir": true, "view_file_outline": true,
@@ -107,31 +106,15 @@ func hasExplicitToolError(step map[string]any, bareTool string) bool {
 		return false
 	}
 	status := strField(step, "status")
-	if status == "ERROR" {
-		return true
-	}
-	if b, _ := step["is_error"].(bool); b {
-		return true
-	}
-	if b, _ := step["isError"].(bool); b {
-		return true
-	}
-	if bareTool == "run_command" && explicitRunCmdErrRE.MatchString(status) {
-		return true
-	}
-	return false
+	isError, _ := step["isError"].(bool)
+	isErrorSnake, _ := step["is_error"].(bool)
+	return status == "ERROR" || isError || isErrorSnake ||
+		(bareTool == "run_command" && explicitRunCmdErrRE.MatchString(status))
 }
 
 func finiteExitCode(step map[string]any) (int, bool) {
-	if step == nil {
-		return 0, false
-	}
 	for _, k := range []string{"exit_code", "exitCode"} {
-		v, ok := step[k]
-		if !ok || v == nil {
-			continue
-		}
-		switch x := v.(type) {
+		switch x := step[k].(type) {
 		case float64:
 			if !math.IsNaN(x) && !math.IsInf(x, 0) {
 				return int(math.Round(x)), true

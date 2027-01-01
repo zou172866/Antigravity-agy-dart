@@ -19,6 +19,7 @@ import (
 
 const (
 	MaxFilteredOutputBytes = 7900
+	middleOutputMarker     = "\n... [middle output omitted] ...\n"
 	maxProjectRulesBytes   = 64 * 1024
 	maxProjectRulesCount   = 20
 	maxRulesCacheEntries   = 32
@@ -350,7 +351,7 @@ func visitCustomRuleLayers(cmd string, opts MatchOptions, visit func(rules []Rul
 	for _, dir := range searchDirs {
 		absFile := filepath.Join(dir, ".agy-dart", "filters.json")
 		searchedFiles[NormalizeFilterPathKey(absFile)] = true
-		projRules, _, _ := loadFilterRulesCached(absFile)
+		projRules, _ := loadFilterRulesCached(absFile)
 		for _, r := range projRules {
 			projectIDs[r.RawID] = true
 			projAll = append(projAll, r)
@@ -363,7 +364,7 @@ func visitCustomRuleLayers(cmd string, opts MatchOptions, visit func(rules []Rul
 	if !opts.ExcludeGlobal {
 		globalPath := GlobalFilterRulesPath(opts.Env, opts.GlobalFiltersPath)
 		if globalPath != "" && !searchedFiles[NormalizeFilterPathKey(globalPath)] {
-			globalRules, _, _ := loadFilterRulesCached(globalPath)
+			globalRules, _ := loadFilterRulesCached(globalPath)
 			var unshadowed []Rule
 			for _, r := range globalRules {
 				if !projectIDs[r.RawID] {
@@ -565,21 +566,9 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 		sourceHint = " partial output, not indexed"
 	}
 
-	reserveFooter := 240
-	if l := 160 + len(r.ID) + len(sourceHint); l > reserveFooter {
-		reserveFooter = l
-	}
-	jsonCrushThreshold := maxBytes - 300
-	if jsonCrushThreshold < 512 {
-		jsonCrushThreshold = 512
-	}
-	crushBudget := maxBytes - reserveFooter
-	if crushBudget < 256 {
-		crushBudget = 256
-	}
-	if crushBudget > maxBytes {
-		crushBudget = maxBytes
-	}
+	reserveFooter := max(240, 160+len(r.ID)+len(sourceHint))
+	jsonCrushThreshold := max(512, maxBytes-300)
+	crushBudget := min(maxBytes, max(256, maxBytes-reserveFooter))
 
 	opts := &FilterOptions{
 		Command:  inOpts.Command,
@@ -655,20 +644,10 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 			reserve = 200
 		}
 		reserve += len(r.ID) + len(strings.Join(notes, ", ")) + len(sourceHint)
-		if reserve < reserveFooter {
-			reserve = reserveFooter
-		}
-		avail := maxBytes - reserve
-		if avail < 0 {
-			return 0
-		}
-		return avail
+		return max(0, maxBytes-max(reserve, reserveFooter))
 	}
 	buildFooter := func(filteredBytes int, notes []string, isTruncated bool) string {
-		saved := rawBytes - filteredBytes
-		if saved < 0 {
-			saved = 0
-		}
+		saved := max(0, rawBytes-filteredBytes)
 		pct := 0
 		if rawBytes > 0 {
 			pct = int(math.Round(float64(saved) * 100.0 / float64(rawBytes)))
@@ -711,12 +690,8 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 				if withinBudget {
 					candFooter := buildFooter(len(candBody), candNotes, false)
 					candFinal := fitBodyWithFooter(candBody, candFooter, utf8cap.Budget(maxBytes), keepTail)
-					p0Saved := rawBytes - len(diagSource)
-					if p0Saved < 0 {
-						p0Saved = 0
-					}
 					var baseline string
-					if !inOpts.PartialOutput && len(opts.Notes) == 0 && p0Saved < 256 {
+					if !inOpts.PartialOutput && len(opts.Notes) == 0 && rawBytes-len(diagSource) < 256 {
 						baseline = fitBudget(diagSource, utf8cap.Budget(maxBytes))
 					} else {
 						p0Footer := buildFooter(len(diagSource), opts.Notes, false)
@@ -744,12 +719,10 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 
 	bodyBudget := computeBodyBudgetFor(opts.Notes)
 
-	templateFolded := false
 	skipTemplateFold := diagGrouped || r.ID == "git-diff" || r.ID == "git-status"
 	if !crushedJSON && !skipTemplateFold && len(filtered) > bodyBudget && !checkFilteredJSON() {
 		if tpl := CollapseRepetitiveLogTemplates(filtered); tpl.Folded {
 			filtered = tpl.Text
-			templateFolded = true
 			truncated = true
 			opts.Notes = append(opts.Notes, "template-folded")
 			bodyBudget = computeBodyBudgetFor(opts.Notes)
@@ -771,16 +744,7 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 			failureBudget := bodyBudget
 			if len(directives) > 0 {
 				filtered = StripTapDirectiveBlocks(filtered)
-				tapReserve := bodyBudget - 450
-				if fifth := bodyBudget / 5; fifth < tapReserve {
-					tapReserve = fifth
-				}
-				if directiveBytes+1 < tapReserve {
-					tapReserve = directiveBytes + 1
-				}
-				if tapReserve < 0 {
-					tapReserve = 0
-				}
+				tapReserve := max(0, min(bodyBudget-450, bodyBudget/5, directiveBytes+1))
 				failureBudget = bodyBudget - tapReserve
 			}
 			if anchored, ok := CompactFailureWithErrorAnchors(filtered, failureBudget); ok {
@@ -824,7 +788,7 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 		} else if (r.ID == "build-lint" || r.ID == "gradle") && !crushedJSON {
 			filtered = fitBuildOutputEnds(filtered, bodyBudget)
 		} else if !r.Custom && !crushedJSON {
-			filtered = TruncateHeadTailUTF8(filtered, bodyBudget, "\n... [middle output omitted] ...\n")
+			filtered = TruncateHeadTailUTF8(filtered, bodyBudget, middleOutputMarker)
 		} else {
 			filtered = utf8cap.Truncate(filtered, bodyBudget)
 		}
@@ -832,16 +796,12 @@ func ApplyStringWithOptions(r Rule, rawCombined string, exitCode int, b utf8cap.
 	}
 
 	filteredBytes := len(filtered)
-	savedBytes := rawBytes - filteredBytes
-	if savedBytes < 0 {
-		savedBytes = 0
-	}
-	wasFiltered := inOpts.PartialOutput || truncated || crushedJSON || templateFolded || diagGrouped || savedBytes >= 256 || len(opts.Notes) > 0
-	if wasFiltered {
+	footerRequired := inOpts.PartialOutput || truncated || crushedJSON || diagGrouped || len(opts.Notes) > 0
+	if footerRequired || rawBytes-filteredBytes >= 256 {
 		footer := buildFooter(filteredBytes, opts.Notes, truncated)
 		preserveTail := keepTail || (!r.Custom && !crushedJSON)
 		withFooter := fitBodyWithFooter(filtered, footer, utf8cap.Budget(maxBytes), preserveTail)
-		if exitCode == 0 && !inOpts.PartialOutput && !truncated && !crushedJSON && !templateFolded && !diagGrouped && len(opts.Notes) == 0 && cleanedBytes <= maxBytes && utf8cap.EscapedLen(cleaned) <= maxBytes {
+		if exitCode == 0 && !footerRequired && cleanedBytes <= maxBytes && utf8cap.EscapedLen(cleaned) <= maxBytes {
 			baseline := fitBudget(cleaned, utf8cap.Budget(maxBytes))
 			if len(withFooter) >= len(baseline) {
 				return baseline
@@ -870,28 +830,17 @@ func fitBodyWithFooter(body, footer string, b utf8cap.Budget, keepTail bool) str
 
 	remEsc := limit - footerEsc
 	remRaw := limit - footerRaw
-	target := remRaw
-	if remEsc < target {
-		target = remEsc
-	}
-	cur := body
-	marker := "\n... [middle output omitted] ...\n"
+	target := min(remRaw, remEsc)
+	var cur string
 	for iter := 0; iter < 6 && target > 0; iter++ {
 		if keepTail {
-			cur = TruncateHeadTailUTF8(body, target, marker)
+			cur = TruncateHeadTailUTF8(body, target, middleOutputMarker)
 		} else {
 			cur = utf8cap.Truncate(body, target)
 		}
-		curEsc := utf8cap.EscapedLen(cur)
-		if len(cur)+footerRaw <= limit && curEsc+footerEsc <= limit {
-			return cur + footer
-		}
-		over := curEsc - remEsc
-		if rawOver := len(cur) - remRaw; rawOver > over {
-			over = rawOver
-		}
+		over := max(len(cur)-remRaw, utf8cap.EscapedLen(cur)-remEsc)
 		if over <= 0 {
-			over = 16
+			return cur + footer
 		}
 		target -= over + 16
 	}
@@ -1015,9 +964,21 @@ func GlobalFilterRulesPath(env config.Env, explicitPath string) string {
 type parsedFilterFile struct {
 	exists   bool
 	fileErr  string
-	stat     os.FileInfo
 	rules    []Rule
 	rejected []Rejection
+}
+
+func filterFileError(st os.FileInfo) string {
+	if !st.Mode().IsRegular() {
+		return "not_a_file"
+	}
+	if st.Size() <= 0 {
+		return "empty_file"
+	}
+	if st.Size() > maxProjectRulesBytes {
+		return "file_too_large"
+	}
+	return ""
 }
 
 func parseFilterFile(absPath string) parsedFilterFile {
@@ -1031,29 +992,23 @@ func parseFilterFile(absPath string) parsedFilterFile {
 		}
 		return parsedFilterFile{exists: false, fileErr: "stat_error"}
 	}
-	if !st.Mode().IsRegular() {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "not_a_file"}
-	}
-	if st.Size() <= 0 {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "empty_file"}
-	}
-	if st.Size() > maxProjectRulesBytes {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "file_too_large"}
+	if reason := filterFileError(st); reason != "" {
+		return parsedFilterFile{exists: true, fileErr: reason}
 	}
 	data, err := os.ReadFile(absPath)
 	if err != nil {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "read_error"}
+		return parsedFilterFile{exists: true, fileErr: "read_error"}
 	}
 	raw := strings.TrimPrefix(string(data), "\uFEFF")
 	var doc projectFiltersFile
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "invalid_json"}
+		return parsedFilterFile{exists: true, fileErr: "invalid_json"}
 	}
 	if doc.Rules == nil {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "invalid_schema"}
+		return parsedFilterFile{exists: true, fileErr: "invalid_schema"}
 	}
 	if len(doc.Rules) > maxProjectRulesCount {
-		return parsedFilterFile{exists: true, stat: st, fileErr: "too_many_rules"}
+		return parsedFilterFile{exists: true, fileErr: "too_many_rules"}
 	}
 
 	var rules []Rule
@@ -1125,7 +1080,6 @@ func parseFilterFile(absPath string) parsedFilterFile {
 	}
 	return parsedFilterFile{
 		exists:   true,
-		stat:     st,
 		rules:    rules,
 		rejected: rejected,
 	}
@@ -1144,36 +1098,25 @@ func deleteCacheKeyLocked(key string) {
 	}
 }
 
-func loadFilterRulesCached(absPath string) ([]Rule, []Rejection, string) {
+func loadFilterRulesCached(absPath string) ([]Rule, []Rejection) {
 	if strings.TrimSpace(absPath) == "" {
-		return nil, nil, ""
+		return nil, nil
 	}
 	cacheKey := NormalizeFilterPathKey(absPath)
 
+	invalidate := func() {
+		rulesCacheMu.Lock()
+		deleteCacheKeyLocked(cacheKey)
+		rulesCacheMu.Unlock()
+	}
 	st, err := os.Stat(absPath)
 	if err != nil {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, nil, ""
+		invalidate()
+		return nil, nil
 	}
-	if !st.Mode().IsRegular() {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: "not_a_file"}}, "not_a_file"
-	}
-	if st.Size() <= 0 {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: "empty_file"}}, "empty_file"
-	}
-	if st.Size() > maxProjectRulesBytes {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
-		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: "file_too_large"}}, "file_too_large"
+	if reason := filterFileError(st); reason != "" {
+		invalidate()
+		return nil, []Rejection{{ID: "<file>", Field: "file", Reason: reason}}
 	}
 
 	mtimeNs := st.ModTime().UnixNano()
@@ -1183,26 +1126,22 @@ func loadFilterRulesCached(absPath string) ([]Rule, []Rejection, string) {
 		rCopy := append([]Rule(nil), ent.rules...)
 		rejCopy := append([]Rejection(nil), ent.rejected...)
 		rulesCacheMu.Unlock()
-		return rCopy, rejCopy, ""
+		return rCopy, rejCopy
 	}
 	rulesCacheMu.Unlock()
 
 	parsed := parseFilterFile(absPath)
 	if parsed.fileErr != "" {
-		rulesCacheMu.Lock()
-		deleteCacheKeyLocked(cacheKey)
-		rulesCacheMu.Unlock()
+		invalidate()
 		field := "file"
 		if parsed.fileErr == "invalid_schema" || parsed.fileErr == "too_many_rules" {
 			field = "rules"
 		}
-		return nil, []Rejection{{ID: "<file>", Field: field, Reason: parsed.fileErr}}, parsed.fileErr
+		return nil, []Rejection{{ID: "<file>", Field: field, Reason: parsed.fileErr}}
 	}
 
 	rulesCacheMu.Lock()
-	if _, exists := rulesCache[cacheKey]; exists {
-		deleteCacheKeyLocked(cacheKey)
-	}
+	deleteCacheKeyLocked(cacheKey)
 	for len(rulesCacheOrder) >= maxRulesCacheEntries {
 		oldest := rulesCacheOrder[0]
 		rulesCacheOrder = rulesCacheOrder[1:]
@@ -1217,7 +1156,7 @@ func loadFilterRulesCached(absPath string) ([]Rule, []Rejection, string) {
 	rulesCacheOrder = append(rulesCacheOrder, cacheKey)
 	rulesCacheMu.Unlock()
 
-	return parsed.rules, parsed.rejected, ""
+	return parsed.rules, parsed.rejected
 }
 
 func inspectFilterFile(absPath string) FilterFileDiagnostics {
@@ -1265,17 +1204,11 @@ func LoadProject(root pathutil.Abs) (rules []Rule, rejected []Rejection) {
 		return nil, nil
 	}
 	absPath := filepath.Join(string(root), ".agy-dart", "filters.json")
-	rules, rejected, _ = loadFilterRulesCached(absPath)
-	return rules, rejected
+	return loadFilterRulesCached(absPath)
 }
 
 func LoadGlobal(env config.Env, explicitPath string) (rules []Rule, rejected []Rejection) {
-	absPath := GlobalFilterRulesPath(env, explicitPath)
-	if absPath == "" {
-		return nil, nil
-	}
-	rules, rejected, _ = loadFilterRulesCached(absPath)
-	return rules, rejected
+	return loadFilterRulesCached(GlobalFilterRulesPath(env, explicitPath))
 }
 
 func classifyRegexErr(err error) string {

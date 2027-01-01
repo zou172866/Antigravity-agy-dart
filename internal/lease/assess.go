@@ -115,11 +115,7 @@ func thresholdsWithBucket(l Lease, cfg ThresholdConfig) (stalledSec, suspectSec 
 	if ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
 		ratio = 0.6
 	}
-	if ratio < 0.25 {
-		ratio = 0.25
-	} else if ratio > 0.95 {
-		ratio = 0.95
-	}
+	ratio = min(0.95, max(0.25, ratio))
 
 	var rawStalled int
 	switch l.Phase {
@@ -190,26 +186,14 @@ func thresholdsWithBucket(l Lease, cfg ThresholdConfig) (stalledSec, suspectSec 
 		}
 
 		if l.IsSubagent {
-			subFloor := posOrDefault(cfg.SubagentSec, 1200)
-			if subFloor > rawStalled {
-				rawStalled = subFloor
-			}
+			rawStalled = max(rawStalled, posOrDefault(cfg.SubagentSec, 1200))
 			bucket = "subagent_llm"
 		}
 	}
 
-	safeStalled := rawStalled
-	if safeStalled < 10 {
-		safeStalled = 10
-	}
-	suspectSec = int(math.Round(float64(safeStalled) * ratio))
-	if suspectSec > safeStalled-1 {
-		suspectSec = safeStalled - 1
-	}
-	if suspectSec < 5 {
-		suspectSec = 5
-	}
-	return safeStalled, suspectSec, bucket
+	stalledSec = max(10, rawStalled)
+	suspectSec = int(math.Round(float64(stalledSec) * ratio))
+	return stalledSec, max(5, min(suspectSec, stalledSec-1)), bucket
 }
 
 func Assess(l Lease, o Observation, cfg ThresholdConfig, nowMs int64) Assessment {
@@ -230,39 +214,22 @@ func Assess(l Lease, o Observation, cfg ThresholdConfig, nowMs int64) Assessment
 		leaseAnchorTs = nowMs
 	}
 
-	childHb := o.ChildHeartbeatTs
-	if childHb > nowMs {
-		childHb = nowMs
-	}
-	nonHookTs := max64(o.TranscriptGrowthTs, childHb, o.StoreActivityTs)
+	childHb := min(o.ChildHeartbeatTs, nowMs)
+	nonHookTs := max(0, o.TranscriptGrowthTs, childHb, o.StoreActivityTs)
 
-	leaseSilentMs := nowMs - leaseAnchorTs - o.SleepGraceMs
-	if leaseSilentMs < 0 {
-		leaseSilentMs = 0
-	}
-
-	silentMs := leaseSilentMs
+	silentMs := max(0, nowMs-leaseAnchorTs-o.SleepGraceMs)
 	if nonHookTs > 0 {
-		nonHookSilentMs := nowMs - nonHookTs
-		if nonHookSilentMs < 0 {
-			nonHookSilentMs = 0
-		}
+		nonHookSilentMs := max(0, nowMs-nonHookTs)
 		if o.SleepGraceMs == 0 && leaseAnchorTs > nowMs {
 			silentMs = nonHookSilentMs
-		} else if nonHookSilentMs < leaseSilentMs {
-			silentMs = nonHookSilentMs
+		} else {
+			silentMs = min(silentMs, nonHookSilentMs)
 		}
 	}
 
-	silentSec := int(math.Max(0, math.Round(float64(silentMs)/1000.0)))
-	var progressPct float64
-	if stalledSec > 0 {
-		pct := (float64(silentSec) / float64(stalledSec)) * 100.0
-		if pct > 100 {
-			pct = 100
-		}
-		progressPct = math.Round(pct*10) / 10
-	}
+	silentSec := int(math.Round(float64(silentMs) / 1000))
+	pct := min(100, float64(silentSec)/float64(stalledSec)*100)
+	progressPct := math.Round(pct*10) / 10
 
 	raw := SeverityActive
 	if silentSec >= stalledSec {

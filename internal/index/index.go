@@ -215,11 +215,6 @@ func collectIgnoreFiles(root string, matcher *ignore.Matcher) map[string]FileSta
 	return out
 }
 
-func WalkWorkspaceFiles(root pathutil.Abs, includeHidden bool) ([]string, *ignore.Matcher, error) {
-	res, err := WalkWorkspaceFilesCtx(context.Background(), root, includeHidden, WalkOptions{})
-	return res.Files, res.Matcher, err
-}
-
 func WalkWorkspaceFilesCtx(ctx context.Context, root pathutil.Abs, includeHidden bool, opts WalkOptions) (WalkResult, error) {
 	res, _, err := walkWorkspaceFilesCtxInternal(ctx, root, includeHidden, opts, false)
 	return res, err
@@ -498,13 +493,7 @@ func buildWorkspaceInternal(root pathutil.Abs, budgetBytes int64, enableWatch bo
 		keepContent = false
 	}
 
-	workers := runtime.NumCPU()
-	if workers > 8 {
-		workers = 8
-	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers := min(8, max(1, runtime.NumCPU()))
 
 	validIndices := make([]int, 0, len(metas))
 	for i := range metas {
@@ -1190,13 +1179,7 @@ func (ws *Workspace) collectFullWalkChanges() ([]pathutil.Abs, bool) {
 	rootDirs := walkOneDir(walkDirTask{absDir: root, relDir: ""}, &changed, &allSeenSkipped, &seenIgnoreCount)
 
 	if len(rootDirs) > 0 && !ignoreChanged.Load() {
-		workers := runtime.NumCPU()
-		if workers > 8 {
-			workers = 8
-		}
-		if workers < 1 {
-			workers = 1
-		}
+		workers := min(8, max(1, runtime.NumCPU()))
 		if workers == 1 {
 			for head := 0; head < len(rootDirs); head++ {
 				if ignoreChanged.Load() {
@@ -1314,10 +1297,7 @@ func (ws *Workspace) markFileDeletedLocked(fid int) bool {
 	if ws.files[fid].Size < 0 {
 		return false
 	}
-	ws.corpusBytes -= ws.files[fid].Size
-	if ws.corpusBytes < 0 {
-		ws.corpusBytes = 0
-	}
+	ws.corpusBytes = max(0, ws.corpusBytes-ws.files[fid].Size)
 	ws.files[fid].Content = nil
 	ws.files[fid].Size = -1
 	ws.files[fid].ModTime = 0
@@ -1376,8 +1356,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 			continue
 		}
 		fid, exists := ws.byRel[relPosix]
-		base := path.Base(relPosix)
-		if strings.HasPrefix(base, ".") || (ws.matcher != nil && ws.matcher.Ignored(relPosix, false)) {
+		dropFile := func() {
 			if exists && ws.markFileDeletedLocked(fid) {
 				changedAny = true
 			}
@@ -1385,17 +1364,15 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 				delete(ws.skippedBinary, relPosix)
 				changedAny = true
 			}
+		}
+		base := path.Base(relPosix)
+		if strings.HasPrefix(base, ".") || (ws.matcher != nil && ws.matcher.Ignored(relPosix, false)) {
+			dropFile()
 			continue
 		}
 		st, statErr := os.Lstat(string(abs))
 		if statErr != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > MaxFileBytes {
-			if exists && ws.markFileDeletedLocked(fid) {
-				changedAny = true
-			}
-			if _, wasBin := ws.skippedBinary[relPosix]; wasBin {
-				delete(ws.skippedBinary, relPosix)
-				changedAny = true
-			}
+			dropFile()
 			continue
 		}
 		if rootErr != nil {
@@ -1403,13 +1380,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 		}
 		parentDir := filepath.Clean(filepath.Dir(string(abs)))
 		if badDirs[parentDir] {
-			if exists && ws.markFileDeletedLocked(fid) {
-				changedAny = true
-			}
-			if _, wasBin := ws.skippedBinary[relPosix]; wasBin {
-				delete(ws.skippedBinary, relPosix)
-				changedAny = true
-			}
+			dropFile()
 			continue
 		}
 		realParent, ok := verifiedDirs[parentDir]
@@ -1417,13 +1388,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 			safeParent, safeErr := confirmedRoot.ResolveSafe(parentDir)
 			if safeErr != nil {
 				badDirs[parentDir] = true
-				if exists && ws.markFileDeletedLocked(fid) {
-					changedAny = true
-				}
-				if _, wasBin := ws.skippedBinary[relPosix]; wasBin {
-					delete(ws.skippedBinary, relPosix)
-					changedAny = true
-				}
+				dropFile()
 				continue
 			}
 			realParent = safeParent.Real()
@@ -1431,13 +1396,7 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 		}
 		realPath := pathutil.Abs(filepath.Join(string(realParent), filepath.Base(string(abs))))
 		if !pathutil.Contains(confirmedRoot.Real(), realPath) {
-			if exists && ws.markFileDeletedLocked(fid) {
-				changedAny = true
-			}
-			if _, wasBin := ws.skippedBinary[relPosix]; wasBin {
-				delete(ws.skippedBinary, relPosix)
-				changedAny = true
-			}
+			dropFile()
 			continue
 		}
 		ws.syncFileReads.Add(1)
@@ -1471,33 +1430,19 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 			fid = len(ws.files)
 			ws.byRel[relPosix] = fid
 			ws.orderDirty = true
-			ws.files = append(ws.files, FileRecord{
-				RelPosix:    relPosix,
-				AbsPath:     abs,
-				Size:        st.Size(),
-				ModTime:     st.ModTime().UnixNano(),
-				ChangeTime:  ct,
-				Sensitive:   security.IsSensitivePath(relPosix),
-				HasNonASCII: nonASCII,
-				Encoding:    dec.Encoding,
-			})
+			ws.files = append(ws.files, FileRecord{RelPosix: relPosix, AbsPath: abs})
 			ws.corpusBytes += st.Size()
 		} else {
-			oldSize := ws.files[fid].Size
-			if oldSize < 0 {
-				oldSize = 0
-			}
-			ws.corpusBytes += st.Size() - oldSize
-			if ws.corpusBytes < 0 {
-				ws.corpusBytes = 0
-			}
-			ws.files[fid].Size = st.Size()
-			ws.files[fid].ModTime = st.ModTime().UnixNano()
-			ws.files[fid].ChangeTime = ct
-			ws.files[fid].Sensitive = security.IsSensitivePath(relPosix)
-			ws.files[fid].HasNonASCII = nonASCII
-			ws.files[fid].Encoding = dec.Encoding
+			oldSize := max(0, ws.files[fid].Size)
+			ws.corpusBytes = max(0, ws.corpusBytes+(st.Size()-oldSize))
 		}
+		rec := &ws.files[fid]
+		rec.Size = st.Size()
+		rec.ModTime = st.ModTime().UnixNano()
+		rec.ChangeTime = ct
+		rec.Sensitive = security.IsSensitivePath(relPosix)
+		rec.HasNonASCII = nonASCII
+		rec.Encoding = dec.Encoding
 		if nonASCII {
 			ws.nonASCIIFids = insertSortedUnique(ws.nonASCIIFids, uint32(fid))
 			if hasASCIIFoldNonASCIIBytes(textBytes) {
@@ -1505,9 +1450,9 @@ func (ws *Workspace) Invalidate(paths []pathutil.Abs) error {
 			}
 		}
 		if ws.mode == ModeFull {
-			ws.files[fid].Content = textBytes
+			rec.Content = textBytes
 		} else {
-			ws.files[fid].Content = nil
+			rec.Content = nil
 		}
 		seen := make(map[uint32]int, 256)
 		tmp := make(map[uint32][]uint32, 256)

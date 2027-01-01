@@ -3,6 +3,7 @@ package outline
 import (
 	"agy-dart/internal/lazyre"
 	"agy-dart/internal/utf8cap"
+	"cmp"
 	"strings"
 )
 
@@ -27,18 +28,6 @@ func isPyIdentStart(ch byte) bool {
 
 func isPyIdentPart(ch byte) bool {
 	return isPyIdentStart(ch) || (ch >= '0' && ch <= '9')
-}
-
-func isPyFStringPrefix(line string, quoteIdx int) bool {
-	k := quoteIdx - 1
-	for k >= 0 && ((line[k] >= 'a' && line[k] <= 'z') || (line[k] >= 'A' && line[k] <= 'Z')) {
-		k--
-	}
-	if k >= 0 && ((line[k] >= '0' && line[k] <= '9') || line[k] == '_') {
-		return false
-	}
-	p := strings.ToLower(line[k+1 : quoteIdx])
-	return p == "f" || p == "fr" || p == "rf"
 }
 
 func extractPythonStringLiteral(expr string) (string, bool) {
@@ -1251,10 +1240,7 @@ func extractGraphQL(lines []string) []Symbol {
 			continue
 		}
 		if m := gqlOpRE.FindStringSubmatch(tc); m != nil {
-			name := m[2]
-			if name == "" {
-				name = m[1]
-			}
+			name := cmp.Or(m[2], m[1])
 			syms = append(syms, Symbol{Kind: m[1], Name: name, StartLine: i + 1, EndLine: findGraphQLDefEnd(lines, i, true)})
 		}
 	}
@@ -1466,24 +1452,15 @@ func extractTerraform(lines []string) []Symbol {
 			continue
 		}
 		if m := hclTwoLabelRE.FindStringSubmatch(tc); m != nil {
-			tn := m[2]
-			if tn == "" {
-				tn = m[3]
-			}
-			ln := m[4]
-			if ln == "" {
-				ln = m[5]
-			}
+			tn := cmp.Or(m[2], m[3])
+			ln := cmp.Or(m[4], m[5])
 			if tn != "" && ln != "" {
 				syms = append(syms, Symbol{Kind: m[1], Name: tn + "." + ln, StartLine: i + 1, EndLine: findHCLEndLine(lines, i, false)})
 				continue
 			}
 		}
 		if m := hclOneLabelRE.FindStringSubmatch(tc); m != nil {
-			lbl := m[2]
-			if lbl == "" {
-				lbl = m[3]
-			}
+			lbl := cmp.Or(m[2], m[3])
 			if lbl != "" {
 				syms = append(syms, Symbol{Kind: m[1], Name: lbl, StartLine: i + 1, EndLine: findHCLEndLine(lines, i, false)})
 				continue
@@ -1508,14 +1485,20 @@ var (
 	dfArgIdent  = lazyre.New(`^[A-Za-z_]\w*$`)
 )
 
-func findDockerfileHeredocDelims(instr string) []struct {
+type heredoc struct {
 	delim    string
 	indented bool
-} {
-	var out []struct {
-		delim    string
-		indented bool
+}
+
+func (h heredoc) endsAt(line string) bool {
+	if h.indented {
+		return strings.TrimSpace(line) == h.delim
 	}
+	return strings.TrimRight(line, " \t\r") == h.delim
+}
+
+func findDockerfileHeredocDelims(instr string) []heredoc {
+	var out []heredoc
 	inSingle, inDouble := false, false
 	for c := 0; c < len(instr); c++ {
 		ch := instr[c]
@@ -1560,20 +1543,8 @@ func findDockerfileHeredocDelims(instr string) []struct {
 			}
 			end := min(len(instr), c+130)
 			if hm := dfHeredocRE.FindStringSubmatch(instr[c+2 : end]); hm != nil {
-				delim := hm[2]
-				if delim == "" {
-					delim = hm[3]
-				}
-				if delim == "" {
-					delim = hm[4]
-				}
-				if delim != "" {
-					out = append(out, struct {
-						delim    string
-						indented bool
-					}{delim: delim, indented: hm[1] == "-"})
-					c += 1 + len(hm[0])
-				}
+				out = append(out, heredoc{delim: cmp.Or(hm[2], hm[3], hm[4]), indented: hm[1] == "-"})
+				c += 1 + len(hm[0])
 			}
 		}
 	}
@@ -1632,14 +1603,7 @@ func extractDockerfile(lines []string) []Symbol {
 		joined := strings.TrimSpace(collapseSpaces(strings.Join(parts, " ")))
 		for _, hd := range findDockerfileHeredocDelims(joined) {
 			endIdx++
-			for endIdx < len(lines) {
-				hdLine := strings.TrimRight(lines[endIdx], " \t\r")
-				if hd.indented {
-					hdLine = strings.TrimSpace(lines[endIdx])
-				}
-				if hdLine == hd.delim {
-					break
-				}
+			for endIdx < len(lines) && !hd.endsAt(lines[endIdx]) {
 				endIdx++
 			}
 		}
@@ -1725,10 +1689,7 @@ func extractDockerfile(lines []string) []Symbol {
 type shellScanState struct {
 	inSingle bool
 	inDouble bool
-	heredocs []struct {
-		delim    string
-		indented bool
-	}
+	heredocs []heredoc
 }
 
 // Ignore separators inside variable and function references. Do not expand them.

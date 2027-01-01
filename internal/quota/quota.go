@@ -2,6 +2,7 @@ package quota
 
 import (
 	"agy-dart/internal/lazyre"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -268,17 +269,11 @@ func WithCacheStore(cs CacheStore) Option   { return func(f *Fetcher) { f.cacheS
 func WithClock(fn func() time.Time) Option  { return func(f *Fetcher) { f.nowFn = fn } }
 func WithEnv(env []string) Option           { return func(f *Fetcher) { f.baseEnv = env } }
 func WithEnabled(enabled bool) Option       { return func(f *Fetcher) { f.enabled = enabled } }
-func WithAutoCooldown(d time.Duration) Option {
-	return func(f *Fetcher) { f.autoCooldown = d }
-}
 func WithManualCooldown(d time.Duration) Option {
 	return func(f *Fetcher) { f.manualCooldown = d }
 }
 func WithErrorBackoff(d time.Duration) Option {
 	return func(f *Fetcher) { f.errorBackoff = d }
-}
-func WithMaxErrorBackoff(d time.Duration) Option {
-	return func(f *Fetcher) { f.maxErrorBackoff = d }
 }
 func WithUnavailableBackoff(d time.Duration) Option {
 	return func(f *Fetcher) { f.unavailableBackoff = d }
@@ -322,7 +317,6 @@ type Fetcher struct {
 type fetchCall struct {
 	done chan struct{}
 	snap Snapshot
-	err  error
 }
 
 func NewFetcher(opts ...Option) *Fetcher {
@@ -414,7 +408,7 @@ func (f *Fetcher) Fetch(ctx context.Context, refresh bool) (Snapshot, error) {
 		f.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.snap, call.err
+			return call.snap, nil
 		case <-ctx.Done():
 			return Snapshot{}, ctx.Err()
 		}
@@ -455,19 +449,17 @@ func (f *Fetcher) Fetch(ctx context.Context, refresh bool) (Snapshot, error) {
 	gen := f.resetGen
 	f.mu.Unlock()
 
-	snap, err := f.executeOnce(ctx, refresh, gen)
+	f.executeOnce(ctx, refresh, gen)
 
 	f.mu.Lock()
 	if f.inFlight == call {
 		f.inFlight = nil
 	}
-	snap = f.buildSnapshotLocked()
-	call.snap = snap
-	call.err = err
+	call.snap = f.buildSnapshotLocked()
 	close(call.done)
 	f.mu.Unlock()
 
-	return snap, err
+	return call.snap, nil
 }
 
 func (f *Fetcher) isAutoProbeLatchedLocked() bool {
@@ -479,31 +471,16 @@ func (f *Fetcher) requiredGapLocked() int64 {
 	case "not_installed", "unavailable":
 		return f.unavailableBackoff.Milliseconds()
 	case "error":
-		errExp := f.consecutiveErrors - 1
-		if errExp < 0 {
-			errExp = 0
-		} else if errExp > 5 {
-			errExp = 5
-		}
-		gap := f.errorBackoff.Milliseconds() << errExp
+		baseMs := f.errorBackoff.Milliseconds()
+		unavailableMs := f.unavailableBackoff.Milliseconds()
+		errExp := min(max(f.consecutiveErrors-1, 0), 5)
+		gap := baseMs << errExp
 		if f.consecutiveTimeouts >= 2 {
-			timeoutFloor := f.errorBackoff.Milliseconds() * 8
-			if unavailMs := f.unavailableBackoff.Milliseconds(); unavailMs > timeoutFloor {
-				timeoutFloor = unavailMs
-			}
-			if timeoutFloor > gap {
-				gap = timeoutFloor
-			}
+			gap = max(gap, baseMs*8, unavailableMs)
 		}
-		capMs := f.maxErrorBackoff.Milliseconds()
-		if errCap := f.errorBackoff.Milliseconds() * 16; errCap > capMs {
-			capMs = errCap
-		}
-		if unavailMs := f.unavailableBackoff.Milliseconds(); unavailMs > capMs {
-			capMs = unavailMs
-		}
-		if capMs > 0 && gap > capMs {
-			gap = capMs
+		capMs := max(f.maxErrorBackoff.Milliseconds(), baseMs*16, unavailableMs)
+		if capMs > 0 {
+			return min(gap, capMs)
 		}
 		return gap
 	default:
@@ -511,39 +488,45 @@ func (f *Fetcher) requiredGapLocked() int64 {
 	}
 }
 
-func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (Snapshot, error) {
+func (f *Fetcher) markNotInstalledLocked() {
+	f.manualOnly = false
+	f.status = "not_installed"
+	f.lastError = ""
+	f.consecutiveErrors = 0
+	f.consecutiveTimeouts = 0
+	f.stale = hasActivePoolBucket(f.gemini)
+}
+
+func (f *Fetcher) markUnavailableLocked() {
+	f.status = "unavailable"
+	f.lastError = ""
+	f.consecutiveErrors = 0
+	f.consecutiveTimeouts = 0
+	f.gemini = nil
+	f.thirdParty = nil
+	f.fetchedAt = 0
+	f.stale = false
+}
+
+func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) {
 	f.mu.Lock()
 	if f.resetGen != gen {
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
-		return snap, nil
+		return
 	}
 	f.lastAttemptAt = f.nowFn().UnixMilli()
 	binPath := f.binPath
 	if binPath == "" {
 		binPath = ResolveAgyBinary(f.baseEnv)
 	}
+	if binPath == "" {
+		f.markNotInstalledLocked()
+		f.mu.Unlock()
+		return
+	}
 	env := BuildQuotaEnv(f.baseEnv)
 	authCheck := f.authCheck
 	f.mu.Unlock()
-
-	if binPath == "" {
-		f.mu.Lock()
-		if f.resetGen != gen {
-			snap := f.buildSnapshotLocked()
-			f.mu.Unlock()
-			return snap, nil
-		}
-		f.manualOnly = false
-		f.status = "not_installed"
-		f.lastError = ""
-		f.consecutiveErrors = 0
-		f.consecutiveTimeouts = 0
-		f.stale = hasActivePoolBucket(f.gemini)
-		snap := f.buildSnapshotLocked()
-		f.mu.Unlock()
-		return snap, nil
-	}
 
 	usageArgs := defaultUsageArgs
 	preflightCheckedFalse := false
@@ -556,17 +539,15 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 		if preflightCheckedFalse {
 			f.mu.Lock()
 			if f.resetGen != gen {
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			}
 			f.manualOnly = true
 			if !isManual {
 				f.status = "unavailable"
 				f.stale = hasActivePoolBucket(f.gemini)
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			}
 			f.mu.Unlock()
 		}
@@ -574,52 +555,25 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 			usageArgs = legacyPrintUsageArgs
 		}
 		if !pre.OK {
+			f.mu.Lock()
+			if f.resetGen != gen {
+				f.mu.Unlock()
+				return
+			}
 			switch pre.Status {
 			case "not_installed":
-				f.mu.Lock()
-				if f.resetGen != gen {
-					snap := f.buildSnapshotLocked()
-					f.mu.Unlock()
-					return snap, nil
-				}
-				f.manualOnly = false
-				f.status = "not_installed"
-				f.lastError = ""
-				f.consecutiveErrors = 0
-				f.consecutiveTimeouts = 0
-				f.stale = hasActivePoolBucket(f.gemini)
-				snap := f.buildSnapshotLocked()
+				f.markNotInstalledLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			case "auth_required", "unavailable":
-				f.mu.Lock()
-				if f.resetGen != gen {
-					snap := f.buildSnapshotLocked()
-					f.mu.Unlock()
-					return snap, nil
-				}
 				f.manualOnly = false
-				f.status = "unavailable"
-				f.lastError = ""
-				f.consecutiveErrors = 0
-				f.consecutiveTimeouts = 0
-				f.gemini = nil
-				f.thirdParty = nil
-				f.fetchedAt = 0
-				f.stale = false
-				snap := f.buildSnapshotLocked()
+				f.markUnavailableLocked()
 				f.mu.Unlock()
 				if f.cacheStore != nil {
 					_ = f.cacheStore.Clear(ctx)
 				}
-				return snap, nil
+				return
 			default:
-				f.mu.Lock()
-				if f.resetGen != gen {
-					snap := f.buildSnapshotLocked()
-					f.mu.Unlock()
-					return snap, nil
-				}
 				f.status = "error"
 				f.consecutiveErrors++
 				if pre.IsTimeout {
@@ -637,9 +591,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 					f.lastError = reason
 				}
 				f.stale = hasActivePoolBucket(f.gemini)
-				snap := f.buildSnapshotLocked()
 				f.mu.Unlock()
-				return snap, nil
+				return
 			}
 		}
 	}
@@ -651,9 +604,8 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 	if parsed.OK {
 		f.mu.Lock()
 		if f.resetGen != gen {
-			snap := f.buildSnapshotLocked()
 			f.mu.Unlock()
-			return snap, nil
+			return
 		}
 		f.manualOnly = preflightCheckedFalse
 		f.status = "ok"
@@ -669,13 +621,12 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 			Gemini:     f.gemini,
 			ThirdParty: f.thirdParty,
 		}
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
 
 		if f.cacheStore != nil {
 			_ = f.cacheStore.Save(ctx, cache)
 		}
-		return snap, nil
+		return
 	}
 
 	isNotFound := errors.Is(runErr, os.ErrNotExist)
@@ -685,31 +636,18 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 
 	f.mu.Lock()
 	if f.resetGen != gen {
-		snap := f.buildSnapshotLocked()
 		f.mu.Unlock()
-		return snap, nil
+		return
 	}
 	switch {
 	case isNotFound:
-		f.manualOnly = false
-		f.status = "not_installed"
-		f.lastError = ""
-		f.consecutiveErrors = 0
-		f.consecutiveTimeouts = 0
-		f.stale = hasActivePoolBucket(f.gemini)
+		f.markNotInstalledLocked()
 	case isUnavailable:
-		f.status = "unavailable"
-		f.lastError = ""
+		f.markUnavailableLocked()
 		// A failed sign-in during usage requires an explicit retry, even on modern CLIs.
 		if isAuthFailure {
 			f.manualOnly = true
 		}
-		f.consecutiveErrors = 0
-		f.consecutiveTimeouts = 0
-		f.gemini = nil
-		f.thirdParty = nil
-		f.fetchedAt = 0
-		f.stale = false
 	default:
 		f.status = "error"
 		f.consecutiveErrors++
@@ -733,13 +671,11 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 		}
 		f.stale = hasActivePoolBucket(f.gemini)
 	}
-	snap := f.buildSnapshotLocked()
 	f.mu.Unlock()
 
 	if isUnavailable && f.cacheStore != nil {
 		_ = f.cacheStore.Clear(ctx)
 	}
-	return snap, nil
 }
 
 func (f *Fetcher) hydrateLocked(ctx context.Context) {
@@ -775,17 +711,15 @@ func (f *Fetcher) buildSnapshotLocked() Snapshot {
 	}
 	avail := hasActivePoolBucket(f.gemini)
 	status := f.status
+	var gem, tp *Pool
 	if avail {
+		gem = f.gemini
+		tp = f.thirdParty
 		if f.stale {
 			status = "stale"
 		} else {
 			status = "ok"
 		}
-	}
-	var gem, tp *Pool
-	if avail {
-		gem = f.gemini
-		tp = f.thirdParty
 	}
 	return Snapshot{
 		Available:  avail,
@@ -895,7 +829,7 @@ func ParseUsageOutput(rawStdout string, now time.Time) ParseResult {
 }
 
 func extractPoolBuckets(groups []rawGroup) (*Pool, *Pool) {
-	var gem, tp Pool
+	var gem, tp *Pool
 	for _, g := range groups {
 		for _, rb := range g.Buckets {
 			b := normalizeBucket(rb)
@@ -909,48 +843,40 @@ func extractPoolBuckets(groups []rawGroup) (*Pool, *Pool) {
 			if !is5h && !isWeekly {
 				continue
 			}
-			isGem := strings.HasPrefix(idLower, "gemini-") || isGeminiGroup(g.Name)
-			is3p := !isGem && (strings.HasPrefix(idLower, "3p-") || isThirdPartyGroup(g.Name))
-			if isGem {
-				if is5h && gem.FiveHour == nil {
-					gem.FiveHour = b
+			var pool *Pool
+			switch {
+			case strings.HasPrefix(idLower, "gemini-") || geminiGroupRE.MatchString(g.Name):
+				if gem == nil {
+					gem = &Pool{}
 				}
-				if isWeekly && gem.Weekly == nil {
-					gem.Weekly = b
+				pool = gem
+			case strings.HasPrefix(idLower, "3p-") || thirdPartyRE.MatchString(g.Name):
+				if tp == nil {
+					tp = &Pool{}
 				}
-			} else if is3p {
-				if is5h && tp.FiveHour == nil {
-					tp.FiveHour = b
-				}
-				if isWeekly && tp.Weekly == nil {
-					tp.Weekly = b
-				}
+				pool = tp
+			default:
+				continue
+			}
+			if is5h && pool.FiveHour == nil {
+				pool.FiveHour = b
+			}
+			if isWeekly && pool.Weekly == nil {
+				pool.Weekly = b
 			}
 		}
 	}
-	var gemOut, tpOut *Pool
-	if gem.FiveHour != nil || gem.Weekly != nil {
-		gemOut = &gem
-	}
-	if tp.FiveHour != nil || tp.Weekly != nil {
-		tpOut = &tp
-	}
-	return gemOut, tpOut
+	return gem, tp
 }
 
 func normalizeBucket(rb rawBucket) *Bucket {
-	var fracPtr *float64
-	if rb.RemainingFraction != nil {
-		fracPtr = rb.RemainingFraction
-	} else if rb.RemainingFracCam != nil {
-		fracPtr = rb.RemainingFracCam
-	}
+	fracPtr := cmp.Or(rb.RemainingFraction, rb.RemainingFracCam)
 	if fracPtr == nil || math.IsNaN(*fracPtr) || math.IsInf(*fracPtr, 0) {
 		return nil
 	}
 	frac := math.Max(0, math.Min(1, *fracPtr))
 	pctExact := math.Round(frac*1000) / 10
-	pct := int(math.Max(0, math.Min(100, math.Round(frac*100))))
+	pct := int(math.Round(frac * 100))
 
 	rawReset := strings.TrimSpace(rb.ResetTime)
 	if rawReset == "" {
@@ -1014,9 +940,6 @@ var (
 	geminiGroupRE = lazyre.New(`(?i)\bgemini\b`)
 	thirdPartyRE  = lazyre.New(`(?i)\b(?:claude|gpt|3p|third[- ]?party|partner)\b`)
 )
-
-func isGeminiGroup(name string) bool     { return geminiGroupRE.MatchString(name) }
-func isThirdPartyGroup(name string) bool { return thirdPartyRE.MatchString(name) }
 
 func ResolveAgyBinary(env []string) string {
 	var pathVal string

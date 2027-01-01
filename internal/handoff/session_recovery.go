@@ -216,14 +216,6 @@ type agedProbeProof struct {
 	Before   int64
 }
 
-func parseJSONStepMap(raw json.RawMessage) (map[string]any, bool) {
-	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return nil, false
-	}
-	return m, true
-}
-
 func stepBelongsToConv(m map[string]any, convID string) bool {
 	if isSubagentStepMap(m) {
 		return false
@@ -287,30 +279,28 @@ func probeStepTail(txPath pathutil.Abs, convID string) (map[string]agedProbeProo
 		}
 	}
 
+	const requiredTurns = 2
 	type pendingProbe struct {
-		checkKey string
 		name     string
 		command  string
 		launched int64
 		turns    int
 		lastTurn int64
 		awaiting bool
-		retired  bool
 	}
 
 	var probes []*pendingProbe
 	byKey := make(map[string]*pendingProbe)
-	lines := strings.Split(strings.ReplaceAll(string(chunk), "\r\n", "\n"), "\n")
-	for _, line := range lines {
-		tr := strings.TrimSpace(line)
-		if tr == "" {
+	for line := range bytes.Lines(chunk) {
+		tr := bytes.TrimSpace(line)
+		if len(tr) == 0 {
 			continue
 		}
 		if tr[0] != '{' {
 			return nil, false
 		}
 		var m map[string]any
-		if json.Unmarshal([]byte(tr), &m) != nil || m == nil {
+		if json.Unmarshal(tr, &m) != nil || m == nil {
 			return nil, false
 		}
 		if !stepBelongsToConv(m, convID) {
@@ -327,7 +317,7 @@ func probeStepTail(txPath pathutil.Abs, convID string) (map[string]agedProbeProo
 				continue
 			}
 			for _, p := range probes {
-				if p.retired {
+				if p.turns >= requiredTurns {
 					continue
 				}
 				if stepTime > p.lastTurn && stepTime > p.launched {
@@ -340,14 +330,11 @@ func probeStepTail(txPath pathutil.Abs, convID string) (map[string]agedProbeProo
 
 		if tUpper == "PLANNER_RESPONSE" || (tUpper == "" && role == "assistant") {
 			status := strings.ToUpper(strAny(m["status"]))
-			if status == "" || (status != "ERROR" && status != "FAILED" && status != "CANCELED" && status != "CANCELLED") {
+			if status != "ERROR" && status != "FAILED" && status != "CANCELED" && status != "CANCELLED" {
 				for _, p := range probes {
-					if p.awaiting && !p.retired {
+					if p.awaiting {
 						p.turns++
 						p.awaiting = false
-						if p.turns >= 2 {
-							p.retired = true
-						}
 					}
 				}
 			}
@@ -363,7 +350,6 @@ func probeStepTail(txPath pathutil.Abs, convID string) (map[string]agedProbeProo
 							continue
 						}
 						p := &pendingProbe{
-							checkKey: id.CheckKey,
 							name:     item.Name,
 							command:  item.Command,
 							launched: stepTime,
@@ -379,7 +365,7 @@ func probeStepTail(txPath pathutil.Abs, convID string) (map[string]agedProbeProo
 
 	out := make(map[string]agedProbeProof)
 	for k, p := range byKey {
-		if p.retired && p.turns >= 2 {
+		if p.turns >= requiredTurns {
 			out[k] = agedProbeProof{
 				Name:     p.name,
 				Command:  p.command,
@@ -588,12 +574,6 @@ func VisibleCheckpoint(q store.Q, convID identity.ConvID, cp store.SessionCheckp
 	slotCopy.UnresolvedCount = len(remaining)
 	cpCopy.LastTest = &slotCopy
 	return cpCopy
-}
-
-// ExtractNativePlan uses the same receipt handling as automatic recovery.
-func ExtractNativePlan(txPath pathutil.Abs, convID string) (tasks []string, partial bool, found bool) {
-	data := reconcileMirroredTranscripts(txPath, "", convID)
-	return data.plan.tasks, data.plan.partial || data.incomplete, data.plan.found || data.incomplete
 }
 
 type planHistory struct {

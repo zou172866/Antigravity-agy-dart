@@ -809,9 +809,7 @@ type harnessArtifact struct {
 	scope         string
 	filePath      string
 	displayPath   string
-	skillName     string
 	hasReferences bool
-	pluginName    string
 }
 
 func isRegularFilePath(p string) bool {
@@ -919,7 +917,6 @@ func listHarnessMarkdownsInDir(dirPath string, maxFiles int) []string {
 	if err != nil {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	out := make([]string, 0)
 	for _, ent := range entries {
 		if len(out) >= maxFiles {
@@ -936,7 +933,6 @@ func listHarnessMarkdownsInDir(dirPath string, maxFiles int) []string {
 }
 
 type harnessDiscoveredSkill struct {
-	skillName     string
 	filePath      string
 	hasReferences bool
 }
@@ -949,7 +945,6 @@ func listHarnessSkillMarkdowns(skillsRoot string, maxSkills int) []harnessDiscov
 	if err != nil {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	out := make([]harnessDiscoveredSkill, 0)
 	for _, ent := range entries {
 		if len(out) >= maxSkills {
@@ -968,7 +963,6 @@ func listHarnessSkillMarkdowns(skillsRoot string, maxSkills int) []harnessDiscov
 			if isRegularFilePath(full) {
 				hasRefs := isDirectoryPath(filepath.Join(skillDir, "references")) || isDirectoryPath(filepath.Join(skillDir, "examples"))
 				out = append(out, harnessDiscoveredSkill{
-					skillName:     name,
 					filePath:      full,
 					hasReferences: hasRefs,
 				})
@@ -1027,12 +1021,7 @@ func extractHookScriptsFromHooksJSON(hooksJSONPath, baseDir string) []string {
 	return scripts
 }
 
-type harnessActivePlugin struct {
-	name string
-	root string
-}
-
-func discoverHarnessActivePlugins(configDir string) []harnessActivePlugin {
+func discoverHarnessActivePlugins(configDir string) []string {
 	pluginsDir := filepath.Join(configDir, "plugins")
 	if !isDirectoryPath(pluginsDir) {
 		return nil
@@ -1052,8 +1041,7 @@ func discoverHarnessActivePlugins(configDir string) []harnessActivePlugin {
 	if err != nil {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	var plugins []harnessActivePlugin
+	var plugins []string
 	for _, ent := range entries {
 		name := ent.Name()
 		if strings.HasPrefix(name, ".") {
@@ -1069,7 +1057,7 @@ func discoverHarnessActivePlugins(configDir string) []harnessActivePlugin {
 		if isRegularFilePath(filepath.Join(root, "plugin.json")) ||
 			isDirectoryPath(filepath.Join(root, "rules")) ||
 			isDirectoryPath(filepath.Join(root, "skills")) {
-			plugins = append(plugins, harnessActivePlugin{name: name, root: root})
+			plugins = append(plugins, root)
 		}
 	}
 	return plugins

@@ -54,16 +54,15 @@ func (d *pathDeduper) add(p string, st os.FileInfo) bool {
 	if _, dup := d.seenKeys[key]; dup {
 		return false
 	}
+	d.seenKeys[key] = struct{}{}
 	if st != nil {
 		for _, prev := range d.seenInfos {
 			if os.SameFile(prev, st) {
-				d.seenKeys[key] = struct{}{}
 				return false
 			}
 		}
 		d.seenInfos = append(d.seenInfos, st)
 	}
-	d.seenKeys[key] = struct{}{}
 	return true
 }
 
@@ -93,7 +92,8 @@ func DiscoverPluginDirs(opts DiscoverOptions) []string {
 	if cfgDir := strings.TrimSpace(opts.ConfigDir); cfgDir != "" {
 		addDir(filepath.Join(cfgDir, "plugins"))
 	}
-	if homeDir := strings.TrimSpace(opts.HomeDir); homeDir != "" {
+	homeDir := strings.TrimSpace(opts.HomeDir)
+	if homeDir != "" {
 		addDir(filepath.Join(homeDir, ".gemini", "config", "plugins"))
 		for _, p := range discoverExtraAntigravityPluginDirs(homeDir) {
 			addDir(p)
@@ -102,7 +102,7 @@ func DiscoverPluginDirs(opts DiscoverOptions) []string {
 	if wsDir := strings.TrimSpace(opts.WorkspaceDir); wsDir != "" {
 		addDir(filepath.Join(wsDir, ".agents", "plugins"))
 	}
-	if homeDir := strings.TrimSpace(opts.HomeDir); homeDir != "" {
+	if homeDir != "" {
 		for _, p := range discoverSyncedHostPluginDirs(homeDir) {
 			addDir(p)
 		}
@@ -129,9 +129,6 @@ func discoverExtraAntigravityPluginDirs(homeDir string) []string {
 	if err != nil {
 		return out
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
 	scanned := 0
 	for _, ent := range entries {
 		if scanned >= maxSyncedHostFiles {
@@ -154,9 +151,6 @@ func discoverSyncedHostPluginDirs(homeDir string) []string {
 	if err != nil {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
 	var out []string
 	scanned := 0
 	for _, ent := range entries {
@@ -246,57 +240,38 @@ func DetectToolLoadingFromMCPConfigs(pluginDirs []string) (mode string, ok bool)
 		}
 		fastSrv, hasFast := doc.MCPServers["fast"]
 		ctxSrv, hasCtx := doc.MCPServers["context"]
-		if !hasFast && !hasCtx {
-			uniSrv, hasUni := doc.MCPServers["agy-dart"]
-			if !hasUni {
-				uniSrv, hasUni = doc.MCPServers["unified"]
-			}
-			if !hasUni {
-				continue
-			}
-			fastEager := false
-			ctxEager := false
-			for name, t := range uniSrv.Tools {
-				if !t.Eager {
-					continue
-				}
-				if strings.HasPrefix(name, "ctx_") {
-					ctxEager = true
-				} else {
-					fastEager = true
+		if hasFast || hasCtx {
+			for _, t := range ctxSrv.Tools {
+				if t.Eager {
+					return "eager", true
 				}
 			}
-			switch {
-			case ctxEager:
-				return "eager", true
-			case fastEager:
-				return "fast-eager", true
-			default:
-				return "lazy", true
+			for _, t := range fastSrv.Tools {
+				if t.Eager {
+					return "fast-eager", true
+				}
 			}
-		}
-		fastEager := false
-		for _, t := range fastSrv.Tools {
-			if t.Eager {
-				fastEager = true
-				break
-			}
-		}
-		ctxEager := false
-		for _, t := range ctxSrv.Tools {
-			if t.Eager {
-				ctxEager = true
-				break
-			}
-		}
-		switch {
-		case ctxEager:
-			return "eager", true
-		case fastEager:
-			return "fast-eager", true
-		default:
 			return "lazy", true
 		}
+
+		uniSrv, hasUni := doc.MCPServers["agy-dart"]
+		if !hasUni {
+			uniSrv, hasUni = doc.MCPServers["unified"]
+		}
+		if !hasUni {
+			continue
+		}
+		mode = "lazy"
+		for name, t := range uniSrv.Tools {
+			if !t.Eager {
+				continue
+			}
+			if strings.HasPrefix(name, "ctx_") {
+				return "eager", true
+			}
+			mode = "fast-eager"
+		}
+		return mode, true
 	}
 	return "", false
 }

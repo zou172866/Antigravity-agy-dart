@@ -612,20 +612,18 @@ var rhTranscriptCandidates = [][]string{
 	{"transcript_full.jsonl"},
 }
 
-func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Abs, includeDefault bool) []struct {
+type rhTranscriptLocation struct {
 	path      pathutil.Abs
 	location  int
 	isCompact bool
-} {
+}
+
+func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Abs, includeDefault bool) []rhTranscriptLocation {
 	dir, ok := handoff.ResolveConversationBrainDir(convID, extraRoots, includeDefault)
 	if !ok {
 		return nil
 	}
-	var out []struct {
-		path      pathutil.Abs
-		location  int
-		isCompact bool
-	}
+	var out []rhTranscriptLocation
 	for idx, segs := range rhTranscriptCandidates {
 		cand, err := pathutil.Resolve(string(dir.RealConvDir), filepath.Join(segs...))
 		if err != nil || !pathutil.Contains(dir.RealConvDir, cand) {
@@ -640,28 +638,9 @@ func resolveTranscriptLocations(convID identity.ConvID, extraRoots []pathutil.Ab
 			continue
 		}
 		isCompact := filepath.Base(string(realCand)) == "transcript.jsonl"
-		out = append(out, struct {
-			path      pathutil.Abs
-			location  int
-			isCompact bool
-		}{path: realCand, location: idx, isCompact: isCompact})
+		out = append(out, rhTranscriptLocation{path: realCand, location: idx, isCompact: isCompact})
 	}
 	return out
-}
-
-// prepareReadHistory scans conversation transcripts and stores pointer/occurrence metadata
-// (never file contents or paths) in SQLite meta `read_history:<convID>`.
-func prepareReadHistory(db *store.DB, convID identity.ConvID, cwd string, extraRoots []pathutil.Abs, includeDefault bool) bool {
-	preserve := false
-	if db != nil && !convID.IsDefaultOrEmpty() {
-		if rawOld, ok := db.Q.GetReadHistoryMeta(string(convID)); ok {
-			if oldMeta, decOK := decodeReadHistoryMeta(rawOld); decOK {
-				preserve = oldMeta.HasUserInstructions
-			}
-		}
-	}
-	avail, _ := indexReadHistory(db, convID, cwd, extraRoots, includeDefault, preserve)
-	return avail
 }
 
 func indexReadHistory(db *store.DB, convID identity.ConvID, cwd string, extraRoots []pathutil.Abs, includeDefault, hasUserInstructions bool) (available bool, incomplete bool) {
@@ -887,14 +866,10 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 	}
 	ig := ignore.Load(cwd, ignore.ProfileWalk)
 
-	type openLog struct {
-		log readHistoryLogMeta
-		f   *os.File
-	}
-	var openLogs []*openLog
+	var openLogs []*os.File
 	defer func() {
-		for _, ol := range openLogs {
-			_ = ol.f.Close()
+		for _, f := range openLogs {
+			_ = f.Close()
 		}
 	}()
 
@@ -923,7 +898,7 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 		if err != nil {
 			continue
 		}
-		openLogs = append(openLogs, &openLog{log: lm, f: f})
+		openLogs = append(openLogs, f)
 		fstat, okFstat := fstatIdentity(f)
 		pathStat, okPathStat := pathStatIdentity(string(cand))
 		if !okFstat || !matchesRHOpenedLog(meta, lm, fstat, pathStat, okPathStat) {
@@ -1111,20 +1086,12 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 		} else {
 			srcName, _ = security.Redact(srcName)
 		}
-		when := ""
-		if rec.time != nil {
-			when = time.UnixMilli(*rec.time).UTC().Format(time.RFC3339Nano)
-		}
-		pos := ""
-		if rec.step != nil {
-			pos = fmt.Sprintf("step %d", *rec.step)
-		}
 		var metaParts []string
-		if when != "" {
-			metaParts = append(metaParts, when)
+		if rec.time != nil {
+			metaParts = append(metaParts, time.UnixMilli(*rec.time).UTC().Format(time.RFC3339Nano))
 		}
-		if pos != "" {
-			metaParts = append(metaParts, pos)
+		if rec.step != nil {
+			metaParts = append(metaParts, fmt.Sprintf("step %d", *rec.step))
 		}
 		suffix := "historical content"
 		if len(metaParts) > 0 {
@@ -1141,8 +1108,6 @@ func loadDeliveredReads(db *store.DB, convID identity.ConvID, cwd, requestedSour
 			contentLabel: contentLabel,
 			kind:         itemKind,
 			body:         rec.body,
-			paths:        rec.paths,
-			noOccurrence: rec.child == "" && (it.n >= len(it.log.Occurrences) || (when == "" && pos == "")),
 		})
 	}
 	return out
@@ -1260,7 +1225,7 @@ func searchReadHistory(db *store.DB, convID identity.ConvID, cwd, sourceID strin
 
 // expandReadHistoryWindow returns a ChunkWindowResult for a read-history:* sourceId and ord,
 // enforcing current workspace/ignore/sensitive visibility on every expansion.
-func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID string, ord, contextChunks int, extraRoots []pathutil.Abs, includeDefault bool) (*store.ChunkWindowResult, bool) {
+func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID string, ord, contextChunks int, extraRoots []pathutil.Abs, includeDefault bool) *store.ChunkWindowResult {
 	items := loadDeliveredReads(db, convID, cwd, sourceID, extraRoots, includeDefault)
 	for _, item := range items {
 		occAlias := item.sourceId != sourceID && (sourceID == item.legacyId || sourceID == item.groupId)
@@ -1274,22 +1239,11 @@ func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID
 		text := strings.ReplaceAll(item.body, "\r\n", "\n")
 		rawChunks := rhChunkReceipt(text)
 		if ord < 0 || ord >= len(rawChunks) {
-			return nil, false
+			return nil
 		}
-		if contextChunks < 0 {
-			contextChunks = 0
-		}
-		if contextChunks > 3 {
-			contextChunks = 3
-		}
-		startOrd := ord - contextChunks
-		if startOrd < 0 {
-			startOrd = 0
-		}
-		endOrd := ord + contextChunks
-		if endOrd >= len(rawChunks) {
-			endOrd = len(rawChunks) - 1
-		}
+		around := min(max(contextChunks, 0), 3)
+		startOrd := max(ord-around, 0)
+		endOrd := min(ord+around, len(rawChunks)-1)
 		chunks := make([]store.Chunk, 0, endOrd-startOrd+1)
 		for i := startOrd; i <= endOrd; i++ {
 			chunks = append(chunks, store.Chunk{
@@ -1309,7 +1263,7 @@ func expandReadHistoryWindow(db *store.DB, convID identity.ConvID, cwd, sourceID
 			HasPrev:    startOrd > 0,
 			HasNext:    endOrd+1 < len(rawChunks),
 			Chunks:     chunks,
-		}, true
+		}
 	}
-	return nil, false
+	return nil
 }

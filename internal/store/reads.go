@@ -716,16 +716,10 @@ func (q Q) RecordGhostInterception(g GhostInterception) error {
 		now = time.Now().UnixMilli()
 	}
 	cutoff := g.CutoffBytes
-	if cutoff < 0 {
-		cutoff = 0
-	}
-	if cutoff == 0 {
+	if cutoff <= 0 {
 		cutoff = DefaultCutoffBytes
 	}
-	size := g.FileSize
-	if size < 0 {
-		size = 0
-	}
+	size := max(g.FileSize, 0)
 	_, err := q.qe.Exec(`
 		INSERT INTO ghost_interceptions (
 			session_id, file_path, file_size, cutoff_bytes, blocked_ts, recall_reads, recall_bytes, recall_closed
@@ -741,35 +735,13 @@ func (q Q) RecordGhostInterception(g GhostInterception) error {
 	return err
 }
 
-func (q Q) HasGhostInterception(sess identity.SessionID, p pathutil.Abs, nowMs int64) (bool, error) {
-	sid := normSessionID(sess)
-	norm := normalizeTrackPath(string(p))
-	if norm == "" {
-		return false, nil
-	}
-	if nowMs <= 0 {
-		nowMs = time.Now().UnixMilli()
-	}
-	var hit int
-	err := q.qe.QueryRow(
-		"SELECT 1 FROM ghost_interceptions WHERE session_id = ? AND file_path = ? AND recall_closed = 0 AND (? - blocked_ts) <= ? LIMIT 1",
-		sid, norm, nowMs, int64(GhostRecallWindowMs),
-	).Scan(&hit)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 func (q Q) UpdateGhostRecall(sess identity.SessionID, p pathutil.Abs, bytesRead int64, nowMs int64) (int64, error) {
 	sid := normSessionID(sess)
 	norm := normalizeTrackPath(string(p))
 	if norm == "" {
 		return 0, nil
 	}
-	if bytesRead < 0 {
-		bytesRead = 0
-	}
+	bytesRead = max(bytesRead, 0)
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -782,22 +754,6 @@ func (q Q) UpdateGhostRecall(sess identity.SessionID, p pathutil.Abs, bytesRead 
 		  AND recall_closed = 0
 		  AND (? - blocked_ts) <= ?
 	`, bytesRead, sid, norm, nowMs, int64(GhostRecallWindowMs))
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
-func (q Q) ClearGhostInterception(sess identity.SessionID, p pathutil.Abs) (int64, error) {
-	sid := normSessionID(sess)
-	norm := normalizeTrackPath(string(p))
-	if norm == "" {
-		return 0, nil
-	}
-	res, err := q.qe.Exec(
-		"UPDATE ghost_interceptions SET recall_closed = 1 WHERE session_id = ? AND file_path = ? AND recall_closed = 0",
-		sid, norm,
-	)
 	if err != nil {
 		return 0, err
 	}

@@ -22,15 +22,10 @@ type EditFileSpec struct {
 
 func parseFastToolCLI(cmd *Command, rest []string) error {
 	var (
-		hasJSONInput    bool
 		jsonSourceCount int
-		hasInlineEdit   bool
 		hasSearchMods   bool
-		hasSliceFlags   bool
-		afterDash       bool
 
 		activeEditPath  string
-		hasActivePath   bool
 		activeEditHunks []EditHunkSpec
 		pendingHunk     *EditHunkSpec
 	)
@@ -51,7 +46,7 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 		if err := flushHunk(); err != nil {
 			return err
 		}
-		if !hasActivePath {
+		if activeEditPath == "" {
 			return nil
 		}
 		if len(activeEditHunks) == 0 {
@@ -72,20 +67,15 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			})
 		}
 		activeEditPath = ""
-		hasActivePath = false
 		activeEditHunks = nil
 		return nil
 	}
 
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
-		if afterDash {
-			cmd.Positionals = append(cmd.Positionals, arg)
-			continue
-		}
 		if arg == "--" {
-			afterDash = true
-			continue
+			cmd.Positionals = append(cmd.Positionals, rest[i+1:]...)
+			break
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			cmd.Positionals = append(cmd.Positionals, arg)
@@ -103,9 +93,20 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			i++
 			return rest[i], nil
 		}
-		parseBoolFlag := func(defaultVal bool) (bool, error) {
+		parseIntFlag := func(minValue int) (int, error) {
+			v, err := nextVal()
+			if err != nil {
+				return 0, err
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n < minValue {
+				return 0, fmt.Errorf("invalid %s %q", name, v)
+			}
+			return n, nil
+		}
+		parseBoolFlag := func() (bool, error) {
 			if !hasEq {
-				return defaultVal, nil
+				return true, nil
 			}
 			switch strings.ToLower(strings.TrimSpace(val)) {
 			case "1", "true", "yes", "on":
@@ -130,13 +131,9 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 		case "--sandbox-tmp":
 			cmd.SandboxTmp = true
 		case "--max-chars":
-			v, err := nextVal()
+			n, err := parseIntFlag(1)
 			if err != nil {
 				return err
-			}
-			n, err := strconv.Atoi(strings.TrimSpace(v))
-			if err != nil || n < 1 {
-				return fmt.Errorf("invalid --max-chars %q", v)
 			}
 			cmd.MaxChars = n
 			cmd.HasMaxChars = true
@@ -150,7 +147,6 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			}
 			cmd.JSONRaw = v
 			cmd.JSONRawSet = true
-			hasJSONInput = true
 			jsonSourceCount++
 		case "--json-b64":
 			if cmd.JSONB64Set {
@@ -162,7 +158,6 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			}
 			cmd.JSONB64 = v
 			cmd.JSONB64Set = true
-			hasJSONInput = true
 			jsonSourceCount++
 		case "--from-file", "--file":
 			if cmd.FromFileSet {
@@ -177,14 +172,12 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			}
 			cmd.FromFile = v
 			cmd.FromFileSet = true
-			hasJSONInput = true
 			jsonSourceCount++
 		case "--stdin":
 			if cmd.Stdin {
 				return fmt.Errorf("cannot pass --stdin more than once")
 			}
 			cmd.Stdin = true
-			hasJSONInput = true
 			jsonSourceCount++
 		default:
 			switch cmd.Role {
@@ -257,25 +250,17 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					}
 					hasSearchMods = true
 				case "--context", "-C":
-					v, err := nextVal()
+					n, err := parseIntFlag(0)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 0 {
-						return fmt.Errorf("invalid %s %q", name, v)
 					}
 					cmd.SearchContext = n
 					cmd.SearchHasContext = true
 					hasSearchMods = true
 				case "--max-results":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --max-results %q", v)
 					}
 					cmd.SearchMaxResults = n
 					cmd.SearchHasMaxResults = true
@@ -307,7 +292,6 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 						return fmt.Errorf("missing file path after %s", name)
 					}
 					cmd.SliceOutlines = append(cmd.SliceOutlines, v)
-					hasSliceFlags = true
 				case "--symbol", "-s":
 					v, err := nextVal()
 					if err != nil {
@@ -317,7 +301,6 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 						return fmt.Errorf("missing symbol spec after %s", name)
 					}
 					cmd.SliceSymbols = append(cmd.SliceSymbols, v)
-					hasSliceFlags = true
 				case "--mode":
 					v, err := nextVal()
 					if err != nil {
@@ -346,11 +329,8 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 						return fmt.Errorf("missing file path after --path")
 					}
 					activeEditPath = v
-					hasActivePath = true
-					hasInlineEdit = true
 				case "--old":
-					hasInlineEdit = true
-					if !hasActivePath {
+					if activeEditPath == "" {
 						return fmt.Errorf("'--old' requires a preceding '--path <file>'")
 					}
 					if err := flushHunk(); err != nil {
@@ -362,7 +342,6 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					}
 					pendingHunk = &EditHunkSpec{Target: v}
 				case "--new":
-					hasInlineEdit = true
 					if pendingHunk == nil || pendingHunk.HasRepl {
 						return fmt.Errorf("'--new' must follow '--old <target>'")
 					}
@@ -373,59 +352,48 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					pendingHunk.Replacement = v
 					pendingHunk.HasRepl = true
 				case "--replace-all":
-					hasInlineEdit = true
 					if pendingHunk == nil {
 						return fmt.Errorf("'--replace-all' requires an active '--old <target>' hunk")
 					}
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
 					pendingHunk.ReplaceAll = b
 				case "--start-line":
-					hasInlineEdit = true
 					if pendingHunk == nil {
 						return fmt.Errorf("'--start-line' requires an active '--old <target>' hunk")
 					}
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --start-line %q", v)
 					}
 					pendingHunk.StartLine = n
 				case "--end-line":
-					hasInlineEdit = true
 					if pendingHunk == nil {
 						return fmt.Errorf("'--end-line' requires an active '--old <target>' hunk")
 					}
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
 					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --end-line %q", v)
-					}
 					pendingHunk.EndLine = n
 				case "--diff":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
 					cmd.EditDiff = b
 					cmd.EditDiffSet = true
 				case "--dry-run":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
 					cmd.EditDryRun = b
 					cmd.EditDryRunSet = true
 				case "--best-effort":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
@@ -439,23 +407,15 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					cmd.EditVerify = v
 					cmd.EditVerifySet = true
 				case "--verify-timeout":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --verify-timeout %q", v)
 					}
 					cmd.EditVerifyTimeout = n
 				case "--max-verify-chars":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --max-verify-chars %q", v)
 					}
 					cmd.EditMaxVerifyChars = n
 				default:
@@ -465,7 +425,7 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			case RoleCheck:
 				switch name {
 				case "--fail-fast":
-					b, err := parseBoolFlag(true)
+					b, err := parseBoolFlag()
 					if err != nil {
 						return err
 					}
@@ -486,23 +446,15 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 					}
 					cmd.CheckOutputMode = m
 				case "--concurrency":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --concurrency %q", v)
 					}
 					cmd.CheckConcurrency = n
 				case "--timeout":
-					v, err := nextVal()
+					n, err := parseIntFlag(1)
 					if err != nil {
 						return err
-					}
-					n, err := strconv.Atoi(strings.TrimSpace(v))
-					if err != nil || n < 1 {
-						return fmt.Errorf("invalid --timeout %q", v)
 					}
 					cmd.CheckTimeoutSec = n
 				default:
@@ -522,7 +474,9 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 		return fmt.Errorf("cannot combine --json, --json-b64, --from-file/--file, and --stdin")
 	}
 
-	hasInlineOrPositional := len(cmd.Positionals) > 0 || hasInlineEdit || hasSearchMods || hasSliceFlags
+	hasJSONInput := jsonSourceCount == 1
+	hasSliceFlags := len(cmd.SliceOutlines) > 0 || len(cmd.SliceSymbols) > 0
+	hasInlineOrPositional := len(cmd.Positionals) > 0 || len(cmd.EditSpecs) > 0 || hasSearchMods || hasSliceFlags
 	if hasJSONInput && hasInlineOrPositional {
 		return fmt.Errorf("cannot combine JSON input (--json/--json-b64/--from-file/--stdin) with inline flags or positional arguments")
 	}
@@ -533,17 +487,14 @@ func parseFastToolCLI(cmd *Command, rest []string) error {
 			return fmt.Errorf("search requires a pattern or JSON input (--json/--json-b64/--from-file/--stdin)")
 		}
 	case RoleSlice:
-		if !hasJSONInput && len(cmd.Positionals) == 0 && len(cmd.SliceOutlines) == 0 && len(cmd.SliceSymbols) == 0 {
+		if !hasJSONInput && len(cmd.Positionals) == 0 && !hasSliceFlags {
 			return fmt.Errorf("slice requires line range specs, --outline <file>, --symbol <spec>, or JSON input")
 		}
 	case RoleEdit:
-		if len(cmd.EditSpecs) > 0 && len(cmd.Positionals) > 0 {
+		if len(cmd.Positionals) > 0 {
 			return fmt.Errorf("unexpected positional argument %q for edit (use --path <file>)", cmd.Positionals[0])
 		}
 		if !hasJSONInput && len(cmd.EditSpecs) == 0 {
-			if len(cmd.Positionals) > 0 {
-				return fmt.Errorf("unexpected positional argument %q for edit (use --path <file>)", cmd.Positionals[0])
-			}
 			return fmt.Errorf("edit requires --path <file> --old <target> --new <replacement> or JSON input")
 		}
 	case RoleCheck:

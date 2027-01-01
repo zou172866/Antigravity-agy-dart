@@ -4,6 +4,7 @@ import (
 	"agy-dart/internal/ignore"
 	"agy-dart/internal/lazyre"
 	"bytes"
+	"cmp"
 	"fmt"
 	"go/token"
 	"path"
@@ -208,16 +209,10 @@ func findBraceEnd(lines []string, startIdx int) int {
 	depth := 0
 	seenOpen := false
 	inBlockComment := false
-	maxScan := startIdx + 2000
-	if maxScan > len(lines) {
-		maxScan = len(lines)
-	}
+	maxScan := min(startIdx+2000, len(lines))
 	for i := startIdx; i < maxScan; i++ {
 		line := lines[i]
-		inSingle := false
-		inDouble := false
-		inBacktick := false
-		escape := false
+		var quote byte
 		for j := 0; j < len(line); j++ {
 			ch := line[j]
 			var next byte
@@ -231,29 +226,11 @@ func findBraceEnd(lines []string, startIdx int) int {
 				}
 				continue
 			}
-			if escape {
-				escape = false
-				continue
-			}
-			if inSingle {
-				if ch == '\\' {
-					escape = true
-				} else if ch == '\'' {
-					inSingle = false
-				}
-				continue
-			}
-			if inDouble {
-				if ch == '\\' {
-					escape = true
-				} else if ch == '"' {
-					inDouble = false
-				}
-				continue
-			}
-			if inBacktick {
-				if ch == '`' {
-					inBacktick = false
+			if quote != 0 {
+				if ch == quote {
+					quote = 0
+				} else if ch == '\\' && quote != '`' {
+					j++
 				}
 				continue
 			}
@@ -266,12 +243,8 @@ func findBraceEnd(lines []string, startIdx int) int {
 				continue
 			}
 			switch ch {
-			case '\'':
-				inSingle = true
-			case '"':
-				inDouble = true
-			case '`':
-				inBacktick = true
+			case '\'', '"', '`':
+				quote = ch
 			case '{':
 				depth++
 				seenOpen = true
@@ -986,10 +959,7 @@ func extractJavaKotlin(lines []string) []Symbol {
 			var children []Symbol
 			for j := i + 1; j < end-1; j++ {
 				if fm := jkFunRE.FindStringSubmatch(lines[j]); fm != nil {
-					name := fm[1]
-					if name == "" {
-						name = fm[2]
-					}
+					name := cmp.Or(fm[1], fm[2])
 					if name == "" || jsControlKW[name] {
 						continue
 					}

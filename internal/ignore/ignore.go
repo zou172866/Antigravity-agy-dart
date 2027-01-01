@@ -74,14 +74,9 @@ var ripgrepPrunedList = []string{
 }
 
 func Pruned(p Profile) map[string]struct{} {
-	var src []string
-	switch p {
-	case ProfileSnapshot:
-		src = walkPrunedList
-	case ProfileRipgrep:
+	src := walkPrunedList
+	if p == ProfileRipgrep {
 		src = ripgrepPrunedList
-	default:
-		src = walkPrunedList
 	}
 	out := make(map[string]struct{}, len(src))
 	for _, d := range src {
@@ -92,12 +87,7 @@ func Pruned(p Profile) map[string]struct{} {
 
 func IsIgnoreFile(relPosix string) bool {
 	base := path.Base(strings.ReplaceAll(relPosix, "\\", "/"))
-	for _, name := range ignoreFileNames {
-		if base == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ignoreFileNames, base)
 }
 
 type rule struct {
@@ -110,7 +100,6 @@ type rule struct {
 type Matcher struct {
 	mu              sync.RWMutex
 	root            string
-	profile         Profile
 	pruned          map[string]struct{}
 	caseInsensitive bool
 	includeHidden   bool
@@ -122,7 +111,6 @@ type Matcher struct {
 
 func Load(root string, p Profile) *Matcher {
 	m := &Matcher{
-		profile:         p,
 		pruned:          Pruned(p),
 		caseInsensitive: runtime.GOOS == "windows",
 		dirRules:        make(map[string][]rule),
@@ -235,22 +223,17 @@ func (m *Matcher) loadDirLocked(relDir string) {
 		return
 	}
 	fsDir := m.root
-	if relDir != "" {
-		fsDir = filepath.Join(m.root, filepath.FromSlash(relDir))
-	}
 	var rules []rule
 	if relDir == "" {
-		if parsed := m.readIgnoreFileLocked(filepath.Join(m.root, ".git", "info", "exclude")); len(parsed) > 0 {
-			rules = append(rules, parsed...)
-		}
+		rules = m.readIgnoreFileLocked(filepath.Join(m.root, ".git", "info", "exclude"))
+	} else {
+		fsDir = filepath.Join(m.root, filepath.FromSlash(relDir))
 	}
 	for _, name := range ignoreFileNames {
 		if m.totalRules >= maxTotalRules {
 			break
 		}
-		if parsed := m.readIgnoreFileLocked(filepath.Join(fsDir, name)); len(parsed) > 0 {
-			rules = append(rules, parsed...)
-		}
+		rules = append(rules, m.readIgnoreFileLocked(filepath.Join(fsDir, name))...)
 	}
 	if len(rules) > 0 {
 		m.dirRules[relDir] = rules
@@ -289,16 +272,7 @@ func parseRuleLine(raw string, caseInsensitive bool) (rule, bool) {
 		return rule{}, false
 	}
 
-	body := trimmed
-	negated := false
-	if body[0] == '!' {
-		negated = true
-		body = body[1:]
-	}
-	if body == "" {
-		return rule{}, false
-	}
-
+	body, negated := strings.CutPrefix(trimmed, "!")
 	dirOnly := false
 	for len(body) > 1 && strings.HasSuffix(body, "/") {
 		if hasOddTrailingBackslashes(body[:len(body)-1]) {
@@ -306,9 +280,6 @@ func parseRuleLine(raw string, caseInsensitive bool) (rule, bool) {
 		}
 		dirOnly = true
 		body = body[:len(body)-1]
-	}
-	if body == "/" || body == "" {
-		return rule{}, false
 	}
 
 	anchored := strings.Contains(body, "/")
@@ -335,9 +306,6 @@ func parseRuleLine(raw string, caseInsensitive bool) (rule, bool) {
 			u = strings.ToLower(u)
 		}
 		segs = append(segs, u)
-	}
-	if len(segs) == 0 {
-		return rule{}, false
 	}
 	return rule{
 		negated:  negated,
@@ -404,7 +372,7 @@ func (m *Matcher) Ignored(relPosix string, isDir bool) bool {
 	}
 
 	rawSegs := strings.Split(posix, "/")
-	segs := make([]string, 0, len(rawSegs))
+	segs := rawSegs[:0]
 	folded := make([]string, 0, len(rawSegs))
 	for _, s := range rawSegs {
 		if s == "" || s == "." {
@@ -526,7 +494,7 @@ func splitCleanGlobSegs(p string) []string {
 	}
 	p = strings.ReplaceAll(p, "\\", "/")
 	raw := strings.Split(p, "/")
-	out := make([]string, 0, len(raw))
+	out := raw[:0]
 	for _, s := range raw {
 		if s == "" || s == "." {
 			continue
@@ -552,18 +520,14 @@ func matchAnchoredSegments(patSegs, pathSegs []string) bool {
 				return slices.Contains(dp[:m], true)
 			}
 			for j := 1; j <= m; j++ {
-				if dp[j-1] {
-					dp[j] = true
-				}
+				dp[j] = dp[j] || dp[j-1]
 			}
 		} else {
-			next := make([]bool, m+1)
-			for j := 1; j <= m; j++ {
-				if dp[j-1] && matchGlobSegment(pSeg, pathSegs[j-1]) {
-					next[j] = true
-				}
+			// Walk backwards so dp[j-1] still describes the previous pattern segment.
+			for j := m; j > 0; j-- {
+				dp[j] = dp[j-1] && matchGlobSegment(pSeg, pathSegs[j-1])
 			}
-			dp = next
+			dp[0] = false
 		}
 	}
 	return dp[m]
@@ -654,12 +618,7 @@ func MatchesFileType(relPosix, fileType string) bool {
 	ft := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(fileType), "."))
 	ext := strings.ToLower(path.Ext(relPosix))
 	if list, ok := fileTypeExts[ft]; ok {
-		for _, e := range list {
-			if ext == e {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(list, ext)
 	}
 	if (ft == "make" || ft == "makefile") && IsMakefile(relPosix) {
 		return true
