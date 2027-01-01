@@ -111,6 +111,16 @@ func marshalCompactNoEscape(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
 }
 
+func trimSliceStep[T any](s *[]T) func(minLen int) bool {
+	return func(minLen int) bool {
+		if len(*s) > minLen {
+			*s = (*s)[:len(*s)-1]
+			return true
+		}
+		return false
+	}
+}
+
 func enforceRetroReportBudget(report RetroAuditReport, maxBytes int) RetroAuditReport {
 	fits := func(r *RetroAuditReport) bool {
 		b, err := marshalCompactNoEscape(r)
@@ -133,77 +143,17 @@ func enforceRetroReportBudget(report RetroAuditReport, maxBytes int) RetroAuditR
 	trimmed.Overview.Models = append([]RetroModelStat{}, report.Overview.Models...)
 	trimmed.WorkingWell = append([]RetroWorkingWell{}, report.WorkingWell...)
 
-	trimOps := []func(minKeep int) bool{
-		func(m int) bool {
-			if len(trimmed.AblationCandidates) > m {
-				trimmed.AblationCandidates = trimmed.AblationCandidates[:len(trimmed.AblationCandidates)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.SkillCandidates) > m {
-				trimmed.SkillCandidates = trimmed.SkillCandidates[:len(trimmed.SkillCandidates)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.RuleCandidatesHint) > m {
-				trimmed.RuleCandidatesHint = trimmed.RuleCandidatesHint[:len(trimmed.RuleCandidatesHint)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.FrictionSignals.UserCorrections) > m {
-				trimmed.FrictionSignals.UserCorrections = trimmed.FrictionSignals.UserCorrections[:len(trimmed.FrictionSignals.UserCorrections)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.FrictionSignals.RecurringErrors) > m {
-				trimmed.FrictionSignals.RecurringErrors = trimmed.FrictionSignals.RecurringErrors[:len(trimmed.FrictionSignals.RecurringErrors)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.FrictionSignals.HotFiles) > m {
-				trimmed.FrictionSignals.HotFiles = trimmed.FrictionSignals.HotFiles[:len(trimmed.FrictionSignals.HotFiles)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.FrictionSignals.MemoryPitfalls) > m {
-				trimmed.FrictionSignals.MemoryPitfalls = trimmed.FrictionSignals.MemoryPitfalls[:len(trimmed.FrictionSignals.MemoryPitfalls)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.Overview.ProjectAreas) > m {
-				trimmed.Overview.ProjectAreas = trimmed.Overview.ProjectAreas[:len(trimmed.Overview.ProjectAreas)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.Overview.Models) > m {
-				trimmed.Overview.Models = trimmed.Overview.Models[:len(trimmed.Overview.Models)-1]
-				return true
-			}
-			return false
-		},
-		func(m int) bool {
-			if len(trimmed.WorkingWell) > m {
-				trimmed.WorkingWell = trimmed.WorkingWell[:len(trimmed.WorkingWell)-1]
-				return true
-			}
-			return false
-		},
+	trimOps := []func(minLen int) bool{
+		trimSliceStep(&trimmed.AblationCandidates),
+		trimSliceStep(&trimmed.SkillCandidates),
+		trimSliceStep(&trimmed.RuleCandidatesHint),
+		trimSliceStep(&trimmed.FrictionSignals.UserCorrections),
+		trimSliceStep(&trimmed.FrictionSignals.RecurringErrors),
+		trimSliceStep(&trimmed.FrictionSignals.HotFiles),
+		trimSliceStep(&trimmed.FrictionSignals.MemoryPitfalls),
+		trimSliceStep(&trimmed.Overview.ProjectAreas),
+		trimSliceStep(&trimmed.Overview.Models),
+		trimSliceStep(&trimmed.WorkingWell),
 	}
 
 	for _, minRem := range []int{1, 0} {
