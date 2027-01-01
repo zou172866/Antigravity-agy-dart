@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -449,13 +450,6 @@ func (c *NetClient) spawn(fn func()) bool {
 	return true
 }
 
-func (c *NetClient) removeEventAt(i int) {
-	copy(c.events[i:], c.events[i+1:])
-	last := len(c.events) - 1
-	c.events[last] = NetEvent{}
-	c.events = c.events[:last]
-}
-
 func (c *NetClient) pushEvent(ev NetEvent) {
 	if c.stopped.Load() {
 		return
@@ -473,16 +467,14 @@ func (c *NetClient) pushEvent(ev NetEvent) {
 			}
 		}
 		if postCount >= maxPendingPostResults && oldestPost >= 0 {
-			c.removeEventAt(oldestPost)
+			c.events = slices.Delete(c.events, oldestPost, oldestPost+1)
 		}
 	} else {
 		// Coalesce superseded snapshots/status events so modal UI loops cannot
 		// pile up 1 MiB payloads while waiting to drain.
-		for i := len(c.events) - 1; i >= 0; i-- {
-			if c.events[i].Kind == ev.Kind {
-				c.removeEventAt(i)
-			}
-		}
+		c.events = slices.DeleteFunc(c.events, func(e NetEvent) bool {
+			return e.Kind == ev.Kind
+		})
 	}
 	c.events = append(c.events, ev)
 	c.eventMu.Unlock()
