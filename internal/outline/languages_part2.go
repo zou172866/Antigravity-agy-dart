@@ -965,14 +965,11 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 	}
 
 	type openFrame struct {
-		lowerTag  string
-		startLine int
-		emitted   bool
-		symPtr    *Symbol
+		lowerTag string
+		emitted  bool
 	}
-
-	var roots []Symbol
 	var stack []openFrame
+	var roots []Symbol
 	tagCounts := make(map[string]int)
 
 	// Append helper that attaches to the nearest emitted ancestor on stack,
@@ -1002,35 +999,20 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		return symPath{rootIdx: parentPath.rootIdx, childIdx: cp}
 	}
 
-	type framePath struct {
-		lowerTag  string
-		startLine int
-		emitted   bool
-		path      symPath
-		hasPath   bool
-	}
-	var fStack []framePath
-	_ = stack
-
-	pushF := func(f framePath) {
-		fStack = append(fStack, f)
-		tagCounts[f.lowerTag]++
-		if f.emitted && f.hasPath {
-			emittedPaths = append(emittedPaths, f.path)
-		}
-	}
-	popF := func() framePath {
-		f := fStack[len(fStack)-1]
-		fStack = fStack[:len(fStack)-1]
+	closeFrame := func(endLine int) {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		if tagCounts[f.lowerTag] <= 1 {
 			delete(tagCounts, f.lowerTag)
 		} else {
 			tagCounts[f.lowerTag]--
 		}
-		if f.emitted && f.hasPath && len(emittedPaths) > 0 {
-			emittedPaths = emittedPaths[:len(emittedPaths)-1]
+		if f.emitted && len(emittedPaths) > 0 {
+			last := len(emittedPaths) - 1
+			p := resolvePtr(emittedPaths[last])
+			p.EndLine = max(p.EndLine, endLine)
+			emittedPaths = emittedPaths[:last]
 		}
-		return f
 	}
 
 	noCloseSingle, noCloseDouble := false, false
@@ -1175,34 +1157,16 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 			}
 			closeLine := offsetToLineIdx(max(i, j-1)) + 1
 			if tagCounts[closeLower] > 0 {
-				matchIdx := -1
-				for s := len(fStack) - 1; s >= 0; s-- {
-					if fStack[s].lowerTag == closeLower {
-						matchIdx = s
-						break
+				for s := len(stack) - 1; s >= 0; s-- {
+					if stack[s].lowerTag != closeLower {
+						continue
 					}
-				}
-				if matchIdx >= 0 {
-					for s := len(fStack) - 1; s > matchIdx; s-- {
-						unc := popF()
-						if unc.emitted && unc.hasPath {
-							p := resolvePtr(unc.path)
-							end := unc.startLine
-							if closeLine > unc.startLine {
-								end = closeLine - 1
-							}
-							if end > p.EndLine {
-								p.EndLine = end
-							}
-						}
+					// Intervening tags close before this line, never before their opening tag ends.
+					for len(stack)-1 > s {
+						closeFrame(closeLine - 1)
 					}
-					matched := popF()
-					if matched.emitted && matched.hasPath {
-						p := resolvePtr(matched.path)
-						if closeLine > p.EndLine {
-							p.EndLine = closeLine
-						}
-					}
+					closeFrame(closeLine)
+					break
 				}
 			}
 			i = j
@@ -1465,26 +1429,17 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 			}
 		}
 		if !selfClosing && !isVoid {
-			pushF(framePath{
-				lowerTag:  lowerTag,
-				startLine: startLine,
-				emitted:   shouldEmit,
-				path:      sp,
-				hasPath:   shouldEmit,
-			})
+			stack = append(stack, openFrame{lowerTag: lowerTag, emitted: shouldEmit})
+			tagCounts[lowerTag]++
+			if shouldEmit {
+				emittedPaths = append(emittedPaths, sp)
+			}
 		}
 		i = gtPos + 1
 	}
 
-	eofLine := len(lines)
-	for len(fStack) > 0 {
-		f := popF()
-		if f.emitted && f.hasPath {
-			p := resolvePtr(f.path)
-			if eofLine > p.EndLine {
-				p.EndLine = eofLine
-			}
-		}
+	for len(stack) > 0 {
+		closeFrame(len(lines))
 	}
 	return roots
 }
