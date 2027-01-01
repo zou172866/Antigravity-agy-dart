@@ -767,7 +767,7 @@ func TestKeepaliveStatePersistsAcrossRestart(t *testing.T) {
 
 	// Advance to a fresh unexpired anchor: MaxCount=1 must still prevent overruns after restart.
 	seedLease(now + 70_000 - 260_000)
-	m2.nowWallMs = func() int64 { return now + 70_000 }
+	m2.deps.NowWallMs = func() int64 { return now + 70_000 }
 	m2.Tick(context.Background())
 	if len(host2.sends) != 0 {
 		t.Fatalf("expected MaxCount=1 honored after restart, got %d sends", len(host2.sends))

@@ -167,13 +167,7 @@ const (
 )
 
 type Monitor struct {
-	deps          Deps
-	statFn        func(path string) (os.FileInfo, error)
-	readTailFn    func(path pathutil.Abs, maxBytes int64) (transcript.Tail, error)
-	nowWallMs     func() int64
-	nowMono       func() time.Duration
-	staleLeaseMs  int64
-	orphanTurn0Ms int64
+	deps Deps
 
 	tickMu               sync.Mutex
 	kaMu                 sync.Mutex
@@ -196,39 +190,21 @@ type Monitor struct {
 }
 
 func New(deps Deps) *Monitor {
-	statFn := deps.StatFn
-	if statFn == nil {
-		statFn = os.Stat
+	if deps.StatFn == nil {
+		deps.StatFn = os.Stat
 	}
-	readTailFn := deps.ReadTailFn
-	if readTailFn == nil {
-		readTailFn = transcript.ReadTail
+	if deps.ReadTailFn == nil {
+		deps.ReadTailFn = transcript.ReadTail
 	}
-	nowWall := deps.NowWallMs
-	if nowWall == nil {
-		nowWall = func() int64 { return time.Now().UnixMilli() }
+	if deps.NowWallMs == nil {
+		deps.NowWallMs = func() int64 { return time.Now().UnixMilli() }
 	}
-	nowMono := deps.NowMono
-	if nowMono == nil {
+	if deps.NowMono == nil {
 		origin := time.Now()
-		nowMono = func() time.Duration { return time.Since(origin) }
-	}
-	staleMs := deps.StaleLeaseMs
-	if staleMs <= 0 {
-		staleMs = defaultStaleLeaseMs
-	}
-	orphanMs := deps.OrphanTurn0Ms
-	if orphanMs <= 0 {
-		orphanMs = defaultOrphanTurn0Ms
+		deps.NowMono = func() time.Duration { return time.Since(origin) }
 	}
 	m := &Monitor{
 		deps:            deps,
-		statFn:          statFn,
-		readTailFn:      readTailFn,
-		nowWallMs:       nowWall,
-		nowMono:         nowMono,
-		staleLeaseMs:    staleMs,
-		orphanTurn0Ms:   orphanMs,
 		convMem:         make(map[identity.ConvID]*convMemState),
 		kaOverrides:     make(map[identity.ConvID]store.KeepaliveConvState),
 		shortCliffCache: make(map[string]shortCliffEntry),
@@ -422,8 +398,8 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 	defer m.tickMu.Unlock()
 
 	cfg := m.currentConfig()
-	nowWall := m.nowWallMs()
-	nowMono := m.nowMono()
+	nowWall := m.deps.NowWallMs()
+	nowMono := m.deps.NowMono()
 	pollMs := pollIntervalMs(cfg.WatchdogPollMs)
 
 	m.mu.Lock()
@@ -498,8 +474,8 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 		GlobalKeepaliveSet:   globalKASet,
 		SleepJumpMs:          driftMs,
 		NowMs:                nowWall,
-		StaleLeaseMs:         m.staleLeaseMs,
-		OrphanTurn0Ms:        m.orphanTurn0Ms,
+		StaleLeaseMs:         m.deps.StaleLeaseMs,
+		OrphanTurn0Ms:        m.deps.OrphanTurn0Ms,
 		DistillerEnabled:     m.deps.Distiller != nil,
 	})
 
@@ -703,7 +679,7 @@ func (m *Monitor) observe(
 		if txPath != "" {
 			o.TranscriptPath = txPath
 			m.statCalls.Add(1)
-			if st, err := m.statFn(txPath); err == nil && st != nil {
+			if st, err := m.deps.StatFn(txPath); err == nil && st != nil {
 				mtimeMs := st.ModTime().UnixMilli()
 				size := st.Size()
 				o.TranscriptMtimeMs = mtimeMs
@@ -785,7 +761,7 @@ func (m *Monitor) readTail(path string, maxBytes int64) (transcript.Tail, error)
 		return transcript.Tail{}, err
 	}
 	m.tailReadCount.Add(1)
-	return m.readTailFn(abs, maxBytes)
+	return m.deps.ReadTailFn(abs, maxBytes)
 }
 
 func (m *Monitor) apply(ctx context.Context, acts []action, nowWall int64) {
@@ -1135,7 +1111,7 @@ func (m *Monitor) applyDistill(ctx context.Context, a distillArchive) {
 }
 
 func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
-	now := m.nowWallMs()
+	now := m.deps.NowWallMs()
 	switch a.Kind {
 	case ActionSnooze:
 		if m.deps.DB == nil || a.ConversationID.IsDefaultOrEmpty() {
