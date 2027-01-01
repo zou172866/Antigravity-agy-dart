@@ -819,7 +819,7 @@ func chunkGoLines(lines []string, maxBytes int) []Chunk {
 		}
 
 		if isDeclStart && len(cur) > 0 && (curBytes >= maxBytes/4 || strings.HasPrefix(declScope, "func ") || strings.HasPrefix(declScope, "type ")) {
-			flush(lineNum - 1)
+			flush(lineNum - 1 - len(pending))
 		}
 
 		if len(pending) > 0 {
@@ -991,7 +991,7 @@ func chunkBraceGeneric(lines []string, maxBytes int, matchFn func(trimmed string
 
 		isClass, isFn, hdr := matchFn(trimmed)
 		if (isClass || isFn) && braceDepth <= 1 && len(cur) > 0 && curBytes >= maxBytes/3 {
-			flush(lineNum-1, "")
+			flush(lineNum-1-len(pending), "")
 		}
 
 		if len(pending) > 0 {
@@ -1132,7 +1132,7 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 				flush(lineNum - 1)
 				inDef = false
 			} else if len(cur) > 0 && (len(clsM) == 2 || curBytes >= maxBytes/2) {
-				flush(lineNum - 1)
+				flush(lineNum - 1 - len(pending))
 			}
 
 			if len(clsM) == 2 {
