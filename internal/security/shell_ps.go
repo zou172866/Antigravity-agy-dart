@@ -2,6 +2,7 @@ package security
 
 import (
 	"agy-dart/internal/lazyre"
+	"strconv"
 	"strings"
 )
 
@@ -19,41 +20,44 @@ var (
 	psHashValLeadRE           = lazyre.New(`(?i)^(?:['"$@({[\d]|-\d|-not\b)`)
 	psHashKwLeadRE            = lazyre.New(`(?i)^(?:true|false|null|if|for|foreach|while|switch|try)\b`)
 	psHashCmdletLeadRE        = lazyre.New(`^[A-Za-z]+-[A-Za-z]+\b`)
+	psBacktickEsc             = map[byte]byte{
+		'n': '\n', 'r': '\r', 't': '\t', '0': 0, 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v',
+	}
+	psKnownEnv = map[string]bool{
+		"tmpdir": true, "temp": true, "tmp": true, "home": true,
+		"userprofile": true, "localappdata": true, "appdata": true,
+	}
 )
 
-// ParsePowerShell lexes and analyzes cmd strictly according to PowerShell lexical
-// rules: double-quoted strings use backtick (`) escaping (NEVER Bash \" escaping),
-// single-quoted strings use ” escaping, unquoted backtick escapes the next character,
-// and cd/Set-Location/sl stages ALWAYS preserve and emit nested commands.
+// ParsePowerShell lexes and analyzes cmd strictly under PowerShell lexical rules:
+// double quotes use backtick (`) escapes (never Bash \"), single quotes use ” escapes,
+// unquoted backtick escapes the next char, and cd/Set-Location/sl preserve nested commands.
 func ParsePowerShell(cmd string) ShellAnalysis {
-	out := ShellAnalysis{
-		Shell:       ShellPowerShell,
-		Inspectable: true,
-	}
+	out := ShellAnalysis{Shell: ShellPowerShell, Inspectable: true}
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
 		return out
 	}
 
-	stmts, parseErr := splitPSStatements(trimmed)
-	if parseErr != "" {
-		out.ParseError = parseErr
-		out.Inspectable = false
+	stmtSc := psScanner{s: trimmed}
+	stmts := stmtSc.splitStatements()
+	if stmtSc.err != "" {
+		out.ParseError, out.Inspectable = stmtSc.err, false
 	}
 
 	topSingle := len(stmts) == 1
 	for stmtIdx, stmt := range stmts {
-		pipeStages, pipeErr := splitPSPipeStages(stmt)
-		if pipeErr != "" && out.ParseError == "" {
-			out.ParseError = pipeErr
-			out.Inspectable = false
+		pipeSc := psScanner{s: stmt}
+		pipeStages := pipeSc.splitPipes()
+		if pipeSc.err != "" && out.ParseError == "" {
+			out.ParseError, out.Inspectable = pipeSc.err, false
 		}
 		n := len(pipeStages)
 		for pipeIdx, rawStage := range pipeStages {
 			var down []string
 			hasDownSummary := false
 			if pipeIdx+1 < n {
-				down = append(down, pipeStages[pipeIdx+1:]...)
+				down = pipeStages[pipeIdx+1:]
 				for _, d := range down {
 					if psOuterSummaryLimiterRE.MatchString(strings.TrimSpace(d)) {
 						hasDownSummary = true
@@ -71,185 +75,165 @@ func ParsePowerShell(cmd string) ShellAnalysis {
 			if !stage.Inspectable {
 				out.Inspectable = false
 			}
-			if stage.HasDynSubst {
-				out.HasDynSubst = true
-			}
+			out.HasDynSubst = out.HasDynSubst || stage.HasDynSubst
 			out.Stages = append(out.Stages, stage)
 		}
 	}
-
 	return out
 }
 
-// scanPSDoubleQuoted scans a PowerShell double-quoted string starting at s[start] == '"'.
-// ONLY backtick (`) escapes characters inside PowerShell double quotes — NEVER backslash (\).
-// Returns end index (one past closing '"'), decoded string, nested commands from $(...),
-// whether dynamic substitution or non-known-env variable expansion occurred, and whether closed.
-func scanPSDoubleQuoted(s string, start int) (end int, decoded string, nested []NestedCmd, inspectable bool, hasDynSubst bool, hasParamExp bool, closed bool) {
-	n := len(s)
-	inspectable = true
+type psScanner struct {
+	s   string
+	i   int
+	err string
+}
+
+func (sc *psScanner) setErr(msg string) {
+	if sc.err == "" {
+		sc.err = msg
+	}
+}
+
+func (sc *psScanner) skipWS() {
+	for sc.i < len(sc.s) && strings.IndexByte(" \t\r\n", sc.s[sc.i]) >= 0 {
+		sc.i++
+	}
+}
+
+// readDblQuote scans a PowerShell double-quoted string starting at sc.s[sc.i] == '"'.
+// Only backtick (`) escapes inside double quotes — never backslash (\).
+func (sc *psScanner) readDblQuote() (decoded string, nested []NestedCmd, insp, dyn, pexp bool) {
+	insp = true
+	sc.i++ // opening '"'
 	var b strings.Builder
-	i := start + 1
-	for i < n {
-		ch := s[i]
+	for sc.i < len(sc.s) {
+		ch := sc.s[sc.i]
 		if ch == '`' {
-			if i+1 < n {
-				next := s[i+1]
-				switch next {
-				case 'n':
-					b.WriteByte('\n')
-				case 'r':
-					b.WriteByte('\r')
-				case 't':
-					b.WriteByte('\t')
-				case '0':
-					b.WriteByte(0)
-				case 'a':
-					b.WriteByte('\a')
-				case 'b':
-					b.WriteByte('\b')
-				case 'f':
-					b.WriteByte('\f')
-				case 'v':
-					b.WriteByte('\v')
-				default:
+			if sc.i+1 < len(sc.s) {
+				next := sc.s[sc.i+1]
+				if rep, ok := psBacktickEsc[next]; ok {
+					b.WriteByte(rep)
+				} else {
 					b.WriteByte(next)
 				}
-				i += 2
+				sc.i += 2
 				continue
 			}
 			b.WriteByte('`')
-			i++
+			sc.i++
 			continue
 		}
 		if ch == '"' {
-			return i + 1, b.String(), nested, inspectable, hasDynSubst, hasParamExp, true
+			sc.i++
+			return b.String(), nested, insp, dyn, pexp
 		}
-		if ch == '$' && i+1 < n && s[i+1] == '(' {
-			closeIdx := findPSBalancedEnd(s, i+1, '(', ')')
-			if closeIdx != -1 {
-				inner := strings.TrimSpace(s[i+2 : closeIdx-1])
-				inspectable = false
-				hasDynSubst = true
+		if ch == '$' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '(' {
+			start := sc.i
+			sc.i++
+			if inner, ok := sc.readBalanced('(', ')'); ok {
+				insp, dyn = false, true
 				if inner != "" {
-					nested = append(nested, NestedCmd{
-						Command:   inner,
-						Shell:     ShellPowerShell,
-						FromSubst: true,
-					})
+					nested = append(nested, NestedCmd{Command: inner, Shell: ShellPowerShell, FromSubst: true})
 				}
-				b.WriteString(s[i:closeIdx])
-				i = closeIdx
+				b.WriteString(sc.s[start:sc.i])
 				continue
 			}
-			inspectable = false
-			hasDynSubst = true
+			insp, dyn = false, true
+			b.WriteString("$(")
+			sc.i++
+			continue
 		}
-		if ch == '$' && i+1 < n && isPSVarStart(s[i+1]) {
-			varEnd, varName, isKnownEnv := scanPSVarRef(s, i)
-			hasParamExp = true
-			if !isKnownEnv {
-				inspectable = false
+		if ch == '$' && sc.i+1 < len(sc.s) && (isIdentChar(sc.s[sc.i+1], true) || sc.s[sc.i+1] == '{') {
+			raw, known := sc.readVarRef()
+			pexp = true
+			if !known {
+				insp = false
 			}
-			_ = varName
-			b.WriteString(s[i:varEnd])
-			i = varEnd
+			b.WriteString(raw)
 			continue
 		}
 		b.WriteByte(ch)
-		i++
+		sc.i++
 	}
-	return n, b.String(), nested, false, hasDynSubst, hasParamExp, false
+	sc.setErr("unterminated PowerShell double-quoted string")
+	return b.String(), nested, false, dyn, pexp
 }
 
-// scanPSSingleQuoted scans a PowerShell single-quoted string starting at s[start] == '\”.
-// Only doubled single-quote (”) is an escape.
-func scanPSSingleQuoted(s string, start int) (end int, decoded string, closed bool) {
-	n := len(s)
+// readSglQuote scans a PowerShell single-quoted string starting at sc.s[sc.i] == '\”.
+func (sc *psScanner) readSglQuote() (decoded string, closed bool) {
+	sc.i++ // opening '\''
 	var b strings.Builder
-	i := start + 1
-	for i < n {
-		if s[i] == '\'' {
-			if i+1 < n && s[i+1] == '\'' {
+	for sc.i < len(sc.s) {
+		if sc.s[sc.i] == '\'' {
+			if sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '\'' {
 				b.WriteByte('\'')
-				i += 2
+				sc.i += 2
 				continue
 			}
-			return i + 1, b.String(), true
+			sc.i++
+			return b.String(), true
 		}
-		b.WriteByte(s[i])
-		i++
+		b.WriteByte(sc.s[sc.i])
+		sc.i++
 	}
-	return n, b.String(), false
+	sc.setErr("unterminated PowerShell single-quoted string")
+	return b.String(), false
 }
 
-func isPSVarStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '{'
-}
-
-func scanPSVarRef(s string, start int) (end int, name string, isKnownEnv bool) {
-	n := len(s)
-	if start+1 >= n || s[start] != '$' {
-		return start + 1, "", false
-	}
+func (sc *psScanner) readVarRef() (raw string, isKnownEnv bool) {
+	start := sc.i
 	i := start + 1
-	if s[i] == '{' {
-		closeIdx := strings.IndexByte(s[i+1:], '}')
-		if closeIdx < 0 {
-			return n, s[i+1:], false
+	if i >= len(sc.s) {
+		sc.i = len(sc.s)
+		return sc.s[start:], false
+	}
+	var name string
+	if sc.s[i] == '{' {
+		if closeRel := strings.IndexByte(sc.s[i+1:], '}'); closeRel >= 0 {
+			name = sc.s[i+1 : i+1+closeRel]
+			sc.i = i + 2 + closeRel
+		} else {
+			name = sc.s[i+1:]
+			sc.i = len(sc.s)
 		}
-		rawName := s[i+1 : i+1+closeIdx]
-		return i + 1 + closeIdx + 1, rawName, isKnownPSEnvVar(rawName)
-	}
-	// Handle $env:NAME or $varName
-	j := i
-	for j < n && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9') || s[j] == '_') {
-		j++
-	}
-	if j < n && s[j] == ':' {
-		k := j + 1
-		for k < n && ((s[k] >= 'a' && s[k] <= 'z') || (s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= '0' && s[k] <= '9') || s[k] == '_') {
-			k++
-		}
-		rawName := s[i:k]
-		return k, rawName, isKnownPSEnvVar(rawName)
-	}
-	rawName := s[i:j]
-	return j, rawName, strings.EqualFold(rawName, "HOME")
-}
-
-func isKnownPSEnvVar(rawName string) bool {
-	lower := strings.ToLower(rawName)
-	varName := lower
-	if strings.HasPrefix(lower, "env:") {
-		varName = lower[4:]
 	} else {
-		return lower == "home"
+		j := i
+		for j < len(sc.s) && isIdentChar(sc.s[j], false) {
+			j++
+		}
+		if j < len(sc.s) && sc.s[j] == ':' {
+			j++
+			for j < len(sc.s) && isIdentChar(sc.s[j], false) {
+				j++
+			}
+		}
+		name = sc.s[i:j]
+		sc.i = j
 	}
-	switch varName {
-	case "tmpdir", "temp", "tmp", "home", "userprofile", "localappdata", "appdata":
-		return true
+	low := strings.ToLower(name)
+	if strings.HasPrefix(low, "env:") {
+		return sc.s[start:sc.i], psKnownEnv[low[4:]]
 	}
-	return false
+	return sc.s[start:sc.i], low == "home"
 }
 
-func findPSBalancedEnd(s string, start int, open, close byte) int {
+// readBalanced scans a balanced open/close group starting at sc.s[sc.i] == open,
+// advancing sc.i past the matching close delimiter and returning trimmed inner text.
+func (sc *psScanner) readBalanced(open, close byte) (string, bool) {
+	start := sc.i
 	depth := 0
-	n := len(s)
-	for i := start; i < n; {
-		ch := s[i]
+	for sc.i < len(sc.s) {
+		ch := sc.s[sc.i]
 		if ch == '"' {
-			end, _, _, _, _, _, _ := scanPSDoubleQuoted(s, i)
-			i = end
+			sc.readDblQuote()
 			continue
 		}
 		if ch == '\'' {
-			end, _, _ := scanPSSingleQuoted(s, i)
-			i = end
+			sc.readSglQuote()
 			continue
 		}
-		if ch == '`' && i+1 < n {
-			i += 2
+		if ch == '`' && sc.i+1 < len(sc.s) {
+			sc.i += 2
 			continue
 		}
 		if ch == open {
@@ -257,178 +241,238 @@ func findPSBalancedEnd(s string, start int, open, close byte) int {
 		} else if ch == close {
 			depth--
 			if depth == 0 {
-				return i + 1
+				inner := strings.TrimSpace(sc.s[start+1 : sc.i])
+				sc.i++
+				return inner, true
 			}
 		}
-		i++
+		sc.i++
 	}
-	return -1
+	sc.i = start
+	return "", false
 }
 
-func splitPSStatements(cmd string) ([]string, string) {
-	var stmts []string
-	var parseErr string
-	start := 0
-	n := len(cmd)
-	for i := 0; i < n; {
-		ch := cmd[i]
-		if ch == '"' {
-			end, _, _, _, _, _, closed := scanPSDoubleQuoted(cmd, i)
-			if !closed && parseErr == "" {
-				parseErr = "unterminated PowerShell double-quoted string"
-			}
-			i = end
-			continue
-		}
-		if ch == '\'' {
-			end, _, closed := scanPSSingleQuoted(cmd, i)
-			if !closed && parseErr == "" {
-				parseErr = "unterminated PowerShell single-quoted string"
-			}
-			i = end
-			continue
-		}
-		if ch == '`' && i+1 < n {
-			i += 2
-			continue
-		}
-		if ch == '<' && i+1 < n && cmd[i+1] == '#' {
-			if closeIdx := strings.Index(cmd[i+2:], "#>"); closeIdx >= 0 {
-				i = i + 2 + closeIdx + 2
-				continue
-			}
-			i = n
-			continue
-		}
-		if ch == '#' && (i == 0 || cmd[i-1] == ' ' || cmd[i-1] == '\t' || cmd[i-1] == '\n' || cmd[i-1] == '\r' || cmd[i-1] == ';') {
-			nl := strings.IndexAny(cmd[i:], "\r\n")
-			if nl < 0 {
-				if seg := strings.TrimSpace(cmd[start:i]); seg != "" {
-					stmts = append(stmts, seg)
-				}
-				return stmts, parseErr
-			}
-			if seg := strings.TrimSpace(cmd[start:i]); seg != "" {
-				stmts = append(stmts, seg)
-			}
-			i = i + nl + 1
-			start = i
-			continue
-		}
-		if ch == '(' {
-			if closeIdx := findPSBalancedEnd(cmd, i, '(', ')'); closeIdx != -1 {
-				i = closeIdx
-				continue
-			}
-			if parseErr == "" {
-				parseErr = "unbalanced '(' in PowerShell"
-			}
-			i++
-			continue
-		}
+// skipAtom advances past one quoted string, backtick escape, or balanced ()/{} group.
+func (sc *psScanner) skipAtom(reportUnbalanced bool) bool {
+	ch := sc.s[sc.i]
+	switch ch {
+	case '"':
+		sc.readDblQuote()
+		return true
+	case '\'':
+		sc.readSglQuote()
+		return true
+	case '`':
+		sc.i += min(2, len(sc.s)-sc.i)
+		return true
+	case '(', '{':
+		closeCh := byte(')')
 		if ch == '{' {
-			if closeIdx := findPSBalancedEnd(cmd, i, '{', '}'); closeIdx != -1 {
-				i = closeIdx
+			closeCh = '}'
+		}
+		if _, ok := sc.readBalanced(ch, closeCh); !ok {
+			if reportUnbalanced {
+				sc.setErr("unbalanced '" + string(ch) + "' in PowerShell")
+			}
+			sc.i++
+		}
+		return true
+	}
+	return false
+}
+
+func (sc *psScanner) splitStatements() []string {
+	var out []string
+	start := 0
+	emit := func(end int) {
+		if seg := strings.TrimSpace(sc.s[start:end]); seg != "" {
+			out = append(out, seg)
+		}
+	}
+	for sc.i < len(sc.s) {
+		if sc.skipAtom(true) {
+			continue
+		}
+		ch := sc.s[sc.i]
+		if ch == '<' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '#' {
+			if rel := strings.Index(sc.s[sc.i+2:], "#>"); rel >= 0 {
+				sc.i += rel + 4
+			} else {
+				sc.i = len(sc.s)
+			}
+			continue
+		}
+		if ch == '#' && (sc.i == 0 || strings.IndexByte(" \t\r\n;", sc.s[sc.i-1]) >= 0) {
+			emit(sc.i)
+			if nl := strings.IndexAny(sc.s[sc.i:], "\r\n"); nl >= 0 {
+				sc.i += nl + 1
+				start = sc.i
 				continue
 			}
-			if parseErr == "" {
-				parseErr = "unbalanced '{' in PowerShell"
-			}
-			i++
-			continue
+			return out
 		}
 		if ch == ';' || ch == '\n' || ch == '\r' {
-			if seg := strings.TrimSpace(cmd[start:i]); seg != "" {
-				stmts = append(stmts, seg)
-			}
-			if ch == '\r' && i+1 < n && cmd[i+1] == '\n' {
-				i += 2
+			emit(sc.i)
+			if ch == '\r' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '\n' {
+				sc.i += 2
 			} else {
-				i++
+				sc.i++
 			}
-			start = i
+			start = sc.i
 			continue
 		}
-		if i+1 < n && ((ch == '&' && cmd[i+1] == '&') || (ch == '|' && cmd[i+1] == '|')) {
-			if seg := strings.TrimSpace(cmd[start:i]); seg != "" {
-				stmts = append(stmts, seg)
-			}
-			i += 2
-			start = i
+		if sc.i+1 < len(sc.s) && ((ch == '&' && sc.s[sc.i+1] == '&') || (ch == '|' && sc.s[sc.i+1] == '|')) {
+			emit(sc.i)
+			sc.i += 2
+			start = sc.i
 			continue
 		}
-		i++
+		sc.i++
 	}
-	if tail := strings.TrimSpace(cmd[start:]); tail != "" {
-		stmts = append(stmts, tail)
-	}
-	return stmts, parseErr
+	emit(len(sc.s))
+	return out
 }
 
-func splitPSPipeStages(stmt string) ([]string, string) {
-	var stages []string
-	var parseErr string
+func (sc *psScanner) splitPipes() []string {
+	var out []string
 	start := 0
-	n := len(stmt)
-	for i := 0; i < n; {
-		ch := stmt[i]
-		if ch == '"' {
-			end, _, _, _, _, _, closed := scanPSDoubleQuoted(stmt, i)
-			if !closed && parseErr == "" {
-				parseErr = "unterminated PowerShell double-quoted string"
-			}
-			i = end
+	for sc.i < len(sc.s) {
+		if sc.skipAtom(false) {
 			continue
 		}
-		if ch == '\'' {
-			end, _, closed := scanPSSingleQuoted(stmt, i)
-			if !closed && parseErr == "" {
-				parseErr = "unterminated PowerShell single-quoted string"
-			}
-			i = end
-			continue
-		}
-		if ch == '`' && i+1 < n {
-			i += 2
-			continue
-		}
-		if ch == '(' {
-			if closeIdx := findPSBalancedEnd(stmt, i, '(', ')'); closeIdx != -1 {
-				i = closeIdx
+		if sc.s[sc.i] == '|' {
+			if sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '|' {
+				sc.i += 2
 				continue
 			}
-			i++
+			if seg := strings.TrimSpace(sc.s[start:sc.i]); seg != "" {
+				out = append(out, seg)
+			}
+			sc.i++
+			start = sc.i
 			continue
 		}
-		if ch == '{' {
-			if closeIdx := findPSBalancedEnd(stmt, i, '{', '}'); closeIdx != -1 {
-				i = closeIdx
-				continue
-			}
-			i++
-			continue
-		}
-		if ch == '|' {
-			if i+1 < n && stmt[i+1] == '|' {
-				i += 2
-				continue
-			}
-			if st := strings.TrimSpace(stmt[start:i]); st != "" {
-				stages = append(stages, st)
-			}
-			i++
-			start = i
-			continue
-		}
-		i++
+		sc.i++
 	}
-	if tail := strings.TrimSpace(stmt[start:]); tail != "" {
-		stages = append(stages, tail)
+	if tail := strings.TrimSpace(sc.s[start:]); tail != "" {
+		out = append(out, tail)
 	}
-	return stages, parseErr
+	return out
 }
 
-func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPipes []string, hasDownSummary bool, standalone bool) (ShellStage, string) {
+// readWord scans one PowerShell token until any byte in stopChars (or a redirection at token start).
+func (sc *psScanner) readWord(stopChars string, stopRedir bool) (ShellWord, []NestedCmd) {
+	tokStart := sc.i
+	word := ShellWord{Inspectable: true}
+	if sc.i < len(sc.s) && (sc.s[sc.i] == '"' || sc.s[sc.i] == '\'') {
+		word.StartsQuote = true
+	}
+	var b strings.Builder
+	var nested []NestedCmd
+	for sc.i < len(sc.s) {
+		ch := sc.s[sc.i]
+		if strings.IndexByte(stopChars, ch) >= 0 {
+			break
+		}
+		if stopRedir && (ch == '>' || (sc.i == tokStart && strings.IndexByte("12*", ch) >= 0 && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '>')) {
+			break
+		}
+		switch {
+		case ch == '"':
+			word.Quoted = true
+			dec, subN, insp, dyn, pexp := sc.readDblQuote()
+			b.WriteString(dec)
+			if !insp {
+				word.Inspectable = false
+			}
+			word.HasDynSubst = word.HasDynSubst || dyn
+			word.HasParamExp = word.HasParamExp || pexp
+			nested = append(nested, subN...)
+		case ch == '\'':
+			word.Quoted = true
+			dec, closed := sc.readSglQuote()
+			if !closed {
+				word.Inspectable = false
+			}
+			b.WriteString(dec)
+		case ch == '`':
+			if sc.i+1 < len(sc.s) {
+				next := sc.s[sc.i+1]
+				if next == '\r' || next == '\n' {
+					sc.i += 2
+					if next == '\r' && sc.i < len(sc.s) && sc.s[sc.i] == '\n' {
+						sc.i++
+					}
+					word.Raw, word.Value = sc.s[tokStart:sc.i], b.String()
+					return word, nested
+				}
+				b.WriteByte(next)
+				sc.i += 2
+			} else {
+				b.WriteByte('`')
+				sc.i++
+			}
+		case ch == '$' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '(':
+			subStart := sc.i
+			sc.i++
+			if inner, ok := sc.readBalanced('(', ')'); ok {
+				word.Inspectable, word.HasDynSubst = false, true
+				if inner != "" {
+					nested = append(nested, NestedCmd{Command: inner, Shell: ShellPowerShell, FromSubst: true})
+				}
+				b.WriteString(sc.s[subStart:sc.i])
+			} else {
+				word.Inspectable, word.HasDynSubst = false, true
+				b.WriteByte(ch)
+			}
+		case ch == '$' && sc.i+1 < len(sc.s) && (isIdentChar(sc.s[sc.i+1], true) || sc.s[sc.i+1] == '{'):
+			raw, known := sc.readVarRef()
+			word.HasParamExp = true
+			if !known {
+				word.Inspectable = false
+			}
+			b.WriteString(raw)
+		default:
+			b.WriteByte(ch)
+			sc.i++
+		}
+	}
+	word.Raw, word.Value = sc.s[tokStart:sc.i], b.String()
+	return word, nested
+}
+
+func (sc *psScanner) tryReadRedir() (ShellRedir, []NestedCmd, bool) {
+	start := sc.i
+	fd := ""
+	if sc.i+1 < len(sc.s) && strings.IndexByte("12*", sc.s[sc.i]) >= 0 && sc.s[sc.i+1] == '>' {
+		fd = sc.s[sc.i : sc.i+1]
+		sc.i++
+	}
+	if sc.i >= len(sc.s) || sc.s[sc.i] != '>' {
+		sc.i = start
+		return ShellRedir{}, nil, false
+	}
+	opStart := sc.i
+	sc.i++
+	if sc.i < len(sc.s) && (sc.s[sc.i] == '>' || sc.s[sc.i] == '&') {
+		sc.i++
+	}
+	op := sc.s[opStart:sc.i]
+	for sc.i < len(sc.s) && (sc.s[sc.i] == ' ' || sc.s[sc.i] == '\t') {
+		sc.i++
+	}
+	tw, nested := sc.readWord(" \t\r\n;|", false)
+	sr := ShellRedir{
+		Op:       op,
+		Fd:       fd,
+		Target:   tw,
+		IsStderr: fd == "2",
+		IsStdout: fd != "2" && (op == ">" || op == ">>"),
+	}
+	return sr, nested, true
+}
+
+func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPipes []string, hasDownSummary, standalone bool) (ShellStage, string) {
 	stage := ShellStage{
 		Raw:                    rawStage,
 		Shell:                  ShellPowerShell,
@@ -440,314 +484,125 @@ func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPi
 		Standalone:             standalone,
 		StatementIndex:         stmtIdx,
 	}
-	var parseErr string
-
 	downstreamTail := ""
 	if len(downstreamPipes) > 0 {
 		downstreamTail = " | " + strings.Join(downstreamPipes, " | ")
 	}
 
 	s := strings.TrimSpace(rawStage)
-	// Strip leading PowerShell call operator `&` or dot-source operator `.`
-	if len(s) >= 2 && s[0] == '&' && s[1] != '&' {
-		stage.HasCallOp = true
-		s = strings.TrimLeft(s[1:], " \t\r\n")
-	} else if len(s) >= 2 && s[0] == '.' && (s[1] == ' ' || s[1] == '\t' || s[1] == '{') {
+	if len(s) >= 2 && ((s[0] == '&' && s[1] != '&') || (s[0] == '.' && strings.IndexByte(" \t{", s[1]) >= 0)) {
 		stage.HasCallOp = true
 		s = strings.TrimLeft(s[1:], " \t\r\n")
 	}
 
-	n := len(s)
-	i := 0
-	for i < n {
-		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
-			i++
-		}
-		if i >= n {
+	sc := psScanner{s: s}
+	for sc.i < len(sc.s) {
+		sc.skipWS()
+		if sc.i >= len(sc.s) {
 			break
 		}
-
-		// PowerShell comma separates array elements for arguments (e.g. `Get-Content med.txt,med2.txt`).
-		if s[i] == ',' {
-			i++
+		if sc.s[sc.i] == ',' {
+			sc.i++
 			continue
 		}
-
-		// Check PowerShell redirections: 2>&1, 2>file, 2>>file, >file, >>file, 1>file, *>file.
-		if redir, redirNested, nextIdx, ok := tryScanPSRedir(s, i); ok {
-			if !redir.Target.Inspectable {
-				stage.Inspectable = false
-			}
-			if redir.Target.HasDynSubst {
-				stage.HasDynSubst = true
-			}
-			if len(redirNested) > 0 {
-				stage.Nested = append(stage.Nested, redirNested...)
-			}
+		if redir, rNested, ok := sc.tryReadRedir(); ok {
+			mergeWordIntoStage(&stage, redir.Target, rNested)
 			stage.Redirs = append(stage.Redirs, redir)
-			i = nextIdx
 			continue
 		}
 
-		// Hashtable literal `@{ ... }`
-		if s[i] == '@' && i+1 < n && s[i+1] == '{' {
-			closeIdx := findPSBalancedEnd(s, i+1, '{', '}')
-			if closeIdx != -1 {
-				inner := strings.TrimSpace(s[i+2 : closeIdx-1])
-				beforeBrace := s[:i]
-				afterBrace := s[closeIdx:] + downstreamTail
-				nestedCtx := psNestedContext(beforeBrace, afterBrace, false, hasDownSummary)
+		ch := sc.s[sc.i]
+		if ch == ')' || ch == '}' {
+			stage.Inspectable = false
+			sc.setErr("unexpected '" + string(ch) + "' in PowerShell")
+			sc.i++
+			continue
+		}
+		// Hashtable `@{...}` or scriptblock `{...}`
+		if ch == '{' || (ch == '@' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '{') {
+			isHash, start := ch == '@', sc.i
+			if isHash {
+				sc.i++
+			}
+			if inner, ok := sc.readBalanced('{', '}'); ok {
+				ctx := psNestedContext(sc.s[:start], sc.s[sc.i:]+downstreamTail, false, hasDownSummary)
 				if inner != "" {
-					if values, valid := parsePSHashtableEntries(inner); valid {
-						for _, rhs := range values {
-							if trimmed := strings.TrimSpace(rhs); trimmed != "" {
-								nc := nestedCtx
-								nc.Command = trimmed
-								stage.Nested = append(stage.Nested, nc)
+					if isHash {
+						if vals, valid := parsePSHashtableEntries(inner); valid {
+							for _, rhs := range vals {
+								if t := strings.TrimSpace(rhs); t != "" {
+									nc := ctx
+									nc.Command = t
+									stage.Nested = append(stage.Nested, nc)
+								}
 							}
+							continue
 						}
-					} else {
-						nc := nestedCtx
-						nc.Command = inner
-						stage.Nested = append(stage.Nested, nc)
 					}
+					ctx.Command = inner
+					stage.Nested = append(stage.Nested, ctx)
 				}
-				i = closeIdx
 				continue
 			}
 			stage.Inspectable = false
-			if parseErr == "" {
-				parseErr = "unbalanced '@{' in PowerShell"
+			sc.setErr("unbalanced '{' in PowerShell")
+			sc.i = start + 1
+			if isHash {
+				sc.i++
 			}
-			i += 2
 			continue
 		}
 
-		// Scriptblock `{ ... }`
-		if s[i] == '{' {
-			closeIdx := findPSBalancedEnd(s, i, '{', '}')
-			if closeIdx != -1 {
-				inner := strings.TrimSpace(s[i+1 : closeIdx-1])
-				beforeBrace := s[:i]
-				afterBrace := s[closeIdx:] + downstreamTail
-				nestedCtx := psNestedContext(beforeBrace, afterBrace, false, hasDownSummary)
+		// Subexpression `$(...)`, array subexpression `@(...)`, or grouping `(...)`
+		if ch == '(' || ((ch == '$' || ch == '@') && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '(') {
+			pref, start := ch, sc.i
+			if pref != '(' {
+				sc.i++
+			}
+			if inner, ok := sc.readBalanced('(', ')'); ok {
+				ctx := psNestedContext(sc.s[:start], sc.s[sc.i:]+downstreamTail, true, hasDownSummary)
+				ctx.FromSubst = pref == '$'
 				if inner != "" {
-					nc := nestedCtx
-					nc.Command = inner
-					stage.Nested = append(stage.Nested, nc)
+					ctx.Command = inner
+					stage.Nested = append(stage.Nested, ctx)
 				}
-				i = closeIdx
+				if pref != '(' || len(stage.Args) > 0 {
+					raw := sc.s[start:sc.i]
+					stage.Args = append(stage.Args, ShellWord{Raw: raw, Value: raw, HasDynSubst: true})
+					stage.Inspectable, stage.HasDynSubst = false, true
+				}
 				continue
 			}
 			stage.Inspectable = false
-			if parseErr == "" {
-				parseErr = "unbalanced '{' in PowerShell"
-			}
-			i++
-			continue
-		}
-
-		// Array subexpression `@(...)` or subexpression `$(...)` or grouping `(...)`
-		if (s[i] == '$' || s[i] == '@') && i+1 < n && s[i+1] == '(' {
-			isDollar := s[i] == '$'
-			closeIdx := findPSBalancedEnd(s, i+1, '(', ')')
-			if closeIdx != -1 {
-				inner := strings.TrimSpace(s[i+2 : closeIdx-1])
-				beforeParen := s[:i]
-				afterParen := s[closeIdx:] + downstreamTail
-				nestedCtx := psNestedContext(beforeParen, afterParen, true, hasDownSummary)
-				nestedCtx.FromSubst = isDollar
-				if inner != "" {
-					nc := nestedCtx
-					nc.Command = inner
-					stage.Nested = append(stage.Nested, nc)
-				}
-				word := ShellWord{
-					Raw:         s[i:closeIdx],
-					Value:       s[i:closeIdx],
-					Inspectable: false,
-					HasDynSubst: true,
-				}
-				stage.Args = append(stage.Args, word)
-				stage.Inspectable = false
+			if pref != '(' {
 				stage.HasDynSubst = true
-				i = closeIdx
-				continue
 			}
-			stage.Inspectable = false
-			stage.HasDynSubst = true
-			if parseErr == "" {
-				parseErr = "unbalanced '$(' in PowerShell"
+			sc.setErr("unbalanced '(' in PowerShell")
+			sc.i = start + 1
+			if pref != '(' {
+				sc.i++
 			}
-			i += 2
 			continue
 		}
 
-		if s[i] == '(' {
-			closeIdx := findPSBalancedEnd(s, i, '(', ')')
-			if closeIdx != -1 {
-				inner := strings.TrimSpace(s[i+1 : closeIdx-1])
-				beforeParen := s[:i]
-				afterParen := s[closeIdx:] + downstreamTail
-				nestedCtx := psNestedContext(beforeParen, afterParen, true, hasDownSummary)
-				if inner != "" {
-					nc := nestedCtx
-					nc.Command = inner
-					stage.Nested = append(stage.Nested, nc)
-				}
-				// If `(...)` appears as an argument to a command (len(stage.Args) > 0),
-				// it produces a dynamic runtime argument (e.g. `cd (Get-Content .env)` or `cat (Get-Content .env)`).
-				if len(stage.Args) > 0 {
-					stage.Args = append(stage.Args, ShellWord{
-						Raw:         s[i:closeIdx],
-						Value:       s[i:closeIdx],
-						Inspectable: false,
-						HasDynSubst: true,
-					})
-					stage.Inspectable = false
-					stage.HasDynSubst = true
-				}
-				i = closeIdx
-				continue
-			}
-			stage.Inspectable = false
-			if parseErr == "" {
-				parseErr = "unbalanced '(' in PowerShell"
-			}
-			i++
+		beforeWord := sc.i
+		word, nested := sc.readWord(" \t\r\n,{}()", true)
+		if sc.i == beforeWord {
+			sc.i++
 			continue
 		}
-
-		// Scan one PowerShell word token.
-		tokStart := i
-		word := ShellWord{Inspectable: true}
-		if s[i] == '"' || s[i] == '\'' {
-			word.StartsQuote = true
-		}
-		var b strings.Builder
-		for i < n {
-			ch := s[i]
-			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',' || ch == '{' || ch == '}' || ch == '(' || ch == ')' {
-				break
-			}
-			if ch == '>' || ((ch == '1' || ch == '2' || ch == '*') && i+1 < n && s[i+1] == '>' && i == tokStart) {
-				break
-			}
-			if ch == '"' {
-				word.Quoted = true
-				end, dec, nested, insp, dyn, pexp, closed := scanPSDoubleQuoted(s, i)
-				if !closed {
-					if parseErr == "" {
-						parseErr = "unterminated PowerShell double-quoted string"
-					}
-					insp = false
-				}
-				b.WriteString(dec)
-				if !insp {
-					word.Inspectable = false
-				}
-				if dyn {
-					word.HasDynSubst = true
-				}
-				if pexp {
-					word.HasParamExp = true
-				}
-				if len(nested) > 0 {
-					stage.Nested = append(stage.Nested, nested...)
-				}
-				i = end
-				continue
-			}
-			if ch == '\'' {
-				word.Quoted = true
-				end, dec, closed := scanPSSingleQuoted(s, i)
-				if !closed {
-					if parseErr == "" {
-						parseErr = "unterminated PowerShell single-quoted string"
-					}
-					word.Inspectable = false
-				}
-				b.WriteString(dec)
-				i = end
-				continue
-			}
-			if ch == '`' {
-				if i+1 < n {
-					next := s[i+1]
-					if next == '\r' || next == '\n' {
-						// Line continuation
-						i += 2
-						if next == '\r' && i < n && s[i] == '\n' {
-							i++
-						}
-						break
-					}
-					b.WriteByte(next)
-					i += 2
-					continue
-				}
-				b.WriteByte('`')
-				i++
-				continue
-			}
-			if ch == '$' && i+1 < n && s[i+1] == '(' {
-				closeIdx := findPSBalancedEnd(s, i+1, '(', ')')
-				if closeIdx != -1 {
-					inner := strings.TrimSpace(s[i+2 : closeIdx-1])
-					word.Inspectable = false
-					word.HasDynSubst = true
-					if inner != "" {
-						stage.Nested = append(stage.Nested, NestedCmd{
-							Command:   inner,
-							Shell:     ShellPowerShell,
-							FromSubst: true,
-						})
-					}
-					b.WriteString(s[i:closeIdx])
-					i = closeIdx
-					continue
-				}
-				word.Inspectable = false
-				word.HasDynSubst = true
-				b.WriteByte(ch)
-				i++
-				continue
-			}
-			if ch == '$' && i+1 < n && isPSVarStart(s[i+1]) {
-				varEnd, _, isKnownEnv := scanPSVarRef(s, i)
-				word.HasParamExp = true
-				if !isKnownEnv {
-					word.Inspectable = false
-				}
-				b.WriteString(s[i:varEnd])
-				i = varEnd
-				continue
-			}
-			b.WriteByte(ch)
-			i++
-		}
-
-		word.Raw = s[tokStart:i]
-		word.Value = b.String()
-		if !word.Inspectable {
-			stage.Inspectable = false
-		}
-		if word.HasDynSubst {
-			stage.HasDynSubst = true
-		}
+		mergeWordIntoStage(&stage, word, nested)
 		if word.Raw != "" || word.Quoted {
 			stage.Args = append(stage.Args, word)
 		}
 	}
 
-	// PowerShell cd / Set-Location / sl handling:
-	// ALWAYS preserve stage.Nested and stage.Inspectable (NEVER drop nested commands!).
+	// PowerShell cd / Set-Location / sl: always preserve stage.Nested and stage.Inspectable.
 	if len(stage.Args) > 0 {
-		lowVerb := strings.ToLower(stage.Args[0].Value)
-		if lowVerb == "cd" || lowVerb == "set-location" || lowVerb == "sl" {
+		switch strings.ToLower(stage.Args[0].Value) {
+		case "cd", "set-location", "sl":
 			stage.IsCD = true
-			for idx := 1; idx < len(stage.Args); idx++ {
-				a := stage.Args[idx]
+			for _, a := range stage.Args[1:] {
 				if a.Value == "" {
 					continue
 				}
@@ -758,8 +613,7 @@ func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPi
 					}
 					if strings.HasPrefix(low, "-path:") || strings.HasPrefix(low, "-literalpath:") || strings.HasPrefix(low, "-lp:") {
 						if _, val, ok := strings.Cut(a.Value, ":"); ok && val != "" && a.Inspectable {
-							stage.CDTarget = val
-							stage.CDInspectable = true
+							stage.CDTarget, stage.CDInspectable = val, true
 						}
 						break
 					}
@@ -768,29 +622,22 @@ func lexPSStage(rawStage string, stmtIdx, pipeIdx int, inPipe bool, downstreamPi
 					}
 				}
 				if a.Inspectable && !strings.HasPrefix(a.Value, "-") {
-					stage.CDTarget = a.Value
-					stage.CDInspectable = true
+					stage.CDTarget, stage.CDInspectable = a.Value, true
 				}
 				break
 			}
 		}
 	}
-
-	return stage, parseErr
+	return stage, sc.err
 }
 
 func psNestedContext(before, after string, isParen, hasDownSummary bool) NestedCmd {
 	isScalar := psScalarOutputAfterRE.MatchString(after)
-	// Do not mark unbounded `| head -n 999999` or `| Select-Object -Skip 0` as limited;
-	// only mark IsOuterLimitedPipe when the regex matches AND the numeric limiter is bounded
-	// (further validated by the caller via downstream pipe inspection).
 	isOuterLimited := psOuterLimitedPipeAfterRE.MatchString(after) && psPipeTailIsBounded(after)
 	isCaptured := isScalar || isOuterLimited
 	if isParen {
-		isCaptured = isCaptured ||
-			psParenCaptureBeforeRE.MatchString(before) ||
-			psMethodCallBeforeRE.MatchString(before) ||
-			psMethodOrOpAfterRE.MatchString(after)
+		isCaptured = isCaptured || psParenCaptureBeforeRE.MatchString(before) ||
+			psMethodCallBeforeRE.MatchString(before) || psMethodOrOpAfterRE.MatchString(after)
 	} else {
 		isCaptured = isCaptured || psBraceCaptureBeforeRE.MatchString(before)
 	}
@@ -804,38 +651,32 @@ func psNestedContext(before, after string, isParen, hasDownSummary bool) NestedC
 }
 
 func psPipeTailIsBounded(after string) bool {
-	// Extract the first pipe stage right after `|`.
-	idx := strings.IndexByte(after, '|')
-	if idx < 0 {
+	_, rest, ok := strings.Cut(after, "|")
+	if !ok {
 		return false
 	}
-	rest := strings.TrimSpace(after[idx+1:])
 	if end := strings.IndexAny(rest, "|;\r\n"); end >= 0 {
-		rest = strings.TrimSpace(rest[:end])
+		rest = rest[:end]
 	}
 	fields := strings.Fields(rest)
 	if len(fields) == 0 {
 		return false
 	}
-	verb := strings.ToLower(fields[0])
-	switch verb {
+	smallInt := func(v string) bool { n, err := strconv.Atoi(v); return err == nil && n >= 0 && n <= 200 }
+	switch strings.ToLower(fields[0]) {
 	case "measure-object", "measure", "group-object", "group", "out-null", "set-content", "add-content", "out-file":
 		return true
 	case "select-object", "select":
 		for i := 1; i < len(fields); i++ {
 			low := strings.ToLower(fields[i])
 			if low == "-first" || low == "-last" {
-				if i+1 < len(fields) && isSmallNonNegInt(fields[i+1], 200) {
-					return true
-				}
-				return false
+				return i+1 < len(fields) && smallInt(fields[i+1])
 			}
 			if strings.HasPrefix(low, "-first:") || strings.HasPrefix(low, "-last:") {
 				_, val, _ := strings.Cut(fields[i], ":")
-				return isSmallNonNegInt(val, 200)
+				return smallInt(val)
 			}
 		}
-		return false
 	case "head", "tail":
 		if len(fields) == 1 {
 			return true
@@ -843,178 +684,63 @@ func psPipeTailIsBounded(after string) bool {
 		for i := 1; i < len(fields); i++ {
 			f := fields[i]
 			if f == "-n" || f == "--lines" {
-				if i+1 < len(fields) {
-					return isSmallNonNegInt(fields[i+1], 200)
-				}
-				return false
+				return i+1 < len(fields) && smallInt(fields[i+1])
 			}
-			if strings.HasPrefix(f, "--lines=") {
-				return isSmallNonNegInt(strings.TrimPrefix(f, "--lines="), 200)
+			if val, ok := strings.CutPrefix(f, "--lines="); ok {
+				return smallInt(val)
 			}
 			if len(f) >= 2 && f[0] == '-' && f[1] >= '0' && f[1] <= '9' {
-				return isSmallNonNegInt(f[1:], 200)
+				return smallInt(f[1:])
 			}
 		}
-		return false
 	}
 	return false
-}
-
-func isSmallNonNegInt(s string, maxVal int) bool {
-	if s == "" {
-		return false
-	}
-	n := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		n = n*10 + int(s[i]-'0')
-		if n > maxVal {
-			return false
-		}
-	}
-	return true
-}
-
-func tryScanPSRedir(s string, start int) (ShellRedir, []NestedCmd, int, bool) {
-	n := len(s)
-	i := start
-	fd := ""
-	if i < n && (s[i] == '1' || s[i] == '2' || s[i] == '*') && i+1 < n && s[i+1] == '>' {
-		fd = s[i : i+1]
-		i++
-	}
-	if i >= n || s[i] != '>' {
-		return ShellRedir{}, nil, start, false
-	}
-	opStart := i
-	i++
-	if i < n && (s[i] == '>' || s[i] == '&') {
-		i++
-	}
-	op := s[opStart:i]
-	sr := ShellRedir{Op: op, Fd: fd}
-
-	// Skip whitespace before target.
-	for i < n && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	targetStart := i
-	var b strings.Builder
-	var nested []NestedCmd
-	tw := ShellWord{Inspectable: true}
-	if i < n && (s[i] == '"' || s[i] == '\'') {
-		tw.StartsQuote = true
-	}
-	for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != ';' && s[i] != '|' {
-		if s[i] == '"' {
-			tw.Quoted = true
-			end, dec, subNested, insp, dyn, pexp, closed := scanPSDoubleQuoted(s, i)
-			b.WriteString(dec)
-			if !insp || !closed {
-				tw.Inspectable = false
-			}
-			if dyn {
-				tw.HasDynSubst = true
-			}
-			if pexp {
-				tw.HasParamExp = true
-			}
-			if len(subNested) > 0 {
-				nested = append(nested, subNested...)
-			}
-			i = end
-			continue
-		}
-		if s[i] == '\'' {
-			tw.Quoted = true
-			end, dec, closed := scanPSSingleQuoted(s, i)
-			b.WriteString(dec)
-			if !closed {
-				tw.Inspectable = false
-			}
-			i = end
-			continue
-		}
-		if s[i] == '`' && i+1 < n {
-			b.WriteByte(s[i+1])
-			i += 2
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	tw.Raw = s[targetStart:i]
-	tw.Value = b.String()
-	sr.Target = tw
-
-	if fd == "2" {
-		sr.IsStderr = true
-	} else if op == ">" || op == ">>" {
-		sr.IsStdout = true
-	}
-	return sr, nested, i, true
 }
 
 func parsePSHashtableEntries(inner string) ([]string, bool) {
 	if strings.TrimSpace(inner) == "" {
 		return nil, true
 	}
-	rawEntries, _ := splitPSStatements(inner)
+	sc := psScanner{s: inner}
 	var values []string
-	for _, rawEntry := range rawEntries {
-		entry := strings.TrimSpace(rawEntry)
+	for _, raw := range sc.splitStatements() {
+		entry := strings.TrimSpace(raw)
 		if entry == "" || strings.HasPrefix(entry, "#") {
 			continue
 		}
-		eqIdx := -1
-		keyWasQuoted := false
-		keyRaw := ""
-		switch entry[0] {
-		case '\'':
-			endQ, dec, closed := scanPSSingleQuoted(entry, 0)
-			if !closed {
-				return nil, false
+		var keyRaw string
+		var eqIdx int
+		keyQuoted := entry[0] == '\'' || entry[0] == '"'
+		if keyQuoted {
+			ks := psScanner{s: entry}
+			if entry[0] == '\'' {
+				var closed bool
+				keyRaw, closed = ks.readSglQuote()
+				if !closed {
+					return nil, false
+				}
+			} else {
+				keyRaw, _, _, _, _ = ks.readDblQuote()
+				if ks.err != "" {
+					return nil, false
+				}
 			}
-			keyWasQuoted = true
-			keyRaw = dec
-			rest := entry[endQ:]
+			rest := entry[ks.i:]
 			loc := psHashEqRE.FindStringIndex(rest)
 			if loc == nil || (loc[1] < len(rest) && rest[loc[1]] == '=') {
 				return nil, false
 			}
-			eqIdx = endQ + loc[1]
-		case '"':
-			endQ, dec, _, _, _, _, closed := scanPSDoubleQuoted(entry, 0)
-			if !closed {
-				return nil, false
-			}
-			keyWasQuoted = true
-			keyRaw = dec
-			rest := entry[endQ:]
-			loc := psHashEqRE.FindStringIndex(rest)
-			if loc == nil || (loc[1] < len(rest) && rest[loc[1]] == '=') {
-				return nil, false
-			}
-			eqIdx = endQ + loc[1]
-		default:
+			eqIdx = ks.i + loc[1]
+		} else {
 			m := psHashBareKeyRE.FindStringSubmatchIndex(entry)
 			if m == nil || (m[1] < len(entry) && entry[m[1]] == '=') {
 				return nil, false
 			}
-			keyRaw = entry[m[2]:m[3]]
-			eqIdx = m[1]
+			keyRaw, eqIdx = entry[m[2]:m[3]], m[1]
 		}
 		rhs := strings.TrimSpace(entry[eqIdx:])
-		if rhs == "" {
-			return nil, false
-		}
-		if !keyWasQuoted &&
-			psHashDumpVerbRE.MatchString(keyRaw) &&
-			!psHashValLeadRE.MatchString(rhs) &&
-			!psHashKwLeadRE.MatchString(rhs) &&
-			!psHashCmdletLeadRE.MatchString(rhs) {
+		if rhs == "" || (!keyQuoted && psHashDumpVerbRE.MatchString(keyRaw) &&
+			!psHashValLeadRE.MatchString(rhs) && !psHashKwLeadRE.MatchString(rhs) && !psHashCmdletLeadRE.MatchString(rhs)) {
 			return nil, false
 		}
 		values = append(values, rhs)
