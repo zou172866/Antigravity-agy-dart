@@ -1,6 +1,10 @@
 import type {
   HandoffBriefDTO,
   LocalizedTextDTO,
+  PromptAnchors,
+  PromptArtifact,
+  PromptCheck,
+  PromptSource,
   UILocale,
   UnresolvedFailure,
   VerificationSlot,
@@ -16,45 +20,10 @@ export interface HandoffGreetingPref {
   custom: string;
 }
 
-export interface SemanticPromptArtifact {
-  name: string;
-  path: string;
-}
-
-export interface SemanticPromptCheck {
-  kind: string;
-  command?: string;
-  firstErrorLine?: string;
-  summary?: string;
-  sourceId?: string;
-}
-
-export interface SemanticPromptSource {
-  id: string;
-  label: string;
-}
-
-export interface SemanticPromptAnchors {
-  confirmed: boolean;
-  conversationId?: string;
-  sessionId?: string;
-  workspace?: string;
-  branch?: string;
-  sampledAt?: string;
-  gitHeadStatus?: string;
-  gitHead?: string;
-  gitDirtyEntries?: number | null;
-  artifacts?: SemanticPromptArtifact[];
-  nextTasks?: string[];
-  modifiedFiles?: string[];
-  modifiedFileCount?: number | null;
-  failingChecks?: SemanticPromptCheck[];
-  passingChecks?: SemanticPromptCheck[];
-  recentSources?: SemanticPromptSource[];
-  stallSummary?: string;
-  resumeSameWindow?: string;
-  resumeCrossWindow?: string;
-}
+export type SemanticPromptArtifact = PromptArtifact;
+export type SemanticPromptCheck = PromptCheck;
+export type SemanticPromptSource = PromptSource;
+export type SemanticPromptAnchors = PromptAnchors;
 
 export interface SemanticPromptInput {
   confirmedConversation: boolean;
