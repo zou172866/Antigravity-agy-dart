@@ -1015,7 +1015,16 @@ export async function runDoctor(targetDir, { json = false, showStarHint = true, 
   try {
     const fastCheck = await verifyMcpServer(path.join(targetDir, "fast", "mcp-server.mjs"), doctorChildEnv);
     const ctxCheck = await verifyMcpServer(path.join(targetDir, "context", "server.js"), doctorChildEnv);
-    const hookCheck = await verifySessionStart(path.join(targetDir, "hooks", "session-start.mjs"), targetDir, tmpDb, {
+    const sampleDir = path.join(tmpDir, "sample-workspace");
+    const sampleSrcDir = path.join(sampleDir, "src");
+    await fs.mkdir(sampleSrcDir, { recursive: true });
+    await Promise.all([
+      fs.writeFile(path.join(sampleDir, "package.json"), '{"name":"doctor-sample","scripts":{"test":"echo ok"}}\n'),
+      fs.writeFile(path.join(sampleSrcDir, "util.js"), "export const ok = true;\n"),
+      fs.writeFile(path.join(sampleSrcDir, "a.js"), 'import { ok } from "./util.js";\nexport const a = ok;\n'),
+      fs.writeFile(path.join(sampleSrcDir, "b.js"), 'import { ok } from "./util.js";\nexport const b = ok;\n')
+    ]);
+    const hookCheck = await verifySessionStart(path.join(targetDir, "hooks", "session-start.mjs"), sampleDir, tmpDb, {
       hooksJsonPath: path.join(targetDir, "hooks.json"),
       foreignCwd: tmpDir,
       extraEnv: { AGY_DART_DISABLE_COMPILE_CACHE: "1" }
