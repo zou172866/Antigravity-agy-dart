@@ -104,7 +104,7 @@ func (postToolUseHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[PostTo
 	}
 
 	if toolNeedsVerificationCheck(c.Tool) && c.Result != nil {
-		recordToolVerificationWithRuntime(rt, db, c, bare)
+		recordToolVerification(db, c, bare)
 	}
 
 	if c.ID.Direct != "" && c.ID.Direct != "default" && rt.Config.StallWatchdog {
@@ -168,10 +168,6 @@ func claimToolSavings(q store.Q, c Call, tool string, args map[string]any, now i
 }
 
 func recordToolVerification(db *store.DB, c Call, bare string) {
-	recordToolVerificationWithRuntime(nil, db, c, bare)
-}
-
-func recordToolVerificationWithRuntime(rt *Runtime, db *store.DB, c Call, bare string) {
 	passed := !c.Result.IsError
 	if c.Result.ExitCode != nil {
 		passed = *c.Result.ExitCode == 0
@@ -205,6 +201,7 @@ func recordToolVerificationWithRuntime(rt *Runtime, db *store.DB, c Call, bare s
 	var missingDetails bool
 	var missingFailureCount int
 	var failureExcerpt string
+	trimmed := strings.TrimSpace(c.Result.Output)
 	isRunChecks := bare == "run_checks" || strings.HasSuffix(bare, "_run_checks") || isWrappedMCPTool(c.Tool, "run_checks")
 	isApplyEdits := bare == "apply_edits" || strings.HasSuffix(bare, "_apply_edits") || isWrappedMCPTool(c.Tool, "apply_edits")
 	if isRunChecks {
@@ -220,30 +217,26 @@ func recordToolVerificationWithRuntime(rt *Runtime, db *store.DB, c Call, bare s
 		timeoutCount := 0
 		skippedCount := 0
 		hasChecksHeader := false
-		headerOnly := !strings.ContainsAny(strings.TrimSpace(c.Result.Output), "\r\n")
+		headerOnly := !strings.ContainsAny(trimmed, "\r\n")
 		headerPassedCnt := 0
 		headerTotalCnt := 0
 		headerFailedCnt := 0
 		if c.Result.Output != "" {
-			if m := runChecksHeaderRE.FindStringSubmatch(strings.TrimSpace(c.Result.Output)); len(m) == 4 {
+			if m := runChecksHeaderRE.FindStringSubmatch(trimmed); len(m) == 4 {
 				hasChecksHeader = true
 				if pc, err := strconv.Atoi(m[1]); err == nil {
 					headerPassedCnt = pc
 				}
 				if tot, err := strconv.Atoi(m[2]); err == nil {
 					headerTotalCnt = tot
-					if tot > batchTotalCount {
-						batchTotalCount = tot
-					}
+					batchTotalCount = max(batchTotalCount, tot)
 				}
 				if m[3] != "" {
 					if fc, err := strconv.Atoi(m[3]); err == nil {
 						headerFailedCnt = fc
 					}
 				}
-				if diff := headerTotalCnt - headerPassedCnt; diff > headerFailedCnt {
-					headerFailedCnt = diff
-				}
+				headerFailedCnt = max(headerFailedCnt, headerTotalCnt-headerPassedCnt)
 				if headerFailedCnt > 0 {
 					passed = false
 					outcome = "fail"
@@ -386,18 +379,12 @@ func recordToolVerificationWithRuntime(rt *Runtime, db *store.DB, c Call, bare s
 		cmdStr = bare
 	}
 	summary := outcome
-	if c.Result.Output != "" {
-		lines := strings.Split(strings.TrimSpace(c.Result.Output), "\n")
-		if len(lines) > 0 {
-			first := strings.TrimSpace(lines[0])
-			if isRunChecks && strings.HasPrefix(first, "Checks:") {
-				summary = first
-			} else {
-				last := strings.TrimSpace(lines[len(lines)-1])
-				if last != "" {
-					summary = last
-				}
-			}
+	if trimmed != "" {
+		if isRunChecks && strings.HasPrefix(trimmed, "Checks:") {
+			first, _, _ := strings.Cut(trimmed, "\n")
+			summary = strings.TrimSpace(first)
+		} else {
+			summary = strings.TrimSpace(trimmed[strings.LastIndexByte(trimmed, '\n')+1:])
 		}
 	}
 	ruleID := ""
@@ -701,16 +688,4 @@ func cleanHookPath(raw string) string {
 		}
 	}
 	return strings.TrimSpace(p)
-}
-
-func extractRunCommandLine(args map[string]any) string {
-	if args == nil {
-		return ""
-	}
-	for _, k := range []string{"CommandLine", "commandLine", "command", "cmd"} {
-		if s, ok := args[k].(string); ok && strings.TrimSpace(s) != "" {
-			return s
-		}
-	}
-	return ""
 }
