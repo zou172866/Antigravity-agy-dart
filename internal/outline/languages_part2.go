@@ -687,7 +687,7 @@ func parseHTMLAttrs(attrText string) (attrs map[string]string, vueSlot string) {
 						i++
 					}
 				} else if ch == '{' {
-					eb := findMatchingBrace(attrText, i, 2000)
+					eb := findMatchingBrace(attrText, i)
 					if eb >= 0 {
 						val = attrText[i : eb+1]
 						i = eb + 1
@@ -714,20 +714,17 @@ func parseHTMLAttrs(attrText string) (attrs map[string]string, vueSlot string) {
 	return attrs, vueSlot
 }
 
-func findMatchingBrace(text string, start, maxLookahead int) int {
-	lim := min(len(text), start+maxLookahead)
+const templateLookahead = 2000
+
+func findMatchingBrace(text string, start int) int {
+	lim := min(len(text), start+templateLookahead)
 	depth := 0
 	var q byte
-	esc := false
 	for i := start; i < lim; i++ {
 		ch := text[i]
-		if esc {
-			esc = false
-			continue
-		}
 		if q != 0 {
 			if ch == '\\' {
-				esc = true
+				i++ // skip the escaped byte
 			} else if ch == q {
 				q = 0
 			}
@@ -747,19 +744,14 @@ func findMatchingBrace(text string, start, maxLookahead int) int {
 	return -1
 }
 
-func findClosingMustache(text string, start, maxLookahead int) int {
-	lim := min(len(text), start+maxLookahead)
+func findClosingMustache(text string, start int) int {
+	lim := min(len(text), start+templateLookahead)
 	var q byte
-	esc := false
 	for i := start + 2; i+1 < lim; i++ {
 		ch := text[i]
-		if esc {
-			esc = false
-			continue
-		}
 		if q != 0 {
 			if ch == '\\' {
-				esc = true
+				i++ // skip the escaped byte
 			} else if ch == q {
 				q = 0
 			}
@@ -1021,7 +1013,7 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		if mode == "svelte" && !noCloseBrace {
 			if relBr := strings.IndexByte(text[i:lt], '{'); relBr >= 0 {
 				bp := i + relBr
-				if endBr := findMatchingBrace(text, bp, 2000); endBr >= 0 {
+				if endBr := findMatchingBrace(text, bp); endBr >= 0 {
 					i = endBr + 1
 					continue
 				}
@@ -1035,7 +1027,7 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		} else if mode == "vue" && !noCloseMustache {
 			if relM := strings.Index(text[i:lt], "{{"); relM >= 0 {
 				mp := i + relM
-				if endM := findClosingMustache(text, mp, 2000); endM >= 0 {
+				if endM := findClosingMustache(text, mp); endM >= 0 {
 					i = endM + 2
 					continue
 				}
