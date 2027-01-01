@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"agy-dart/internal/proc"
+	"agy-dart/internal/utf8cap"
 )
 
 const (
@@ -631,10 +632,7 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 					if reason == "" {
 						reason = "auth_preflight_failed"
 					}
-					if len(reason) > 100 {
-						reason = reason[:100]
-					}
-					f.lastError = reason
+					f.lastError = utf8cap.Truncate(reason, 100)
 				}
 				f.stale = hasActivePoolBucket(f.gemini)
 				snap := f.buildSnapshotLocked()
@@ -727,9 +725,7 @@ func (f *Fetcher) executeOnce(ctx context.Context, isManual bool, gen uint64) (S
 			} else {
 				f.lastError = "fetch_failed"
 			}
-			if len(f.lastError) > 100 {
-				f.lastError = f.lastError[:100]
-			}
+			f.lastError = utf8cap.Truncate(f.lastError, 100)
 		}
 		f.stale = hasActivePoolBucket(f.gemini)
 	}
@@ -858,10 +854,7 @@ func ParseUsageOutput(rawStdout string, now time.Time) ParseResult {
 	}
 
 	if env.Status != "" && env.Status != "SUCCESS" {
-		errText := strings.TrimSpace(env.Error)
-		if len(errText) > 120 {
-			errText = errText[:120]
-		}
+		errText := utf8cap.Truncate(strings.TrimSpace(env.Error), 120)
 		if IsAuthRequiredQuotaError(env.Error) {
 			return ParseResult{Status: "unavailable", Reason: "auth_required", AuthRequired: true, Error: errText}
 		}
@@ -1054,10 +1047,7 @@ func isUsableFile(p string) bool {
 }
 
 func classifyPlainTextUsageError(text string) ParseResult {
-	errText := text
-	if len(errText) > 120 {
-		errText = errText[:120]
-	}
+	errText := utf8cap.Truncate(text, 120)
 	if IsAuthRequiredQuotaError(text) {
 		return ParseResult{Status: "unavailable", Reason: "auth_required", AuthRequired: true, Error: errText}
 	}
