@@ -157,12 +157,7 @@ func ExtractBag(raw map[string]any) Bag {
 				b.HasSubagentSpec = true
 			}
 		}
-		if d, ok := parseDepth(bag["nestingDepth"]); ok && d > b.NestingDepth {
-			b.NestingDepth = d
-		}
-		if d, ok := parseDepth(bag["nesting_depth"]); ok && d > b.NestingDepth {
-			b.NestingDepth = d
-		}
+		b.NestingDepth = max(b.NestingDepth, parseDepth(bag["nestingDepth"]), parseDepth(bag["nesting_depth"]))
 		for _, k := range candidateKeys {
 			if s, ok := bag[k].(string); ok && strings.TrimSpace(s) != "" {
 				b.RoleCandidates = append(b.RoleCandidates, strings.TrimSpace(s))
@@ -180,15 +175,15 @@ func Classify(b Bag) Identity {
 	parent := SanitizeConvID(firstNonEmpty(b.ParentConversationID, b.ParentSessionID, b.EnvParentConvID))
 	rawRoot := SanitizeConvID(firstNonEmpty(b.RootConversationID, b.EnvRootConvID))
 
-	explicitSubagent := isExplicitSubagent(b, direct, parent)
+	fork := direct != "" && rawRoot != "" && rawRoot != direct
 
 	var role Role
 	switch {
-	case explicitSubagent:
+	case isExplicitSubagent(b, direct, parent):
 		role = Subagent
-	case b.IsBattleMode && direct != "" && rawRoot != "" && rawRoot != direct:
+	case fork && b.IsBattleMode:
 		role = BattleBranch
-	case !b.IsBattleMode && direct != "" && rawRoot != "" && rawRoot != direct:
+	case fork:
 		role = Subagent
 	default:
 		role = Primary
@@ -309,20 +304,20 @@ func anyTruthyFlag(m map[string]any, keys ...string) bool {
 	return false
 }
 
-func parseDepth(v any) (int, bool) {
+func parseDepth(v any) int {
 	switch tv := v.(type) {
 	case int:
-		return tv, true
+		return tv
 	case int64:
-		return int(tv), true
+		return int(tv)
 	case float64:
 		if !math.IsNaN(tv) && !math.IsInf(tv, 0) {
-			return int(tv), true
+			return int(tv)
 		}
 	case string:
 		if n, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil {
-			return n, true
+			return n
 		}
 	}
-	return 0, false
+	return 0
 }
