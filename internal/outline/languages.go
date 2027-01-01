@@ -1040,6 +1040,10 @@ func extractProto(lines []string) []Symbol {
 }
 
 func scanCBraces(line string, inBlockComment *bool) (openB, closeB int) {
+	return scanBraces(line, inBlockComment, true)
+}
+
+func scanBraces(line string, inBlockComment *bool, allowLineComment bool) (openB, closeB int) {
 	var q byte
 	for j := 0; j < len(line); j++ {
 		ch := line[j]
@@ -1064,7 +1068,7 @@ func scanCBraces(line string, inBlockComment *bool) (openB, closeB int) {
 			}
 			continue
 		}
-		if ch == '/' && nxt == '/' {
+		if allowLineComment && ch == '/' && nxt == '/' {
 			break
 		}
 		if ch == '/' && nxt == '*' {

@@ -145,6 +145,8 @@ verify_health() {
   flex-direction: $dir;
 }
 
+.banner { background: url(https://example.com/bg.png); }
+
 @media (min-width: 768px) {
   .container {
     width: 720px;
@@ -235,7 +237,7 @@ public final class UserStore: StoreProtocol {
 			src: `@implementation App
 - (void)load:(NSString *)key
       options:(NSDictionary *)opts {
-    [self fetch:key];
+    [self fetch:key]; // /*
 }
 @end
 int helper() { return 1; }
