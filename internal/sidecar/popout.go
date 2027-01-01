@@ -426,48 +426,46 @@ func bool01(v bool) string {
 	return "0"
 }
 
+func applyPopoutPrefOverrides(st PopoutStatus, req PopoutRequest) PopoutStatus {
+	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
+		st.Theme = t
+	}
+	if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
+		st.Palette = p
+	}
+	if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
+		st.Lang = l
+	}
+	if req.AlwaysOnTop != nil {
+		st.AlwaysOnTop = *req.AlwaysOnTop
+	}
+	if req.FocusOnly != nil {
+		st.HostOnly = *req.FocusOnly
+	}
+	return st
+}
+
 // buildWindowsIslandEnv produces the exact environment contract read by internal/islandwin/config.go.
 // Tokens and API base URLs are passed strictly via process environment, never CLI argv.
 func buildWindowsIslandEnv(baseURL, token string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
-	theme := st.Theme
-	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
-		theme = t
-	}
-	palette := st.Palette
-	if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
-		palette = p
-	}
-	lang := st.Lang
-	if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
-		lang = l
-	}
-	pin := st.AlwaysOnTop
-	if req.AlwaysOnTop != nil {
-		pin = *req.AlwaysOnTop
-	}
-	showQuota := st.ShowQuota
+	st = applyPopoutPrefOverrides(st, req)
 	if req.ShowQuota != nil {
-		showQuota = *req.ShowQuota
+		st.ShowQuota = *req.ShowQuota
 	}
-	hostOnly := st.HostOnly
-	if req.FocusOnly != nil {
-		hostOnly = *req.FocusOnly
-	}
-	autoLaunch := st.AutoLaunch
 	if req.AutoLaunch != nil {
-		autoLaunch = *req.AutoLaunch
+		st.AutoLaunch = *req.AutoLaunch
 	}
 
 	env := []string{
 		"AGY_DART_ISLAND_API_BASE=" + strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		"AGY_DART_ISLAND_TOKEN=" + token,
-		"AGY_DART_ISLAND_THEME=" + theme,
-		"AGY_DART_ISLAND_PALETTE=" + palette,
-		"AGY_DART_ISLAND_LANG=" + lang,
-		"AGY_DART_ISLAND_PIN=" + bool01(pin),
-		"AGY_DART_ISLAND_SHOW_QUOTA=" + bool01(showQuota),
-		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(hostOnly),
-		"AGY_DART_ISLAND_AUTO_LAUNCH=" + bool01(autoLaunch),
+		"AGY_DART_ISLAND_THEME=" + st.Theme,
+		"AGY_DART_ISLAND_PALETTE=" + st.Palette,
+		"AGY_DART_ISLAND_LANG=" + st.Lang,
+		"AGY_DART_ISLAND_PIN=" + bool01(st.AlwaysOnTop),
+		"AGY_DART_ISLAND_SHOW_QUOTA=" + bool01(st.ShowQuota),
+		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(st.HostOnly),
+		"AGY_DART_ISLAND_AUTO_LAUNCH=" + bool01(st.AutoLaunch),
 	}
 	if parentPID > 1 {
 		env = append(env, "AGY_DART_ISLAND_PARENT_PID="+strconv.Itoa(parentPID))
@@ -481,45 +479,26 @@ func buildWindowsIslandEnv(baseURL, token string, st PopoutStatus, req PopoutReq
 // <meta name="agy-dart-token"> into HTML, and ?token= would make api-client.ts misclassify
 // the island as sidecar-app (skipping SSE and sending dual auth headers).
 func buildMacOSIslandEnv(baseURL string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
-	theme := st.Theme
-	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
-		theme = t
-	}
-	palette := st.Palette
-	if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
-		palette = p
-	}
-	lang := st.Lang
-	if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
-		lang = l
-	}
-	pin := st.AlwaysOnTop
-	if req.AlwaysOnTop != nil {
-		pin = *req.AlwaysOnTop
-	}
-	hostOnly := st.HostOnly
-	if req.FocusOnly != nil {
-		hostOnly = *req.FocusOnly
-	}
+	st = applyPopoutPrefOverrides(st, req)
 
 	q := url.Values{}
 	q.Set("popout", "1")
 	q.Set("frameless", "1")
-	if theme != "" {
-		q.Set("theme", theme)
+	if st.Theme != "" {
+		q.Set("theme", st.Theme)
 	}
-	if palette != "" {
-		q.Set("palette", palette)
+	if st.Palette != "" {
+		q.Set("palette", st.Palette)
 	}
-	if lang != "" {
-		q.Set("lang", lang)
+	if st.Lang != "" {
+		q.Set("lang", st.Lang)
 	}
 	islandURL := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/?" + q.Encode()
 
 	env := []string{
 		"AGY_DART_ISLAND_URL=" + islandURL,
-		"AGY_DART_ISLAND_PIN=" + bool01(pin),
-		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(hostOnly),
+		"AGY_DART_ISLAND_PIN=" + bool01(st.AlwaysOnTop),
+		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(st.HostOnly),
 	}
 	if parentPID > 1 {
 		env = append(env, "AGY_DART_ISLAND_PARENT_PID="+strconv.Itoa(parentPID))
