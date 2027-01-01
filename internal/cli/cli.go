@@ -219,6 +219,28 @@ type Command struct {
 	RawArgs     []string
 }
 
+var fastToolRoles = map[string]Role{
+	"search": RoleSearch,
+	"slice":  RoleSlice,
+	"edit":   RoleEdit,
+	"check":  RoleCheck,
+}
+
+var simpleStringFlags = map[string]func(*Command, string){
+	"--target":       func(c *Command, v string) { c.Target = v },
+	"--profile":      func(c *Command, v string) { c.Profile = v },
+	"--state-dir":    func(c *Command, v string) { c.StateDir = v },
+	"--state-key":    func(c *Command, v string) { c.StateKey = v },
+	"--idle-timeout": func(c *Command, v string) { c.IdleTimeout = v },
+	"--mode":         func(c *Command, v string) { c.Mode = v },
+	"--tool-loading": func(c *Command, v string) { c.ToolLoading = v },
+	"--rule":         func(c *Command, v string) { c.Rule = v },
+	"--b64":          func(c *Command, v string) { c.B64 = v },
+	"--orig-b64":     func(c *Command, v string) { c.OrigB64 = v },
+	"--session":      func(c *Command, v string) { c.Session = v },
+	"--note":         func(c *Command, v string) { c.Note = v },
+}
+
 func Parse(args []string) (Command, error) {
 	if len(args) == 0 {
 		return Command{Role: RoleUnknown}, fmt.Errorf("missing command")
@@ -270,30 +292,10 @@ func Parse(args []string) (Command, error) {
 		// a newer launcher never keeps an older island from starting.
 		cmd.Role = RoleIsland
 		return cmd, nil
-	case "search":
-		cmd.Role = RoleSearch
-		if err := parseFastToolCLI(&cmd, rest); err != nil {
-			return cmd, err
-		}
-		return cmd, nil
-	case "slice":
-		cmd.Role = RoleSlice
-		if err := parseFastToolCLI(&cmd, rest); err != nil {
-			return cmd, err
-		}
-		return cmd, nil
-	case "edit":
-		cmd.Role = RoleEdit
-		if err := parseFastToolCLI(&cmd, rest); err != nil {
-			return cmd, err
-		}
-		return cmd, nil
-	case "check":
-		cmd.Role = RoleCheck
-		if err := parseFastToolCLI(&cmd, rest); err != nil {
-			return cmd, err
-		}
-		return cmd, nil
+	case "search", "slice", "edit", "check":
+		cmd.Role = fastToolRoles[sub]
+		err := parseFastToolCLI(&cmd, rest)
+		return cmd, err
 	case "compare", "session":
 		return cmd, fmt.Errorf("%s requires the v1.22.17 benchmark CLI; use benchmark cache for the Go cache report", sub)
 	case "memory":
@@ -355,18 +357,6 @@ func Parse(args []string) (Command, error) {
 			cmd.Pin = true
 		case "--browser":
 			cmd.Browser = true
-		case "--target":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.Target = v
-		case "--profile":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.Profile = v
 		case "--tools":
 			v, err := nextVal()
 			if err != nil {
@@ -405,24 +395,6 @@ func Parse(args []string) (Command, error) {
 			cmd.NoSyncHosts = true
 		case "--direct":
 			cmd.Direct = true
-		case "--state-dir":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.StateDir = v
-		case "--state-key":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.StateKey = v
-		case "--idle-timeout":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.IdleTimeout = v
 		case "--mcp-topology":
 			v, err := nextVal()
 			if err != nil {
@@ -448,18 +420,6 @@ func Parse(args []string) (Command, error) {
 			cmd.MCPOnly = true
 		case "--json":
 			cmd.JSON = true
-		case "--mode":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.Mode = v
-		case "--tool-loading":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.ToolLoading = v
 		case "--project":
 			cmd.Project = true
 		case "--purge":
@@ -616,38 +576,16 @@ func Parse(args []string) (Command, error) {
 				return cmd, fmt.Errorf("invalid --recent %q", v)
 			}
 			cmd.Recent = n
-		case "--rule":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.Rule = v
-		case "--b64":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.B64 = v
-		case "--orig-b64":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.OrigB64 = v
-		case "--session":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.Session = v
-		case "--note":
-			v, err := nextVal()
-			if err != nil {
-				return cmd, err
-			}
-			cmd.Note = v
 		default:
-			return cmd, fmt.Errorf("unknown flag %q", name)
+			set, ok := simpleStringFlags[name]
+			if !ok {
+				return cmd, fmt.Errorf("unknown flag %q", name)
+			}
+			v, err := nextVal()
+			if err != nil {
+				return cmd, err
+			}
+			set(&cmd, v)
 		}
 	}
 
