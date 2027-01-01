@@ -48,7 +48,7 @@ Run both checks when a diff touches any of these. Sync commit: `fca1bb8`
 
 `internal/store/schema.go` upgrades legacy events. A Go overlay drops `output_bytes` in a disposable database, inserts a row, verifies that `probeFastPath` rejects the schema and calls `ensureSchema`. The row must survive with NULL output. `internal/store/maintenance.go` deletes stale events by UTC and parsed timestamps. The driver also runs the existing accounting and offset timestamp tests. The DB partition models a potential mirror and one old and one fresh offset event.
 
-Warm `runBatchSearch` calls `Sync` before cache lookup. Cold `WaitBrief` has a 350 ms budget when a snapshot exists. On a miss the caller captures the revision, schedules `EnsureAsync` and uses cold search. The DB mirror remains a design check. Production reads SQLite directly.
+Warm `runBatchSearch` calls `Sync` before cache lookup. On a miss the caller captures the revision, calls `WaitBrief` with a 350 ms budget (which starts the async build flight), and uses cold search if it returns nil. The DB mirror remains a design check. Production reads SQLite directly.
 
 ## Run the checks
 
@@ -133,7 +133,7 @@ Never weaken a property, drop a mutant or add a wait between the write and the q
 
 ## Scope and limits
 
-- `SnapshotPool` bounds one saved generation, one reload, one abstract payload with two text IDs and one binary exclusion, up to two offline changes and three total changes. It abstracts successful atomic replacement, one possible corruption and a single consumer. A failed rebuild may return nil. Incremental reads distinguish ignored, missing, nonregular, oversized, invalid-parent, binary and text inputs. It omits short writes, timer scheduling, pruning, rename retries, compression internals, manual `Pool.Put`, and process crashes. After publication the model checks a warm rule change and sync. The checker uses an isolated pool and a five-second test budget to observe reload without a second sync.
+- `SnapshotPool` bounds one saved generation, one reload, one abstract payload with two text IDs and one binary exclusion, up to two offline changes and three total changes. It abstracts successful atomic replacement, one possible corruption and a single consumer. A failed rebuild may return nil. Incremental reads distinguish ignored, missing, nonregular, oversized, invalid-parent, binary and text inputs. It omits short writes, timer scheduling, pruning, rename retries, compression internals, and process crashes. After publication the model checks a warm rule change and sync. The checker uses an isolated pool and a five-second test budget to observe reload without a second sync.
 - Bounds: 2 files, at most 2 writes (4 in the deep run), 1 overflow (2 in the deep run), 2 database commits, 1 `Pool` eviction (`IndexCoherenceCache.cfg`), one query and one `apply_edits` in flight. Passing covers these bounds, not every size.
 - A content version stands for any change: create, edit, delete. Rule changes are abstract visibility changes. The model omits pattern precedence, renames, directory moves and symlinks.
 - The barrier design assumes dropped events signal overflow. Model `stealth` means the entire observed signature is unchanged. The driver’s `--stealth` restores mtime and retains length, so an advancing Windows, Linux or Darwin change time still exposes the edit. Skipped binaries, missing change times and filesystems that reuse the full signature remain outside this guarantee.

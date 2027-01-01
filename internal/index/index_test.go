@@ -172,7 +172,9 @@ func TestPoolInvalidateQueuedDuringInflightBuild(t *testing.T) {
 		}
 	}
 	root := absPath(t, dir)
-	pool.Warm(root)
+	if ws := pool.WaitBrief(root, 0); ws != nil {
+		t.Fatalf("expected nil workspace from WaitBrief(0) on empty pool, got %v", ws)
+	}
 	created := absPath(t, filepath.Join(dir, "created_mid_build.js"))
 	if err := os.WriteFile(string(created), []byte("export const MidBuildSentinelToken = 777;\n"), 0o644); err != nil {
 		t.Fatal(err)
