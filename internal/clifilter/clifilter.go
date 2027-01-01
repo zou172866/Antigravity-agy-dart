@@ -49,36 +49,32 @@ func encodePayload(s string) string {
 	return "b:" + base64.RawURLEncoding.EncodeToString([]byte(s))
 }
 
-func decodePayload(encoded string) (string, error) {
+// Missing and malformed payloads both mean absent. Never use a partial decode.
+func decodePayload(encoded string) string {
 	if encoded == "" {
-		return "", nil
+		return ""
 	}
-	if strings.HasPrefix(encoded, "b:") {
-		raw := strings.TrimPrefix(encoded, "b:")
-		b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
+	var b []byte
+	var err error
+	if raw, ok := strings.CutPrefix(encoded, "b:"); ok {
+		b, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
 		if err != nil {
 			b, err = base64.URLEncoding.DecodeString(raw)
-			if err != nil {
-				return "", err
-			}
 		}
-		return string(b), nil
-	}
-	b, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(encoded, "="))
+	} else {
+		b, err = base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
-			return "", err
+			b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(encoded, "="))
 		}
 	}
-	return string(b), nil
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 func (i Invocation) Argv(bin string) []string {
-	rule := i.Rule
-	if rule == "" {
-		rule = "generic"
-	}
+	rule := orDefault(i.Rule, "generic")
 	args := []string{bin, "cli-filter", "--rule", rule, "--b64", encodePayload(i.Command)}
 	if i.Original != "" && i.Original != i.Command {
 		args = append(args, "--orig-b64", encodePayload(i.Original))
@@ -94,58 +90,32 @@ func (i Invocation) Argv(bin string) []string {
 
 func ParseArgv(args []string) (Invocation, error) {
 	var inv Invocation
-	start := 0
-	if len(args) > 0 && args[0] == "cli-filter" {
-		start = 1
-	}
-
 	var cmdB64, origB64, sessB64, noteB64 string
-	for i := start; i < len(args); i++ {
-		if i+1 >= len(args) {
-			continue
-		}
+	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
 		case "--rule":
 			inv.Rule = args[i+1]
-			i++
 		case "--b64":
 			cmdB64 = args[i+1]
-			i++
 		case "--orig-b64":
 			origB64 = args[i+1]
-			i++
 		case "--session":
 			sessB64 = args[i+1]
-			i++
 		case "--note":
 			noteB64 = args[i+1]
-			i++
+		default:
+			continue
 		}
+		i++
 	}
 
-	var err error
-	inv.Command, err = decodePayload(cmdB64)
-	if err != nil || inv.Command == "" {
+	inv.Command = decodePayload(cmdB64)
+	if inv.Command == "" {
 		return Invocation{}, ErrMissingCommand
 	}
-	if origB64 != "" {
-		if orig, decErr := decodePayload(origB64); decErr == nil && orig != "" {
-			inv.Original = orig
-		}
-	}
-	if inv.Original == "" {
-		inv.Original = inv.Command
-	}
-	if sessB64 != "" {
-		if sess, decErr := decodePayload(sessB64); decErr == nil && sess != "" {
-			inv.Session = identity.SessionID(sess)
-		}
-	}
-	if noteB64 != "" {
-		if note, decErr := decodePayload(noteB64); decErr == nil {
-			inv.Note = note
-		}
-	}
+	inv.Original = orDefault(decodePayload(origB64), inv.Command)
+	inv.Session = identity.SessionID(decodePayload(sessB64))
+	inv.Note = decodePayload(noteB64)
 	return inv, nil
 }
 
