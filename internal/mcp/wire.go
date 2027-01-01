@@ -9,7 +9,7 @@ import (
 	"agy-dart/internal/utf8cap"
 )
 
-const DefaultWireCap = 8800
+const DefaultWireCap = utf8cap.MaxWireBytes
 
 type Profile uint8
 

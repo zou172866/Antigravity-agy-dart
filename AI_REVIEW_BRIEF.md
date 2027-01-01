@@ -27,7 +27,7 @@
 
 - **单一二进制入口（`cmd/agy-dart/main.go`）**：通过子命令分发至 `hook`、`cli-filter`、`mcp`（`fast` / `context` / `unified`）、`sidecar` / `dashboard`、`popout`、`island`、`install` / `uninstall` / `doctor` / `status` / `mode` / `tool-loading`、`outline`、`search`、`slice`、`edit`、`check`、`swarm-brief`、`mcp-config`、`audit`（`cache` / `quota` / `memory` / `prefix-budget` / `harness` / `prompt` / `retro`）、`benchmark`（`cache`）、`version`。
 - **内嵌静态资源（`embed.go`）**：将 `sidecars/dashboard/index.html`、`sidecars/dashboard/ui/*`、`popout-island-mac.js`、`context/ui/diagnostics.html`、`skills/`、`rules/`、`dsh/plugin.mjs`、`plugin.json` 直接打包进 Go 二进制。
-- **独立伴侣与可选原生组件**：Windows 纯 Go 软件 Direct2D 灵动岛（`internal/islandwin/`，由 Sidecar 以 `agy-dart island` 子进程启动，支持 `amd64` 与 `arm64`，零下载）、macOS JXA AppKit/WKWebView 灵动岛（`sidecars/dashboard/popout-island-mac.js`），以及可选的 Windows C hook 快速前端（`native/hook-fast-win/`，由 `build.ps1` 构建，当前未纳入 CI，缺失时自动走 Go 主二进制）。
+- **独立伴侣与可选原生组件**：Windows 纯 Go 软件 Direct2D 灵动岛（`internal/islandwin/`，由 Sidecar 以 `agy-dart island` 子进程启动，支持 `amd64` 与 `arm64`，零下载）、macOS JXA AppKit/WKWebView 灵动岛（`sidecars/dashboard/popout-island-mac.js`），以及可选的 Windows C hook 快速前端（`native/hook-fast-win/`，由 `build.ps1` 动态发现 MSVC/WinSDK 构建并在 Windows CI 中作为 `dist/agy-dart-hook.exe` 上传，缺失时自动走 Go 主二进制）。
 
 ---
 
@@ -47,7 +47,7 @@
 | `internal/devtools/` & `internal/transcript/` & `internal/checkid/` | `audit`（`cache`/`quota`/`memory`/`prefix-budget`/`harness`/`retro`）、`benchmark`（`cache`）与检查命令身份判定 |
 | `internal/installer/` | 跨宿主安装器（Antigravity、DeepSeek Harness、Claude Code、Codex） |
 | `internal/archtest/` | 架构边界、许可证、`THIRD_PARTY_NOTICES.md` 与 Web 安全不变量静态测试 |
-| `native/hook-fast-win/` | 可选 Windows C hook 快速前端（`build.ps1`；当前未纳入 CI，仍包含本机工具链路径） |
+| `native/hook-fast-win/` | 可选 Windows C hook 快速前端（`build.ps1` 动态发现 MSVC/WinSDK；已在 Windows CI 构建并上传 `dist/agy-dart-hook.exe`） |
 
 ---
 

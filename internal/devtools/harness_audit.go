@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	DefaultMaxHarnessMDBytes = 6144
+	DefaultMaxHarnessMDBytes = defaultAuditMarkdownMaxBytes
 	MinMaxHarnessMDBytes     = 1024
 	MaxMaxHarnessMDBytes     = 32768
 

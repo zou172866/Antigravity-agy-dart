@@ -29,7 +29,7 @@ const (
 	DefaultRetroRecent         = 40
 	DefaultRetroMaxBudgetMs    = 2800
 	maxRetroTranscriptBytes    = 2 * 1024 * 1024
-	MaxRetroSummaryBytes       = 6144
+	MaxRetroSummaryBytes       = defaultAuditMarkdownMaxBytes
 	maxRetroCorrections        = 12
 	maxRetroCorrectionItemByte = 140
 	maxRetroHotFiles           = 8

@@ -27,6 +27,8 @@ import (
 	"agy-dart/internal/transcript"
 )
 
+const defaultAuditMarkdownMaxBytes = 6144
+
 type CacheAuditOptions struct {
 	WorkspaceDir    string
 	ConfigDir       string
