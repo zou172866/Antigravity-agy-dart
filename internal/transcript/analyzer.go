@@ -492,25 +492,19 @@ func extractEditTargetPath(cm map[string]any) string {
 }
 
 func isFailedStepMap(m map[string]any) bool {
-	if m == nil {
-		return false
-	}
 	if hasExplicitToolError(m, "") {
 		return true
 	}
-	if b, _ := m["failed"].(bool); b {
-		return true
-	}
-	if s, ok := m["success"].(bool); ok && !s {
+	failed, _ := m["failed"].(bool)
+	success, hasSuccess := m["success"].(bool)
+	if failed || (hasSuccess && !success) {
 		return true
 	}
 	if code, ok := toNonNegInt(m["exit_code"]); ok && code != 0 {
 		return true
 	}
-	if code, ok := toNonNegInt(m["exitCode"]); ok && code != 0 {
-		return true
-	}
-	return false
+	code, ok := toNonNegInt(m["exitCode"])
+	return ok && code != 0
 }
 
 func stepConversationID(step map[string]any) string {
