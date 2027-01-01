@@ -683,3 +683,17 @@ func TestIsMarkdownLinesParityAndLargeSingleLineJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkScopeKeepsWholeUTF8(t *testing.T) {
+	prefix := "INFO ID" + strings.Repeat("中", 24) // 79 bytes
+	line := prefix + "文"
+	for _, label := range []string{"a.log", "a.txt"} {
+		chunks := ChunkContentDetailed(line+"\nINFO next entry here", 96, label, nil)
+		if len(chunks) != 2 || chunks[0].Body != line {
+			t.Fatalf("%s: unexpected chunks %+v", label, chunks)
+		}
+		if chunks[0].Scope != prefix || chunks[0].Title != label+" :: "+prefix {
+			t.Errorf("%s: split UTF-8 in scope %q or title %q", label, chunks[0].Scope, chunks[0].Title)
+		}
+	}
+}
