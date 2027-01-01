@@ -78,7 +78,7 @@ func TestIsLikelyESMCode(t *testing.T) {
 }
 
 func TestRunPowerShellParamAndUTF8(t *testing.T) {
-	if _, err := resolvePowerShellBinary(); err != nil {
+	if _, err := proc.ResolvePowerShellBinary(true, nil); err != nil {
 		t.Skip("powershell not available")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -146,23 +146,22 @@ func TestRunNodeJSAndESM(t *testing.T) {
 	}
 }
 
-func TestPEMSplitChunkRedactionAndArchiveSpill(t *testing.T) {
+func TestPEMSplitChunkRedactionAndTruncation(t *testing.T) {
 	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----"
 	prefix := strings.Repeat("A", 4085)
 	suffix := strings.Repeat("Z", 128)
 	raw := prefix + pem + suffix
-
-	arch := NewLargeOutputArchive(1 << 20)
-	defer arch.Close()
+	tailRaw := "partial_prefix\nsafe_boundary\n" + pem + "\n" + suffix
 
 	res := proc.Result{
 		ExitCode: 0,
 		Stdout: proc.Captured{
 			Head:       []byte(raw),
+			Tail:       []byte(tailRaw),
 			TotalBytes: int64(len(raw)),
 		},
 	}
-	out, err := finalizeOutput(res, nil, 512, arch, "test-pem-spill")
+	out, err := finalizeOutput(res, nil, 512)
 	if err != nil {
 		t.Fatalf("finalizeOutput error: %v", err)
 	}
@@ -172,24 +171,28 @@ func TestPEMSplitChunkRedactionAndArchiveSpill(t *testing.T) {
 	if !out.Truncated {
 		t.Fatalf("expected Truncated=true when output exceeds MaxBytes=512")
 	}
+	if len(out.Stdout) > 512 {
+		t.Fatalf("expected stdout preview <= 512 bytes, got %d", len(out.Stdout))
+	}
 	if strings.Contains(out.Stdout, "MIIEowIBAAKCAQEA") {
 		t.Fatalf("raw PEM leaked into stdout preview")
 	}
+	if strings.Contains(out.StdoutTail, "MIIEowIBAAKCAQEA") || !strings.Contains(out.StdoutTail, "[REDACTED:PRIVATE_KEY]") || !strings.HasSuffix(out.StdoutTail, suffix) {
+		t.Fatalf("expected redacted PEM and retained suffix in stdout tail, got %q", out.StdoutTail)
+	}
 
-	full, err := arch.ReadAll("test-pem-spill")
+	fullOut, err := finalizeOutput(res, nil, len(raw)+1024)
 	if err != nil {
-		t.Fatalf("arch.ReadAll failed: %v", err)
+		t.Fatalf("finalizeOutput full error: %v", err)
 	}
-	if strings.Contains(full, "MIIEowIBAAKCAQEA") || !strings.Contains(full, "[REDACTED:PRIVATE_KEY]") {
-		t.Fatalf("expected redacted PEM in archive, got len=%d", len(full))
+	if fullOut.PEMRedactions != 1 || fullOut.Truncated {
+		t.Fatalf("expected 1 PEM redaction and Truncated=false, got redactions=%d truncated=%v", fullOut.PEMRedactions, fullOut.Truncated)
 	}
-	if !strings.HasSuffix(full, suffix) {
-		t.Fatalf("expected archive to retain tail suffix")
+	if strings.Contains(fullOut.Stdout, "MIIEowIBAAKCAQEA") || !strings.Contains(fullOut.Stdout, "[REDACTED:PRIVATE_KEY]") {
+		t.Fatalf("expected redacted PEM in full stdout, got len=%d", len(fullOut.Stdout))
 	}
-
-	hits, err := arch.Search("test-pem-spill", "REDACTED:PRIVATE_KEY")
-	if err != nil || len(hits) == 0 {
-		t.Fatalf("expected archive Search hit, got hits=%v err=%v", hits, err)
+	if !strings.HasSuffix(fullOut.Stdout, suffix) {
+		t.Fatalf("expected full stdout to retain tail suffix")
 	}
 }
 
@@ -197,7 +200,7 @@ func TestTimeoutTreeKill(t *testing.T) {
 	ctx := context.Background()
 	var job Job
 	if runtime.GOOS == "windows" {
-		if _, err := resolvePowerShellBinary(); err != nil {
+		if _, err := proc.ResolvePowerShellBinary(true, nil); err != nil {
 			t.Skip("powershell not available")
 		}
 		job = Job{
@@ -218,30 +221,15 @@ func TestTimeoutTreeKill(t *testing.T) {
 	}
 }
 
-func TestLargeOutputArchiveSafeLineBreakAndClose(t *testing.T) {
+func TestSafeLineBreakAndArchiveTail(t *testing.T) {
 	text := "line1\nAuthorization: Bearer\n"
 	idx := SafeLineBreak(text)
 	if idx != len("line1\n") {
 		t.Fatalf("SafeLineBreak(%q) = %d, want %d", text, idx, len("line1\n"))
 	}
-
-	arch := NewLargeOutputArchive(0)
-	st, err := arch.StartStream("s1")
-	if err != nil {
-		t.Fatalf("StartStream: %v", err)
-	}
-	_, _ = st.Write([]byte("hello world\n"))
-	if err := st.Finish(); err != nil {
-		t.Fatalf("Finish: %v", err)
-	}
-	tmpDir := arch.tmpDir
-	if err := arch.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if tmpDir != "" {
-		if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
-			t.Fatalf("expected temp archive dir %s to be removed on Close", tmpDir)
-		}
+	tail := "cut_frag\nAuthorization: Bearer\nsafe_line\nkept_tail\n"
+	if got := SafeArchiveTail(tail); got != "kept_tail\n" {
+		t.Fatalf("SafeArchiveTail(%q) = %q, want %q", tail, got, "kept_tail\n")
 	}
 }
 
