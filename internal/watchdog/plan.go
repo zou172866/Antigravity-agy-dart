@@ -1,6 +1,7 @@
 package watchdog
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 
@@ -152,10 +153,7 @@ func plan(in planInput) planResult {
 
 	for _, row := range in.Leases {
 		l := row.Lease
-		cid := row.ConvID
-		if cid == "" {
-			cid = l.ConversationID
-		}
+		cid := cmp.Or(row.ConvID, l.ConversationID)
 		if cid == "" {
 			continue
 		}
@@ -292,10 +290,7 @@ func plan(in planInput) planResult {
 		}
 
 		if in.DesktopNotifyEnabled || in.RemoteNotifyEnabled {
-			title := l.ConvTitle
-			if title == "" {
-				title = string(cid)
-			}
+			title := cmp.Or(l.ConvTitle, string(cid))
 			body := fmt.Sprintf("%s stalled (%ds silent, phase %s)", title, assess.SilentSec, l.Phase)
 			res.Actions = append(res.Actions, sendNotify{
 				Msg: notify.Message{

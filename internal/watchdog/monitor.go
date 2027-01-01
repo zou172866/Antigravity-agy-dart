@@ -1,6 +1,7 @@
 package watchdog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -565,10 +566,7 @@ func (m *Monitor) pruneExpiredIdleLeases(ctx context.Context, leases []store.Lea
 	var prunableIdle []store.LeaseRow
 	for _, row := range leases {
 		l := row.Lease
-		cid := row.ConvID
-		if cid == "" {
-			cid = l.ConversationID
-		}
+		cid := cmp.Or(row.ConvID, l.ConversationID)
 		isPrunableIdle := l.Phase == lease.Idle && l.Subphase != "stopped_bg_pending"
 		if isPrunableIdle && (l.UpdatedTs <= 0 || nowWall-l.UpdatedTs > maxIdleLeaseRetentionMs) {
 			deleted, cur := m.deleteLeaseIfUnchanged(ctx, cid, l.UpdatedTs, l.Phase)
@@ -610,10 +608,7 @@ func (m *Monitor) pruneExpiredIdleLeases(ctx context.Context, leases []store.Lea
 
 	finalKept := make([]store.LeaseRow, 0, len(kept))
 	for _, row := range kept {
-		cid := row.ConvID
-		if cid == "" {
-			cid = row.Lease.ConversationID
-		}
+		cid := cmp.Or(row.ConvID, row.Lease.ConversationID)
 		if ov, ok := overflowByID[cid]; ok && ov.Lease.UpdatedTs == row.Lease.UpdatedTs && ov.Lease.Phase == row.Lease.Phase {
 			deleted, cur := m.deleteLeaseIfUnchanged(ctx, cid, row.Lease.UpdatedTs, row.Lease.Phase)
 			if deleted {
@@ -642,10 +637,7 @@ func (m *Monitor) observe(
 	out := make(map[identity.ConvID]convObservation, len(leases))
 	for _, row := range leases {
 		l := row.Lease
-		cid := row.ConvID
-		if cid == "" {
-			cid = l.ConversationID
-		}
+		cid := cmp.Or(row.ConvID, l.ConversationID)
 		var o convObservation
 
 		if l.Phase == lease.Idle {
