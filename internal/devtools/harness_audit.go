@@ -293,6 +293,17 @@ func formatFloatCompact2(v float64) string {
 	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }
 
+func harnessLineNeighborhood3(lines []string, idx int, center string) string {
+	prev, next := "", ""
+	if idx > 0 {
+		prev = lines[idx-1]
+	}
+	if idx+1 < len(lines) {
+		next = lines[idx+1]
+	}
+	return prev + " " + center + " " + next
+}
+
 // AuditMarkdownDocument audits a single Markdown prompt/rule/skill document (pure function).
 func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 	kind := meta.Kind
@@ -374,24 +385,11 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 		}
 
 		// 2. Ungrounded verification rituals
-		if loc := harnessRitualCheckRE.FindStringIndex(trimmed); loc != nil {
-			prefixBefore := lastNRunesBefore(trimmed, loc[0], 28)
-			if !harnessRitualNegationPrefixRE.MatchString(prefixBefore) {
-				prevLine, nextLine := "", ""
-				if i > 0 {
-					prevLine = proseLines[i-1]
-				}
-				if i+1 < len(proseLines) {
-					nextLine = proseLines[i+1]
-				}
-				neighborhood := prevLine + " " + trimmed + " " + nextLine
-				if !harnessGroundedVerifierRE.MatchString(neighborhood) && len(ritualSamples) < 3 {
-					ritualSamples = append(ritualSamples, HarnessSample{
-						Line:    lineNo,
-						Excerpt: redactHarnessSnippet(trimmed, 100),
-					})
-				}
-			}
+		if loc := harnessRitualCheckRE.FindStringIndex(trimmed); loc != nil &&
+			!harnessRitualNegationPrefixRE.MatchString(lastNRunesBefore(trimmed, loc[0], 28)) &&
+			!harnessGroundedVerifierRE.MatchString(harnessLineNeighborhood3(proseLines, i, trimmed)) &&
+			len(ritualSamples) < 3 {
+			ritualSamples = append(ritualSamples, HarnessSample{Line: lineNo, Excerpt: redactHarnessSnippet(trimmed, 100)})
 		}
 
 		if harnessHeadingRE.MatchString(trimmed) {
@@ -401,28 +399,18 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 
 		// 3. Forced delegation / per-step reviewer
 		if perStepHit == nil {
-			if loc := harnessPerStepReviewerRE.FindStringIndex(trimmed); loc != nil {
-				prefixBefore := lastNRunesBefore(trimmed, loc[0], 28)
-				if !harnessRitualNegationPrefixRE.MatchString(prefixBefore) {
-					perStepHit = &HarnessSample{Line: lineNo, Excerpt: redactHarnessSnippet(trimmed, 100)}
-				}
+			if loc := harnessPerStepReviewerRE.FindStringIndex(trimmed); loc != nil &&
+				!harnessRitualNegationPrefixRE.MatchString(lastNRunesBefore(trimmed, loc[0], 28)) {
+				perStepHit = &HarnessSample{Line: lineNo, Excerpt: redactHarnessSnippet(trimmed, 100)}
 			}
 		}
 		if forcedDelegationHit == nil {
-			if loc := harnessForcedDelegationRE.FindStringIndex(trimmed); loc != nil && !harnessThresholdOrOptOutRE.MatchString(trimmed) {
-				prefixBefore := lastNRunesBefore(trimmed, loc[0], 28)
-				prevLine, nextLine := "", ""
-				if i > 0 {
-					prevLine = proseLines[i-1]
-				}
-				if i+1 < len(proseLines) {
-					nextLine = proseLines[i+1]
-				}
-				neighborhood := prevLine + " " + trimmed + " " + nextLine
-				if !harnessRitualNegationPrefixRE.MatchString(prefixBefore) && !harnessThresholdOrOptOutRE.MatchString(neighborhood) {
-					forcedDelegationHit = &HarnessSample{Line: lineNo, Excerpt: redactHarnessSnippet(trimmed, 100)}
-					missingAntiRecheck = !harnessAntiRecheckGuardRE.MatchString(body)
-				}
+			if loc := harnessForcedDelegationRE.FindStringIndex(trimmed); loc != nil &&
+				!harnessThresholdOrOptOutRE.MatchString(trimmed) &&
+				!harnessRitualNegationPrefixRE.MatchString(lastNRunesBefore(trimmed, loc[0], 28)) &&
+				!harnessThresholdOrOptOutRE.MatchString(harnessLineNeighborhood3(proseLines, i, trimmed)) {
+				forcedDelegationHit = &HarnessSample{Line: lineNo, Excerpt: redactHarnessSnippet(trimmed, 100)}
+				missingAntiRecheck = !harnessAntiRecheckGuardRE.MatchString(body)
 			}
 		}
 
@@ -480,41 +468,41 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 		}
 	}
 
+	addFinding := func(f HarnessFinding) {
+		f.Target = displayPath
+		f.Kind = kind
+		f.Scope = scope
+		if f.Samples == nil {
+			f.Samples = []HarnessSample{}
+		}
+		findings = append(findings, f)
+	}
+
 	// Emit Detector 1: booster_word_density
 	densityPer100Tok := 0.0
 	if bodyTokens > 0 {
 		densityPer100Tok = math.Round((float64(nonContractBoosterHits)/float64(bodyTokens))*10000) / 100
 	}
 	densityStr := formatFloatCompact2(densityPer100Tok)
+	firstBoosterLine := 1
+	if len(boosterSamples) > 0 {
+		firstBoosterLine = boosterSamples[0].Line
+	}
 	if nonContractBoosterHits >= 6 || (nonContractBoosterHits >= 4 && densityPer100Tok >= 1.8) {
-		firstLine := 1
-		if len(boosterSamples) > 0 {
-			firstLine = boosterSamples[0].Line
-		}
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "booster_word_density",
 			Severity:       "warn",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
-			Line:           firstLine,
+			Line:           firstBoosterLine,
 			Metric:         fmt.Sprintf("%d hits (%s/100tok; %d hard-contract lines kept)", nonContractBoosterHits, densityStr, hardContractExcludedLines),
 			Message:        fmt.Sprintf("High non-contract emphatic slogan density (%d hits in %d tok). Emphatic words like IMPORTANT/MUST/严禁 can inflate frontier-model token cost (~10%%) via defensive extra calls.", nonContractBoosterHits, bodyTokens),
 			Recommendation: "Keep hard security/schema boundaries as concise invariants; soften or ablate generic emphatic slogans on non-critical prose.",
 			Samples:        boosterSamples,
 		})
 	} else if nonContractBoosterHits >= 3 && densityPer100Tok >= 1.2 {
-		firstLine := 1
-		if len(boosterSamples) > 0 {
-			firstLine = boosterSamples[0].Line
-		}
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "booster_word_density",
 			Severity:       "info",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
-			Line:           firstLine,
+			Line:           firstBoosterLine,
 			Metric:         fmt.Sprintf("%d hits (%s/100tok; %d hard-contract lines kept)", nonContractBoosterHits, densityStr, hardContractExcludedLines),
 			Message:        fmt.Sprintf("Moderate emphatic slogan density (%d non-contract hits). Consider testing calmer goal-oriented wording on frontier models.", nonContractBoosterHits),
 			Recommendation: "Run an A/B ablation on routine prose slogans while keeping hard security/format rules intact.",
@@ -528,12 +516,9 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 		if kind == "rule" {
 			sev = "warn"
 		}
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "ungrounded_verification_ritual",
 			Severity:       sev,
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           ritualSamples[0].Line,
 			Metric:         fmt.Sprintf("%d ritual phrase(s) without machine command", len(ritualSamples)),
 			Message:        fmt.Sprintf(`Found %d vague verification ritual(s) ("double-check / 再检查一遍") without an adjacent executable command or deterministic check.`, len(ritualSamples)),
@@ -544,12 +529,9 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 
 	// Emit Detector 3: forced_subagent_handoff
 	if perStepHit != nil {
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "forced_subagent_handoff",
 			Severity:       "high",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           perStepHit.Line,
 			Metric:         "per-step/tool-call reviewer pattern",
 			Message:        fmt.Sprintf("Per-step / per-tool-call review mandate detected at L%d. Reviewing every tool call can inflate cost up to ~89%% with minimal accuracy lift on frontier models.", perStepHit.Line),
@@ -561,12 +543,9 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 		if missingAntiRecheck {
 			metric = "mandatory handoff + no anti-recheck hint"
 		}
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "forced_subagent_handoff",
 			Severity:       "warn",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           forcedDelegationHit.Line,
 			Metric:         metric,
 			Message:        fmt.Sprintf("Unconditional specialist/sub-agent hand-off detected at L%d. Mandatory delegation often adds ~55%% cost when the caller re-verifies the same work.", forcedDelegationHit.Line),
@@ -579,7 +558,7 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 	if maxRunLen >= 7 || longArrowChain != nil {
 		lineNo := maxRunStart
 		metric := fmt.Sprintf("%d consecutive numbered steps", maxRunLen)
-		samples := []HarnessSample{}
+		var samples []HarnessSample
 		if longArrowChain != nil {
 			lineNo = longArrowChain.line
 			metric = fmt.Sprintf("%d-stage inline pipeline", longArrowChain.steps)
@@ -589,12 +568,9 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 		if kind == "rule" {
 			sev = "warn"
 		}
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "over_prescriptive_micro_steps",
 			Severity:       sev,
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           lineNo,
 			Metric:         metric,
 			Message:        fmt.Sprintf("Long prescriptive step chain (%s) starting at L%d. Over-specifying intermediate steps can constrain modern reasoning models.", metric, lineNo),
@@ -606,56 +582,40 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 	// Emit Detector 4B: bloat_slim_candidate
 	switch {
 	case kind == "rule" && fullTokens > 1200:
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "bloat_slim_candidate",
 			Severity:       "warn",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           1,
 			Metric:         fmt.Sprintf("~%d tok always-on rule", fullTokens),
 			Message:        fmt.Sprintf("Always-on rule file is ~%d tokens (>1200 tok). Paid on every Turn-0 prefix.", fullTokens),
 			Recommendation: "Run an ablation pass (move rarely needed examples/playbooks into on-demand skills or references; keep only invariants, boundaries, and verification commands).",
-			Samples:        []HarnessSample{},
 		})
 	case kind == "rule" && fullTokens > 700:
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "bloat_slim_candidate",
 			Severity:       "info",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           1,
 			Metric:         fmt.Sprintf("~%d tok always-on rule", fullTokens),
 			Message:        fmt.Sprintf("Always-on rule file is ~%d tokens (>700 tok). Candidate for periodic ablation check.", fullTokens),
 			Recommendation: "Audit which lines still prevent real failures on your primary model; prune stale weak-model patches.",
-			Samples:        []HarnessSample{},
 		})
 	case kind == "skill" && bodyTokens > 2500 && !meta.HasReferences:
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "bloat_slim_candidate",
 			Severity:       "warn",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           bodyStartLine,
 			Metric:         fmt.Sprintf("~%d tok monolithic SKILL.md", bodyTokens),
 			Message:        fmt.Sprintf("Monolithic SKILL.md body (~%d tok) without references/ split. Candidate for Poteto-style slimming.", bodyTokens),
 			Recommendation: "Split deep playbooks/templates into on-demand references/ cards and ablate redundant prose.",
-			Samples:        []HarnessSample{},
 		})
 	case kind == "skill" && bodyTokens > 1500 && !meta.HasReferences:
-		findings = append(findings, HarnessFinding{
+		addFinding(HarnessFinding{
 			Code:           "bloat_slim_candidate",
 			Severity:       "info",
-			Target:         displayPath,
-			Kind:           kind,
-			Scope:          scope,
 			Line:           bodyStartLine,
 			Metric:         fmt.Sprintf("~%d tok SKILL.md", bodyTokens),
 			Message:        fmt.Sprintf("SKILL.md body is ~%d tokens without references/ split. Consider progressive disclosure if only subsets are needed per task.", bodyTokens),
 			Recommendation: "Keep core invariants & workflow trigger in SKILL.md; offload long templates to references/.",
-			Samples:        []HarnessSample{},
 		})
 	}
 
@@ -668,17 +628,10 @@ func AuditMarkdownDocument(text string, meta HarnessDocMeta) HarnessDocResult {
 		}
 		conflictOut[pair.id] = *rec
 		if rec.A != nil && rec.B != nil {
-			minLine := rec.A.Line
-			if rec.B.Line < minLine {
-				minLine = rec.B.Line
-			}
-			findings = append(findings, HarnessFinding{
+			addFinding(HarnessFinding{
 				Code:           "conflicting_directives_hint",
 				Severity:       "warn",
-				Target:         displayPath,
-				Kind:           kind,
-				Scope:          scope,
-				Line:           minLine,
+				Line:           min(rec.A.Line, rec.B.Line),
 				Metric:         fmt.Sprintf("%s (L%d vs L%d)", pair.label, rec.A.Line, rec.B.Line),
 				Message:        fmt.Sprintf("Potentially conflicting %s within the same file (L%d vs L%d). Contradictory rules force extra model reasoning before acting.", pair.label, rec.A.Line, rec.B.Line),
 				Recommendation: "Consolidate into one clear context-matching principle or explicit conditional boundary.",
