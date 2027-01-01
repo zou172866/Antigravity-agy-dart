@@ -8,6 +8,7 @@ require (
 	github.com/ncruces/go-sqlite3 v0.38.2
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.45.0
+	mvdan.cc/sh/v3 v3.15.0
 )
 
 require (

@@ -34,10 +34,11 @@ func hookCtxTimeout(ev Event) time.Duration {
 }
 
 type Step[V verdict] struct {
-	done      bool
-	verdict   V
-	needStore bool
-	presence  store.Presence
+	done       bool
+	verdict    V
+	needStore  bool
+	presence   store.Presence
+	failClosed bool
 }
 
 func Done[V verdict](v V) Step[V] {
@@ -46,6 +47,10 @@ func Done[V verdict](v V) Step[V] {
 
 func Continue[V verdict]() Step[V] {
 	return Step[V]{needStore: true, presence: store.CreateIfMissing}
+}
+
+func ContinueFailClosed[V verdict](fallback V) Step[V] {
+	return Step[V]{needStore: true, presence: store.CreateIfMissing, failClosed: true, verdict: fallback}
 }
 
 func NeedStore[V verdict](p store.Presence) Step[V] {
@@ -191,11 +196,19 @@ func runHandler[V verdict](ev Event, h Handler[V], ioStreams proc.Stdio, env con
 		return 0
 	}
 
+	emitStoreFallback := func() int {
+		if s.failClosed {
+			_ = emitOnce(s.verdict.render(c.Dialect, &c))
+			return 0
+		}
+		_ = emitOnce(failOpenBytes(ev))
+		return 0
+	}
+
 	dbPath, err := pathutil.Resolve("", rt.Config.EffectiveDBPath(rt.Env))
 	if err != nil {
 		dlog.Err("resolve_db", err)
-		_ = emitOnce(failOpenBytes(ev))
-		return 0
+		return emitStoreFallback()
 	}
 	presence := s.presence
 	if !s.needStore {
@@ -204,15 +217,13 @@ func runHandler[V verdict](ev Event, h Handler[V], ioStreams proc.Stdio, env con
 	db, err := store.Open(dbPath, presence, store.HookProfile)
 	if err != nil {
 		dlog.Err("open_db", err)
-		_ = emitOnce(failOpenBytes(ev))
-		return 0
+		return emitStoreFallback()
 	}
 	defer func() { _ = db.Close() }()
 
 	if rt.Ctx.Err() != nil {
 		dlog.Err("ctx_expired", rt.Ctx.Err())
-		_ = emitOnce(failOpenBytes(ev))
-		return 0
+		return emitStoreFallback()
 	}
 	out := h.Slow(rt, c, db)
 	if out.Sealed != nil {

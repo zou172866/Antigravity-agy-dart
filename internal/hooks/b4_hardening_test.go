@@ -13,6 +13,7 @@ import (
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/pathutil"
+	"agy-dart/internal/security"
 	"agy-dart/internal/store"
 )
 
@@ -635,12 +636,9 @@ func TestPOSIXDoubleQuoteDecoding(t *testing.T) {
 		{"\"a\\\nb\"", "ab"},
 		{`'cat\_.env'`, `cat\_.env`},
 	} {
-		_, deobf, _, ok := leadingShellToken(tc.in)
-		if !ok || deobf != tc.want {
-			t.Errorf("leadingShellToken(%q) = (%q, %v), want (%q, true)", tc.in, deobf, ok, tc.want)
-		}
-		if got := unquoteShellScriptArg(tc.in); got != tc.want {
-			t.Errorf("unquoteShellScriptArg(%q) = %q, want %q", tc.in, got, tc.want)
+		res := security.AnalyzeShell(tc.in, security.ShellPosix)
+		if res.ParseError != "" || len(res.Stages) != 1 || len(res.Stages[0].Args) != 1 || res.Stages[0].Args[0].Value != tc.want {
+			t.Errorf("AnalyzeShell(%q, ShellPosix) = %+v, want single arg %q", tc.in, res, tc.want)
 		}
 	}
 }
@@ -1114,61 +1112,41 @@ func TestPipelineStage2NestedShellAndEnvWrappers(t *testing.T) {
 }
 
 func TestPipeAmpAndStandaloneAmp(t *testing.T) {
-	splitCases := []struct {
-		name string
-		in   string
-		want []string
+	stageCases := []struct {
+		name      string
+		in        string
+		wantVerbs []string
 	}{
-		{"bg_amp", `echo ok & sh -c 'cat .env'`, []string{`echo ok`, `sh -c 'cat .env'`}},
-		{"leading_amp", `& sh -c 'cat .env'`, []string{`sh -c 'cat .env'`}},
-		{"fd_dup_2_to_1", `cat big.log 2>&1 | head -n 50`, []string{`cat big.log 2>&1 | head -n 50`}},
-		{"fd_dup_gt_amp", `echo hi >&2`, []string{`echo hi >&2`}},
-		{"fd_dup_lt_amp", `cat <&0`, []string{`cat <&0`}},
-		{"redir_amp_gt", `echo hi &>out`, []string{`echo hi &>out`}},
-		{"redir_amp_gtgt", `echo hi &>>out`, []string{`echo hi &>>out`}},
-		{"pipe_amp_kept_for_pipe_splitter", `echo ok |& sh -c 'cat .env'`, []string{`echo ok |& sh -c 'cat .env'`}},
-		{"esc_pipe_amp", `echo ok \|& sh -c 'cat .env'`, []string{`echo ok \|`, `sh -c 'cat .env'`}},
-		{"esc_gt_amp", `echo ok \>& sh -c 'cat .env'`, []string{`echo ok \>`, `sh -c 'cat .env'`}},
-		{"esc_lt_amp", `echo ok \<& sh -c 'cat .env'`, []string{`echo ok \<`, `sh -c 'cat .env'`}},
-		{"esc3_gt_amp", `echo ok \\\>& sh -c 'cat .env'`, []string{`echo ok \\\>`, `sh -c 'cat .env'`}},
-		{"esc3_pipe_amp", `echo ok \\\|& sh -c 'cat .env'`, []string{`echo ok \\\|`, `sh -c 'cat .env'`}},
-		{"esc2_pipe_amp", `echo ok \\|& sh -c 'cat .env'`, []string{`echo ok \\|& sh -c 'cat .env'`}},
-		{"esc2_gt_amp", `echo ok \\>& sh -c 'cat .env'`, []string{`echo ok \\>& sh -c 'cat .env'`}},
-		{"and_and_split", `echo ok && echo hi`, []string{`echo ok`, `echo hi`}},
+		{"bg_amp", `echo ok & sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"leading_amp", `& sh -c 'cat .env'`, []string{"sh"}},
+		{"fd_dup_2_to_1", `cat big.log 2>&1 | head -n 50`, []string{"cat", "head"}},
+		{"fd_dup_gt_amp", `echo hi >&2`, []string{"echo"}},
+		{"fd_dup_lt_amp", `cat <&0`, []string{"cat"}},
+		{"redir_amp_gt", `echo hi &>out`, []string{"echo"}},
+		{"redir_amp_gtgt", `echo hi &>>out`, []string{"echo"}},
+		{"pipe_amp_kept_for_pipe_splitter", `echo ok |& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc_pipe_amp", `echo ok \|& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc_gt_amp", `echo ok \>& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc_lt_amp", `echo ok \<& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc3_gt_amp", `echo ok \\\>& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc3_pipe_amp", `echo ok \\\|& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc2_pipe_amp", `echo ok \\|& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"esc2_gt_amp", `echo ok \\>& sh -c 'cat .env'`, []string{"echo"}},
+		{"and_and_split", `echo ok && echo hi`, []string{"echo", "echo"}},
+		{"pipe_amp_spaced", `echo ok |& sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"pipe_amp_tight", `echo ok|&sh -c 'cat .env'`, []string{"echo", "sh"}},
+		{"pipe_then_pipe_amp", `echo a | cat |& sh -c 'cat .env'`, []string{"echo", "cat", "sh"}},
+		{"or_or_split", `echo ok || echo hi`, []string{"echo", "echo"}},
 	}
-	for _, tc := range splitCases {
-		t.Run("split_"+tc.name, func(t *testing.T) {
-			got := splitTopLevelCommandSegments(tc.in)
-			if len(got) != len(tc.want) {
-				t.Fatalf("splitTopLevelCommandSegments(%q) = %#v, want %#v", tc.in, got, tc.want)
+	for _, tc := range stageCases {
+		t.Run("parse_"+tc.name, func(t *testing.T) {
+			res := security.AnalyzeShell(tc.in, security.ShellAuto)
+			if len(res.Stages) != len(tc.wantVerbs) {
+				t.Fatalf("AnalyzeShell(%q) stage count = %d (%+v), want %v", tc.in, len(res.Stages), res.Stages, tc.wantVerbs)
 			}
-			for i := range tc.want {
-				if got[i] != tc.want[i] {
-					t.Fatalf("splitTopLevelCommandSegments(%q)[%d] = %q, want %q (all=%#v)", tc.in, i, got[i], tc.want[i], got)
-				}
-			}
-		})
-	}
-
-	pipeCases := []struct {
-		name string
-		in   string
-		want []string
-	}{
-		{"pipe_amp_spaced", `echo ok |& sh -c 'cat .env'`, []string{`echo ok`, `sh -c 'cat .env'`}},
-		{"pipe_amp_tight", `echo ok|&sh -c 'cat .env'`, []string{`echo ok`, `sh -c 'cat .env'`}},
-		{"pipe_then_pipe_amp", `echo a | cat |& sh -c 'cat .env'`, []string{`echo a`, `cat`, `sh -c 'cat .env'`}},
-		{"or_or_not_split", `echo ok || echo hi`, []string{`echo ok || echo hi`}},
-	}
-	for _, tc := range pipeCases {
-		t.Run("pipe_"+tc.name, func(t *testing.T) {
-			got := splitTopLevelPipeStages(tc.in)
-			if len(got) != len(tc.want) {
-				t.Fatalf("splitTopLevelPipeStages(%q) = %#v, want %#v", tc.in, got, tc.want)
-			}
-			for i := range tc.want {
-				if got[i] != tc.want[i] {
-					t.Fatalf("splitTopLevelPipeStages(%q)[%d] = %q, want %q (all=%#v)", tc.in, i, got[i], tc.want[i], got)
+			for i, wantVerb := range tc.wantVerbs {
+				if len(res.Stages[i].Args) == 0 || res.Stages[i].Args[0].Value != wantVerb {
+					t.Fatalf("AnalyzeShell(%q) stage[%d] = %+v, want verb %q", tc.in, i, res.Stages[i].Args, wantVerb)
 				}
 			}
 		})

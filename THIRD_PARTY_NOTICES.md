@@ -132,7 +132,7 @@ The following pure-Go modules were authored from scratch under the MIT License f
 
 ## 5. Go Compile-Time / Statically Linked Modules
 
-The `agy-dart` Go binary compiles and statically links the following 8 Go modules (MIT / MIT-0 / BSD-3-Clause, verified via `go list -deps ./cmd/agy-dart`; all 21 external modules in `go list -m all` including test/tooling transitive dependencies are license-checked by `internal/archtest/licenses_test.go`):
+The `agy-dart` Go binary compiles and statically links the following 9 Go modules (MIT / MIT-0 / BSD-3-Clause, verified via `go list -deps ./cmd/agy-dart`; all external linked modules are license-checked by `internal/archtest/licenses_test.go`):
 
 | Module | Version | License | Purpose |
 | :--- | :--- | :---: | :--- |
@@ -144,6 +144,39 @@ The `agy-dart` Go binary compiles and statically links the following 8 Go module
 | **[github.com/ncruces/julianday](https://github.com/ncruces/julianday)** | `v1.0.0` | MIT | Julian day number conversion for SQLite |
 | **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** | `v0.50.0` | BSD-3-Clause | Low-level OS system call wrappers |
 | **[golang.org/x/text](https://pkg.go.dev/golang.org/x/text)** | `v0.45.0` | BSD-3-Clause | Pure-Go UTF-16 & GB18030 text decoders |
+| **[mvdan.cc/sh/v3](https://github.com/mvdan/sh)** | `v3.15.0` | BSD-3-Clause | Pure-Go Bash/POSIX shell parser (`mvdan.cc/sh/v3/syntax`) used for shell security analysis |
+
+### 5.1 mvdan.cc/sh/v3 (BSD-3-Clause License)
+
+```text
+Copyright (c) 2016, Daniel Martí. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ---
 
