@@ -247,56 +247,178 @@ func TestDetectSensitiveFileAndNTFS(t *testing.T) {
 	}
 }
 
-func TestRegexSafetyAndInterrogateF4Vectors(t *testing.T) {
-	unsafeVectors := []struct {
+func TestCompileUserRegexSafetyAndCompatibility(t *testing.T) {
+	// Normal search patterns must compile and match cleanly (zero false positives).
+	validCases := []struct {
+		name      string
+		pattern   string
+		caseSens  bool
+		multiline bool
+		match     []string
+		noMatch   []string
+	}{
+		{
+			name:    "multi_wildcard_search",
+			pattern: `foo.*bar.*baz`,
+			match:   []string{"foo 123 bar 456 baz", "FOObarBAZ"},
+			noMatch: []string{"foo bar qux"},
+		},
+		{
+			name:    "colon_digits_wildcards",
+			pattern: `.*:\d+.*`,
+			match:   []string{"file.go:42: syntax error", "http://127.0.0.1:8080/health"},
+			noMatch: []string{"no port here"},
+		},
+		{
+			name:     "adjacent_charclass_repeats",
+			pattern:  `[^a]+A+`,
+			caseSens: true,
+			match:    []string{"xyzAAA", "BBBAA"},
+			noMatch:  []string{"aaaa", "bbb"},
+		},
+		{
+			name:     "control_escape_upper_A",
+			pattern:  `\cA`,
+			caseSens: true,
+			match:    []string{"\x01"},
+			noMatch:  []string{"cA", "CA", "A"},
+		},
+		{
+			name:     "control_escape_case_insensitive",
+			pattern:  `\cA`,
+			caseSens: false,
+			match:    []string{"\x01"},
+			noMatch:  []string{"cA", "CA"},
+		},
+		{
+			name:     "escaped_backslash_before_cA_and_digit",
+			pattern:  `\\cA|\\1`,
+			caseSens: true,
+			match:    []string{`\cA`, `\1`},
+			noMatch:  []string{"\x01", "1"},
+		},
+		{
+			name:     "control_escape_lower_and_range",
+			pattern:  `\ca\cZ[\cA-\cZ]`,
+			caseSens: true,
+			match:    []string{"\x01\x1a\x09"},
+			noMatch:  []string{"caZZ", "aZA"},
+		},
+		{
+			name:      "escaped_dash",
+			pattern:   `foo\-bar`,
+			multiline: true,
+			match:     []string{"foo-bar"},
+			noMatch:   []string{"foobar"},
+		},
+		{
+			name:     "unicode_escapes_and_surrogate_pair",
+			pattern:  `\u{6a}\u006b\uD83D\uDE00`,
+			caseSens: true,
+			match:    []string{"jk\U0001f600"},
+			noMatch:  []string{"jk"},
+		},
+		{
+			name:    "posix_class_with_lookaround_chars_inside_class",
+			pattern: `[[:alpha:](?=)]+`,
+			match:   []string{"a(?="},
+			noMatch: []string{"123"},
+		},
+		{
+			name:    "literal_quote_block_with_lookaround_tokens",
+			pattern: `\Q(?=\E\d+`,
+			match:   []string{"(?=123"},
+			noMatch: []string{"123"},
+		},
+		{
+			name:    "disjoint_repeated_alternation_and_filter_pattern",
+			pattern: `(?i)^docker(?:\.exe|\.cmd|\.bat)?\s+(?:logs|ps)+`,
+			match:   []string{"docker.exe logs", "DOCKER ps"},
+			noMatch: []string{"podman logs"},
+		},
+		{
+			name:    "max_length_boundary",
+			pattern: strings.Repeat("a", MaxCustomRegexLength),
+			match:   []string{strings.Repeat("a", MaxCustomRegexLength)},
+			noMatch: []string{strings.Repeat("a", MaxCustomRegexLength-1)},
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			re, err := CompileUserRegex(tc.pattern, tc.caseSens, tc.multiline)
+			if err != nil {
+				t.Fatalf("CompileUserRegex(%q) unexpectedly failed: %v", tc.pattern, err)
+			}
+			for _, s := range tc.match {
+				if !re.MatchString(s) {
+					t.Errorf("CompileUserRegex(%q) failed to match %q", tc.pattern, s)
+				}
+			}
+			for _, s := range tc.noMatch {
+				if re.MatchString(s) {
+					t.Errorf("CompileUserRegex(%q) unexpectedly matched %q", tc.pattern, s)
+				}
+			}
+		})
+	}
+
+	// Pathological quantifiers, length overflow, and huge compiled prog budgets must fail with "Unsafe regex".
+	unsafeCases := []struct {
+		name      string
 		pattern   string
 		caseSens  bool
 		multiline bool
 	}{
-		{`[^a]+A+[^a]+A+!`, true, false},
-		{`.+$.+$.+$.+!`, false, true},
-		{`\u{6a}+\u{6a}+\u{6a}+\u{6a}+!`, false, true},
-		{`\p{L}+\p{L}+!`, false, true},
-		{`.*(?<=^x.*)`, true, false},
-		{`(\u03c2|\u03c3)+!`, false, false},
-		{`(a+)+$`, false, false},
-		{`(a|aa)+`, false, false},
-		{`(a)\1`, false, false},
-		{`a{1,500}`, false, false},
+		{"empty", "", false, false},
+		{"too_long", strings.Repeat("a", MaxCustomRegexLength+1), false, false},
+		{"nested_plus", `(a+)+`, false, false},
+		{"nested_plus_anchored", `^(a+)+$`, false, false},
+		{"nested_class_star", `([a-zA-Z]+)*`, false, false},
+		{"ambiguous_alt_repeat", `(a|aa)+`, false, false},
+		{"ambiguous_alt_foldcase", `(a|AA)+`, false, false},
+		{"ambiguous_alt_3way", `(a|b|aa)+`, false, false},
+		{"ambiguous_optional_repeat", `(a?a)+`, false, false},
+		{"bounded_over_unbounded", `(.*a){20}`, false, false},
+		{"nullable_repeat_quest", `(a?)+`, false, false},
+		{"nullable_repeat_empty_branch", `(?:a|)+`, false, false},
+		{"excessive_max_bound", `a{1,500}`, false, false},
+		{"excessive_min_bound", `a{101}`, false, false},
+		{"prog_inst_budget", `(?:foo|bar|baz){100}`, false, false},
+		{"excessive_nesting_depth", strings.Repeat("(", 35) + "a" + strings.Repeat(")", 35), false, false},
 	}
-	for _, v := range unsafeVectors {
-		re, err := CompileUserRegex(v.pattern, v.caseSens, v.multiline)
-		if err == nil || re != nil {
-			t.Errorf("CompileUserRegex(%q, cs=%v, ml=%v) unexpectedly succeeded", v.pattern, v.caseSens, v.multiline)
-		} else if !strings.Contains(strings.ToLower(err.Error()), "unsafe regex") {
-			t.Errorf("CompileUserRegex(%q) error = %v, want 'Unsafe regex'", v.pattern, err)
-		}
-	}
-
-	reDash, err := CompileUserRegex(`foo\-bar`, false, true)
-	if err != nil {
-		t.Fatalf("foo\\-bar should compile: %v", err)
-	}
-	if !reDash.MatchString("foo-bar") {
-		t.Fatalf("foo\\-bar failed to match 'foo-bar'")
-	}
-
-	reUni, err := CompileUserRegex(`\u{6a}\u006b`, true, false)
-	if err != nil {
-		t.Fatalf("\\u{6a}\\u006b should compile: %v", err)
-	}
-	if !reUni.MatchString("jk") {
-		t.Fatalf("\\u{6a}\\u006b failed to match 'jk'")
+	for _, tc := range unsafeCases {
+		t.Run("unsafe/"+tc.name, func(t *testing.T) {
+			re, err := CompileUserRegex(tc.pattern, tc.caseSens, tc.multiline)
+			if err == nil || re != nil {
+				t.Fatalf("CompileUserRegex(%q) unexpectedly succeeded", tc.pattern)
+			}
+			if !strings.Contains(err.Error(), "Unsafe regex") {
+				t.Errorf("CompileUserRegex(%q) err = %v, want substring 'Unsafe regex'", tc.pattern, err)
+			}
+		})
 	}
 
-	for _, pat := range []string{`foo(?=\s|$)`, `(?<=^error:\s)\w+`} {
-		safe, reason := IsSafeRegex(pat)
-		if !safe {
-			t.Errorf("IsSafeRegex(%q) = false (%s), want true", pat, reason)
-		}
+	// Unsupported JS lookarounds must return explicit lookaround diagnostics.
+	for _, pat := range []string{`foo(?=\s|$)`, `foo(?!bar)`, `(?<=^error:\s)\w+`, `(?<!foo)bar`, `.*(?<=^x.*)`} {
 		_, err := CompileUserRegex(pat, false, false)
 		if err == nil || !strings.Contains(err.Error(), "lookaround") {
 			t.Errorf("CompileUserRegex(%q) err = %v, want explicit lookaround diagnostic", pat, err)
+		}
+	}
+
+	// Unsupported backreferences must return explicit backreference diagnostics.
+	for _, pat := range []string{`(a)\1`, `(a)(b)\2`, `(?P<x>a)\k<x>`} {
+		_, err := CompileUserRegex(pat, false, false)
+		if err == nil || !strings.Contains(err.Error(), "backreference") {
+			t.Errorf("CompileUserRegex(%q) err = %v, want explicit backreference diagnostic", pat, err)
+		}
+	}
+
+	// Malformed control and unicode escapes must fail cleanly (never silently degrade to literals).
+	for _, pat := range []string{`\c`, `\c1`, `\c!`, `\u`, `\u{}`, `\u{110000}`, `\u{+6a}`, `\u{6_a}`, `\uZZZZ`} {
+		if _, err := CompileUserRegex(pat, true, false); err == nil {
+			t.Errorf("CompileUserRegex(%q) unexpectedly succeeded", pat)
 		}
 	}
 }

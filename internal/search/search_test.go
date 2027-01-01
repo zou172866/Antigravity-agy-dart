@@ -88,10 +88,10 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 		cs        bool
 		multiline bool
 	}{
-		{`[^a]+A+[^a]+A+!`, true, false},
-		{`.+$.+$.+$.+!`, false, true},
-		{`\p{L}+\p{L}+!`, false, true},
-		{`(\u03c2|\u03c3)+!`, false, false},
+		{`(a+)+$`, false, false},
+		{`([a-zA-Z]+)*`, false, false},
+		{`(a|aa)+`, false, false},
+		{`(.*a){20}`, false, true},
 	}
 	for _, tc := range unsafePatterns {
 		q := Query{Kind: KindRegex, Pattern: tc.pat, CaseSensitive: tc.cs, Multiline: tc.multiline}
@@ -103,8 +103,21 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "docs", "escape.txt"), []byte("foo-bar\nalpha\nbeta\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "docs", "escape.txt"), []byte("foo-bar\nfoo 1 bar 2 baz\nline:42:ok\nxyzAAA\nalpha\nbeta\n"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	for _, pat := range []struct {
+		pattern string
+		cs      bool
+	}{
+		{`foo.*bar.*baz`, false},
+		{`.*:\d+.*`, false},
+		{`[^a]+A+`, true},
+	} {
+		res, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: pat.pattern, CaseSensitive: pat.cs})
+		if err != nil || res.TotalMatches == 0 {
+			t.Fatalf("normal regex %q should compile and match cleanly, got res=%+v err=%v", pat.pattern, res, err)
+		}
 	}
 	resEsc, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: `foo\-bar`, Multiline: true})
 	if err != nil {
