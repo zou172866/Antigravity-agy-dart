@@ -11,11 +11,10 @@ import (
 )
 
 type FileLock struct {
-	path     string
-	pid      int
-	nonce    int64
-	once     sync.Once
-	released bool
+	path  string
+	pid   int
+	nonce int64
+	once  sync.Once
 }
 
 type lockRecord struct {
@@ -115,17 +114,11 @@ func (l *FileLock) Release() {
 		return
 	}
 	l.once.Do(func() {
-		l.released = true
-		raw, err := os.ReadFile(l.path)
-		if err == nil {
+		if raw, err := os.ReadFile(l.path); err == nil {
 			var rec lockRecord
 			if json.Unmarshal(raw, &rec) == nil && rec.PID == l.pid && rec.Nonce == l.nonce {
 				_ = os.Remove(l.path)
-				return
 			}
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			return
 		}
 	})
 }
