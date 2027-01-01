@@ -1485,14 +1485,20 @@ var (
 	dfArgIdent  = lazyre.New(`^[A-Za-z_]\w*$`)
 )
 
-func findDockerfileHeredocDelims(instr string) []struct {
+type heredoc struct {
 	delim    string
 	indented bool
-} {
-	var out []struct {
-		delim    string
-		indented bool
+}
+
+func (h heredoc) endsAt(line string) bool {
+	if h.indented {
+		return strings.TrimSpace(line) == h.delim
 	}
+	return strings.TrimRight(line, " \t\r") == h.delim
+}
+
+func findDockerfileHeredocDelims(instr string) []heredoc {
+	var out []heredoc
 	inSingle, inDouble := false, false
 	for c := 0; c < len(instr); c++ {
 		ch := instr[c]
@@ -1537,14 +1543,8 @@ func findDockerfileHeredocDelims(instr string) []struct {
 			}
 			end := min(len(instr), c+130)
 			if hm := dfHeredocRE.FindStringSubmatch(instr[c+2 : end]); hm != nil {
-				delim := cmp.Or(hm[2], hm[3], hm[4])
-				if delim != "" {
-					out = append(out, struct {
-						delim    string
-						indented bool
-					}{delim: delim, indented: hm[1] == "-"})
-					c += 1 + len(hm[0])
-				}
+				out = append(out, heredoc{delim: cmp.Or(hm[2], hm[3], hm[4]), indented: hm[1] == "-"})
+				c += 1 + len(hm[0])
 			}
 		}
 	}
@@ -1603,14 +1603,7 @@ func extractDockerfile(lines []string) []Symbol {
 		joined := strings.TrimSpace(collapseSpaces(strings.Join(parts, " ")))
 		for _, hd := range findDockerfileHeredocDelims(joined) {
 			endIdx++
-			for endIdx < len(lines) {
-				hdLine := strings.TrimRight(lines[endIdx], " \t\r")
-				if hd.indented {
-					hdLine = strings.TrimSpace(lines[endIdx])
-				}
-				if hdLine == hd.delim {
-					break
-				}
+			for endIdx < len(lines) && !hd.endsAt(lines[endIdx]) {
 				endIdx++
 			}
 		}
@@ -1696,10 +1689,7 @@ func extractDockerfile(lines []string) []Symbol {
 type shellScanState struct {
 	inSingle bool
 	inDouble bool
-	heredocs []struct {
-		delim    string
-		indented bool
-	}
+	heredocs []heredoc
 }
 
 // Ignore separators inside variable and function references. Do not expand them.

@@ -24,12 +24,7 @@ var (
 
 func scanShellLine(line string, st *shellScanState) (code string, oB, cB, oP, cP int, wasInQuoteOrHD bool) {
 	if len(st.heredocs) > 0 {
-		cur := st.heredocs[0]
-		cand := strings.TrimRight(line, " \t\r")
-		if cur.indented {
-			cand = strings.TrimSpace(line)
-		}
-		if cand == cur.delim {
+		if st.heredocs[0].endsAt(line) {
 			st.heredocs = st.heredocs[1:]
 		}
 		return "", 0, 0, 0, 0, true
@@ -104,16 +99,10 @@ func scanShellLine(line string, st *shellScanState) (code string, oB, cB, oP, cP
 			}
 			end := min(len(line), i+128)
 			if hm := shellHeredocRE.FindStringSubmatch(line[i:end]); hm != nil {
-				delim := cmp.Or(hm[2], hm[3], hm[4])
-				if delim != "" {
-					st.heredocs = append(st.heredocs, struct {
-						delim    string
-						indented bool
-					}{delim: delim, indented: hm[1] == "-"})
-					b.WriteString("<<")
-					i += len(hm[0])
-					continue
-				}
+				st.heredocs = append(st.heredocs, heredoc{delim: cmp.Or(hm[2], hm[3], hm[4]), indented: hm[1] == "-"})
+				b.WriteString("<<")
+				i += len(hm[0])
+				continue
 			}
 		}
 		b.WriteByte(ch)
