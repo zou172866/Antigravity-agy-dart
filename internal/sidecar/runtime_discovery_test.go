@@ -1,20 +1,24 @@
 package sidecar
 
 import (
-	"context"
-	"net"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
-	"sync"
 	"testing"
+
+	agydart "agy-dart"
+	"agy-dart/internal/proc"
 )
 
-func TestRuntimeDiscoveryHostedAndStandaloneVerification(t *testing.T) {
+func TestRuntimeDiscoveryRegisterUnregisterAndStaleCleanup(t *testing.T) {
 	home := t.TempDir()
+	root := filepath.Join(home, "plugin")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	hosted, err := NewDashboardInstance("hosted")
 	if err != nil {
 		t.Fatal(err)
@@ -23,144 +27,211 @@ func TestRuntimeDiscoveryHostedAndStandaloneVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fallback, err := NewDashboardInstance("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hosted.Mode != "hosted" || standalone.Mode != "standalone" || fallback.Mode != "standalone" {
+		t.Fatalf("unexpected modes: hosted=%q standalone=%q fallback=%q", hosted.Mode, standalone.Mode, fallback.Mode)
+	}
+	if len(hosted.Nonce) != 32 || len(standalone.Nonce) != 32 || hosted.Nonce == standalone.Nonce {
+		t.Fatalf("unexpected nonces: hosted=%q standalone=%q", hosted.Nonce, standalone.Nonce)
+	}
 
-	var reqMu sync.Mutex
-	var reqPaths []string
-	srvHosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqMu.Lock()
-		reqPaths = append(reqPaths, r.URL.Path)
-		reqMu.Unlock()
-		for k, v := range hosted.Headers(r.URL.Path) {
-			w.Header().Set(k, v)
+	dir, err := runtimeRegistryDir(root, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	stalePID := 0x7fffffff
+	if proc.Alive(stalePID) {
+		t.Fatalf("expected PID %d to be dead for stale marker test", stalePID)
+	}
+	const dummyNonce = "0123456789abcdef0123456789abcdef"
+	staleMarker := filepath.Join(dir, fmt.Sprintf("%d-8765-%s.live", stalePID, dummyNonce))
+	invalidPortMarker := filepath.Join(dir, fmt.Sprintf("%d-70000-%s.live", stalePID, dummyNonce))
+	unrelatedFile := filepath.Join(dir, "keep.txt")
+	nestedDir := filepath.Join(dir, fmt.Sprintf("%d-8766-%s.live", stalePID, dummyNonce))
+	for _, p := range []string{staleMarker, invalidPortMarker, unrelatedFile} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("not part of doctor output"))
-	}))
-	defer srvHosted.Close()
+	}
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
-	srvStandalone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqMu.Lock()
-		reqPaths = append(reqPaths, r.URL.Path)
-		reqMu.Unlock()
-		for k, v := range standalone.Headers(r.URL.Path) {
-			w.Header().Set(k, v)
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srvStandalone.Close()
-
-	portHosted := srvHosted.Listener.Addr().(*net.TCPAddr).Port
-	portStandalone := srvStandalone.Listener.Addr().(*net.TCPAddr).Port
-
-	relHosted := hosted.Register(home, portHosted, home)
-	relStandalone := standalone.Register(home, portStandalone, home)
-	// Stale/wrong-nonce registration on hosted port must not cause false match when hosted unregisters.
-	otherInst, _ := NewDashboardInstance("standalone")
-	relWrongNonce := otherInst.Register(home, portHosted, home)
+	const portHosted = 18765
+	const portStandalone = 18766
+	relHosted := hosted.Register(root, portHosted, home)
+	if relHosted == nil {
+		t.Fatal("hosted.Register returned nil")
+	}
 	defer relHosted()
-	defer relStandalone()
-	defer relWrongNonce()
 
-	rep := InspectDashboardRuntime(context.Background(), home, home, "")
-	if rep.Status != "running" || len(rep.Instances) != 2 {
-		t.Fatalf("expected running with 2 instances, got %+v", rep)
+	hostedMarker := filepath.Join(dir, fmt.Sprintf("%d-%d-%s.live", os.Getpid(), portHosted, hosted.Nonce))
+	if _, err := os.Stat(hostedMarker); err != nil {
+		t.Fatalf("expected hosted marker %s: %v", hostedMarker, err)
 	}
-	reqMu.Lock()
-	pathsSnapshot := append([]string(nil), reqPaths...)
-	reqMu.Unlock()
-	for _, p := range pathsSnapshot {
-		if p != RuntimeIconPath {
-			t.Fatalf("probed unexpected path %q", p)
+	if _, err := os.Stat(staleMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected stale marker removed, stat err=%v", err)
+	}
+	for _, kept := range []string{invalidPortMarker, unrelatedFile, nestedDir} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to remain untouched: %v", kept, err)
 		}
 	}
-	var seenHosted, seenStandalone bool
-	for _, inst := range rep.Instances {
-		switch inst.Mode {
-		case "hosted":
-			seenHosted = true
-			if inst.URL != PanelEntry {
-				t.Fatalf("hosted instance must report PanelEntry, got %+v", inst)
-			}
-		case "standalone":
-			seenStandalone = true
-		default:
-			t.Fatalf("unexpected instance mode %+v", inst)
-		}
+	if dup := hosted.Register(root, portHosted, home); dup != nil {
+		dup()
+		t.Fatal("duplicate Register for same pid/port/nonce should fail open with nil")
 	}
-	if !seenHosted || !seenStandalone {
-		t.Fatalf("expected both hosted and standalone instances, got %+v", rep.Instances)
+
+	relStandalone := standalone.Register(root, portStandalone, home)
+	if relStandalone == nil {
+		t.Fatal("standalone.Register returned nil")
+	}
+	defer relStandalone()
+
+	standaloneMarker := filepath.Join(dir, fmt.Sprintf("%d-%d-%s.live", os.Getpid(), portStandalone, standalone.Nonce))
+	if _, err := os.Stat(hostedMarker); err != nil {
+		t.Fatalf("live hosted marker must survive second Register: %v", err)
+	}
+	if _, err := os.Stat(standaloneMarker); err != nil {
+		t.Fatalf("expected standalone marker %s: %v", standaloneMarker, err)
 	}
 
 	relHosted()
+	if _, err := os.Stat(hostedMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected hosted marker removed on unregister, stat err=%v", err)
+	}
+	if _, err := os.Stat(standaloneMarker); err != nil {
+		t.Fatalf("standalone marker must remain after hosted unregister: %v", err)
+	}
+
+	// Duplicate unregister must be an idempotent no-op.
+	if err := os.WriteFile(hostedMarker, []byte("recreated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relHosted()
+	if _, err := os.Stat(hostedMarker); err != nil {
+		t.Fatalf("duplicate unregister must not remove recreated marker: %v", err)
+	}
+	_ = os.Remove(hostedMarker)
+
 	relStandalone()
-	repAfter := InspectDashboardRuntime(context.Background(), home, home, "")
-	if repAfter.Status != "unverified" || len(repAfter.Instances) != 0 {
-		t.Fatalf("wrong nonce on reused port must return unverified/0 instances, got %+v", repAfter)
+	relStandalone()
+	if _, err := os.Stat(standaloneMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected standalone marker removed, stat err=%v", err)
 	}
 }
 
-func TestRuntimeDiscoveryNoRedirectHungProbeAndCLISource(t *testing.T) {
+func TestRuntimeDiscoveryInvalidDirAndArgsFailOpen(t *testing.T) {
 	home := t.TempDir()
-	target := filepath.Join(home, "installed")
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	inst, err := NewDashboardInstance("standalone")
+	if err != nil {
 		t.Fatal(err)
 	}
-	inst, _ := NewDashboardInstance("standalone")
 
-	// Redirect server must NOT be accepted.
-	srvRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for k, v := range inst.Headers(r.URL.Path) {
-			w.Header().Set(k, v)
-		}
-		http.Redirect(w, r, "/other", http.StatusFound)
-	}))
-	defer srvRedir.Close()
-	portRedir := srvRedir.Listener.Addr().(*net.TCPAddr).Port
-	relRedir := inst.Register(home, portRedir, home)
-	defer relRedir()
-
-	repRedir := InspectDashboardRuntime(context.Background(), home, home, "")
-	if repRedir.Status != "unverified" || len(repRedir.Instances) != 0 {
-		t.Fatalf("redirect probe must not verify, got %+v", repRedir)
-	}
-	relRedir()
-
-	// Unavailable registry (home is a file) fails open without crashing or claiming running.
+	// Unavailable registry (home is a regular file) fails open.
 	fileHome := filepath.Join(home, "file-home")
 	if err := os.WriteFile(fileHome, []byte(""), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if unreg := inst.Register(home, portRedir, fileHome); unreg != nil {
-		t.Fatalf("register with file home should return nil")
-	}
-	if r := InspectDashboardRuntime(context.Background(), home, fileHome, ""); r.Status == "running" {
-		t.Fatalf("file home cannot report running: %+v", r)
+	if unreg := inst.Register(home, 8765, fileHome); unreg != nil {
+		unreg()
+		t.Fatal("register with file home should return nil")
 	}
 
-	// CLI standalone instance separated from plugin targetDir.
-	srvCLI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for k, v := range inst.Headers(r.URL.Path) {
-			w.Header().Set(k, v)
+	// Missing or blank root fails open.
+	if unreg := inst.Register(filepath.Join(home, "missing-root"), 8765, home); unreg != nil {
+		unreg()
+		t.Fatal("register with missing root should return nil")
+	}
+	if unreg := inst.Register("   ", 8765, home); unreg != nil {
+		unreg()
+		t.Fatal("register with blank root should return nil")
+	}
+
+	// Invalid ports, nil receiver, and empty nonce fail open.
+	for _, port := range []int{-1, 0, 65536} {
+		if unreg := inst.Register(home, port, home); unreg != nil {
+			unreg()
+			t.Fatalf("register with invalid port %d should return nil", port)
 		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srvCLI.Close()
-	portCLI := srvCLI.Listener.Addr().(*net.TCPAddr).Port
-	relCLI := inst.Register(home, portCLI, home)
-	defer relCLI()
-
-	if rNoCLI := InspectDashboardRuntime(context.Background(), target, home, ""); len(rNoCLI.Instances) != 0 {
-		t.Fatalf("plugin target without cliDir should see 0 instances, got %+v", rNoCLI)
 	}
-	rCLI := InspectDashboardRuntime(context.Background(), target, home, home)
-	want := []DashboardRuntimeInstance{{
-		Mode:   "standalone",
-		Port:   portCLI,
-		Source: "cli",
-		URL:    "http://127.0.0.1:" + strings.TrimPrefix(strings.TrimPrefix(srvCLI.URL, "http://127.0.0.1:"), "http://localhost:") + "/",
-	}}
-	if !reflect.DeepEqual(rCLI.Instances, want) {
-		t.Fatalf("CLI discovery mismatch:\ngot:  %+v\nwant: %+v", rCLI.Instances, want)
+	var nilInst *DashboardInstance
+	if unreg := nilInst.Register(home, 8765, home); unreg != nil {
+		unreg()
+		t.Fatal("nil instance Register should return nil")
+	}
+	if unreg := (&DashboardInstance{Mode: "standalone"}).Register(home, 8765, home); unreg != nil {
+		unreg()
+		t.Fatal("empty-nonce Register should return nil")
+	}
+}
+
+func TestRuntimeDiscoveryHostedAndStandaloneResponseHeaders(t *testing.T) {
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	assets := agydart.Dashboard()
+	page, err := NewPageRenderer(assets, "9.9.9-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostedFront, err := SidecarAppFront(tok, func() []byte { return []byte("// preload\n") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		mode  string
+		front Front
+	}{
+		{mode: "hosted", front: hostedFront},
+		{mode: "standalone", front: StandaloneFront(tok)},
+	}
+
+	for _, tc := range cases {
+		inst, err := NewDashboardInstance(tc.mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := tc.front
+		f.AssetHeaders = inst.Headers
+		h := NewHandler(nil, f, assets, page, nil)
+
+		reqIcon := httptest.NewRequest(http.MethodGet, RuntimeIconPath, nil)
+		reqIcon.Host = "127.0.0.1:8765"
+		recIcon := httptest.NewRecorder()
+		h.ServeHTTP(recIcon, reqIcon)
+		if recIcon.Code != http.StatusOK {
+			t.Fatalf("%s GET %s: got %d, want 200", tc.mode, RuntimeIconPath, recIcon.Code)
+		}
+		wantHdr := tc.mode + "/" + inst.Nonce
+		if got := recIcon.Header().Get(RuntimeInstanceHeader); got != wantHdr {
+			t.Fatalf("%s %s header = %q, want %q", tc.mode, RuntimeIconPath, got, wantHdr)
+		}
+
+		reqJS := httptest.NewRequest(http.MethodGet, "/ui/app.js", nil)
+		reqJS.Host = "127.0.0.1:8765"
+		recJS := httptest.NewRecorder()
+		h.ServeHTTP(recJS, reqJS)
+		if recJS.Code != http.StatusOK {
+			t.Fatalf("%s GET /ui/app.js: got %d, want 200", tc.mode, recJS.Code)
+		}
+		if got := recJS.Header().Get(RuntimeInstanceHeader); got != "" {
+			t.Fatalf("%s non-favicon route must omit %s, got %q", tc.mode, RuntimeInstanceHeader, got)
+		}
+	}
+
+	var nilInst *DashboardInstance
+	if hdrs := nilInst.Headers(RuntimeIconPath); len(hdrs) != 0 {
+		t.Fatalf("nil instance must return no headers, got %v", hdrs)
+	}
+	if hdrs := (&DashboardInstance{Mode: "hosted"}).Headers(RuntimeIconPath); len(hdrs) != 0 {
+		t.Fatalf("empty nonce must return no headers, got %v", hdrs)
 	}
 }
 

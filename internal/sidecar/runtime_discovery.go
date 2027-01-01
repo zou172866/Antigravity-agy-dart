@@ -1,59 +1,36 @@
 package sidecar
 
 import (
-	"agy-dart/internal/lazyre"
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
+	"agy-dart/internal/lazyre"
 	"agy-dart/internal/proc"
 )
 
 const (
-	// PanelEntry is the Antigravity hosted sidecar panel entry URL.
-	PanelEntry = "sidecar://agy-dart/dashboard/"
 	// RuntimeIconPath is the unauthenticated static UI asset probed for live instance verification.
 	RuntimeIconPath = "/ui/favicon.svg"
 	// RuntimeInstanceHeader carries "<mode>/<nonce>" on RuntimeIconPath responses.
-	RuntimeInstanceHeader    = "X-Agy-Dart-Instance"
-	maxRuntimeDiscoveryPorts = 16
+	RuntimeInstanceHeader = "X-Agy-Dart-Instance"
 )
 
 var (
 	reLiveMarkerFile = lazyre.New(`^([1-9]\d{0,9})-([1-9]\d{0,4})-([a-f0-9]{32})\.live$`)
-	reInstanceHeader = lazyre.New(`^(standalone|hosted)/([a-f0-9]{32})$`)
 )
 
 // DashboardInstance represents a running standalone or hosted sidecar dashboard instance.
 type DashboardInstance struct {
 	Mode  string
 	Nonce string
-}
-
-// DashboardRuntimeInstance describes one verified running dashboard server.
-type DashboardRuntimeInstance struct {
-	Mode   string `json:"mode"`
-	Port   int    `json:"port"`
-	URL    string `json:"url"`
-	Source string `json:"source,omitempty"`
-}
-
-// DashboardRuntimeReport summarizes verified runtime discovery for plugin and CLI dashboards.
-type DashboardRuntimeReport struct {
-	Status    string                     `json:"status"`
-	Instances []DashboardRuntimeInstance `json:"instances"`
-	Truncated bool                       `json:"truncated,omitempty"`
 }
 
 // NewDashboardInstance creates a DashboardInstance with a random 16-byte hex nonce.
@@ -111,8 +88,6 @@ func runtimeRegistryDir(root, home string) (string, error) {
 type liveRegistration struct {
 	stale bool
 	file  string
-	port  int
-	nonce string
 }
 
 func scanLiveRegistrations(dir string) ([]liveRegistration, error) {
@@ -138,8 +113,6 @@ func scanLiveRegistrations(dir string) ([]liveRegistration, error) {
 		out = append(out, liveRegistration{
 			stale: !alive,
 			file:  filepath.Join(dir, ent.Name()),
-			port:  port,
-			nonce: m[3],
 		})
 	}
 	return out, nil
@@ -177,153 +150,5 @@ func (d *DashboardInstance) Register(root string, port int, home string) func() 
 		once.Do(func() {
 			_ = os.Remove(markerPath)
 		})
-	}
-}
-
-func verifyRuntimePort(ctx context.Context, client *http.Client, port int, owners map[string]string) *DashboardRuntimeInstance {
-	probeCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
-	defer cancel()
-	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, RuntimeIconPath)
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	hdr := resp.Header.Get(RuntimeInstanceHeader)
-	m := reInstanceHeader.FindStringSubmatch(strings.TrimSpace(hdr))
-	if len(m) != 3 {
-		return nil
-	}
-	mode := m[1]
-	nonce := m[2]
-	source, ok := owners[nonce]
-	if !ok {
-		return nil
-	}
-	if source == "cli" && mode != "standalone" {
-		return nil
-	}
-	outURL := fmt.Sprintf("http://127.0.0.1:%d/", port)
-	if mode == "hosted" {
-		outURL = PanelEntry
-	}
-	inst := &DashboardRuntimeInstance{
-		Mode: mode,
-		Port: port,
-		URL:  outURL,
-	}
-	if source == "cli" {
-		inst.Source = "cli"
-	}
-	return inst
-}
-
-// InspectDashboardRuntime discovers and HTTP-verifies live dashboard instances registered
-// for targetDir (plugin) and optional cliDir (CLI standalone) under home.
-func InspectDashboardRuntime(ctx context.Context, targetDir, home, cliDir string) DashboardRuntimeReport {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	type rootSource struct {
-		root   string
-		source string
-	}
-	visited := make(map[string]bool)
-	ports := make(map[int]map[string]string)
-	unreadable := false
-
-	for _, rs := range []rootSource{
-		{root: targetDir, source: "plugin"},
-		{root: cliDir, source: "cli"},
-	} {
-		if strings.TrimSpace(rs.root) == "" {
-			continue
-		}
-		dir, err := runtimeRegistryDir(rs.root, home)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				unreadable = true
-			}
-			continue
-		}
-		if visited[dir] {
-			continue
-		}
-		visited[dir] = true
-		regs, err := scanLiveRegistrations(dir)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				unreadable = true
-			}
-			continue
-		}
-		for _, reg := range regs {
-			if reg.stale {
-				continue
-			}
-			if ports[reg.port] == nil {
-				ports[reg.port] = make(map[string]string)
-			}
-			ports[reg.port][reg.nonce] = rs.source
-		}
-	}
-
-	portList := make([]int, 0, len(ports))
-	for p := range ports {
-		portList = append(portList, p)
-	}
-	sort.Ints(portList)
-
-	truncated := len(portList) > maxRuntimeDiscoveryPorts
-	if truncated {
-		portList = portList[:maxRuntimeDiscoveryPorts]
-	}
-
-	client := &http.Client{
-		Timeout: 600 * time.Millisecond,
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	results := make([]*DashboardRuntimeInstance, len(portList))
-	var wg sync.WaitGroup
-	for i, p := range portList {
-		wg.Add(1)
-		go func(idx, port int, owners map[string]string) {
-			defer wg.Done()
-			results[idx] = verifyRuntimePort(ctx, client, port, owners)
-		}(i, p, ports[p])
-	}
-	wg.Wait()
-
-	instances := make([]DashboardRuntimeInstance, 0, len(results))
-	for _, inst := range results {
-		if inst != nil {
-			instances = append(instances, *inst)
-		}
-	}
-
-	status := "not_detected"
-	if len(instances) > 0 {
-		status = "running"
-	} else if len(ports) > 0 || unreadable {
-		status = "unverified"
-	}
-
-	return DashboardRuntimeReport{
-		Status:    status,
-		Instances: instances,
-		Truncated: truncated,
 	}
 }
