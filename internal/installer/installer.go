@@ -1004,16 +1004,12 @@ func detectToolLoadingFromMCPConfig(l Layout) (ToolLoading, bool) {
 	}
 	fastSrv, hasFast := doc.MCPServers["fast"]
 	ctxSrv, hasCtx := doc.MCPServers["context"]
+	var fastEager, ctxEager bool
 	if !hasFast && !hasCtx {
 		uniSrv, hasUni := doc.MCPServers["agy-dart"]
 		if !hasUni {
-			uniSrv, hasUni = doc.MCPServers["unified"]
+			uniSrv = doc.MCPServers["unified"]
 		}
-		if !hasUni {
-			return ToolLoadingLazy, true
-		}
-		fastEager := false
-		ctxEager := false
 		for name, t := range uniSrv.Tools {
 			if !t.Eager {
 				continue
@@ -1024,27 +1020,18 @@ func detectToolLoadingFromMCPConfig(l Layout) (ToolLoading, bool) {
 				fastEager = true
 			}
 		}
-		switch {
-		case fastEager && ctxEager:
-			return ToolLoadingEager, true
-		case fastEager:
-			return ToolLoadingFastEager, true
-		default:
-			return ToolLoadingLazy, true
+	} else {
+		for _, t := range fastSrv.Tools {
+			if t.Eager {
+				fastEager = true
+				break
+			}
 		}
-	}
-	fastEager := false
-	for _, t := range fastSrv.Tools {
-		if t.Eager {
-			fastEager = true
-			break
-		}
-	}
-	ctxEager := false
-	for _, t := range ctxSrv.Tools {
-		if t.Eager {
-			ctxEager = true
-			break
+		for _, t := range ctxSrv.Tools {
+			if t.Eager {
+				ctxEager = true
+				break
+			}
 		}
 	}
 	switch {
