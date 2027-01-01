@@ -209,38 +209,26 @@ func (p *snapParser) parseRootField(ps *parsedSnapshot, key string) bool {
 		return p.skipValue()
 	case "activeConversationId":
 		ps.hasActiveConvID = true
-		str, isStr, ok := p.readStringOrSkip()
+		str, _, ok := p.readStringOrSkip()
 		if !ok {
 			return false
 		}
-		if isStr {
-			ps.activeConvID = str
-		} else {
-			ps.activeConvID = ""
-		}
+		ps.activeConvID = str
 		return true
 	case "activeConversationTitle":
 		ps.hasActiveConvTitle = true
-		str, isStr, ok := p.readStringOrSkip()
+		str, _, ok := p.readStringOrSkip()
 		if !ok {
 			return false
 		}
-		if isStr {
-			ps.activeConvTitle = str
-		} else {
-			ps.activeConvTitle = ""
-		}
+		ps.activeConvTitle = str
 		return true
 	case "activePhase":
-		str, isStr, ok := p.readStringOrSkip()
+		str, _, ok := p.readStringOrSkip()
 		if !ok {
 			return false
 		}
-		if isStr {
-			ps.activePhase = str
-		} else {
-			ps.activePhase = ""
-		}
+		ps.activePhase = str
 		return true
 	case "isBusy":
 		b, isBool, ok := p.readBoolOrSkip()
@@ -395,35 +383,23 @@ func (p *snapParser) parseStatus(st *parsedStatus) bool {
 			st.hasAutoLaunch = isBool
 			st.autoLaunch = b
 		case "palette":
-			str, isStr, ok := p.readStringOrSkip()
+			str, _, ok := p.readStringOrSkip()
 			if !ok {
 				return false
 			}
-			if isStr {
-				st.palette = str
-			} else {
-				st.palette = ""
-			}
+			st.palette = str
 		case "theme":
-			str, isStr, ok := p.readStringOrSkip()
+			str, _, ok := p.readStringOrSkip()
 			if !ok {
 				return false
 			}
-			if isStr {
-				st.theme = str
-			} else {
-				st.theme = ""
-			}
+			st.theme = str
 		case "lang":
-			str, isStr, ok := p.readStringOrSkip()
+			str, _, ok := p.readStringOrSkip()
 			if !ok {
 				return false
 			}
-			if isStr {
-				st.lang = str
-			} else {
-				st.lang = ""
-			}
+			st.lang = str
 		default:
 			if !p.skipValue() {
 				return false
@@ -569,15 +545,11 @@ func (p *snapParser) parseQuota(q *parsedQuota) bool {
 			}
 			q.stale = isBool && b
 		case "fetchedAt":
-			f, isNum, ok := p.readNumberOrSkip()
+			f, _, ok := p.readNumberOrSkip()
 			if !ok {
 				return false
 			}
-			if isNum {
-				q.fetchedAt = f
-			} else {
-				q.fetchedAt = 0
-			}
+			q.fetchedAt = f
 		case "gemini":
 			q.fiveHour = parsedQuotaBucket{}
 			q.weekly = parsedQuotaBucket{}
@@ -726,25 +698,17 @@ func (p *snapParser) parseQuotaBucket(b *parsedQuotaBucket) bool {
 			b.hasRemainingPct = isNum
 			b.remainingPct = f
 		case "resetAtMs":
-			f, isNum, ok := p.readNumberOrSkip()
+			f, _, ok := p.readNumberOrSkip()
 			if !ok {
 				return false
 			}
-			if isNum {
-				b.resetAtMs = f
-			} else {
-				b.resetAtMs = 0
-			}
+			b.resetAtMs = f
 		case "level":
-			str, isStr, ok := p.readStringOrSkip()
+			str, _, ok := p.readStringOrSkip()
 			if !ok {
 				return false
 			}
-			if isStr {
-				b.level = str
-			} else {
-				b.level = ""
-			}
+			b.level = str
 		default:
 			if !p.skipValue() {
 				return false
