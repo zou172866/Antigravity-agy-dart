@@ -58,7 +58,7 @@ func TestQueryCaseSensitiveDefaultFalse(t *testing.T) {
 		fn   func(Query) (Result, error)
 	}{
 		{"indexed", func(q Query) (Result, error) { return RunIndexed(ws, q) }},
-		{"cold", func(q Query) (Result, error) { return ColdSearch(dir, q) }},
+		{"cold", func(q Query) (Result, error) { return ColdSearchCtx(context.Background(), dir, q) }},
 	} {
 		t.Run(run.name, func(t *testing.T) {
 			res, err := run.fn(Query{Kind: KindText, Pattern: "hello world", DenySensitive: true})
@@ -98,7 +98,7 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 		if _, err := RunIndexed(ws, q); err == nil || !strings.Contains(err.Error(), "ERROR: Unsafe regex:") {
 			t.Fatalf("expected ERROR: Unsafe regex for %q, got %v", tc.pat, err)
 		}
-		if _, err := ColdSearch(dir, q); err == nil || !strings.Contains(err.Error(), "ERROR: Unsafe regex:") {
+		if _, err := ColdSearchCtx(context.Background(), dir, q); err == nil || !strings.Contains(err.Error(), "ERROR: Unsafe regex:") {
 			t.Fatalf("cold: expected ERROR: Unsafe regex for %q, got %v", tc.pat, err)
 		}
 	}
@@ -119,7 +119,7 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 		{`[^a]+A+`, true},
 	} {
 		q := Query{Kind: KindRegex, Pattern: pat.pattern, CaseSensitive: pat.cs}
-		res, err := ColdSearch(dir, q)
+		res, err := ColdSearchCtx(context.Background(), dir, q)
 		if err != nil || res.TotalMatches == 0 {
 			t.Fatalf("cold: normal regex %q should compile and match cleanly, got res=%+v err=%v", pat.pattern, res, err)
 		}
@@ -128,7 +128,7 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 			t.Fatalf("indexed: normal regex %q mismatch: idx=%+v cold=%+v err=%v", pat.pattern, idxRes, res, err)
 		}
 	}
-	resEsc, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: `foo\-bar`, Multiline: true})
+	resEsc, err := ColdSearchCtx(context.Background(), dir, Query{Kind: KindRegex, Pattern: `foo\-bar`, Multiline: true})
 	if err != nil {
 		t.Fatalf("expected valid regex for foo\\-bar, got %v", err)
 	}
@@ -136,7 +136,7 @@ func TestRegexSafetyF4AndMultiline(t *testing.T) {
 		t.Fatalf("unexpected escape match result: %+v", resEsc)
 	}
 
-	resML, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: `alpha\nbeta`, Multiline: true})
+	resML, err := ColdSearchCtx(context.Background(), dir, Query{Kind: KindRegex, Pattern: `alpha\nbeta`, Multiline: true})
 	if err != nil {
 		t.Fatalf("multiline regex failed: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestOutputModesContextSortAndSensitive(t *testing.T) {
 		t.Fatalf("expected 3 lines with ContextLines=1, got %+v", resCtx.Files)
 	}
 
-	limited, err := ColdSearch(dir, Query{Kind: KindRegex, Pattern: "Project|package|func|return", ContextLines: 1, MaxResults: 3, DenySensitive: true})
+	limited, err := ColdSearchCtx(context.Background(), dir, Query{Kind: KindRegex, Pattern: "Project|package|func|return", ContextLines: 1, MaxResults: 3, DenySensitive: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestOutputModesContextSortAndSensitive(t *testing.T) {
 		t.Fatalf("expected the return line as context for the last match, got %+v", lines)
 	}
 
-	resMtime, err := ColdSearch(dir, Query{Kind: KindText, Pattern: "hello world", Sort: SortMtime, DenySensitive: true})
+	resMtime, err := ColdSearchCtx(context.Background(), dir, Query{Kind: KindText, Pattern: "hello world", Sort: SortMtime, DenySensitive: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestNoiseExclusionsAndOptInsAndContextLines20(t *testing.T) {
 		fn   func(Query) (Result, error)
 	}{
 		{"indexed", func(q Query) (Result, error) { return RunIndexed(ws, q) }},
-		{"cold", func(q Query) (Result, error) { return ColdSearch(dir, q) }},
+		{"cold", func(q Query) (Result, error) { return ColdSearchCtx(context.Background(), dir, q) }},
 	} {
 		t.Run(runner.name, func(t *testing.T) {
 			for _, kind := range []Kind{KindText, KindRegex, KindSymbol} {
@@ -446,9 +446,9 @@ func TestRegexTrigramCandidateNarrowingSoundness(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunIndexed(%+v): %v", q, err)
 		}
-		coldRes, err := ColdSearch(dir, q)
+		coldRes, err := ColdSearchCtx(context.Background(), dir, q)
 		if err != nil {
-			t.Fatalf("ColdSearch(%+v): %v", q, err)
+			t.Fatalf("ColdSearchCtx(%+v): %v", q, err)
 		}
 		if len(idxRes.Files) != len(coldRes.Files) {
 			t.Fatalf("indexed vs cold mismatch for %+v: indexed=%+v cold=%+v", q, idxRes.Files, coldRes.Files)
@@ -515,9 +515,9 @@ func TestZeroAllocByteScannerCRLFContextAndUnicodeFoldParity(t *testing.T) {
 		if err != nil || len(idxR.Files) != 1 || idxR.Files[0].File != tc.want {
 			t.Fatalf("RunIndexed(%+v) = %+v err=%v", tc.kind, idxR, err)
 		}
-		coldR, err := ColdSearch(dir, tc.kind)
+		coldR, err := ColdSearchCtx(context.Background(), dir, tc.kind)
 		if err != nil || len(coldR.Files) != 1 || coldR.Files[0].File != tc.want {
-			t.Fatalf("ColdSearch(%+v) = %+v err=%v", tc.kind, coldR, err)
+			t.Fatalf("ColdSearchCtx(%+v) = %+v err=%v", tc.kind, coldR, err)
 		}
 	}
 
@@ -562,9 +562,9 @@ func TestNonASCIICaseInsensitiveAlternationRegression(t *testing.T) {
 	if err != nil || len(idxRes.Files) != 1 || idxRes.Files[0].Count != 3 {
 		t.Fatalf("RunIndexed non-ASCII (?i) alternation failed: res=%+v err=%v", idxRes, err)
 	}
-	coldRes, err := ColdSearch(dir, q)
+	coldRes, err := ColdSearchCtx(context.Background(), dir, q)
 	if err != nil || len(coldRes.Files) != 1 || coldRes.Files[0].Count != 3 {
-		t.Fatalf("ColdSearch non-ASCII (?i) alternation failed: res=%+v err=%v", coldRes, err)
+		t.Fatalf("ColdSearchCtx non-ASCII (?i) alternation failed: res=%+v err=%v", coldRes, err)
 	}
 }
 
@@ -650,8 +650,8 @@ func TestKindGitSensitiveGuardAndSubPathContainment(t *testing.T) {
 		if _, err := Run(context.Background(), ws, pathutil.Abs(dir), Query{Kind: KindText, Pattern: "SHARED_TOKEN", SubPath: badSub}); err == nil {
 			t.Fatalf("RunIndexed expected error for escaping SubPath %q", badSub)
 		}
-		if _, err := ColdSearch(dir, Query{Kind: KindText, Pattern: "SHARED_TOKEN", SubPath: badSub}); err == nil {
-			t.Fatalf("ColdSearch expected error for escaping SubPath %q", badSub)
+		if _, err := ColdSearchCtx(context.Background(), dir, Query{Kind: KindText, Pattern: "SHARED_TOKEN", SubPath: badSub}); err == nil {
+			t.Fatalf("ColdSearchCtx expected error for escaping SubPath %q", badSub)
 		}
 		if _, err := Run(context.Background(), ws, pathutil.Abs(dir), Query{Kind: KindGit, Pattern: "grep SHARED_TOKEN", SubPath: badSub}); err == nil {
 			t.Fatalf("KindGit expected error for escaping SubPath %q", badSub)
@@ -711,7 +711,7 @@ func TestSearchLineAnchoredRegexUnicodeFoldMultilineCRLF(t *testing.T) {
 			fn   func(Query) (Result, error)
 		}{
 			{"indexed", func(q Query) (Result, error) { return RunIndexed(ws, q) }},
-			{"cold", func(q Query) (Result, error) { return ColdSearch(dir, q) }},
+			{"cold", func(q Query) (Result, error) { return ColdSearchCtx(context.Background(), dir, q) }},
 		} {
 			q := Query{
 				Kind:          KindRegex,
@@ -765,5 +765,59 @@ func TestSearchLineAnchoredRegexUnicodeFoldMultilineCRLF(t *testing.T) {
 				t.Fatalf("pure %s file[%d] = %q, want %q", tc.pattern, i, res.Files[i].File, wantFile)
 			}
 		}
+	}
+}
+
+func TestMatchContentLinesSplittingAndModes(t *testing.T) {
+	qMatchAll := Query{Kind: KindRegex, Pattern: `^.*$`, Output: OutputContent}
+	mAll, err := compileQueryMatcher(qMatchAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		data string
+		want []string
+	}{
+		{"trailing_lf", "a\nb\n", []string{"a", "b"}},
+		{"no_trailing_lf", "a\nb", []string{"a", "b"}},
+		{"crlf", "a\r\nb\r\n", []string{"a", "b"}},
+		{"double_cr_single_trim", "a\r\r\nb\r", []string{"a\r", "b"}},
+		{"empty_lines", "\n\n", []string{"", ""}},
+	} {
+		lines, cnt, trunc := matchContentLines([]byte(tc.data), qMatchAll, mAll, 10, 0)
+		if trunc || cnt != len(tc.want) || len(lines) != len(tc.want) {
+			t.Fatalf("%s: got lines=%+v cnt=%d trunc=%v, want %d lines", tc.name, lines, cnt, trunc, len(tc.want))
+		}
+		for i, w := range tc.want {
+			if lines[i].LineNumber != i+1 || lines[i].Text != w || !lines[i].IsMatch {
+				t.Fatalf("%s[%d]: got %+v, want line %d %q", tc.name, i, lines[i], i+1, w)
+			}
+		}
+	}
+
+	data := []byte("head\r\nhit1\r\nhit2\r\ntail")
+	qHit := Query{Kind: KindText, Pattern: "hit", Output: OutputContent}
+	mHit, err := compileQueryMatcher(qHit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, cnt, trunc := matchContentLines(data, qHit, mHit, 1, 0)
+	if !trunc || cnt != 1 || len(lines) != 1 || lines[0].LineNumber != 2 || lines[0].Text != "hit1" || !lines[0].IsMatch {
+		t.Fatalf("ctx=0 cap=1: got lines=%+v cnt=%d trunc=%v", lines, cnt, trunc)
+	}
+	lines, cnt, trunc = matchContentLines(data, qHit, mHit, 1, 1)
+	if !trunc || cnt != 1 || len(lines) != 3 || lines[0].Text != "head" || lines[1].Text != "hit1" || !lines[1].IsMatch || lines[2].Text != "hit2" || lines[2].IsMatch {
+		t.Fatalf("ctx=1 cap=1: got lines=%+v cnt=%d trunc=%v", lines, cnt, trunc)
+	}
+	qCount := Query{Kind: KindText, Pattern: "hit", Output: OutputCount}
+	lines, cnt, trunc = matchContentLines(data, qCount, mHit, 1, 2)
+	if lines != nil || cnt != 2 || trunc {
+		t.Fatalf("count mode: got lines=%+v cnt=%d trunc=%v", lines, cnt, trunc)
+	}
+	qFWM := Query{Kind: KindText, Pattern: "hit", Output: OutputFilesWithMatches}
+	lines, cnt, trunc = matchContentLines(data, qFWM, mHit, 1, 2)
+	if lines != nil || cnt != 1 || trunc {
+		t.Fatalf("files_with_matches mode: got lines=%+v cnt=%d trunc=%v", lines, cnt, trunc)
 	}
 }
