@@ -445,14 +445,9 @@ func ResolveModelProfile(modelName string, opts ...ModelProfileOptions) ModelPro
 			minCacheable = 2048
 		}
 	}
-	if minCacheable <= 0 {
-		minCacheable = MinCacheableContextTokens
-	}
+	minCacheable = positiveOr(minCacheable, MinCacheableContextTokens)
 
-	windowTokens := matched.windowTokens
-	if opt.WindowTokens > 0 {
-		windowTokens = opt.WindowTokens
-	}
+	windowTokens := positiveOr(opt.WindowTokens, matched.windowTokens)
 	reserved := 0
 	if matched.reservedOutputTokens > 0 && float64(matched.reservedOutputTokens) < float64(windowTokens)*0.5 {
 		reserved = matched.reservedOutputTokens
@@ -630,32 +625,21 @@ type CacheWarmthResult struct {
 	CompactAdvice string
 }
 
+func positiveOr(value, fallback int) int {
+	if value > 0 {
+		return value
+	}
+	return fallback
+}
+
 func ComputeCacheWarmth(in CacheWarmthInput) CacheWarmthResult {
 	ctxTok := max(0, in.CurrentContextTokens)
-	ttl := in.TTLSec
-	if ttl <= 0 {
-		ttl = DefaultCacheTTLSec
-	}
-	warnTok := in.WarnTokens
-	if warnTok <= 0 {
-		warnTok = ContextWarnTokens
-	}
-	critTok := in.CriticalTokens
-	if critTok <= 0 {
-		critTok = ContextCriticalTokens
-	}
-	coldMin := in.ColdCompactTokens
-	if coldMin <= 0 {
-		coldMin = 60000
-	}
-	delayMin := in.DelayHotMinTokens
-	if delayMin <= 0 {
-		delayMin = 30000
-	}
-	minCacheable := in.MinCacheableTokens
-	if minCacheable <= 0 {
-		minCacheable = MinCacheableContextTokens
-	}
+	ttl := positiveOr(in.TTLSec, DefaultCacheTTLSec)
+	warnTok := positiveOr(in.WarnTokens, ContextWarnTokens)
+	critTok := positiveOr(in.CriticalTokens, ContextCriticalTokens)
+	coldMin := positiveOr(in.ColdCompactTokens, 60000)
+	delayMin := positiveOr(in.DelayHotMinTokens, 30000)
+	minCacheable := positiveOr(in.MinCacheableTokens, MinCacheableContextTokens)
 
 	temp := "cold"
 	if ctxTok >= minCacheable && in.IdleSeconds != nil && !math.IsNaN(*in.IdleSeconds) && !math.IsInf(*in.IdleSeconds, 0) {
