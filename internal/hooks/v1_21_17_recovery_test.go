@@ -739,6 +739,16 @@ func TestPreInvocationAndResumeUseReconciledNewPlanAndEmptyPlan(t *testing.T) {
 		}
 	})
 
+	t.Run("conflicting_plans_warn_without_listing_unverified_tasks", func(t *testing.T) {
+		const checkpoint = `{"type":"CHECKPOINT","step_index":3,"compacted":true}`
+		const proposed = `{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"first","status":"pending"}]}}]}`
+		other := strings.Replace(proposed, "first", "second", 1)
+		anchor, resume, brief := runCase(t, "conv-plan-conflict", []string{proposed, checkpoint}, []string{other, checkpoint}, "")
+		if !strings.Contains(anchor, "Partial task list.") || strings.Contains(anchor, "- Open tasks:") || len(resume) != 0 || len(brief) != 0 {
+			t.Fatalf("expected a warning without disputed tasks, got %q %v %v", anchor, resume, brief)
+		}
+	})
+
 	t.Run("explicitly_completed_plan_stays_empty_across_all_three", func(t *testing.T) {
 		anchor, resumeTasks, briefTasks := runCase(t, "conv-unify-empty-plan",
 			[]string{
@@ -754,7 +764,7 @@ func TestPreInvocationAndResumeUseReconciledNewPlanAndEmptyPlan(t *testing.T) {
 			},
 			"",
 		)
-		if strings.Contains(anchor, "- Open tasks:") || strings.Contains(anchor, "old-live") {
+		if strings.Contains(anchor, "Partial task list.") || strings.Contains(anchor, "- Open tasks:") || strings.Contains(anchor, "old-live") {
 			t.Fatalf("pre-invocation resurrected completed plan:\n%s", anchor)
 		}
 		if len(resumeTasks) != 0 {
