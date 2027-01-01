@@ -724,6 +724,28 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 				}
 			}
 
+			addEvent := func(ev pendingEvent, outcome string, exitCode *int) {
+				ev.outcome = outcome
+				switch outcome {
+				case "pass":
+					zero := 0
+					ev.exitCode = &zero
+					ev.order = 0
+				case "timeout":
+					ev.exitCode = nil
+					if exitCode != nil && *exitCode == 124 {
+						c := 124
+						ev.exitCode = &c
+					}
+					ev.order = 1
+				case "fail":
+					ev.exitCode = exitCode
+					ev.receipt = receipt
+					ev.order = 2
+				}
+				events = append(events, ev)
+			}
+
 			if info.isRunChecks {
 				if rText == "" {
 					continue
@@ -737,86 +759,42 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 					if sm := txRunChecksSummaryRE.FindStringSubmatch(strings.TrimSpace(rText)); len(sm) == 2 {
 						mc, _ := strconv.Atoi(sm[1])
 						headerLine := strings.SplitN(strings.TrimSpace(rText), "\n", 2)[0]
-						events = append(events, pendingEvent{
-							outcome:       "fail",
+						addEvent(pendingEvent{
 							cwdKey:        info.cwdKey,
 							kind:          "test",
 							command:       "run_checks",
 							missing:       true,
 							missingCount:  mc,
 							summaryHeader: headerLine,
-							receipt:       receipt,
-							order:         2,
-						})
+						}, "fail", nil)
 					}
 					continue
 				}
 				ordered := len(blocks) == len(info.commands) && len(info.commands) > 0 && len(distinctDirs) > 1
 				bound := checkid.BindCheckResults(info.commands, blocks, ordered)
 				for _, b := range bound {
-					kind := checkid.ClassifyVerificationKind(b.Command)
+					base := pendingEvent{
+						cwdKey:  b.CwdKey,
+						kind:    checkid.ClassifyVerificationKind(b.Command),
+						name:    b.Name,
+						command: b.Command,
+						body:    b.Body,
+					}
 					switch b.Kind {
 					case "pass":
-						if !b.CwdBound {
-							continue
+						if b.CwdBound && checkid.PassIsEvidence(b.Command) {
+							addEvent(base, "pass", nil)
 						}
-						if !checkid.PassIsEvidence(b.Command) {
-							continue
-						}
-						zero := 0
-						events = append(events, pendingEvent{
-							outcome:  "pass",
-							cwdKey:   b.CwdKey,
-							kind:     kind,
-							name:     b.Name,
-							command:  b.Command,
-							exitCode: &zero,
-							body:     b.Body,
-							order:    0,
-						})
 					case "timeout":
-						var tc *int
-						if b.ExitCode != nil && *b.ExitCode == 124 {
-							c := 124
-							tc = &c
-						}
-						events = append(events, pendingEvent{
-							outcome:  "timeout",
-							cwdKey:   b.CwdKey,
-							kind:     kind,
-							name:     b.Name,
-							command:  b.Command,
-							exitCode: tc,
-							body:     b.Body,
-							order:    1,
-						})
+						addEvent(base, "timeout", b.ExitCode)
 					case "fail", "error":
 						if !b.CwdBound {
-							events = append(events, pendingEvent{
-								outcome:      "fail",
-								cwdKey:       defaultCwdKey,
-								kind:         kind,
-								name:         b.Name,
-								command:      b.Command,
-								exitCode:     b.ExitCode,
-								missing:      true,
-								missingCount: 1,
-								receipt:      receipt,
-								order:        2,
-							})
-							continue
+							base.cwdKey = defaultCwdKey
+							base.body = ""
+							base.missing = true
+							base.missingCount = 1
 						}
-						events = append(events, pendingEvent{
-							outcome:  "fail",
-							cwdKey:   b.CwdKey,
-							kind:     kind,
-							name:     b.Name,
-							command:  b.Command,
-							exitCode: b.ExitCode,
-							body:     b.Body,
-							receipt:  receipt,
-							order:    2,
-						})
+						addEvent(base, "fail", b.ExitCode)
 					}
 				}
 				continue
@@ -830,20 +808,16 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 				vTag := strings.ToUpper(rText[loc[2]:loc[3]])
 				vMeta := rText[loc[4]:loc[5]]
 				vBody := extractApplyEditsVerifyBody(rText, loc)
-				kind := checkid.ClassifyVerificationKind(info.verifyCmdStr)
+				base := pendingEvent{
+					cwdKey:  info.cwdKey,
+					kind:    checkid.ClassifyVerificationKind(info.verifyCmdStr),
+					command: info.verifyCmdStr,
+					body:    vBody,
+				}
 				switch vTag {
 				case "PASS":
 					if checkid.PassIsEvidence(info.verifyCmdStr) {
-						zero := 0
-						events = append(events, pendingEvent{
-							outcome:  "pass",
-							cwdKey:   info.cwdKey,
-							kind:     kind,
-							command:  info.verifyCmdStr,
-							exitCode: &zero,
-							body:     vBody,
-							order:    0,
-						})
+						addEvent(base, "pass", nil)
 					}
 				case "TIMEOUT":
 					var tc *int
@@ -851,26 +825,9 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 						tc = &c
 					}
 					if hasRealCodeErrorOutput(vBody) {
-						events = append(events, pendingEvent{
-							outcome:  "fail",
-							cwdKey:   info.cwdKey,
-							kind:     kind,
-							command:  info.verifyCmdStr,
-							exitCode: tc,
-							body:     vBody,
-							receipt:  receipt,
-							order:    2,
-						})
+						addEvent(base, "fail", tc)
 					} else {
-						events = append(events, pendingEvent{
-							outcome:  "timeout",
-							cwdKey:   info.cwdKey,
-							kind:     kind,
-							command:  info.verifyCmdStr,
-							exitCode: tc,
-							body:     vBody,
-							order:    1,
-						})
+						addEvent(base, "timeout", tc)
 					}
 				case "FAIL":
 					var code *int
@@ -885,19 +842,9 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 					if code != nil {
 						stepForZero["exit_code"] = *code
 					}
-					if isZeroMatchFilterExit(info.verifyCmdStr, vBody, stepForZero) {
-						continue
+					if !isZeroMatchFilterExit(info.verifyCmdStr, vBody, stepForZero) {
+						addEvent(base, "fail", code)
 					}
-					events = append(events, pendingEvent{
-						outcome:  "fail",
-						cwdKey:   info.cwdKey,
-						kind:     kind,
-						command:  info.verifyCmdStr,
-						exitCode: code,
-						body:     vBody,
-						receipt:  receipt,
-						order:    2,
-					})
 				}
 				continue
 			}
@@ -924,49 +871,23 @@ func analyzeCheckStatusRecords(records []StepRecord, maps []map[string]any, opts
 				}
 			}
 
-			kind := checkid.ClassifyVerificationKind(info.cmdStr)
+			base := pendingEvent{
+				cwdKey:  info.cwdKey,
+				kind:    checkid.ClassifyVerificationKind(info.cmdStr),
+				command: info.cmdStr,
+				body:    rText,
+			}
 			if failed {
-				events = append(events, pendingEvent{
-					outcome:    "fail",
-					cwdKey:     info.cwdKey,
-					kind:       kind,
-					command:    info.cmdStr,
-					exitCode:   checkCode,
-					body:       rText,
-					errDetails: errDetails,
-					receipt:    receipt,
-					order:      2,
-				})
+				base.errDetails = errDetails
+				addEvent(base, "fail", checkCode)
 			} else if timeoutOnly {
-				var tc *int
-				if checkCode != nil && *checkCode == 124 {
-					c := 124
-					tc = &c
-				}
-				events = append(events, pendingEvent{
-					outcome:  "timeout",
-					cwdKey:   info.cwdKey,
-					kind:     kind,
-					command:  info.cmdStr,
-					exitCode: tc,
-					body:     rText,
-					order:    1,
-				})
+				addEvent(base, "timeout", checkCode)
 			} else {
 				statusStr := strField(rm, "status")
 				pending := pendingStatusRE.MatchString(statusStr)
 				completed := (checkCode != nil && *checkCode == 0) || statusStr == "SUCCESS" || strings.TrimSpace(rText) != ""
 				if !pending && completed && isConvergingVerifyCommand(info.cmdStr) {
-					zero := 0
-					events = append(events, pendingEvent{
-						outcome:  "pass",
-						cwdKey:   info.cwdKey,
-						kind:     kind,
-						command:  info.cmdStr,
-						exitCode: &zero,
-						body:     rText,
-						order:    0,
-					})
+					addEvent(base, "pass", nil)
 				}
 			}
 		}
