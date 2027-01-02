@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	agydart "agy-dart"
@@ -24,6 +25,10 @@ var (
 	dshProfileNameRE  = lazyre.New(`^[A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$`)
 	dshUnmanagedIDRE  = lazyre.New(`(?m)^\s*-\s*id:\s*['"]?(?:mcp-agy-dart-(?:fast|context)|agy-dart-native)['"]?\s*$`)
 	dshUnmanagedSrvRE = lazyre.New(`(?m)^\s*serverName:\s*['"]?agy_dart_(?:fast|context)['"]?\s*$`)
+	yamlIntDecRE      = lazyre.New(`^[-+]?[0-9]+$`)
+	yamlIntOctRE      = lazyre.New(`^0o[0-7]+$`)
+	yamlIntHexRE      = lazyre.New(`^0x[0-9a-fA-F]+$`)
+	yamlFloatRE       = lazyre.New(`^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$`)
 )
 
 type dshTarget struct{}
@@ -426,27 +431,97 @@ func hasLeadingTab(s string) bool {
 	return false
 }
 
+func resolvePlainYAMLScalar(raw string) any {
+	switch raw {
+	case "", "null", "Null", "NULL", "~":
+		return nil
+	case "true", "True", "TRUE":
+		return true
+	case "false", "False", "FALSE":
+		return false
+	case ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF":
+		return math.Inf(1)
+	case "-.inf", "-.Inf", "-.INF":
+		return math.Inf(-1)
+	case ".nan", ".NaN", ".NAN":
+		return math.NaN()
+	}
+	if yamlIntDecRE.MatchString(raw) {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n
+		}
+	}
+	if yamlIntOctRE.MatchString(raw) {
+		if n, err := strconv.ParseInt(raw[2:], 8, 64); err == nil {
+			return n
+		}
+	}
+	if yamlIntHexRE.MatchString(raw) {
+		if n, err := strconv.ParseInt(raw[2:], 16, 64); err == nil {
+			return n
+		}
+	}
+	if yamlFloatRE.MatchString(raw) && strings.ContainsAny(raw, ".eE") {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+			return f
+		}
+	}
+	return raw
+}
+
+func blockScalarParentIndent(tk *token.Token) int {
+	if tk.Prev != nil && tk.Prev.Position != nil && tk.Prev.Position.Line == tk.Position.Line {
+		if tk.Prev.Type == token.SequenceEntryType {
+			return tk.Prev.Position.Column - 1
+		}
+		if tk.Prev.Type == token.MappingValueType && tk.Prev.Prev != nil && tk.Prev.Prev.Position != nil {
+			return tk.Prev.Prev.Position.Column - 1
+		}
+	}
+	return tk.Position.Column - 1
+}
+
 func hasForbiddenYAMLTabs(lines []string, tokens token.Tokens) bool {
 	var inBlockScalar []bool
 	for _, tk := range tokens {
-		if tk.Prev != nil && tk.Prev.Type == token.SequenceEntryType &&
-			tk.Position != nil && tk.Prev.Position != nil &&
-			tk.Position.Line == tk.Prev.Position.Line &&
-			tk.Prev.Position.Line >= 1 && tk.Prev.Position.Line <= len(lines) {
-			line := lines[tk.Prev.Position.Line-1]
-			if tk.Prev.Position.Column <= len(line) && hasLeadingTab(line[tk.Prev.Position.Column:]) {
+		if tk.Position == nil || tk.Position.Line < 1 || tk.Position.Line > len(lines) {
+			continue
+		}
+		if tk.Type == token.SequenceEntryType {
+			runes := []rune(lines[tk.Position.Line-1])
+			if tk.Position.Column <= len(runes) && hasLeadingTab(string(runes[tk.Position.Column:])) {
 				return true
 			}
 		}
-		if (tk.Type == token.LiteralType || tk.Type == token.FoldedType) && tk.Position != nil {
+		if tk.Type == token.LiteralType || tk.Type == token.FoldedType {
 			if inBlockScalar == nil {
 				inBlockScalar = make([]bool, len(lines))
 			}
-			end := len(lines)
-			if tk.Next != nil && tk.Next.Next != nil && tk.Next.Next.Position != nil {
-				end = min(end, tk.Next.Next.Position.Line-1)
+			parentIndent := blockScalarParentIndent(tk)
+			blockIndent := 0
+			for i := 1; i < len(tk.Value); i++ {
+				if tk.Value[i] >= '1' && tk.Value[i] <= '9' {
+					blockIndent = parentIndent + int(tk.Value[i]-'0')
+					break
+				}
 			}
-			for l := tk.Position.Line; l < end; l++ {
+			for l := tk.Position.Line; l < len(lines); l++ {
+				line := lines[l]
+				spaces := 0
+				for spaces < len(line) && line[spaces] == ' ' {
+					spaces++
+				}
+				if spaces == len(line) {
+					continue
+				}
+				if blockIndent == 0 {
+					if spaces <= parentIndent {
+						break
+					}
+					blockIndent = spaces
+				} else if spaces < blockIndent {
+					break
+				}
 				inBlockScalar[l] = true
 			}
 		}
@@ -467,7 +542,7 @@ func yamlKeyString(k ast.MapKeyNode) (string, bool) {
 		}
 		return kn.Value, true
 	case *ast.NullNode, *ast.BoolNode, *ast.IntegerNode, *ast.FloatNode, *ast.InfinityNode, *ast.NanNode:
-		if tk := kn.GetToken(); tk != nil {
+		if tk := kn.GetToken(); tk != nil && tk.Type != token.ImplicitNullType {
 			return tk.Value, true
 		}
 		return "", false
@@ -502,30 +577,18 @@ func yamlNodeToValue(node ast.Node) (any, bool) {
 	switch n := node.(type) {
 	case *ast.NullNode:
 		return nil, true
-	case *ast.BoolNode:
-		return n.Value, true
-	case *ast.IntegerNode:
-		switch v := n.Value.(type) {
-		case int64:
-			return v, true
-		case uint64:
-			if v <= math.MaxInt64 {
-				return int64(v), true
-			}
-			if n.Token != nil {
-				return n.Token.Value, true
-			}
-		}
-		return nil, false
-	case *ast.FloatNode:
-		return n.Value, true
-	case *ast.InfinityNode:
-		return n.Value, true
-	case *ast.NanNode:
-		return math.NaN(), true
-	case *ast.StringNode:
-		if n.Token != nil && n.Token.Type == token.StringType && len(n.Value) > 0 && isForbiddenYAMLIndicator(n.Value[0]) {
+	case *ast.BoolNode, *ast.IntegerNode, *ast.FloatNode, *ast.InfinityNode, *ast.NanNode:
+		tk := n.GetToken()
+		if tk == nil {
 			return nil, false
+		}
+		return resolvePlainYAMLScalar(tk.Value), true
+	case *ast.StringNode:
+		if n.Token != nil && n.Token.Type == token.StringType {
+			if len(n.Value) > 0 && isForbiddenYAMLIndicator(n.Value[0]) {
+				return nil, false
+			}
+			return resolvePlainYAMLScalar(n.Value), true
 		}
 		return n.Value, true
 	case *ast.LiteralNode:
