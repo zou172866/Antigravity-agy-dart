@@ -813,41 +813,27 @@ func (b *Bank) Audit() (AuditReport, error) {
 		}
 	}
 
-	topicsDir := filepath.Join(string(b.root), TopicsDirname)
-	entries, err := os.ReadDir(topicsDir)
+	topics, err := b.listTopicFiles()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return rep, nil
-		}
 		return rep, err
 	}
-
-	for _, ent := range entries {
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
-			continue
-		}
-		rel := TopicsDirname + "/" + name
-		st, err := b.ReadState(rel)
-		if err != nil || !st.Exists {
-			continue
-		}
-		matches := entryMetaRE.FindAllStringSubmatch(st.Body, -1)
+	for _, tf := range topics {
+		matches := entryMetaRE.FindAllStringSubmatch(tf.state.Body, -1)
 		seenFP := make(map[string]struct{}, len(matches))
 		for _, m := range matches {
 			seenFP[m[1]] = struct{}{}
 		}
 		dups := len(matches) - len(seenFP)
-		relHits := len(relativeTimeRE.FindAllString(st.Body, -1))
-		overQuota := st.Size > int64(b.maxTopicBytes)
+		relHits := len(relativeTimeRE.FindAllString(tf.state.Body, -1))
+		overQuota := tf.state.Size > int64(b.maxTopicBytes)
 		if overQuota || dups > 0 {
 			rep.NeedsConsolidation = true
 		}
 		rep.Topics = append(rep.Topics, TopicAudit{
-			Slug:             strings.TrimSuffix(name, filepath.Ext(name)),
-			RelPath:          rel,
-			Rev:              st.Rev,
-			Bytes:            st.Size,
+			Slug:             strings.TrimSuffix(tf.name, filepath.Ext(tf.name)),
+			RelPath:          tf.rel,
+			Rev:              tf.state.Rev,
+			Bytes:            tf.state.Size,
 			MaxBytes:         b.maxTopicBytes,
 			OverQuota:        overQuota,
 			EntryCount:       len(matches),
@@ -856,6 +842,33 @@ func (b *Bank) Audit() (AuditReport, error) {
 		})
 	}
 	return rep, nil
+}
+
+type topicFile struct {
+	name, rel string
+	state     FileState
+}
+
+func (b *Bank) listTopicFiles() ([]topicFile, error) {
+	entries, err := os.ReadDir(filepath.Join(string(b.root), TopicsDirname))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]topicFile, 0, len(entries))
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
+			continue
+		}
+		rel := TopicsDirname + "/" + name
+		if st, err := b.ReadState(rel); err == nil && st.Exists {
+			out = append(out, topicFile{name: name, rel: rel, state: st})
+		}
+	}
+	return out, nil
 }
 
 type ConsolidateReport struct {
@@ -872,31 +885,17 @@ func (b *Bank) Consolidate(dryRun bool) (ConsolidateReport, error) {
 	var rep ConsolidateReport
 	rep.DryRun = dryRun
 
-	topicsDir := filepath.Join(string(b.root), TopicsDirname)
-	entries, err := os.ReadDir(topicsDir)
+	topics, err := b.listTopicFiles()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return rep, nil
-		}
 		return rep, err
 	}
-
-	for _, ent := range entries {
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
-			continue
-		}
-		rel := TopicsDirname + "/" + name
-		st, err := b.ReadState(rel)
-		if err != nil || !st.Exists {
-			continue
-		}
+	for _, tf := range topics {
 		rep.TopicsScanned++
-		rep.BeforeBytes += len(st.Body)
+		rep.BeforeBytes += len(tf.state.Body)
 
-		cleaned, removed := deduplicateEntryBlocks(st.Body)
+		cleaned, removed := deduplicateEntryBlocks(tf.state.Body)
 		rep.AfterBytes += len(cleaned)
-		if cleaned == st.Body {
+		if cleaned == tf.state.Body {
 			continue
 		}
 		rep.Changed = true
@@ -904,8 +903,8 @@ func (b *Bank) Consolidate(dryRun bool) (ConsolidateReport, error) {
 		rep.RemovedCount += removed
 
 		if !dryRun {
-			rev := st.Rev
-			if _, err := b.UpdateWithCAS(rel, &rev, func(cur FileState) (string, bool, error) {
+			rev := tf.state.Rev
+			if _, err := b.UpdateWithCAS(tf.rel, &rev, func(cur FileState) (string, bool, error) {
 				next, _ := deduplicateEntryBlocks(cur.Body)
 				return next, next != cur.Body, nil
 			}); err != nil {

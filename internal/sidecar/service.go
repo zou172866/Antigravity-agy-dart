@@ -88,44 +88,42 @@ func NewService(deps ServiceDeps) *Service {
 }
 
 func (s *Service) Routes() []Route {
-	return []Route{
-		s.jsonRoute("/_sidecar/send-message", KindHostRPC, s.handleHostSendMessage),
-		s.jsonRoute("/_sidecar/new-conversation", KindHostRPC, s.handleHostNewConversation),
-		s.jsonRoute("/_sidecar/get-conversation-metadata", KindHostRPC, s.handleHostGetMetadata),
-
-		{Path: "/api/island-stream", Kind: KindStream, Handle: s.handleIslandStream},
-
-		s.jsonRoute("/api/stats", KindRead, s.handleStats),
-		s.jsonRoute("/api/cli-stats", KindRead, s.handleCLIStats),
-		s.jsonRoute("/api/doctor", KindRead, s.handleDoctor),
-		s.jsonRoute("/api/resume", KindRead, s.handleResume),
-		s.jsonRoute("/api/source-chunks", KindRead, s.handleSourceChunks),
-		s.jsonRoute("/api/cache-diag", KindRead, s.handleCacheDiag),
-		s.jsonRoute("/api/kv", KindRead, s.handleCacheDiag),
-		s.jsonRoute("/api/handoff", KindRead, s.handleHandoff),
-		s.jsonRoute("/api/watchdog", KindRead, s.handleWatchdog),
-		s.jsonRoute("/api/safety-audit", KindRead, s.handleSafetyAudit),
-		s.jsonRoute("/api/island-state", KindRead, s.handleIslandState),
-
-		s.jsonRoute("/api/search", KindMutate, s.handleSearch),
-		s.jsonRoute("/api/version", KindMutate, s.handleVersion),
-		s.jsonRoute("/api/quota", KindMutate, s.handleQuota),
-		s.jsonRoute("/api/memory-migrate", KindMutate, s.handleMemoryMigrate),
-		s.jsonRoute("/api/cutoff", KindMutate, s.handleCutoff),
-		s.jsonRoute("/api/exemptions", KindMutate, s.handleExemptions),
-		s.jsonRoute("/api/toggle-active", KindMutate, s.handleToggleActive),
-		s.jsonRoute("/api/paused", KindMutate, s.handleToggleActive),
-		s.jsonRoute("/api/purge", KindMutate, s.handlePurge),
-		s.jsonRoute("/api/maintenance", KindMutate, s.handleMaintenance),
-		s.jsonRoute("/api/cli-filter", KindMutate, s.handleCLIFilter),
-		s.jsonRoute("/api/read-dedup", KindMutate, s.handleReadDedup),
-		s.jsonRoute("/api/watchdog/action", KindMutate, s.handleWatchdogAction),
-		s.jsonRoute("/api/remote-notify", KindMutate, s.handleRemoteNotify),
-		s.jsonRoute("/api/star-prompt", KindMutate, s.handleStarPrompt),
-		s.jsonRoute("/api/popout", KindMutate, s.handlePopout),
-		s.jsonRoute("/api/auto-update", KindMutate, s.handleAutoUpdate),
-		s.jsonRoute("/api/update", KindMutate, s.handleUpdate),
+	specs := EndpointRegistry()
+	routes := make([]Route, len(specs))
+	for i, ep := range specs {
+		rawFn, jsonFn := ep.rawHandler, ep.jsonHandler
+		routes[i] = Route{
+			Path: ep.Path,
+			Kind: ep.Kind,
+			Handle: func(ctx context.Context, w http.ResponseWriter, r *http.Request, f Front) {
+				if rawFn != nil {
+					rawFn(s, ctx, w, r, f)
+					return
+				}
+				data, status, err := decodeRequestData(r, f.Mode)
+				if err != nil {
+					var hdrs map[string]string
+					if status == http.StatusRequestEntityTooLarge {
+						hdrs = map[string]string{"Connection": "close"}
+					}
+					WriteJSON(w, status, ApiPlainError{Error: err.Error()}, hdrs)
+					return
+				}
+				res, err := jsonFn(s, ctx, r, data)
+				if err != nil {
+					var ae *apiError
+					if errors.As(err, &ae) {
+						WriteJSON(w, ae.status, ApiBadRequestError{OK: false, Error: ae.message})
+						return
+					}
+					WriteJSON(w, http.StatusInternalServerError, ApiPlainError{Error: err.Error()})
+					return
+				}
+				WriteJSON(w, http.StatusOK, res)
+			},
+		}
 	}
+	return routes
 }
 
 type apiError struct {
@@ -136,39 +134,6 @@ type apiError struct {
 func (e *apiError) Error() string { return e.message }
 
 func badRequest(msg string) error { return &apiError{status: http.StatusBadRequest, message: msg} }
-
-func (s *Service) jsonRoute(
-	path string,
-	kind Kind,
-	fn func(ctx context.Context, r *http.Request, data map[string]any) (any, error),
-) Route {
-	return Route{
-		Path: path,
-		Kind: kind,
-		Handle: func(ctx context.Context, w http.ResponseWriter, r *http.Request, f Front) {
-			data, status, err := decodeRequestData(r, f.Mode)
-			if err != nil {
-				hdrs := map[string]string(nil)
-				if status == http.StatusRequestEntityTooLarge {
-					hdrs = map[string]string{"Connection": "close"}
-				}
-				WriteJSON(w, status, ApiPlainError{Error: err.Error()}, hdrs)
-				return
-			}
-			res, err := fn(ctx, r, data)
-			if err != nil {
-				var ae *apiError
-				if errors.As(err, &ae) {
-					WriteJSON(w, ae.status, ApiBadRequestError{OK: false, Error: ae.message})
-					return
-				}
-				WriteJSON(w, http.StatusInternalServerError, ApiPlainError{Error: err.Error()})
-				return
-			}
-			WriteJSON(w, http.StatusOK, res)
-		},
-	}
-}
 
 func decodeRequestData(r *http.Request, mode Mode) (map[string]any, int, error) {
 	data := make(map[string]any)

@@ -1,6 +1,9 @@
 package sidecar
 
 import (
+	"context"
+	"net/http"
+
 	"agy-dart/internal/handoff"
 	"agy-dart/internal/hostapi"
 	"agy-dart/internal/lease"
@@ -833,6 +836,8 @@ type EndpointSpec struct {
 	Response         any
 	ResponseUnion    string
 	ResponseVariants []any
+	jsonHandler      func(*Service, context.Context, *http.Request, map[string]any) (any, error)
+	rawHandler       func(*Service, context.Context, http.ResponseWriter, *http.Request, Front)
 }
 
 type OverloadEntry struct {
@@ -848,31 +853,32 @@ type OverloadGroup struct {
 
 func EndpointRegistry() []EndpointSpec {
 	return []EndpointSpec{
-		{Path: "/_sidecar/send-message", Kind: KindHostRPC, Request: HostSendMessageRequest{}, Response: OkResponse{}},
-		{Path: "/_sidecar/new-conversation", Kind: KindHostRPC, Request: HostNewConversationRequest{}, Response: HostNewConversationResponse{}},
-		{Path: "/_sidecar/get-conversation-metadata", Kind: KindHostRPC, Request: HostGetMetadataRequest{}, Response: HostConversationMetaDTO{}},
+		{Path: "/_sidecar/send-message", Kind: KindHostRPC, Request: HostSendMessageRequest{}, Response: OkResponse{}, jsonHandler: (*Service).handleHostSendMessage},
+		{Path: "/_sidecar/new-conversation", Kind: KindHostRPC, Request: HostNewConversationRequest{}, Response: HostNewConversationResponse{}, jsonHandler: (*Service).handleHostNewConversation},
+		{Path: "/_sidecar/get-conversation-metadata", Kind: KindHostRPC, Request: HostGetMetadataRequest{}, Response: HostConversationMetaDTO{}, jsonHandler: (*Service).handleHostGetMetadata},
 
-		{Path: "/api/island-stream", Kind: KindStream, Request: IslandStateRequest{}, Response: IslandSnapshotResponse{}},
+		{Path: "/api/island-stream", Kind: KindStream, Request: IslandStateRequest{}, Response: IslandSnapshotResponse{}, rawHandler: (*Service).handleIslandStream},
 
-		{Path: "/api/stats", Kind: KindRead, Request: ScopedSessionRequest{}, Response: StatsResponse{}},
-		{Path: "/api/cli-stats", Kind: KindRead, Request: CLIStatsRequest{}, Response: CLIStatsResponse{}},
-		{Path: "/api/doctor", Kind: KindRead, Request: EmptyRequest{}, Response: DoctorResponse{}},
-		{Path: "/api/resume", Kind: KindRead, Request: ScopedSessionRequest{}, Response: ResumeResponse{}},
-		{Path: "/api/source-chunks", Kind: KindRead, Request: SourceChunksRequest{}, Response: SourceChunksResponse{}},
-		{Path: "/api/cache-diag", Kind: KindRead, Request: SessionScopeRequest{}, Response: CacheDiagResponse{}},
-		{Path: "/api/kv", Kind: KindRead, Request: SessionScopeRequest{}, Response: CacheDiagResponse{}},
-		{Path: "/api/handoff", Kind: KindRead, Request: HandoffRequest{}, Response: HandoffResponse{}},
-		{Path: "/api/watchdog", Kind: KindRead, Request: SessionScopeRequest{}, Response: WatchdogResponse{}},
-		{Path: "/api/safety-audit", Kind: KindRead, Request: SafetyAuditRequest{}, Response: SafetyAuditResponse{}},
-		{Path: "/api/island-state", Kind: KindRead, Request: IslandStateRequest{}, Response: IslandSnapshotResponse{}},
+		{Path: "/api/stats", Kind: KindRead, Request: ScopedSessionRequest{}, Response: StatsResponse{}, jsonHandler: (*Service).handleStats},
+		{Path: "/api/cli-stats", Kind: KindRead, Request: CLIStatsRequest{}, Response: CLIStatsResponse{}, jsonHandler: (*Service).handleCLIStats},
+		{Path: "/api/doctor", Kind: KindRead, Request: EmptyRequest{}, Response: DoctorResponse{}, jsonHandler: (*Service).handleDoctor},
+		{Path: "/api/resume", Kind: KindRead, Request: ScopedSessionRequest{}, Response: ResumeResponse{}, jsonHandler: (*Service).handleResume},
+		{Path: "/api/source-chunks", Kind: KindRead, Request: SourceChunksRequest{}, Response: SourceChunksResponse{}, jsonHandler: (*Service).handleSourceChunks},
+		{Path: "/api/cache-diag", Kind: KindRead, Request: SessionScopeRequest{}, Response: CacheDiagResponse{}, jsonHandler: (*Service).handleCacheDiag},
+		{Path: "/api/kv", Kind: KindRead, Request: SessionScopeRequest{}, Response: CacheDiagResponse{}, jsonHandler: (*Service).handleCacheDiag},
+		{Path: "/api/handoff", Kind: KindRead, Request: HandoffRequest{}, Response: HandoffResponse{}, jsonHandler: (*Service).handleHandoff},
+		{Path: "/api/watchdog", Kind: KindRead, Request: SessionScopeRequest{}, Response: WatchdogResponse{}, jsonHandler: (*Service).handleWatchdog},
+		{Path: "/api/safety-audit", Kind: KindRead, Request: SafetyAuditRequest{}, Response: SafetyAuditResponse{}, jsonHandler: (*Service).handleSafetyAudit},
+		{Path: "/api/island-state", Kind: KindRead, Request: IslandStateRequest{}, Response: IslandSnapshotResponse{}, jsonHandler: (*Service).handleIslandState},
 
-		{Path: "/api/search", Kind: KindMutate, Request: SearchRequest{}, Response: SearchResponse{}},
+		{Path: "/api/search", Kind: KindMutate, Request: SearchRequest{}, Response: SearchResponse{}, jsonHandler: (*Service).handleSearch},
 		{
 			Path:             "/api/version",
 			Kind:             KindMutate,
 			Request:          VersionRequest{},
 			ResponseUnion:    "VersionResponse",
 			ResponseVariants: []any{VersionStatusResponse{}, VersionErrorResponse{}},
+			jsonHandler:      (*Service).handleVersion,
 		},
 		{
 			Path:             "/api/quota",
@@ -880,22 +886,24 @@ func EndpointRegistry() []EndpointSpec {
 			Request:          QuotaRequest{},
 			ResponseUnion:    "QuotaResponse",
 			ResponseVariants: []any{QuotaDisabledResponse{}, QuotaSnapshotResponse{}},
+			jsonHandler:      (*Service).handleQuota,
 		},
-		{Path: "/api/memory-migrate", Kind: KindMutate, Request: MemoryMigrateRequest{}, Response: OkResponse{}},
-		{Path: "/api/cutoff", Kind: KindMutate, Request: CutoffRequest{}, Response: CutoffResponse{}},
-		{Path: "/api/exemptions", Kind: KindMutate, Request: ExemptionsRequest{}, Response: ExemptionsResponse{}},
-		{Path: "/api/toggle-active", Kind: KindMutate, Request: ToggleActiveRequest{}, Response: ToggleActiveResponse{}},
-		{Path: "/api/paused", Kind: KindMutate, Request: ToggleActiveRequest{}, Response: ToggleActiveResponse{}},
-		{Path: "/api/purge", Kind: KindMutate, Request: PurgeRequest{}, Response: store.PurgeResult{}},
+		{Path: "/api/memory-migrate", Kind: KindMutate, Request: MemoryMigrateRequest{}, Response: OkResponse{}, jsonHandler: (*Service).handleMemoryMigrate},
+		{Path: "/api/cutoff", Kind: KindMutate, Request: CutoffRequest{}, Response: CutoffResponse{}, jsonHandler: (*Service).handleCutoff},
+		{Path: "/api/exemptions", Kind: KindMutate, Request: ExemptionsRequest{}, Response: ExemptionsResponse{}, jsonHandler: (*Service).handleExemptions},
+		{Path: "/api/toggle-active", Kind: KindMutate, Request: ToggleActiveRequest{}, Response: ToggleActiveResponse{}, jsonHandler: (*Service).handleToggleActive},
+		{Path: "/api/paused", Kind: KindMutate, Request: ToggleActiveRequest{}, Response: ToggleActiveResponse{}, jsonHandler: (*Service).handleToggleActive},
+		{Path: "/api/purge", Kind: KindMutate, Request: PurgeRequest{}, Response: store.PurgeResult{}, jsonHandler: (*Service).handlePurge},
 		{
 			Path:             "/api/maintenance",
 			Kind:             KindMutate,
 			Request:          MaintenanceRequest{},
 			ResponseUnion:    "MaintenanceResponse",
 			ResponseVariants: []any{MaintenanceUIAppearanceResponse{}, store.MaintenanceResult{}},
+			jsonHandler:      (*Service).handleMaintenance,
 		},
-		{Path: "/api/cli-filter", Kind: KindMutate, Request: ToggleEnabledRequest{}, Response: ToggleEnabledResponse{}},
-		{Path: "/api/read-dedup", Kind: KindMutate, Request: ToggleEnabledRequest{}, Response: ToggleEnabledResponse{}},
+		{Path: "/api/cli-filter", Kind: KindMutate, Request: ToggleEnabledRequest{}, Response: ToggleEnabledResponse{}, jsonHandler: (*Service).handleCLIFilter},
+		{Path: "/api/read-dedup", Kind: KindMutate, Request: ToggleEnabledRequest{}, Response: ToggleEnabledResponse{}, jsonHandler: (*Service).handleReadDedup},
 		{
 			Path:          "/api/watchdog/action",
 			Kind:          KindMutate,
@@ -909,17 +917,19 @@ func EndpointRegistry() []EndpointSpec {
 				WatchdogUIAppearanceResponse{},
 				WatchdogUILangResponse{},
 			},
+			jsonHandler: (*Service).handleWatchdogAction,
 		},
-		{Path: "/api/remote-notify", Kind: KindMutate, Request: RemoteNotifyRequest{}, Response: RemoteNotifyResponse{}},
-		{Path: "/api/star-prompt", Kind: KindMutate, Request: StarPromptRequest{}, Response: StarPromptResponse{}},
-		{Path: "/api/popout", Kind: KindMutate, Request: PopoutRequest{}, Response: PopoutStatus{}},
-		{Path: "/api/auto-update", Kind: KindMutate, Request: AutoUpdateRequest{}, Response: ToggleEnabledResponse{}},
+		{Path: "/api/remote-notify", Kind: KindMutate, Request: RemoteNotifyRequest{}, Response: RemoteNotifyResponse{}, jsonHandler: (*Service).handleRemoteNotify},
+		{Path: "/api/star-prompt", Kind: KindMutate, Request: StarPromptRequest{}, Response: StarPromptResponse{}, jsonHandler: (*Service).handleStarPrompt},
+		{Path: "/api/popout", Kind: KindMutate, Request: PopoutRequest{}, Response: PopoutStatus{}, jsonHandler: (*Service).handlePopout},
+		{Path: "/api/auto-update", Kind: KindMutate, Request: AutoUpdateRequest{}, Response: ToggleEnabledResponse{}, jsonHandler: (*Service).handleAutoUpdate},
 		{
 			Path:             "/api/update",
 			Kind:             KindMutate,
 			Request:          UpdateRequest{},
 			ResponseUnion:    "UpdateResponse",
 			ResponseVariants: []any{UpdateAppliedResponse{}, UpdateUnavailableResponse{}},
+			jsonHandler:      (*Service).handleUpdate,
 		},
 	}
 }
