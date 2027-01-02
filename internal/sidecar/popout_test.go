@@ -281,6 +281,13 @@ func TestBuildMacOSIslandEnv_MatchesJXAContract(t *testing.T) {
 	if strings.Contains(u, "token=") {
 		t.Errorf("AGY_DART_ISLAND_URL must not embed ?token= (causes api-client sidecar-app misclassification): %q", u)
 	}
+	if strings.Contains(u, "lang=") {
+		t.Errorf("AGY_DART_ISLAND_URL must not bake default ?lang= when request does not override it: %q", u)
+	}
+	overrideEnv := envSliceToMap(buildMacOSIslandEnv("http://127.0.0.1:54321/", st, PopoutRequest{Lang: "zh"}, 7777))
+	if !strings.Contains(overrideEnv["AGY_DART_ISLAND_URL"], "lang=zh") {
+		t.Errorf("expected explicit PopoutRequest.Lang=zh in URL, got %q", overrideEnv["AGY_DART_ISLAND_URL"])
+	}
 	if emitted["AGY_DART_ISLAND_HOST_ONLY"] != "0" {
 		t.Errorf("AGY_DART_ISLAND_HOST_ONLY = %q, want 0", emitted["AGY_DART_ISLAND_HOST_ONLY"])
 	}

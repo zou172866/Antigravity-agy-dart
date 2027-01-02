@@ -30,6 +30,13 @@ interface KeepaliveControlsProps {
   onApplyInterval: (intervalSec: number) => void;
 }
 
+function exactMinutesDraft(intervalSec: number): string {
+  if (!Number.isFinite(intervalSec) || intervalSec < 60 || intervalSec % 60 !== 0) {
+    return '';
+  }
+  return String(intervalSec / 60);
+}
+
 export function KeepaliveControls({
   locale,
   idPrefix,
@@ -42,20 +49,25 @@ export function KeepaliveControls({
   onApplyInterval,
 }: KeepaliveControlsProps): JSX.Element {
   const [countDraft, setCountDraft] = useState(currentCount >= 1 ? String(currentCount) : '');
-  const [intervalDraft, setIntervalDraft] = useState(
-    currentIntervalSec >= 60 ? String(Math.round(currentIntervalSec / 60)) : ''
-  );
+  const [intervalDraft, setIntervalDraft] = useState(() => exactMinutesDraft(currentIntervalSec));
+  const [intervalDirty, setIntervalDirty] = useState(false);
 
   useEffect(() => {
     setCountDraft(currentCount >= 1 ? String(currentCount) : '');
   }, [currentCount]);
 
   useEffect(() => {
-    setIntervalDraft(currentIntervalSec >= 60 ? String(Math.round(currentIntervalSec / 60)) : '');
+    setIntervalDraft(exactMinutesDraft(currentIntervalSec));
+    setIntervalDirty(false);
   }, [currentIntervalSec]);
 
   const parsedCount = parseStrictIntInRange(countDraft, 1, 20);
   const parsedIntervalMin = parseStrictIntInRange(intervalDraft, 1, 60);
+  const isNonMinuteInterval =
+    Number.isFinite(currentIntervalSec) && currentIntervalSec > 0 && currentIntervalSec % 60 !== 0;
+  const intervalPlaceholder = isNonMinuteInterval
+    ? formatKeepaliveIntervalShort(currentIntervalSec)
+    : t(locale, 'kvKeepaliveCustomIntervalPlaceholder');
 
   return (
     <>
@@ -136,13 +148,17 @@ export function KeepaliveControls({
           inputMode="numeric"
           disabled={disabled}
           class="keepalive-num-input"
-          placeholder={t(locale, 'kvKeepaliveCustomIntervalPlaceholder')}
+          placeholder={intervalPlaceholder}
           aria-label={t(locale, 'kvKeepaliveIntervalTitle')}
           value={intervalDraft}
-          onInput={(ev) => setIntervalDraft((ev.target as HTMLInputElement).value)}
+          onInput={(ev) => {
+            setIntervalDraft((ev.target as HTMLInputElement).value);
+            setIntervalDirty(true);
+          }}
           onKeyDown={(ev) => {
-            if (ev.key === 'Enter' && parsedIntervalMin !== null && !disabled) {
+            if (ev.key === 'Enter' && intervalDirty && parsedIntervalMin !== null && !disabled) {
               ev.preventDefault();
+              setIntervalDirty(false);
               onApplyInterval(parsedIntervalMin * 60);
             }
           }}
@@ -151,9 +167,12 @@ export function KeepaliveControls({
           id={`${idPrefix}-interval-apply`}
           type="button"
           class="appearance-option keepalive-apply-btn"
-          disabled={disabled || parsedIntervalMin === null}
+          disabled={disabled || !intervalDirty || parsedIntervalMin === null}
           onClick={() => {
-            if (parsedIntervalMin !== null) onApplyInterval(parsedIntervalMin * 60);
+            if (intervalDirty && parsedIntervalMin !== null) {
+              setIntervalDirty(false);
+              onApplyInterval(parsedIntervalMin * 60);
+            }
           }}
         >
           {t(locale, 'kvKeepaliveApplyBtn')}

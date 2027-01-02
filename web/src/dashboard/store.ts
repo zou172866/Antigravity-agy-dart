@@ -292,6 +292,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
   let dragSuppressClickUntil = 0;
   let lastPrefsSeq = -1;
+  let lastSyncedStatusLang: Locale | null = null;
   let lastFocusSeq = -1;
   let lastPartialFailedEndpoints: string[] = [];
   let lastPartialErrorRaw = '';
@@ -336,12 +337,13 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
           cacheDiag: null,
         };
       }
-      if (state.handoffBrief !== null || state.handoffLoading || state.handoffError) {
+      if (state.handoffBrief !== null || state.handoffLoading || state.handoffError || state.keepaliveMenuOpen) {
         state = {
           ...state,
           handoffBrief: null,
           handoffLoading: false,
           handoffError: '',
+          keepaliveMenuOpen: false,
         };
       }
     }
@@ -806,25 +808,29 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         }
         const syncedLang = normalizeLocale(st.lang);
         const explicitQueryLang = normalizeLocale(searchParams.get('lang'));
-        if (
-          syncedLang &&
-          !explicitQueryLang &&
-          (state.isPopoutWindow || !firstSync) &&
-          syncedLang !== state.locale
-        ) {
-          patchState.locale = syncedLang;
-          saveLocale(syncedLang, storage);
-          if (doc) {
-            doc.documentElement.lang = syncedLang;
-            doc.title = t(syncedLang, 'pageTitle');
-          }
-          if (!state.disconnected && lastPartialFailedEndpoints.length > 0) {
-            patchState.lastError = t(syncedLang, 'partialRefreshError', {
-              endpoints: lastPartialFailedEndpoints.join(', '),
-              err: lastPartialErrorRaw || 'unknown error',
-            });
-          } else if (state.disconnected && lastDisconnectedFallback) {
-            patchState.lastError = t(syncedLang, 'disconnected');
+        if (syncedLang) {
+          const langChanged =
+            lastSyncedStatusLang !== null && syncedLang !== lastSyncedStatusLang;
+          const shouldSync =
+            !explicitQueryLang &&
+            (firstSync ? state.isPopoutWindow : langChanged) &&
+            syncedLang !== state.locale;
+          lastSyncedStatusLang = syncedLang;
+          if (shouldSync) {
+            patchState.locale = syncedLang;
+            saveLocale(syncedLang, storage);
+            if (doc) {
+              doc.documentElement.lang = syncedLang;
+              doc.title = t(syncedLang, 'pageTitle');
+            }
+            if (!state.disconnected && lastPartialFailedEndpoints.length > 0) {
+              patchState.lastError = t(syncedLang, 'partialRefreshError', {
+                endpoints: lastPartialFailedEndpoints.join(', '),
+                err: lastPartialErrorRaw || 'unknown error',
+              });
+            } else if (state.disconnected && lastDisconnectedFallback) {
+              patchState.lastError = t(syncedLang, 'disconnected');
+            }
           }
         }
       }
@@ -1322,7 +1328,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       }
     },
     setTtlKeepalive: async (opts) => {
-      const convId = currentSessionId();
+      const convId = opts.conversationId?.trim() || currentSessionId();
       await Promise.allSettled([
         api.request('/api/watchdog/action', {
           action: opts.resetCount

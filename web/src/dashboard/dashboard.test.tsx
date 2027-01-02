@@ -1055,6 +1055,39 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     resolveDelayedAction();
     await inflight;
     expect(store.getState().globalKeepaliveMax).toBe(10);
+
+    // Main-dashboard global keepalive popover supports custom count (1-20) and interval (1-60m).
+    const globalMenuBtn = document.getElementById('kv-global-keepalive-menu-btn') as HTMLButtonElement;
+    globalMenuBtn.click();
+    await flushUi();
+    const globalCountInput = document.getElementById('kv-global-keepalive-count-input') as HTMLInputElement;
+    globalCountInput.value = '7';
+    globalCountInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    (document.getElementById('kv-global-keepalive-count-apply') as HTMLButtonElement).click();
+    await flushUi();
+    expect(
+      calls.some(
+        (c) =>
+          c.path === '/api/watchdog/action' &&
+          (c.body as { action?: string; maxCount?: number })?.action === 'setGlobalKeepalive' &&
+          (c.body as { maxCount?: number })?.maxCount === 7
+      )
+    ).toBe(true);
+    const globalIvInput = document.getElementById('kv-global-keepalive-interval-input') as HTMLInputElement;
+    globalIvInput.value = '12';
+    globalIvInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    (document.getElementById('kv-global-keepalive-interval-apply') as HTMLButtonElement).click();
+    await flushUi();
+    expect(
+      calls.some(
+        (c) =>
+          c.path === '/api/watchdog/action' &&
+          (c.body as { action?: string; intervalSec?: number })?.action === 'setGlobalKeepalive' &&
+          (c.body as { intervalSec?: number })?.intervalSec === 720
+      )
+    ).toBe(true);
   });
 
   it('renders Net ROI section and lazy recommendation in SavingsBand when trackedSessions > 0', async () => {
@@ -3107,11 +3140,49 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     expect(diagRequestedSessions.every((sid) => sid === 'conv-locked-new')).toBe(true);
   });
 
-  it('syncs popout locale from status.lang, localizes #popout-pin-btn, and supports custom keepalive count & interval', async () => {
+  it('syncs popout locale from status.lang, protects main dashboard from unrelated prefsSeq bumps, closes stale draft on conv switch, and avoids rounding 90s interval', async () => {
     localStorage.clear();
     document.documentElement.setAttribute('data-popout', '1');
     document.documentElement.removeAttribute('data-saved-lang');
 
+    const encoder = new TextEncoder();
+    const mkPopoutSnap = (convId: string, intervalSec: number, prefsSeq = 2) => ({
+      ok: true,
+      status: {
+        ok: true,
+        alwaysOnTop: true,
+        alwaysOnTopSupported: true,
+        popoutUrl: 'http://127.0.0.1:4242/?popout=1',
+        windowTitle: 'agy-dart Dynamic Island',
+        showQuota: true,
+        hostOnly: true,
+        autoLaunch: false,
+        theme: 'light',
+        palette: 'macaron',
+        lang: 'zh',
+        prefsSeq,
+        focusSeq: 0,
+      },
+      autoFollow: true,
+      activeConversationId: convId,
+      activeConversationTitle: 'KA Session',
+      activePhase: 'IDLE',
+      isBusy: false,
+      hasUsage: true,
+      contextTokens: 50000,
+      windowTokens: 200000,
+      contextPct: 25,
+      watermark: 'ok',
+      ttlRemainingSec: 200,
+      ttlMaxSec: 300,
+      keepalive: { enabled: true, usedCount: 1, maxCount: 5, intervalSec },
+      quota: { available: false },
+      sessions: [],
+    });
+    let popoutStreamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const pushPopoutSnap = (convId: string, intervalSec: number, prefsSeq = 2) => {
+      popoutStreamCtrl?.enqueue(encoder.encode(`data: ${JSON.stringify(mkPopoutSnap(convId, intervalSec, prefsSeq))}\n\n`));
+    };
     const calls: CallRecord[] = [];
     const baseFetch = createMockBackend(calls);
     const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -3128,44 +3199,20 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
           sessions: [],
         });
       }
-      if (path === '/api/island-state' || path === '/api/island-stream') {
-        calls.push({ path, body });
-        if (path === '/api/island-stream') {
-          return new Response('', { status: 404 });
-        }
-        return jsonResp({
-          ok: true,
-          status: {
-            ok: true,
-            alwaysOnTop: true,
-            alwaysOnTopSupported: true,
-            popoutUrl: 'http://127.0.0.1:4242/?popout=1',
-            windowTitle: 'agy-dart Dynamic Island',
-            showQuota: true,
-            hostOnly: true,
-            autoLaunch: false,
-            theme: 'light',
-            palette: 'macaron',
-            lang: 'zh',
-            prefsSeq: 2,
-            focusSeq: 0,
+      if (path === '/api/island-stream') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            popoutStreamCtrl = controller;
           },
-          autoFollow: true,
-          activeConversationId: 'conv-ka-1',
-          activeConversationTitle: 'KA Session',
-          activePhase: 'IDLE',
-          isBusy: false,
-          hasUsage: true,
-          contextTokens: 50000,
-          windowTokens: 200000,
-          contextPct: 25,
-          watermark: 'ok',
-          ttlRemainingSec: 200,
-          ttlMaxSec: 300,
-          keepalive: { enabled: true, usedCount: 1, maxCount: 5, intervalSec: 240 },
-          quota: { available: false },
-          sessions: [],
         });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (path === '/api/island-state') {
+        calls.push({ path, body });
+        return jsonResp(mkPopoutSnap('conv-ka-1', 240));
       }
       if (path === '/api/watchdog/action') {
         calls.push({ path, body });
@@ -3191,17 +3238,13 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     render(<App store={store} />, container);
     store.start();
     await flushUi();
+    pushPopoutSnap('conv-ka-1', 240, 2);
+    await flushUi();
 
     // 1. Popout synced lang='zh' and localized #popout-pin-btn.
     expect(store.getState().locale).toBe('zh');
     expect(document.documentElement.lang).toBe('zh');
     expect(document.getElementById('popout-pin-btn')?.textContent?.trim()).toBe('已置顶');
-
-    // 2. Global keepalive popover supports custom count (1-20) and interval (Auto / 4m / 9m / 15m / Custom 1-60m).
-    const globalMenuBtn = document.getElementById('kv-global-keepalive-menu-btn') as HTMLButtonElement | null;
-    expect(globalMenuBtn).not.toBeNull();
-    globalMenuBtn!.click();
-    await flushUi();
 
     const hasAction = (match: Record<string, unknown>) =>
       calls.some((c) => {
@@ -3210,23 +3253,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
         return Object.entries(match).every(([k, v]) => b[k] === v);
       });
 
-    const globalCountInput = document.getElementById('kv-global-keepalive-count-input') as HTMLInputElement;
-    globalCountInput.value = '7';
-    globalCountInput.dispatchEvent(new Event('input', { bubbles: true }));
-    await flushUi();
-    (document.getElementById('kv-global-keepalive-count-apply') as HTMLButtonElement).click();
-    await flushUi();
-    expect(hasAction({ action: 'setGlobalKeepalive', maxCount: 7 })).toBe(true);
-
-    const globalIvInput = document.getElementById('kv-global-keepalive-interval-input') as HTMLInputElement;
-    globalIvInput.value = '12';
-    globalIvInput.dispatchEvent(new Event('input', { bubbles: true }));
-    await flushUi();
-    (document.getElementById('kv-global-keepalive-interval-apply') as HTMLButtonElement).click();
-    await flushUi();
-    expect(hasAction({ action: 'setGlobalKeepalive', intervalSec: 720 })).toBe(true);
-
-    // 3. Per-conversation keepalive popover supports custom count (1-20) and interval (Auto / 4m / 9m / 15m / Custom 1-60m).
+    // 2. Per-conversation keepalive popover supports custom count (1-20) and interval (1-60m).
     (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
     await flushUi();
 
@@ -3236,7 +3263,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     (document.getElementById('kv-keepalive-count-apply') as HTMLButtonElement).click();
     await flushUi();
-    expect(hasAction({ action: 'setTtlKeepalive', maxCount: 13 })).toBe(true);
+    expect(hasAction({ action: 'setTtlKeepalive', conversationId: 'conv-ka-1', maxCount: 13 })).toBe(true);
 
     (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
     await flushUi();
@@ -3246,8 +3273,120 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     (document.getElementById('kv-keepalive-interval-apply') as HTMLButtonElement).click();
     await flushUi();
-    expect(hasAction({ action: 'setTtlKeepalive', intervalSec: 360 })).toBe(true);
+    expect(hasAction({ action: 'setTtlKeepalive', conversationId: 'conv-ka-1', intervalSec: 360 })).toBe(true);
 
+    // 3. Regression: switching conversation via live SSE while popover draft is open closes popover and never submits stale draft to conv-ka-2.
+    (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
+    await flushUi();
+    const staleIvInput = document.getElementById('kv-keepalive-interval-input') as HTMLInputElement;
+    staleIvInput.value = '13';
+    staleIvInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    pushPopoutSnap('conv-ka-2', 240, 2);
+    await flushUi();
+    expect(store.getState().keepaliveMenuOpen).toBe(false);
+    expect(document.getElementById('kv-keepalive-popover')).toBeNull();
+    expect(hasAction({ action: 'setTtlKeepalive', conversationId: 'conv-ka-2', intervalSec: 780 })).toBe(false);
+
+    // 4. Regression: non-minute 90s interval does NOT prefill rounded 2m and Apply stays disabled until edited.
+    pushPopoutSnap('conv-ka-2', 90, 2);
+    await flushUi();
+    (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
+    await flushUi();
+    const iv90 = document.getElementById('kv-keepalive-interval-input') as HTMLInputElement;
+    const apply90 = document.getElementById('kv-keepalive-interval-apply') as HTMLButtonElement;
+    expect(iv90.value).toBe('');
+    expect(iv90.placeholder).toBe('90s');
+    expect(apply90.disabled).toBe(true);
+    apply90.click();
+    await flushUi();
+    expect(hasAction({ action: 'setTtlKeepalive', intervalSec: 120 })).toBe(false);
+
+    store.stop();
+    render(null, container);
+    container.remove();
     document.documentElement.removeAttribute('data-popout');
+
+    // 5. Regression: unrelated prefsSeq bump (e.g. toggling Pin) with unchanged default status.lang='en' must NOT flip main dashboard zh -> en.
+    localStorage.setItem(LANG_STORAGE_KEY, 'zh');
+    let mainStreamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const pushMainSnap = (prefsSeq: number) => {
+      mainStreamCtrl?.enqueue(encoder.encode(`data: ${JSON.stringify(mkMainSnap(prefsSeq))}\n\n`));
+    };
+    const mkMainSnap = (prefsSeq: number) => ({
+      ok: true,
+      status: {
+        ok: true,
+        alwaysOnTop: prefsSeq % 2 === 0,
+        alwaysOnTopSupported: true,
+        popoutUrl: 'http://127.0.0.1:4242/?popout=1',
+        windowTitle: 'agy-dart Dynamic Island',
+        showQuota: true,
+        hostOnly: true,
+        autoLaunch: false,
+        theme: 'light',
+        palette: 'macaron',
+        lang: 'en',
+        prefsSeq,
+        focusSeq: 0,
+      },
+      autoFollow: true,
+      activeConversationId: 'conv-main-1',
+      activeConversationTitle: 'Main Session',
+      activePhase: 'IDLE',
+      isBusy: false,
+      hasUsage: false,
+      contextTokens: 0,
+      windowTokens: 200000,
+      contextPct: 0,
+      watermark: 'ok',
+      ttlRemainingSec: -1,
+      ttlMaxSec: 300,
+      keepalive: { enabled: false, usedCount: 0, maxCount: 1, intervalSec: 0 },
+      quota: { available: false },
+      sessions: [],
+    });
+    const mainFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://127.0.0.1').pathname;
+      if (path === '/api/island-stream') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            mainStreamCtrl = controller;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (path === '/api/island-state') {
+        return jsonResp(mkMainSnap(1));
+      }
+      return baseFetch(input, init);
+    };
+    const mainStore = createDashboardStore({
+      api: new ApiClient({ fetchImpl: mainFetch, doc: document, locationSearch: '' }),
+      doc: document,
+      win: window,
+      storage: localStorage,
+      locationSearch: '',
+      pollIntervalMs: 60_000,
+    });
+    const mainContainer = document.createElement('div');
+    mainContainer.id = 'app';
+    document.body.appendChild(mainContainer);
+    root = mainContainer;
+    activeStore = mainStore;
+    render(<App store={mainStore} />, mainContainer);
+    mainStore.start();
+    await flushUi();
+    pushMainSnap(1);
+    await flushUi();
+    expect(mainStore.getState().locale).toBe('zh');
+    pushMainSnap(2); // unrelated Pin toggle bumps prefsSeq while status.lang stays 'en'
+    await flushUi();
+    expect(mainStore.getState().locale).toBe('zh');
+    expect(localStorage.getItem(LANG_STORAGE_KEY)).toBe('zh');
   });
 });

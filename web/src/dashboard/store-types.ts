@@ -346,6 +346,7 @@ export interface DashboardStore {
   setGlobalKeepalive: (maxCount: number) => Promise<void>;
   setGlobalKeepaliveInterval: (intervalSec: number) => Promise<void>;
   setTtlKeepalive: (opts: {
+    conversationId?: string;
     enabled?: boolean;
     maxCount?: number;
     intervalSec?: number;

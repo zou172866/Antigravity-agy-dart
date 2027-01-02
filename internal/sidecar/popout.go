@@ -497,8 +497,8 @@ func buildMacOSIslandEnv(baseURL string, st PopoutStatus, req PopoutRequest, par
 	if st.Palette != "" {
 		q.Set("palette", st.Palette)
 	}
-	if st.Lang != "" {
-		q.Set("lang", st.Lang)
+	if reqLang := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[reqLang] {
+		q.Set("lang", reqLang)
 	}
 	islandURL := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/?" + q.Encode()
 

@@ -114,6 +114,7 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
     quotaTitle = t(locale, 'quotaTipSynced', { ago });
   }
 
+  const keepaliveConvId = store.currentSessionId();
   const keepaliveEnabled = Boolean(state.island?.keepalive?.enabled);
   const keepaliveUsed = state.island?.keepalive?.usedCount ?? 0;
   const keepaliveMax = state.island?.keepalive?.maxCount ?? state.globalKeepaliveMax ?? 0;
@@ -407,6 +408,7 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
               {state.keepaliveMenuOpen && (
                 <div class="fold-menu" id="kv-keepalive-popover" role="menu">
                   <KeepaliveControls
+                    key={keepaliveConvId || '__unbound__'}
                     locale={locale}
                     idPrefix="kv-keepalive"
                     countTitle={t(locale, 'kvKeepaliveMaxTip')}
@@ -415,11 +417,18 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
                     currentIntervalSec={keepaliveIntervalSec}
                     onApplyCount={(count) => {
                       store.setKeepaliveMenuOpen(false);
-                      void store.setTtlKeepalive({ enabled: true, maxCount: count });
+                      void store.setTtlKeepalive({
+                        conversationId: keepaliveConvId,
+                        enabled: true,
+                        maxCount: count,
+                      });
                     }}
                     onApplyInterval={(sec) => {
                       store.setKeepaliveMenuOpen(false);
-                      void store.setTtlKeepalive({ intervalSec: sec });
+                      void store.setTtlKeepalive({
+                        conversationId: keepaliveConvId,
+                        intervalSec: sec,
+                      });
                     }}
                   />
                   <div class="theme-mode-row">
@@ -428,7 +437,10 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
                       class="appearance-option"
                       onClick={() => {
                         store.setKeepaliveMenuOpen(false);
-                        void store.setTtlKeepalive({ resetCount: true });
+                        void store.setTtlKeepalive({
+                          conversationId: keepaliveConvId,
+                          resetCount: true,
+                        });
                       }}
                     >
                       {t(locale, 'kvKeepaliveResetTip')}
@@ -438,7 +450,10 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
                       class="appearance-option"
                       onClick={() => {
                         store.setKeepaliveMenuOpen(false);
-                        void store.setTtlKeepalive({ followGlobal: true });
+                        void store.setTtlKeepalive({
+                          conversationId: keepaliveConvId,
+                          followGlobal: true,
+                        });
                       }}
                     >
                       {t(locale, 'kvKeepaliveFollowBtn')}
