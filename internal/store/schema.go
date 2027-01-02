@@ -20,9 +20,9 @@ const (
 	CurrentSchemaUserVersion = Schema157UserVersion
 	SchemaVersion            = "3"
 
-	// defaultFreshSchema157 gates fresh-DB creation on schema 157 until SA-2 wires
-	// fts.go and maintenance.go for external-content FTS5 writes and deletes.
-	defaultFreshSchema157 = false
+	// defaultFreshSchema157 creates brand-new empty databases on schema 157
+	// (external-content FTS5 backed by chunk_meta and A2 batch triggers).
+	defaultFreshSchema157 = true
 
 	MaxChunkBytes          = 4096
 	SnippetMaxBytes        = 2048
@@ -877,7 +877,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_tri USING fts5(
 `
 
 const triggers157DDL = `
-CREATE TRIGGER IF NOT EXISTS source_index_fts AFTER INSERT ON sources BEGIN
+CREATE TRIGGER IF NOT EXISTS source_index_fts AFTER INSERT ON sources
+WHEN (SELECT count(*) FROM chunk_meta WHERE source_id = NEW.id) > 0
+BEGIN
 	SELECT CASE WHEN (SELECT count(*) FROM chunk_meta WHERE source_id = NEW.id) != NEW.chunk_count
 	THEN RAISE(ABORT, 'chunk count mismatch') END;
 	INSERT INTO chunks(rowid, source_id, session_id, worktree, agent, ord, body, title)

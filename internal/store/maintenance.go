@@ -509,12 +509,23 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 
 	switch p.Scope {
 	case PurgeAll:
-		for _, stmt := range []string{
-			"DELETE FROM chunks",
-			"INSERT INTO chunks(chunks) VALUES('rebuild')",
-			"DELETE FROM chunks_tri",
-			"INSERT INTO chunks_tri(chunks_tri) VALUES('rebuild')",
-			"DELETE FROM chunk_meta",
+		var chunkStmts []string
+		if q.isV157 {
+			chunkStmts = []string{
+				"DELETE FROM chunk_meta",
+				"INSERT INTO chunks(chunks) VALUES('rebuild')",
+				"INSERT INTO chunks_tri(chunks_tri) VALUES('rebuild')",
+			}
+		} else {
+			chunkStmts = []string{
+				"DELETE FROM chunks",
+				"INSERT INTO chunks(chunks) VALUES('rebuild')",
+				"DELETE FROM chunks_tri",
+				"INSERT INTO chunks_tri(chunks_tri) VALUES('rebuild')",
+				"DELETE FROM chunk_meta",
+			}
+		}
+		tailStmts := []string{
 			"DELETE FROM sources",
 			"DELETE FROM events",
 			"DELETE FROM file_reads",
@@ -541,7 +552,8 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 			   OR key LIKE 'jit\_idx:%' ESCAPE '\'
 			   OR key GLOB 'idle_wakeup:*'
 			   OR key GLOB 'idle_wakeup_guard:*'`,
-		} {
+		}
+		for _, stmt := range append(chunkStmts, tailStmts...) {
 			if err := execCount(stmt); err != nil {
 				return PurgeResult{}, err
 			}
@@ -554,9 +566,15 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		}
 		// Select the same sources for each FTS table before deleting their metadata.
 		since := appStartISO(p.SinceTs)
-		for _, tbl := range []string{"chunks", "chunks_tri", "chunk_meta"} {
-			if err := execCount("DELETE FROM "+tbl+" WHERE source_id IN (SELECT id FROM sources WHERE "+appSourceFilter+")", p.SinceTs, since); err != nil {
+		if q.isV157 {
+			if err := execCount("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE "+appSourceFilter+")", p.SinceTs, since); err != nil {
 				return PurgeResult{}, err
+			}
+		} else {
+			for _, tbl := range []string{"chunks", "chunks_tri", "chunk_meta"} {
+				if err := execCount("DELETE FROM "+tbl+" WHERE source_id IN (SELECT id FROM sources WHERE "+appSourceFilter+")", p.SinceTs, since); err != nil {
+					return PurgeResult{}, err
+				}
 			}
 		}
 		if err := execCount("DELETE FROM sources WHERE "+appSourceFilter, p.SinceTs, since); err != nil {
@@ -586,10 +604,25 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		}
 		wtExpr := worktreeMatchSQL("worktree")
 		repoExpr := worktreeMatchSQL("workspace_dir")
+		if q.isV157 {
+			if err := execCount(
+				fmt.Sprintf("DELETE FROM chunk_meta WHERE %s OR source_id IN (SELECT id FROM sources WHERE %s)", wtExpr, wtExpr),
+				normWt, normWt,
+			); err != nil {
+				return PurgeResult{}, err
+			}
+		} else {
+			for _, stmt := range []string{
+				fmt.Sprintf("DELETE FROM chunks_tri WHERE source_id IN (SELECT id FROM sources WHERE %s)", wtExpr),
+				fmt.Sprintf("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE %s)", wtExpr),
+				fmt.Sprintf("DELETE FROM chunks WHERE %s", wtExpr),
+			} {
+				if err := execCount(stmt, normWt); err != nil {
+					return PurgeResult{}, err
+				}
+			}
+		}
 		for _, stmt := range []string{
-			fmt.Sprintf("DELETE FROM chunks_tri WHERE source_id IN (SELECT id FROM sources WHERE %s)", wtExpr),
-			fmt.Sprintf("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE %s)", wtExpr),
-			fmt.Sprintf("DELETE FROM chunks WHERE %s", wtExpr),
 			fmt.Sprintf("DELETE FROM sources WHERE %s", wtExpr),
 			fmt.Sprintf("DELETE FROM events WHERE %s", wtExpr),
 			fmt.Sprintf("DELETE FROM session_checkpoints WHERE %s", wtExpr),
@@ -606,10 +639,19 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		if _, err := q.qe.Exec("UPDATE events SET claimed_conv = NULL, claim_fingerprint = NULL WHERE claim_fingerprint IS NOT NULL AND claimed_conv = ?", sid); err != nil {
 			return PurgeResult{}, err
 		}
-		if err := execCount("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE session_id = ?)", sid); err != nil {
-			return PurgeResult{}, err
+		var sessionTables []string
+		if q.isV157 {
+			if err := execCount("DELETE FROM chunk_meta WHERE session_id = ? OR source_id IN (SELECT id FROM sources WHERE session_id = ?)", sid, sid); err != nil {
+				return PurgeResult{}, err
+			}
+			sessionTables = []string{"sources", "events", "file_reads", "file_snapshots", "ghost_interceptions", "session_checkpoints"}
+		} else {
+			if err := execCount("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE session_id = ?)", sid); err != nil {
+				return PurgeResult{}, err
+			}
+			sessionTables = []string{"chunks", "chunks_tri", "sources", "events", "file_reads", "file_snapshots", "ghost_interceptions", "session_checkpoints"}
 		}
-		for _, tbl := range []string{"chunks", "chunks_tri", "sources", "events", "file_reads", "file_snapshots", "ghost_interceptions", "session_checkpoints"} {
+		for _, tbl := range sessionTables {
 			if err := execCount(fmt.Sprintf("DELETE FROM %s WHERE session_id = ?", tbl), sid); err != nil {
 				return PurgeResult{}, err
 			}
@@ -649,13 +691,25 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 			return PurgeResult{}, err
 		}
 		deleted += evDeleted
+		staleChunkSQL := []string{
+			"DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+			"DELETE FROM chunks_tri WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+			"DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+		}
+		if q.isV157 {
+			staleChunkSQL = []string{
+				"DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+			}
+		}
+		for _, stmt := range staleChunkSQL {
+			if err := execCount(stmt, cutoffMs); err != nil {
+				return PurgeResult{}, err
+			}
+		}
 		for _, item := range []struct {
 			sql string
 			arg any
 		}{
-			{"DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)", cutoffMs},
-			{"DELETE FROM chunks_tri WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)", cutoffMs},
-			{"DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)", cutoffMs},
 			{"DELETE FROM sources WHERE accessed_ts < ?", cutoffMs},
 			{"DELETE FROM file_reads WHERE read_ts < ?", cutoffMs},
 			{"DELETE FROM file_snapshots WHERE updated_ts < ?", cutoffMs},
@@ -1010,12 +1064,19 @@ func isAbsoluteLocalPath(p string) bool {
 }
 
 func deleteSourceCascade(q Q, sourceID string) error {
-	for _, stmt := range []string{
+	stmts := []string{
 		"DELETE FROM chunks WHERE source_id = ?",
 		"DELETE FROM chunks_tri WHERE source_id = ?",
 		"DELETE FROM chunk_meta WHERE source_id = ?",
 		"DELETE FROM sources WHERE id = ?",
-	} {
+	}
+	if q.isV157 {
+		stmts = []string{
+			"DELETE FROM chunk_meta WHERE source_id = ?",
+			"DELETE FROM sources WHERE id = ?",
+		}
+	}
+	for _, stmt := range stmts {
 		if _, err := q.qe.Exec(stmt, sourceID); err != nil {
 			return err
 		}

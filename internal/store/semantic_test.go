@@ -285,9 +285,11 @@ func TestSearchSnippetExpansionReverseAndLegacyOmit(t *testing.T) {
 		t.Fatalf("lost the stemmed match in the excerpt: hits=%d err=%v", len(stemmed.Hits), err)
 	}
 
-	// 2. Legacy Node-style chunk without chunk_meta omits startLine/endLine/context cleanly.
+	// 2. Legacy Node-style 156 chunk without chunk_meta omits startLine/endLine/context cleanly.
+	legacyDB := openLegacy156TestDB(t, filepath.Join(t.TempDir(), "legacy156.db"))
+	defer legacyDB.Close()
 	now := time.Now().UnixMilli()
-	_, err = db.raw.Exec(
+	_, err = legacyDB.raw.Exec(
 		"INSERT INTO sources(id, session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		"node-legacy-1", "sess-legacy", "/repo", "node", "doc", "legacy.md", 64, 1, now, "2026-12-10T00:00:00Z", now,
 	)
@@ -295,7 +297,7 @@ func TestSearchSnippetExpansionReverseAndLegacyOmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Legacy indexes may assign the same rowid to chunks from different sources.
-	_, err = db.raw.Exec(
+	_, err = legacyDB.raw.Exec(
 		`INSERT INTO chunks(rowid, source_id, session_id, worktree, agent, ord, body, title) VALUES
 		 (101, 'other', 'other', '/other', 'node', 0, 'other payload', 'Other Doc'),
 		 (102, ?, ?, ?, ?, ?, ?, ?)`,
@@ -304,14 +306,14 @@ func TestSearchSnippetExpansionReverseAndLegacyOmit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.raw.Exec(
+	_, err = legacyDB.raw.Exec(
 		"INSERT INTO chunks_tri(rowid, source_id, session_id, ord, body) VALUES (101, ?, ?, ?, ?)",
 		"node-legacy-1", "sess-legacy", 0, "legacy_node_payload_marker",
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legRes, err := db.Search(SearchQuery{
+	legRes, err := legacyDB.Search(SearchQuery{
 		Queries:   []string{"legacy_node_payload_marker"},
 		SessionID: "sess-legacy",
 		Limit:     5,
@@ -323,7 +325,7 @@ func TestSearchSnippetExpansionReverseAndLegacyOmit(t *testing.T) {
 	if strings.Contains(string(rawJSON), "startLine") || strings.Contains(string(rawJSON), "endLine") || strings.Contains(string(rawJSON), "context") {
 		t.Fatalf("expected legacy chunk Hit to omit startLine/endLine/context, got %s", string(rawJSON))
 	}
-	tri, err := db.Search(SearchQuery{Queries: []string{"gacy_node_pay"}, SessionID: "sess-legacy", Reverse: true})
+	tri, err := legacyDB.Search(SearchQuery{Queries: []string{"gacy_node_pay"}, SessionID: "sess-legacy", Reverse: true})
 	if err != nil || len(tri.Hits) != 1 || tri.Hits[0].Matches != 1 || tri.Hits[0].Title != "Legacy Doc" ||
 		!strings.Contains(tri.Hits[0].Snippet, "legacy_node_payload_marker") {
 		t.Fatalf("legacy trigram-only hit with mismatched rowids=%+v err=%v", tri, err)
@@ -482,12 +484,9 @@ func TestPruneDeletedFilesEnforceMaxSizeAndTrueLRU(t *testing.T) {
 		t.Fatalf("expected memory source to never be evicted")
 	}
 
-	// Verify 11-table legacy DB (missing chunk_meta) upgrades cleanly to 12 tables.
+	// Verify 11-table legacy 156 DB (missing chunk_meta) upgrades cleanly to 12 tables.
 	upPath := pathutil.Abs(filepath.Join(tmpDir, "upgrade.db"))
-	upDB, err := Open(upPath, CreateIfMissing, ServerProfile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	upDB := openLegacy156TestDB(t, string(upPath))
 	_, _ = upDB.raw.Exec("DROP TABLE chunk_meta")
 	if upDB.probeFastPath() {
 		t.Fatalf("expected probeFastPath=false when chunk_meta is missing")

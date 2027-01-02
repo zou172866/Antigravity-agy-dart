@@ -12,7 +12,26 @@ import (
 
 	"agy-dart/internal/lease"
 	"agy-dart/internal/pathutil"
+	"agy-dart/internal/sqlite"
 )
+
+func openLegacy156TestDB(t *testing.T, dbPath string) *DB {
+	t.Helper()
+	raw, err := sqlite.Open(dbPath, sqlite.Options{BusyTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("seed 156 sqlite.Open: %v", err)
+	}
+	if _, err := raw.Exec(coreTablesDDL + ftsTablesDDL + "PRAGMA user_version = 155;"); err != nil {
+		_ = raw.Close()
+		t.Fatalf("seed 156 schema: %v", err)
+	}
+	_ = raw.Close()
+	db, err := Open(pathutil.Abs(dbPath), MustExist, ServerProfile)
+	if err != nil {
+		t.Fatalf("Go Open legacy 156: %v", err)
+	}
+	return db
+}
 
 func TestSQLiteSchemaV3AndNodeSqliteInterop(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -22,10 +41,7 @@ func TestSQLiteSchemaV3AndNodeSqliteInterop(t *testing.T) {
 		t.Fatalf("write sampleFile: %v", err)
 	}
 
-	db, err := Open(pathutil.Abs(dbPath), CreateIfMissing, ServerProfile)
-	if err != nil {
-		t.Fatalf("Go Open CreateIfMissing: %v", err)
-	}
+	db := openLegacy156TestDB(t, dbPath)
 
 	var userVersion int
 	if err := db.raw.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
