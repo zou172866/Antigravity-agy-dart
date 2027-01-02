@@ -18,6 +18,7 @@ import {
 import type { HandoffGreetingMode } from '../handoff-prompt';
 import type { DashboardState, DashboardStore } from '../store';
 import { CloseIcon, RefreshIcon, SparkleIcon } from './Icons';
+import { formatKeepaliveIntervalShort, KeepaliveControls } from './KeepaliveControls';
 
 interface KvCacheBandProps {
   state: DashboardState;
@@ -303,12 +304,15 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
         </div>
 
         <div class="card-actions">
-          <label
+          <div
+            id="kv-global-keepalive-group"
             class={`keepalive-group keepalive-global-group ${state.globalKeepaliveMax > 0 ? 'is-on' : ''}`}
             title={t(locale, 'kvGlobalKeepaliveTip')}
             data-popout-hide="true"
           >
-            <span class="keepalive-global-label">{t(locale, 'kvGlobalKeepaliveLabel')}</span>
+            <label for="kv-global-keepalive-select" class="keepalive-global-label">
+              {t(locale, 'kvGlobalKeepaliveLabel')}
+            </label>
             <select
               id="kv-global-keepalive-select"
               class="keepalive-global-select"
@@ -330,7 +334,35 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
                 </option>
               ))}
             </select>
-          </label>
+            <button
+              id="kv-global-keepalive-menu-btn"
+              type="button"
+              class="keepalive-action-btn"
+              disabled={!state.globalKeepaliveHydrated}
+              aria-expanded={state.globalKeepaliveMenuOpen}
+              title={t(locale, 'kvKeepaliveSettingsTip')}
+              onClick={() => store.setGlobalKeepaliveMenuOpen(!state.globalKeepaliveMenuOpen)}
+            >
+              {formatKeepaliveIntervalShort(state.globalKeepaliveIntervalSec)
+                ? `${formatKeepaliveIntervalShort(state.globalKeepaliveIntervalSec)} ▾`
+                : '▾'}
+            </button>
+            {state.globalKeepaliveMenuOpen && (
+              <div class="fold-menu" id="kv-global-keepalive-popover" role="menu">
+                <KeepaliveControls
+                  locale={locale}
+                  idPrefix="kv-global-keepalive"
+                  countTitle={t(locale, 'kvGlobalKeepaliveMaxTip')}
+                  countPresets={[1, 3, 5, 10, 20]}
+                  currentCount={state.globalKeepaliveMax}
+                  currentIntervalSec={state.globalKeepaliveIntervalSec}
+                  disabled={!state.globalKeepaliveHydrated}
+                  onApplyCount={(count) => void store.setGlobalKeepalive(count)}
+                  onApplyInterval={(sec) => void store.setGlobalKeepaliveInterval(sec)}
+                />
+              </div>
+            )}
+          </div>
 
           <button
             id="kv-ttl-notify-btn"

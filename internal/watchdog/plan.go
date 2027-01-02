@@ -98,20 +98,21 @@ type convMemState struct {
 }
 
 type planInput struct {
-	WatchdogEnabled      bool
-	Leases               []store.LeaseRow
-	Obs                  map[identity.ConvID]convObservation
-	Mem                  map[identity.ConvID]*convMemState
-	Config               config.Snapshot
-	DesktopNotifyEnabled bool
-	RemoteNotifyEnabled  bool
-	GlobalKeepaliveMax   *int
-	GlobalKeepaliveSet   bool
-	SleepJumpMs          int64
-	NowMs                int64
-	StaleLeaseMs         int64
-	OrphanTurn0Ms        int64
-	DistillerEnabled     bool
+	WatchdogEnabled            bool
+	Leases                     []store.LeaseRow
+	Obs                        map[identity.ConvID]convObservation
+	Mem                        map[identity.ConvID]*convMemState
+	Config                     config.Snapshot
+	DesktopNotifyEnabled       bool
+	RemoteNotifyEnabled        bool
+	GlobalKeepaliveMax         *int
+	GlobalKeepaliveSet         bool
+	GlobalKeepaliveIntervalSec *int
+	SleepJumpMs                int64
+	NowMs                      int64
+	StaleLeaseMs               int64
+	OrphanTurn0Ms              int64
+	DistillerEnabled           bool
 }
 
 type planResult struct {
@@ -363,6 +364,9 @@ func decideKeepalive(cid identity.ConvID, l lease.Lease, obs convObservation, me
 	}
 
 	intervalSec := in.Config.TTLKeepaliveIntervalSec
+	if in.GlobalKeepaliveIntervalSec != nil {
+		intervalSec = *in.GlobalKeepaliveIntervalSec
+	}
 	if obs.KeepaliveConv != nil && obs.KeepaliveConv.IntervalSec != nil {
 		intervalSec = *obs.KeepaliveConv.IntervalSec
 	}

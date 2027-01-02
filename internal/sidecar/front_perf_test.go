@@ -148,6 +148,11 @@ func TestPageRendererOutOfOrderMarkersAndCachedAssets(t *testing.T) {
 		}
 	}
 
+	renderedZh := string(pr.Render(store.UIAppearance{Lang: "zh"}, true, Token("tok"), true))
+	if want := `<html lang="zh" data-popout="1" data-saved-lang="zh">`; !strings.Contains(renderedZh, want) {
+		t.Fatalf("renderedZh missing %q:\n%s", want, renderedZh)
+	}
+
 	h := NewHandler(nil, StandaloneFront("tok"), mfs, pr, nil)
 	for _, tc := range []struct {
 		path string

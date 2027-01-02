@@ -384,6 +384,7 @@ export interface IslandKeepaliveDTO {
   enabled: boolean;
   usedCount: number;
   maxCount: number;
+  intervalSec?: number | null;
 }
 
 export interface IslandSnapshotResponse {
@@ -1011,6 +1012,7 @@ export interface WatchdogGlobalKeepaliveResponse {
   ok: boolean;
   action: string;
   globalTtlKeepaliveMaxCount: number;
+  globalTtlKeepaliveIntervalSec?: number | null;
 }
 
 export interface WatchdogKeepaliveResponse {
@@ -1030,6 +1032,7 @@ export interface WatchdogResponse {
   lastTickTs?: number | null;
   keepaliveBusy?: boolean | null;
   globalTtlKeepaliveMaxCount?: number | null;
+  globalTtlKeepaliveIntervalSec?: number | null;
   sessions: WatchdogSessionStatus[];
 }
 

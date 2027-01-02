@@ -43,6 +43,7 @@ export function App({ store }: AppProps): JSX.Element {
         store.setAppearanceMenuOpen(false);
         store.setUpdateSourceMenuOpen(false);
         store.setKeepaliveMenuOpen(false);
+        store.setGlobalKeepaliveMenuOpen(false);
       }
     };
     const onDocClick = (ev: MouseEvent): void => {
@@ -56,6 +57,9 @@ export function App({ store }: AppProps): JSX.Element {
       }
       if (!target.closest('#kv-keepalive-group')) {
         store.setKeepaliveMenuOpen(false);
+      }
+      if (!target.closest('#kv-global-keepalive-group')) {
+        store.setGlobalKeepaliveMenuOpen(false);
       }
     };
     document.addEventListener('keydown', onKeyDown);

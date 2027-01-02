@@ -33,9 +33,16 @@ describe('i18n', () => {
     }
   });
 
-  it('detects locale in priority order: ?lang= > localStorage > navigator.language > en', () => {
+  it('detects locale in priority order: ?lang= > data-saved-lang > localStorage > navigator.language > en', () => {
     localStorage.clear();
+    document.documentElement.removeAttribute('data-saved-lang');
     expect(detectInitialLocale({ search: '?lang=zh', navigatorLanguage: 'en-US' })).toBe('zh');
+
+    document.documentElement.setAttribute('data-saved-lang', 'zh');
+    localStorage.setItem(LANG_STORAGE_KEY, 'en');
+    expect(detectInitialLocale({ search: '', navigatorLanguage: 'en-US' })).toBe('zh');
+    expect(detectInitialLocale({ search: '?lang=en', navigatorLanguage: 'zh-CN' })).toBe('en');
+    document.documentElement.removeAttribute('data-saved-lang');
 
     localStorage.setItem(LANG_STORAGE_KEY, 'zh');
     expect(detectInitialLocale({ search: '', navigatorLanguage: 'en-US' })).toBe('zh');

@@ -816,18 +816,20 @@ func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[st
 	lastTick := snap.LastTickTs
 	busy := snap.KeepaliveBusy
 	globalMax := snap.GlobalKeepaliveMax
+	globalInterval := snap.GlobalKeepaliveIntervalSec
 	var alert *TaskLogAlert
 	if scope, id, err := resolveSessionScope(data); err == nil && scope == "conversation" && snap.WatchdogEnabled {
 		alert = s.taskLogs.check(s.deps.Env, string(id), s.loadConfigSnapshot(""), time.Now())
 	}
 	return WatchdogResponse{
-		TaskLogAlert:               alert,
-		OK:                         true,
-		Enabled:                    snap.WatchdogEnabled,
-		LastTickTs:                 &lastTick,
-		KeepaliveBusy:              &busy,
-		GlobalTtlKeepaliveMaxCount: &globalMax,
-		Sessions:                   sessions,
+		TaskLogAlert:                  alert,
+		OK:                            true,
+		Enabled:                       snap.WatchdogEnabled,
+		LastTickTs:                    &lastTick,
+		KeepaliveBusy:                 &busy,
+		GlobalTtlKeepaliveMaxCount:    &globalMax,
+		GlobalTtlKeepaliveIntervalSec: &globalInterval,
+		Sessions:                      sessions,
 	}, nil
 }
 
@@ -1088,10 +1090,12 @@ func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFo
 		} else if maxC > 20 {
 			maxC = 20
 		}
+		intervalSec := ka.IntervalSec
 		keepaliveObj = IslandKeepaliveDTO{
-			Enabled:   ka.Enabled,
-			UsedCount: ka.UsedCount,
-			MaxCount:  maxC,
+			Enabled:     ka.Enabled,
+			UsedCount:   ka.UsedCount,
+			MaxCount:    maxC,
+			IntervalSec: &intervalSec,
 		}
 	}
 
@@ -1538,6 +1542,9 @@ func (s *Service) handleMaintenance(ctx context.Context, _ *http.Request, data m
 		merged, err := store.UpdateUIAppearance(ctx, s.deps.DB, patch)
 		if err != nil {
 			return nil, err
+		}
+		if patch.Lang != nil && s.deps.Popout != nil {
+			s.deps.Popout.SyncAppearance("", "", *patch.Lang, true)
 		}
 		return MaintenanceUIAppearanceResponse{OK: true, Appearance: withDisplayUIAppearanceDefaults(merged)}, nil
 	}

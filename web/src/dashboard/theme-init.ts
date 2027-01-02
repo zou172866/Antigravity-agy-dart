@@ -16,10 +16,12 @@ const validPalettes = new Set<string>(PALETTE_ORDER);
     const root = document.documentElement;
     let ssrTheme = '';
     let ssrPalette = '';
+    let ssrLang = '';
     try {
       if (root && typeof root.getAttribute === 'function') {
         ssrTheme = String(root.getAttribute('data-saved-theme-mode') || '').trim().toLowerCase();
         ssrPalette = String(root.getAttribute('data-saved-palette') || '').trim().toLowerCase();
+        ssrLang = String(root.getAttribute('data-saved-lang') || '').trim().toLowerCase();
       }
     } catch {
       // ignore attribute read errors
@@ -50,7 +52,7 @@ const validPalettes = new Set<string>(PALETTE_ORDER);
 
     let isPopout = false;
     let isFrameless = false;
-    let initialLang = '';
+    let initialLang = ssrLang === 'zh' || ssrLang === 'en' ? ssrLang : '';
 
     if (typeof window !== 'undefined' && typeof URLSearchParams === 'function') {
       const params = new URLSearchParams((window.location && window.location.search) || '');

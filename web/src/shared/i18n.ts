@@ -28,6 +28,7 @@ export function normalizeLocale(raw: string | null | undefined): Locale | null {
 export interface DetectLocaleOptions {
   search?: string;
   storage?: Pick<Storage, 'getItem'> | null;
+  doc?: Document | null;
   navigatorLanguage?: string;
 }
 
@@ -40,6 +41,15 @@ export function detectInitialLocale(opts: DetectLocaleOptions = {}): Locale {
     if (fromQuery) return fromQuery;
   } catch {
     // ignore malformed URL query strings
+  }
+
+  try {
+    const doc =
+      opts.doc !== undefined ? opts.doc : typeof document !== 'undefined' ? document : null;
+    const ssrLang = normalizeLocale(doc?.documentElement?.getAttribute('data-saved-lang'));
+    if (ssrLang) return ssrLang;
+  } catch {
+    // ignore attribute read errors
   }
 
   try {

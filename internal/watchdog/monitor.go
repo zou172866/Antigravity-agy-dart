@@ -89,14 +89,15 @@ type SessionStatus struct {
 }
 
 type Status struct {
-	WatchdogEnabled    bool
-	LastTickTs         int64
-	SleepGuardCount    int
-	LastSleepJumpMs    int64
-	StatCalls          int64
-	KeepaliveBusy      bool
-	GlobalKeepaliveMax int
-	Sessions           map[identity.ConvID]SessionStatus
+	WatchdogEnabled            bool
+	LastTickTs                 int64
+	SleepGuardCount            int
+	LastSleepJumpMs            int64
+	StatCalls                  int64
+	KeepaliveBusy              bool
+	GlobalKeepaliveMax         int
+	GlobalKeepaliveIntervalSec int
+	Sessions                   map[identity.ConvID]SessionStatus
 }
 
 type KeepaliveSnapshot struct {
@@ -187,6 +188,8 @@ type Monitor struct {
 	desktopOver          *bool
 	globalKAMax          *int
 	globalKASet          bool
+	globalKAIntervalSec  *int
+	globalKAIntervalSet  bool
 }
 
 func New(deps Deps) *Monitor {
@@ -267,6 +270,35 @@ func clampGlobalKeepaliveMax(v int) int {
 	return v
 }
 
+func clampKeepaliveIntervalSec(v int) int {
+	if v == 0 || v < 60 || v > 3600 {
+		return 0
+	}
+	return v
+}
+
+func (m *Monitor) resolveGlobalKeepaliveIntervalSec(cfg config.Snapshot) (int, bool) {
+	if m.deps.Config != nil && cfg.SourceOf("ttlKeepaliveIntervalSec") == config.SourceEnv {
+		return clampKeepaliveIntervalSec(cfg.TTLKeepaliveIntervalSec), true
+	}
+	m.mu.RLock()
+	inMemSet := m.globalKAIntervalSet
+	var inMemVal int
+	if inMemSet && m.globalKAIntervalSec != nil {
+		inMemVal = clampKeepaliveIntervalSec(*m.globalKAIntervalSec)
+	}
+	m.mu.RUnlock()
+	if inMemSet {
+		return inMemVal, true
+	}
+	if m.deps.DB != nil {
+		if raw, ok, err := store.GetMeta(m.deps.DB.Q, store.KeyKeepaliveGlobalIntervalSec()); err == nil && ok {
+			return clampKeepaliveIntervalSec(int(raw)), true
+		}
+	}
+	return clampKeepaliveIntervalSec(cfg.TTLKeepaliveIntervalSec), false
+}
+
 func (m *Monitor) resolveGlobalKeepaliveMax(cfg config.Snapshot) (int, bool) {
 	if m.deps.Config != nil {
 		if cfg.SourceOf("ttlKeepalive") == config.SourceEnv && !cfg.TTLKeepalive {
@@ -300,6 +332,7 @@ func (m *Monitor) resolveGlobalKeepaliveMax(cfg config.Snapshot) (int, bool) {
 func (m *Monitor) Snapshot() Status {
 	cfg := m.currentConfig()
 	globalMax, _ := m.resolveGlobalKeepaliveMax(cfg)
+	globalInterval, _ := m.resolveGlobalKeepaliveIntervalSec(cfg)
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -308,6 +341,7 @@ func (m *Monitor) Snapshot() Status {
 	cp.StatCalls = m.statCalls.Load()
 	cp.KeepaliveBusy = m.KeepaliveBusy()
 	cp.GlobalKeepaliveMax = globalMax
+	cp.GlobalKeepaliveIntervalSec = globalInterval
 	cp.Sessions = make(map[identity.ConvID]SessionStatus, len(m.lastStatus.Sessions))
 	for k, v := range m.lastStatus.Sessions {
 		cp.Sessions[k] = v
@@ -384,7 +418,7 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 		ConfigExplicit:    keepaliveConfigured(&cfg),
 	})
 
-	intervalSec := cfg.TTLKeepaliveIntervalSec
+	intervalSec, _ := m.resolveGlobalKeepaliveIntervalSec(cfg)
 	if convInterval != nil {
 		intervalSec = *convInterval
 	}
@@ -455,6 +489,7 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 	}
 
 	resolvedGlobalMax, globalKASet := m.resolveGlobalKeepaliveMax(cfg)
+	resolvedGlobalInterval, globalKAIntervalSet := m.resolveGlobalKeepaliveIntervalSec(cfg)
 	obs := m.observe(ctx, leases, cfg, resolvedGlobalMax, globalKASet, nowWall)
 
 	m.mu.Lock()
@@ -484,35 +519,42 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 		v := resolvedGlobalMax
 		globalKAMax = &v
 	}
+	var globalKAInterval *int
+	if globalKAIntervalSet {
+		iv := resolvedGlobalInterval
+		globalKAInterval = &iv
+	}
 
 	planRes := plan(planInput{
-		WatchdogEnabled:      cfg.StallWatchdog,
-		Leases:               leases,
-		Obs:                  obs,
-		Mem:                  memSnap,
-		Config:               cfg,
-		DesktopNotifyEnabled: desktopEnabled,
-		RemoteNotifyEnabled:  cfg.RemoteNotifyEnabled,
-		GlobalKeepaliveMax:   globalKAMax,
-		GlobalKeepaliveSet:   globalKASet,
-		SleepJumpMs:          driftMs,
-		NowMs:                nowWall,
-		StaleLeaseMs:         m.deps.StaleLeaseMs,
-		OrphanTurn0Ms:        m.deps.OrphanTurn0Ms,
-		DistillerEnabled:     m.deps.Distiller != nil,
+		WatchdogEnabled:            cfg.StallWatchdog,
+		Leases:                     leases,
+		Obs:                        obs,
+		Mem:                        memSnap,
+		Config:                     cfg,
+		DesktopNotifyEnabled:       desktopEnabled,
+		RemoteNotifyEnabled:        cfg.RemoteNotifyEnabled,
+		GlobalKeepaliveMax:         globalKAMax,
+		GlobalKeepaliveSet:         globalKASet,
+		GlobalKeepaliveIntervalSec: globalKAInterval,
+		SleepJumpMs:                driftMs,
+		NowMs:                      nowWall,
+		StaleLeaseMs:               m.deps.StaleLeaseMs,
+		OrphanTurn0Ms:              m.deps.OrphanTurn0Ms,
+		DistillerEnabled:           m.deps.Distiller != nil,
 	})
 
 	m.apply(ctx, planRes.Actions, nowWall)
 
 	status := Status{
-		WatchdogEnabled:    cfg.StallWatchdog,
-		LastTickTs:         nowWall,
-		SleepGuardCount:    sleepGuardCount,
-		LastSleepJumpMs:    lastSleepJumpMs,
-		StatCalls:          m.statCalls.Load(),
-		KeepaliveBusy:      m.KeepaliveBusy(),
-		GlobalKeepaliveMax: resolvedGlobalMax,
-		Sessions:           planRes.Evaluations,
+		WatchdogEnabled:            cfg.StallWatchdog,
+		LastTickTs:                 nowWall,
+		SleepGuardCount:            sleepGuardCount,
+		LastSleepJumpMs:            lastSleepJumpMs,
+		StatCalls:                  m.statCalls.Load(),
+		KeepaliveBusy:              m.KeepaliveBusy(),
+		GlobalKeepaliveMax:         resolvedGlobalMax,
+		GlobalKeepaliveIntervalSec: resolvedGlobalInterval,
+		Sessions:                   planRes.Evaluations,
 	}
 
 	m.mu.Lock()
@@ -1364,19 +1406,37 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 		return ActionResult{OK: true, ConversationID: targetConv}, nil
 
 	case ActionSetGlobalKA:
+		updateMax := a.MaxCount != nil || a.Enabled != nil
+		updateInterval := a.IntervalSec != nil
 		nextVal := 0
 		if a.MaxCount != nil {
 			nextVal = clampGlobalKeepaliveMax(*a.MaxCount)
 		} else if a.Enabled != nil && *a.Enabled {
 			nextVal = 1
 		}
-		if m.deps.DB != nil {
+		nextInterval := 0
+		if updateInterval {
+			if *a.IntervalSec != 0 && (*a.IntervalSec < 60 || *a.IntervalSec > 3600) {
+				return ActionResult{OK: false, Error: "Invalid 'intervalSec' value: expected 0 (auto), integer between 60 and 3600, or null"}, errors.New("invalid intervalSec")
+			}
+			nextInterval = *a.IntervalSec
+		}
+		if m.deps.DB != nil && (updateMax || updateInterval) {
 			if err := m.deps.DB.Update(ctx, func(tx *store.Tx) error {
-				if err := store.SetMeta(tx.Q, store.KeyKeepaliveGlobalMax(), int64(nextVal)); err != nil {
-					return err
+				if updateMax {
+					if err := store.SetMeta(tx.Q, store.KeyKeepaliveGlobalMax(), int64(nextVal)); err != nil {
+						return err
+					}
+					if nextVal >= 1 {
+						if err := store.SetMeta(tx.Q, store.KeyKeepaliveLastNonZeroMax(), int64(nextVal)); err != nil {
+							return err
+						}
+					}
 				}
-				if nextVal >= 1 {
-					return store.SetMeta(tx.Q, store.KeyKeepaliveLastNonZeroMax(), int64(nextVal))
+				if updateInterval {
+					if err := store.SetMeta(tx.Q, store.KeyKeepaliveGlobalIntervalSec(), int64(nextInterval)); err != nil {
+						return err
+					}
 				}
 				return nil
 			}); err != nil {
@@ -1384,9 +1444,16 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 			}
 		}
 		m.mu.Lock()
-		v := nextVal
-		m.globalKAMax = &v
-		m.globalKASet = true
+		if updateMax {
+			v := nextVal
+			m.globalKAMax = &v
+			m.globalKASet = true
+		}
+		if updateInterval {
+			iv := nextInterval
+			m.globalKAIntervalSec = &iv
+			m.globalKAIntervalSet = true
+		}
 		m.mu.Unlock()
 		return ActionResult{OK: true}, nil
 

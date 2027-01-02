@@ -613,13 +613,14 @@ type HandoffResponse struct {
 }
 
 type WatchdogResponse struct {
-	TaskLogAlert               *TaskLogAlert            `json:"taskLogAlert,omitempty"`
-	OK                         bool                     `json:"ok"`
-	Enabled                    bool                     `json:"enabled"`
-	LastTickTs                 *int64                   `json:"lastTickTs,omitempty"`
-	KeepaliveBusy              *bool                    `json:"keepaliveBusy,omitempty"`
-	GlobalTtlKeepaliveMaxCount *int                     `json:"globalTtlKeepaliveMaxCount,omitempty"`
-	Sessions                   []watchdog.SessionStatus `json:"sessions"`
+	TaskLogAlert                  *TaskLogAlert            `json:"taskLogAlert,omitempty"`
+	OK                            bool                     `json:"ok"`
+	Enabled                       bool                     `json:"enabled"`
+	LastTickTs                    *int64                   `json:"lastTickTs,omitempty"`
+	KeepaliveBusy                 *bool                    `json:"keepaliveBusy,omitempty"`
+	GlobalTtlKeepaliveMaxCount    *int                     `json:"globalTtlKeepaliveMaxCount,omitempty"`
+	GlobalTtlKeepaliveIntervalSec *int                     `json:"globalTtlKeepaliveIntervalSec,omitempty"`
+	Sessions                      []watchdog.SessionStatus `json:"sessions"`
 }
 
 type SafetyLogCursorDTO struct {
@@ -673,9 +674,10 @@ type SafetyAuditResponse struct {
 }
 
 type IslandKeepaliveDTO struct {
-	Enabled   bool `json:"enabled"`
-	UsedCount int  `json:"usedCount"`
-	MaxCount  int  `json:"maxCount"`
+	Enabled     bool `json:"enabled"`
+	UsedCount   int  `json:"usedCount"`
+	MaxCount    int  `json:"maxCount"`
+	IntervalSec *int `json:"intervalSec,omitempty"`
 }
 
 type IslandSnapshotResponse struct {
@@ -786,9 +788,10 @@ type WatchdogUILangResponse struct {
 }
 
 type WatchdogGlobalKeepaliveResponse struct {
-	OK                         bool   `json:"ok"`
-	Action                     string `json:"action"`
-	GlobalTtlKeepaliveMaxCount int    `json:"globalTtlKeepaliveMaxCount"`
+	OK                            bool   `json:"ok"`
+	Action                        string `json:"action"`
+	GlobalTtlKeepaliveMaxCount    int    `json:"globalTtlKeepaliveMaxCount"`
+	GlobalTtlKeepaliveIntervalSec *int   `json:"globalTtlKeepaliveIntervalSec,omitempty"`
 }
 
 type WatchdogKeepaliveResponse struct {

@@ -111,6 +111,7 @@ export interface DashboardState {
   appearanceMenuOpen: boolean;
   updateSourceMenuOpen: boolean;
   keepaliveMenuOpen: boolean;
+  globalKeepaliveMenuOpen: boolean;
   updateSource: UpdateSourceMode;
   autoUpdateEnabled: boolean;
   autoUpdateAvailable: boolean;
@@ -139,6 +140,7 @@ export interface DashboardState {
   // Keepalive & Band 1 interactive states
   globalKeepaliveHydrated: boolean;
   globalKeepaliveMax: number;
+  globalKeepaliveIntervalSec: number;
   ttlNotifyEnabled: boolean;
   warmPending: boolean;
   errorViewerOpen: boolean;
@@ -326,6 +328,7 @@ export interface DashboardStore {
   setAppearanceMenuOpen: (open: boolean) => void;
   setUpdateSourceMenuOpen: (open: boolean) => void;
   setKeepaliveMenuOpen: (open: boolean) => void;
+  setGlobalKeepaliveMenuOpen: (open: boolean) => void;
   setUpdateSource: (source: UpdateSourceMode) => void;
   toggleAutoUpdate: () => Promise<void>;
   checkForUpdates: () => Promise<void>;
@@ -341,7 +344,9 @@ export interface DashboardStore {
   jumpToSection: (id: SectionId) => void;
   setActiveSection: (id: SectionId) => void;
   setGlobalKeepalive: (maxCount: number) => Promise<void>;
+  setGlobalKeepaliveInterval: (intervalSec: number) => Promise<void>;
   setTtlKeepalive: (opts: {
+    conversationId?: string;
     enabled?: boolean;
     maxCount?: number;
     intervalSec?: number;
