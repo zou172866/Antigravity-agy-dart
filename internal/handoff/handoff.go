@@ -1152,6 +1152,31 @@ func maskQuotedSpansForLine(line string) maskedLine {
 	}
 }
 
+func (m maskedLine) parseTokenAt(seg string, start int) (idx, nextPos int, hasSuffix bool) {
+	numStart := start + len(m.tokenPrefix)
+	endRel := strings.Index(seg[numStart:], m.tokenSuffix)
+	if endRel < 0 {
+		return -1, 0, false
+	}
+	nextPos = numStart + endRel + len(m.tokenSuffix)
+	numStr := seg[numStart : numStart+endRel]
+	if len(numStr) == 0 || len(numStr) > 9 {
+		return -1, nextPos, true
+	}
+	v := 0
+	for k := 0; k < len(numStr); k++ {
+		c := numStr[k]
+		if c < '0' || c > '9' {
+			return -1, nextPos, true
+		}
+		v = v*10 + int(c-'0')
+	}
+	if v >= len(m.saved) {
+		return -1, nextPos, true
+	}
+	return v, nextPos, true
+}
+
 func (m maskedLine) replaceTokens(seg string, useRaw bool) string {
 	if len(m.saved) == 0 || m.tokenPrefix == "" {
 		return seg
@@ -1159,8 +1184,6 @@ func (m maskedLine) replaceTokens(seg string, useRaw bool) string {
 	var b strings.Builder
 	b.Grow(len(seg))
 	pos := 0
-	prefixLen := len(m.tokenPrefix)
-	suffixLen := len(m.tokenSuffix)
 	for {
 		rel := strings.Index(seg[pos:], m.tokenPrefix)
 		if rel < 0 {
@@ -1169,37 +1192,19 @@ func (m maskedLine) replaceTokens(seg string, useRaw bool) string {
 		}
 		start := pos + rel
 		b.WriteString(seg[pos:start])
-		numStart := start + prefixLen
-		endRel := strings.Index(seg[numStart:], m.tokenSuffix)
-		if endRel < 0 {
+		idx, nextPos, hasSuffix := m.parseTokenAt(seg, start)
+		if !hasSuffix {
 			b.WriteString(seg[start:])
 			break
 		}
-		numStr := seg[numStart : numStart+endRel]
-		idx := -1
-		if len(numStr) > 0 && len(numStr) <= 9 {
-			v := 0
-			ok := true
-			for k := 0; k < len(numStr); k++ {
-				c := numStr[k]
-				if c < '0' || c > '9' {
-					ok = false
-					break
-				}
-				v = v*10 + int(c-'0')
-			}
-			if ok {
-				idx = v
-			}
-		}
-		if idx < 0 || idx >= len(m.saved) {
-			b.WriteString(seg[start : numStart+endRel+suffixLen])
+		if idx < 0 {
+			b.WriteString(seg[start:nextPos])
 		} else if useRaw {
 			b.WriteString(m.saved[idx].raw)
 		} else {
 			b.WriteString(m.saved[idx].shell)
 		}
-		pos = numStart + endRel + suffixLen
+		pos = nextPos
 	}
 	return b.String()
 }
@@ -1221,8 +1226,6 @@ func (m maskedLine) toMatchText(seg string) string {
 		return seg
 	}
 	var b strings.Builder
-	prefixLen := len(m.tokenPrefix)
-	suffixLen := len(m.tokenSuffix)
 	pos := 0
 	prevWasSep := false
 	for {
@@ -1239,37 +1242,19 @@ func (m maskedLine) toMatchText(seg string) string {
 			b.WriteString(between)
 			prevWasSep = false
 		}
-		numStart := start + prefixLen
-		endRel := strings.Index(seg[numStart:], m.tokenSuffix)
-		if endRel < 0 {
+		idx, nextPos, hasSuffix := m.parseTokenAt(seg, start)
+		if !hasSuffix {
 			b.WriteString(seg[start:])
 			break
 		}
-		numStr := seg[numStart : numStart+endRel]
-		idx := -1
-		if len(numStr) > 0 && len(numStr) <= 9 {
-			v := 0
-			ok := true
-			for k := 0; k < len(numStr); k++ {
-				c := numStr[k]
-				if c < '0' || c > '9' {
-					ok = false
-					break
-				}
-				v = v*10 + int(c-'0')
-			}
-			if ok {
-				idx = v
-			}
-		}
-		if idx < 0 || idx >= len(m.saved) {
-			b.WriteString(seg[start : numStart+endRel+suffixLen])
+		if idx < 0 {
+			b.WriteString(seg[start:nextPos])
 			prevWasSep = false
 		} else if !prevWasSep {
 			b.WriteByte(';')
 			prevWasSep = true
 		}
-		pos = numStart + endRel + suffixLen
+		pos = nextPos
 	}
 	return b.String()
 }

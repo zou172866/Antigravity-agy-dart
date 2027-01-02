@@ -6,37 +6,6 @@ import (
 	"agy-dart/internal/transcript"
 )
 
-func splitNonEmptyTrimmedLines(s string) []string {
-	norm := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	raw := strings.Split(norm, "\n")
-	out := make([]string, 0, len(raw))
-	for _, line := range raw {
-		if t := strings.TrimSpace(line); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func isContiguousSubsequence(needle, haystack []string) bool {
-	if len(needle) == 0 || len(needle) > len(haystack) {
-		return false
-	}
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		matched := true
-		for j := range needle {
-			if haystack[i+j] != needle[j] {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
-}
-
 func mergeFileKey(raw string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	if s == "" {
@@ -260,64 +229,75 @@ func detectReportHeaderForLine(trimmed string, indent int) *reportState {
 	return nil
 }
 
-func scanTrailingTopContext(topRawLines []string) (*fenceState, *reportState) {
-	var fence *fenceState
-	var report *reportState
-	for _, rawLine := range topRawLines {
-		nextFence, isBoundary := stepFenceState(fence, rawLine)
-		if isBoundary {
-			fence = nextFence
-			if report != nil && fence == nil {
-				report.heading = false
+type mergeContextScanner struct {
+	fence              *fenceState
+	report             *reportState
+	reportBlankPending bool
+}
+
+func (s *mergeContextScanner) step(rawLine string) (trimmed string, indent int, inContext, flushBlank bool) {
+	nextFence, isBoundary := stepFenceState(s.fence, rawLine)
+	trimmed = strings.TrimSpace(rawLine)
+	if isBoundary {
+		s.fence = nextFence
+		if s.report != nil && s.fence == nil {
+			s.report.heading = false
+		}
+		return trimmed, 0, true, false
+	}
+	if s.fence != nil {
+		return trimmed, 0, true, false
+	}
+	if trimmed == "" {
+		if s.report != nil {
+			s.report.blank = true
+			s.reportBlankPending = true
+		}
+		return "", 0, true, false
+	}
+	_, isBullet := stripBulletPrefix(trimmed)
+	indent = len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+	if s.report != nil {
+		sibling := isBullet && s.report.hasListInd && indent >= s.report.listIndent
+		if !s.report.blank || s.report.heading || sibling || indent > s.report.indent {
+			if isBullet && !s.report.hasListInd {
+				s.report.hasListInd = true
+				s.report.listIndent = indent
 			}
+			s.report.blank = false
+			s.report.heading = false
+			s.reportBlankPending = false
+			return trimmed, indent, true, false
+		}
+		flushBlank = s.reportBlankPending
+		s.reportBlankPending = false
+		s.report = nil
+		return trimmed, indent, false, flushBlank
+	}
+	return trimmed, indent, false, false
+}
+
+func scanMergeContext(rawLines []string, stopOn map[string]bool) (*fenceState, *reportState, int) {
+	var s mergeContextScanner
+	for idx, rawLine := range rawLines {
+		trimmed, indent, inContext, _ := s.step(rawLine)
+		if inContext {
 			continue
 		}
-		if fence != nil {
-			continue
-		}
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" {
-			if report != nil {
-				report.blank = true
-			}
-			continue
-		}
-		_, isBullet := stripBulletPrefix(trimmed)
-		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-		if report != nil {
-			sibling := isBullet && report.hasListInd && indent >= report.listIndent
-			if !report.blank || report.heading || sibling || indent > report.indent {
-				if isBullet && !report.hasListInd {
-					report.hasListInd = true
-					report.listIndent = indent
-				}
-				report.blank = false
-				report.heading = false
-				continue
-			}
-			report = nil
+		if stopOn != nil && stopOn[trimmed] {
+			return s.fence, s.report, idx
 		}
 		if lr := detectReportHeaderForLine(trimmed, indent); lr != nil {
-			report = lr
+			s.report = lr
 		}
 	}
-	return fence, report
+	return s.fence, s.report, -1
 }
 
 func mergeUserInputText(topText, itemsText string) string {
-	topLines := splitNonEmptyTrimmedLines(topText)
-	itemLines := splitNonEmptyTrimmedLines(itemsText)
-	if len(topLines) == 0 {
-		return itemsText
-	}
-	if len(itemLines) == 0 {
-		return topText
-	}
-	if len(topLines) == len(itemLines) && isContiguousSubsequence(topLines, itemLines) {
-		return topText
-	}
-	if isContiguousSubsequence(itemLines, topLines) {
-		return topText
+	topLines, itemLines, direct, done := transcript.PrepareUserInputMerge(topText, itemsText)
+	if done {
+		return direct
 	}
 
 	restrictions := collectTopRestrictions(topText)
@@ -331,118 +311,31 @@ func mergeUserInputText(topText, itemsText string) string {
 	normItems := strings.ReplaceAll(strings.ReplaceAll(itemsText, "\r\n", "\n"), "\r", "\n")
 	itemRawLines := strings.Split(normItems, "\n")
 
-	firstTopIdx := -1
-	{
-		var scanFence *fenceState
-		var scanReport *reportState
-		for idx, rawLine := range itemRawLines {
-			nextFence, isBoundary := stepFenceState(scanFence, rawLine)
-			trimmed := strings.TrimSpace(rawLine)
-			if isBoundary {
-				scanFence = nextFence
-				if scanReport != nil && scanFence == nil {
-					scanReport.heading = false
-				}
-				continue
-			}
-			if scanFence != nil {
-				continue
-			}
-			if trimmed == "" {
-				if scanReport != nil {
-					scanReport.blank = true
-				}
-				continue
-			}
-			_, isBullet := stripBulletPrefix(trimmed)
-			indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-			if scanReport != nil {
-				sibling := isBullet && scanReport.hasListInd && indent >= scanReport.listIndent
-				if !scanReport.blank || scanReport.heading || sibling || indent > scanReport.indent {
-					if isBullet && !scanReport.hasListInd {
-						scanReport.hasListInd = true
-						scanReport.listIndent = indent
-					}
-					scanReport.blank = false
-					scanReport.heading = false
-					continue
-				}
-				scanReport = nil
-			}
-			if seenTop[trimmed] {
-				firstTopIdx = idx
-				break
-			}
-			if lr := detectReportHeaderForLine(trimmed, indent); lr != nil {
-				scanReport = lr
-			}
-		}
-	}
+	_, _, firstTopIdx := scanMergeContext(itemRawLines, seenTop)
 
 	var preGrants []string
 	var extraClauses []string
 	seenExtra := make(map[string]bool, len(itemLines))
-	var fence *fenceState
-	var report *reportState
-	reportBlankPending := false
+	var ctx mergeContextScanner
 	lastTarget := ""
 
 	for lineIdx, rawLine := range itemRawLines {
-		nextFence, isBoundary := stepFenceState(fence, rawLine)
-		trimmed := strings.TrimSpace(rawLine)
-		if isBoundary {
-			fence = nextFence
-			if report != nil && fence == nil {
-				report.heading = false
-			}
+		trimmed, indent, inContext, flushBlank := ctx.step(rawLine)
+		if inContext {
 			if trimmed != "" {
 				extraClauses = append(extraClauses, trimmed)
 				lastTarget = "extra"
 			}
 			continue
 		}
-		if fence != nil {
-			if trimmed != "" {
-				extraClauses = append(extraClauses, trimmed)
-				lastTarget = "extra"
-			}
-			continue
-		}
-		if trimmed == "" {
-			if report != nil {
-				report.blank = true
-				reportBlankPending = true
-			}
-			continue
-		}
-
-		_, isBullet := stripBulletPrefix(trimmed)
-		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-		if report != nil {
-			sibling := isBullet && report.hasListInd && indent >= report.listIndent
-			if !report.blank || report.heading || sibling || indent > report.indent {
-				if isBullet && !report.hasListInd {
-					report.hasListInd = true
-					report.listIndent = indent
-				}
-				report.blank = false
-				report.heading = false
-				reportBlankPending = false
-				extraClauses = append(extraClauses, trimmed)
-				lastTarget = "extra"
-				continue
-			}
-			if reportBlankPending {
-				extraClauses = append(extraClauses, "")
-				reportBlankPending = false
-			}
-			report = nil
+		if flushBlank {
+			extraClauses = append(extraClauses, "")
 		}
 
 		lineReport := detectReportHeaderForLine(trimmed, indent)
 		if seenTop[trimmed] || seenExtra[trimmed] {
 			if lineReport != nil {
-				report = lineReport
+				ctx.report = lineReport
 				extraClauses = append(extraClauses, trimmed)
 				lastTarget = "extra"
 			}
@@ -472,7 +365,7 @@ func mergeUserInputText(topText, itemsText string) string {
 		}
 
 		if lineReport != nil {
-			report = lineReport
+			ctx.report = lineReport
 		}
 
 		if !hasConflict {
@@ -508,7 +401,7 @@ func mergeUserInputText(topText, itemsText string) string {
 			}
 		}
 	}
-	if reportBlankPending {
+	if ctx.reportBlankPending {
 		extraClauses = append(extraClauses, "")
 	}
 
@@ -517,7 +410,7 @@ func mergeUserInputText(topText, itemsText string) string {
 	}
 	var closers []string
 	if len(extraClauses) > 0 {
-		topFence, topReport := scanTrailingTopContext(topRawLines)
+		topFence, topReport, _ := scanMergeContext(topRawLines, nil)
 		if topFence != nil {
 			closers = append(closers, strings.Repeat(string(topFence.ch), topFence.len))
 		}
