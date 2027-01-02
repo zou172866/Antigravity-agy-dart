@@ -332,6 +332,8 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 	var isSubagent bool
 	var hasOverride bool
 
+	var leaseRow lease.Lease
+	var hasLease bool
 	if m.deps.DB != nil {
 		if ks, ok, err := store.GetMeta(m.deps.DB.Q, store.KeyKeepaliveConv(targetConv)); err == nil && ok {
 			convEnabled = ks.Enabled
@@ -341,6 +343,8 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 		}
 		if targetConv != "__unbound__" {
 			if l, ok, err := store.GetMeta(m.deps.DB.Q, store.KeyWatchdogLease(targetConv)); err == nil && ok {
+				leaseRow = l
+				hasLease = true
 				isSubagent = l.IsSubagent
 			}
 		}
@@ -363,6 +367,9 @@ func (m *Monitor) KeepaliveInfo(convID identity.ConvID) KeepaliveSnapshot {
 		isSubagent = true
 	}
 	m.mu.RUnlock()
+	if hasLease && shouldResetKeepaliveForUserTurn(ka, leaseRow) {
+		ka = keepalive.State{}
+	}
 
 	globalMax, globalExplicit := m.resolveGlobalKeepaliveMax(cfg)
 
@@ -429,6 +436,22 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 			m.deps.Log.Err("watchdog.AllLeases", err)
 		}
 		leases = m.pruneExpiredIdleLeases(ctx, leases, nowWall)
+	}
+
+	if len(leases) > 0 {
+		kaDirty := false
+		m.mu.Lock()
+		for _, r := range leases {
+			if cm, ok := m.convMem[r.ConvID]; ok && shouldResetKeepaliveForUserTurn(cm.Keepalive, r.Lease) {
+				cm.Keepalive = keepalive.State{}
+				cm.LastKeepaliveExhaustedAnchor = 0
+				kaDirty = true
+			}
+		}
+		m.mu.Unlock()
+		if kaDirty {
+			m.saveKeepaliveState()
+		}
 	}
 
 	resolvedGlobalMax, globalKASet := m.resolveGlobalKeepaliveMax(cfg)
@@ -1453,6 +1476,14 @@ func (m *Monitor) deleteTTLKeepaliveOverride(convID identity.ConvID) (ActionResu
 	delete(m.kaOverrides, convID)
 	m.mu.Unlock()
 	return ActionResult{OK: true, ConversationID: convID}, nil
+}
+
+func shouldResetKeepaliveForUserTurn(ka keepalive.State, l lease.Lease) bool {
+	if ka.InFlight || l.IsSubagent || l.LastUserTurnTs <= 0 {
+		return false
+	}
+	refTs := max(ka.LastSentTs, ka.LastAttemptTs, ka.LastIdleAnchorTs)
+	return refTs > 0 && l.LastUserTurnTs > refTs
 }
 
 func (m *Monitor) getOrCreateMemLocked(cid identity.ConvID) *convMemState {
