@@ -120,201 +120,124 @@ func parseSnapshotDirect(raw string) (parsedSnapshot, bool) {
 }
 
 func (p *snapParser) skipWS() {
-	s := p.s
-	i := p.pos
-	for i < len(s) {
-		switch s[i] {
+	for p.pos < len(p.s) {
+		switch p.s[p.pos] {
 		case ' ', '\t', '\r', '\n':
-			i++
+			p.pos++
 		default:
-			p.pos = i
 			return
 		}
 	}
-	p.pos = i
 }
 
-func (p *snapParser) enter() bool {
-	p.depth++
-	return p.depth <= maxSnapshotJSONDepth
-}
-
-func (p *snapParser) leave() {
-	p.depth--
-}
-
-func (p *snapParser) parseRoot(ps *parsedSnapshot) bool {
-	if !p.enter() {
-		return false
+func (p *snapParser) enterContainer(closeByte byte) (empty, ok bool) {
+	if p.depth++; p.depth > maxSnapshotJSONDepth {
+		return false, false
 	}
 	p.pos++
 	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
+	if p.pos < len(p.s) && p.s[p.pos] == closeByte {
 		p.pos++
-		p.leave()
-		return true
+		p.depth--
+		return true, true
+	}
+	return false, true
+}
+
+func (p *snapParser) nextContainerItem(closeByte byte) (more, ok bool) {
+	p.skipWS()
+	if p.pos < len(p.s) {
+		switch p.s[p.pos] {
+		case ',':
+			p.pos++
+			return true, true
+		case closeByte:
+			p.pos++
+			p.depth--
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (p *snapParser) parseRoot(ps *parsedSnapshot) bool {
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		key, ok := p.parseKey()
 		if !ok {
 			return false
 		}
-		if !p.parseRootField(ps, key) {
-			return false
-		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			p.skipWS()
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
+		switch key {
+		case "ok":
+			ok = p.readBoolInto(&ps.ok, nil)
+		case "status":
+			if p.s[p.pos] == '{' {
+				ps.status = parsedStatus{}
+				ps.hasStatus = true
+				ok = p.parseStatus(&ps.status)
+			} else {
+				ps.hasStatus = false
+				ok = p.skipValue()
+			}
+		case "activeConversationId":
+			ps.hasActiveConvID = true
+			ok = p.readStrInto(&ps.activeConvID, nil)
+		case "activeConversationTitle":
+			ps.hasActiveConvTitle = true
+			ok = p.readStrInto(&ps.activeConvTitle, nil)
+		case "activePhase":
+			ok = p.readStrInto(&ps.activePhase, nil)
+		case "isBusy":
+			ok = p.readBoolInto(&ps.isBusy, &ps.hasIsBusy)
+		case "keepalive":
+			if p.s[p.pos] == '{' {
+				ps.keepalive = parsedKeepalive{}
+				ps.hasKeepalive = true
+				ok = p.parseKeepalive(&ps.keepalive)
+			} else {
+				ps.hasKeepalive = false
+				ok = p.skipValue()
+			}
+		case "windowTokens":
+			ok = p.readNumInto(&ps.windowTokens, &ps.hasWindowTokens)
+		case "hasUsage":
+			ok = p.readBoolInto(&ps.hasUsage, nil)
+		case "contextTokens":
+			ok = p.readNumInto(&ps.contextTokens, &ps.hasContextTokens)
+		case "contextPct":
+			ok = p.readNumInto(&ps.contextPct, &ps.hasContextPct)
+		case "watermark":
+			ok = p.readStrInto(&ps.watermark, &ps.hasWatermark)
+		case "ttlMaxSec":
+			ok = p.readNumInto(&ps.ttlMaxSec, &ps.hasTTLMaxSec)
+		case "ttlRemainingSec":
+			ok = p.readNumInto(&ps.ttlRemSec, &ps.hasTTLRemSec)
+		case "quota":
+			ps.hasQuota = true
+			ps.quota = parsedQuota{}
+			if p.s[p.pos] == '{' {
+				ps.quota.isObj = true
+				ok = p.parseQuota(&ps.quota)
+			} else {
+				ok = p.skipValue()
+			}
 		default:
-			return false
+			ok = p.skipValue()
 		}
-	}
-}
-
-func (p *snapParser) parseRootField(ps *parsedSnapshot, key string) bool {
-	switch key {
-	case "ok":
-		b, isBool, ok := p.readBoolOrSkip()
 		if !ok {
 			return false
 		}
-		ps.ok = isBool && b
-		return true
-	case "status":
-		if p.s[p.pos] == '{' {
-			ps.status = parsedStatus{}
-			ps.hasStatus = true
-			return p.parseStatus(&ps.status)
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
-		ps.hasStatus = false
-		return p.skipValue()
-	case "activeConversationId":
-		ps.hasActiveConvID = true
-		str, _, ok := p.readStringOrSkip()
-		if !ok {
-			return false
-		}
-		ps.activeConvID = str
-		return true
-	case "activeConversationTitle":
-		ps.hasActiveConvTitle = true
-		str, _, ok := p.readStringOrSkip()
-		if !ok {
-			return false
-		}
-		ps.activeConvTitle = str
-		return true
-	case "activePhase":
-		str, _, ok := p.readStringOrSkip()
-		if !ok {
-			return false
-		}
-		ps.activePhase = str
-		return true
-	case "isBusy":
-		b, isBool, ok := p.readBoolOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasIsBusy = isBool
-		ps.isBusy = b
-		return true
-	case "keepalive":
-		if p.s[p.pos] == '{' {
-			ps.keepalive = parsedKeepalive{}
-			ps.hasKeepalive = true
-			return p.parseKeepalive(&ps.keepalive)
-		}
-		ps.hasKeepalive = false
-		return p.skipValue()
-	case "windowTokens":
-		f, isNum, ok := p.readNumberOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasWindowTokens = isNum
-		ps.windowTokens = f
-		return true
-	case "hasUsage":
-		b, isBool, ok := p.readBoolOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasUsage = isBool && b
-		return true
-	case "contextTokens":
-		f, isNum, ok := p.readNumberOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasContextTokens = isNum
-		ps.contextTokens = f
-		return true
-	case "contextPct":
-		f, isNum, ok := p.readNumberOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasContextPct = isNum
-		ps.contextPct = f
-		return true
-	case "watermark":
-		str, isStr, ok := p.readStringOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasWatermark = isStr
-		ps.watermark = str
-		return true
-	case "ttlMaxSec":
-		f, isNum, ok := p.readNumberOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasTTLMaxSec = isNum
-		ps.ttlMaxSec = f
-		return true
-	case "ttlRemainingSec":
-		f, isNum, ok := p.readNumberOrSkip()
-		if !ok {
-			return false
-		}
-		ps.hasTTLRemSec = isNum
-		ps.ttlRemSec = f
-		return true
-	case "quota":
-		ps.hasQuota = true
-		ps.quota = parsedQuota{}
-		if p.s[p.pos] == '{' {
-			ps.quota.isObj = true
-			return p.parseQuota(&ps.quota)
-		}
-		return p.skipValue()
-	default:
-		return p.skipValue()
 	}
 }
 
 func (p *snapParser) parseStatus(st *parsedStatus) bool {
-	if !p.enter() {
-		return false
-	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
-		p.pos++
-		p.leave()
-		return true
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		key, ok := p.parseKey()
@@ -323,99 +246,38 @@ func (p *snapParser) parseStatus(st *parsedStatus) bool {
 		}
 		switch key {
 		case "alwaysOnTop":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			st.hasAlwaysOnTop = isBool
-			st.alwaysOnTop = b
+			ok = p.readBoolInto(&st.alwaysOnTop, &st.hasAlwaysOnTop)
 		case "prefsSeq":
-			f, isNum, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			st.hasPrefsSeq = isNum
-			st.prefsSeq = f
+			ok = p.readNumInto(&st.prefsSeq, &st.hasPrefsSeq)
 		case "focusSeq":
-			f, isNum, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			st.hasFocusSeq = isNum
-			st.focusSeq = f
+			ok = p.readNumInto(&st.focusSeq, &st.hasFocusSeq)
 		case "showQuota":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			st.hasShowQuota = isBool
-			st.showQuota = b
+			ok = p.readBoolInto(&st.showQuota, &st.hasShowQuota)
 		case "hostOnly":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			st.hasHostOnly = isBool
-			st.hostOnly = b
+			ok = p.readBoolInto(&st.hostOnly, &st.hasHostOnly)
 		case "autoLaunch":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			st.hasAutoLaunch = isBool
-			st.autoLaunch = b
+			ok = p.readBoolInto(&st.autoLaunch, &st.hasAutoLaunch)
 		case "palette":
-			str, _, ok := p.readStringOrSkip()
-			if !ok {
-				return false
-			}
-			st.palette = str
+			ok = p.readStrInto(&st.palette, nil)
 		case "theme":
-			str, _, ok := p.readStringOrSkip()
-			if !ok {
-				return false
-			}
-			st.theme = str
+			ok = p.readStrInto(&st.theme, nil)
 		case "lang":
-			str, _, ok := p.readStringOrSkip()
-			if !ok {
-				return false
-			}
-			st.lang = str
+			ok = p.readStrInto(&st.lang, nil)
 		default:
-			if !p.skipValue() {
-				return false
-			}
+			ok = p.skipValue()
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
+		if !ok {
 			return false
 		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			p.skipWS()
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
 	}
 }
 
 func (p *snapParser) parseKeepalive(ka *parsedKeepalive) bool {
-	if !p.enter() {
-		return false
-	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
-		p.pos++
-		p.leave()
-		return true
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		key, ok := p.parseKey()
@@ -424,59 +286,26 @@ func (p *snapParser) parseKeepalive(ka *parsedKeepalive) bool {
 		}
 		switch key {
 		case "enabled":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			ka.enabled = isBool && b
+			ok = p.readBoolInto(&ka.enabled, nil)
 		case "usedCount":
-			f, isNum, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			ka.hasUsedCount = isNum
-			ka.usedCount = f
+			ok = p.readNumInto(&ka.usedCount, &ka.hasUsedCount)
 		case "maxCount":
-			f, isNum, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			ka.hasMaxCount = isNum
-			ka.maxCount = f
+			ok = p.readNumInto(&ka.maxCount, &ka.hasMaxCount)
 		default:
-			if !p.skipValue() {
-				return false
-			}
+			ok = p.skipValue()
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
+		if !ok {
 			return false
 		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			p.skipWS()
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
 	}
 }
 
 func (p *snapParser) parseQuota(q *parsedQuota) bool {
-	if !p.enter() {
-		return false
-	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
-		p.pos++
-		p.leave()
-		return true
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		key, ok := p.parseKey()
@@ -485,83 +314,40 @@ func (p *snapParser) parseQuota(q *parsedQuota) bool {
 		}
 		switch key {
 		case "available":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			q.available = isBool && b
+			ok = p.readBoolInto(&q.available, nil)
 		case "manualOnly":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			q.manualOnly = isBool && b
+			ok = p.readBoolInto(&q.manualOnly, nil)
 		case "refreshing":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			q.refreshing = isBool && b
+			ok = p.readBoolInto(&q.refreshing, nil)
 		case "stale":
-			b, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			q.stale = isBool && b
+			ok = p.readBoolInto(&q.stale, nil)
 		case "fetchedAt":
-			f, _, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			q.fetchedAt = f
+			ok = p.readNumInto(&q.fetchedAt, nil)
 		case "gemini":
 			q.fiveHour = parsedQuotaBucket{}
 			q.weekly = parsedQuotaBucket{}
 			if p.s[p.pos] == '{' {
 				q.hasGemini = true
-				if !p.parseGemini(q) {
-					return false
-				}
+				ok = p.parseGemini(q)
 			} else {
 				q.hasGemini = false
-				if !p.skipValue() {
-					return false
-				}
+				ok = p.skipValue()
 			}
 		default:
-			if !p.skipValue() {
-				return false
-			}
+			ok = p.skipValue()
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
+		if !ok {
 			return false
 		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			p.skipWS()
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
 	}
 }
 
 func (p *snapParser) parseGemini(q *parsedQuota) bool {
-	if !p.enter() {
-		return false
-	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
-		p.pos++
-		p.leave()
-		return true
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		key, ok := p.parseKey()
@@ -570,59 +356,33 @@ func (p *snapParser) parseGemini(q *parsedQuota) bool {
 		}
 		switch key {
 		case "fiveHour":
-			q.fiveHour = parsedQuotaBucket{}
-			if p.s[p.pos] == '{' {
-				q.fiveHour.isObj = true
-				if !p.parseQuotaBucket(&q.fiveHour) {
-					return false
-				}
-			} else if !p.skipValue() {
-				return false
-			}
+			ok = p.parseBucketField(&q.fiveHour)
 		case "weekly":
-			q.weekly = parsedQuotaBucket{}
-			if p.s[p.pos] == '{' {
-				q.weekly.isObj = true
-				if !p.parseQuotaBucket(&q.weekly) {
-					return false
-				}
-			} else if !p.skipValue() {
-				return false
-			}
+			ok = p.parseBucketField(&q.weekly)
 		default:
-			if !p.skipValue() {
-				return false
-			}
+			ok = p.skipValue()
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
+		if !ok {
 			return false
 		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			p.skipWS()
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
 	}
 }
 
-func (p *snapParser) parseQuotaBucket(b *parsedQuotaBucket) bool {
-	if !p.enter() {
-		return false
+func (p *snapParser) parseBucketField(b *parsedQuotaBucket) bool {
+	*b = parsedQuotaBucket{}
+	if p.s[p.pos] == '{' {
+		b.isObj = true
+		return p.parseQuotaBucket(b)
 	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
-		p.pos++
-		p.leave()
-		return true
+	return p.skipValue()
+}
+
+func (p *snapParser) parseQuotaBucket(b *parsedQuotaBucket) bool {
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		key, ok := p.parseKey()
@@ -631,50 +391,21 @@ func (p *snapParser) parseQuotaBucket(b *parsedQuotaBucket) bool {
 		}
 		switch key {
 		case "disabled":
-			val, isBool, ok := p.readBoolOrSkip()
-			if !ok {
-				return false
-			}
-			b.disabled = isBool && val
+			ok = p.readBoolInto(&b.disabled, nil)
 		case "remainingPct":
-			f, isNum, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			b.hasRemainingPct = isNum
-			b.remainingPct = f
+			ok = p.readNumInto(&b.remainingPct, &b.hasRemainingPct)
 		case "resetAtMs":
-			f, _, ok := p.readNumberOrSkip()
-			if !ok {
-				return false
-			}
-			b.resetAtMs = f
+			ok = p.readNumInto(&b.resetAtMs, nil)
 		case "level":
-			str, _, ok := p.readStringOrSkip()
-			if !ok {
-				return false
-			}
-			b.level = str
+			ok = p.readStrInto(&b.level, nil)
 		default:
-			if !p.skipValue() {
-				return false
-			}
+			ok = p.skipValue()
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
+		if !ok {
 			return false
 		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			p.skipWS()
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
 	}
 }
@@ -694,40 +425,68 @@ func (p *snapParser) parseKey() (string, bool) {
 	return key, p.pos < len(p.s)
 }
 
-func (p *snapParser) readBoolOrSkip() (val bool, isBool bool, ok bool) {
+func (p *snapParser) readBoolInto(dst, has *bool) bool {
+	val, isBool := false, true
 	switch p.s[p.pos] {
 	case 't':
-		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "true" {
-			p.pos += 4
-			return true, true, true
+		if p.pos+4 > len(p.s) || p.s[p.pos:p.pos+4] != "true" {
+			return false
 		}
-		return false, false, false
+		p.pos += 4
+		val = true
 	case 'f':
-		if p.pos+5 <= len(p.s) && p.s[p.pos:p.pos+5] == "false" {
-			p.pos += 5
-			return false, true, true
+		if p.pos+5 > len(p.s) || p.s[p.pos:p.pos+5] != "false" {
+			return false
 		}
-		return false, false, false
+		p.pos += 5
 	default:
-		return false, false, p.skipValue()
+		isBool = false
+		if !p.skipValue() {
+			return false
+		}
 	}
+	*dst = val
+	if has != nil {
+		*has = isBool
+	}
+	return true
 }
 
-func (p *snapParser) readStringOrSkip() (val string, isStr bool, ok bool) {
-	if p.s[p.pos] == '"' {
-		str, ok := p.parseString()
-		return str, ok, ok
+func (p *snapParser) readStrInto(dst *string, has *bool) bool {
+	var str string
+	isStr := p.s[p.pos] == '"'
+	if isStr {
+		var ok bool
+		if str, ok = p.parseString(); !ok {
+			return false
+		}
+	} else if !p.skipValue() {
+		return false
 	}
-	return "", false, p.skipValue()
+	*dst = str
+	if has != nil {
+		*has = isStr
+	}
+	return true
 }
 
-func (p *snapParser) readNumberOrSkip() (val float64, isNum bool, ok bool) {
+func (p *snapParser) readNumInto(dst *float64, has *bool) bool {
+	var f float64
 	c := p.s[p.pos]
-	if c == '-' || (c >= '0' && c <= '9') {
-		f, ok := p.parseNumber()
-		return f, ok, ok
+	isNum := c == '-' || (c >= '0' && c <= '9')
+	if isNum {
+		var ok bool
+		if f, ok = p.parseNumber(); !ok {
+			return false
+		}
+	} else if !p.skipValue() {
+		return false
 	}
-	return 0, false, p.skipValue()
+	*dst = f
+	if has != nil {
+		*has = isNum
+	}
+	return true
 }
 
 func (p *snapParser) parseString() (string, bool) {
@@ -1051,15 +810,8 @@ func (p *snapParser) skipString() bool {
 }
 
 func (p *snapParser) skipObject() bool {
-	if !p.enter() {
-		return false
-	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == '}' {
-		p.pos++
-		p.leave()
-		return true
+	if empty, ok := p.enterContainer('}'); !ok || empty {
+		return ok
 	}
 	for {
 		p.skipWS()
@@ -1075,54 +827,23 @@ func (p *snapParser) skipObject() bool {
 		if !p.skipValue() {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			continue
-		case '}':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem('}'); !more {
+			return ok
 		}
 	}
 }
 
 func (p *snapParser) skipArray() bool {
-	if !p.enter() {
-		return false
-	}
-	p.pos++
-	p.skipWS()
-	if p.pos < len(p.s) && p.s[p.pos] == ']' {
-		p.pos++
-		p.leave()
-		return true
+	if empty, ok := p.enterContainer(']'); !ok || empty {
+		return ok
 	}
 	for {
 		p.skipWS()
 		if !p.skipValue() {
 			return false
 		}
-		p.skipWS()
-		if p.pos >= len(p.s) {
-			return false
-		}
-		switch p.s[p.pos] {
-		case ',':
-			p.pos++
-			continue
-		case ']':
-			p.pos++
-			p.leave()
-			return true
-		default:
-			return false
+		if more, ok := p.nextContainerItem(']'); !more {
+			return ok
 		}
 	}
 }
