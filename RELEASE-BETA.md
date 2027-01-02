@@ -1,15 +1,16 @@
-## agy-dart v2.0.14
+## agy-dart v2.0.15
 
 ### 本次更新了什么
 
-- **自动续温用满后可自动恢复（#66）。** 以前单会话续温次数达到上限后会一直停在已耗尽状态；现在你继续发送新一轮真实对话时，续温次数会自动清零并重新生效。后台任务等待期间仍保持保守跳过策略。
-- **恢复自定义加热次数与间隔（#65）。** 全局与单对话菜单现在都支持自定义次数（1–20 次）和自定义时间间隔（自动 / 4 / 9 / 15 分钟 / 自定义 1–60 分钟），切换会话时自动关掉旧弹窗防止误改，原有非整分钟间隔（如 90 秒）未修改时也不会被误改成整分钟。
-- **修复悬浮小窗语言不同步（#65）。** 打开悬浮小窗时会正确继承主面板保存的中英文设置，小窗置顶按钮也已接入中英文显示，点置顶不会再把主面板的中文覆盖成英文。
-- **减少无关 PR 的重复 CI 检查（#60）。** 仅在改动相关文件时运行独立 macOS 灵动岛检查，并将与操作系统无关的静态检查收敛到 Linux 执行，保留完整跨平台验证覆盖。
+- **修复豁免文件类型与桌面弹窗回显。** 面板默认豁免类型现在会正确回显内置的 6 组常用文件，点击重置也会恢复默认 6 组；卡死监控、缓存续温提醒和后台偷烧提醒三个桌面弹窗开关已拆开独立保存与回显，不再在数据库已开启时仍显示「关」。
+- **修复悬浮小窗关闭后卡死与重复多开。** 关闭顶部悬浮窗后，面板按钮会自动恢复为未打开状态；小窗已经打开时再次点击会优先唤起已有窗口，不再反复开出多个分身。
+- **修复窄侧边栏续温菜单被裁切与小窗默认变英文。** 窄侧边栏里展开「自动续温」菜单时会自动贴边对齐到可视区域内，左半边不再被硬切；打开悬浮小窗时会同步主面板当前语言，未保存语言设置时也不再强制切回英文。
+- **补齐代理 IPv6 虚拟地址支持。** 开启虚拟地址放行后，除 IPv4 外现已同步识别常见代理工具分配的 IPv6 虚拟地址段，避免代理网络环境下被误判拦截。
+- **修复无工作区主对话被误标为子智能体。** 对话内容里仅提及子智能体相关字样时，不再把无工作区的主对话误判成子智能体，已有残留误标也会自动纠偏，避免面板跟错窗口。
 
 ### 怎么更新
 
-**Antigravity**　请先备份插件目录和 `~/.agy-dart`。Go v2.0.7 至 v2.0.13 可在面板中点击「检查更新」和「立即更新」，或直接运行下方安装脚本升级到 v2.0.14，安装完成后重启 Antigravity。面板的自动安装设置和现有偏好保持原样。
+**Antigravity**　请先备份插件目录和 `~/.agy-dart`。Go v2.0.7 至 v2.0.14 可在面板中点击「检查更新」和「立即更新」，或直接运行下方安装脚本升级到 v2.0.15，安装完成后重启 Antigravity。面板的自动安装设置和现有偏好保持原样。
 
 **Codex 和 DeepSeek Harness（DSH）**　默认在后台检查更新。已开启自动更新的用户可以继续当前对话，等旧进程退出后重新打开宿主即可使用新版；已有的关闭设置继续生效，配置、技能和数据库保持原样。
 
@@ -25,9 +26,9 @@
 
 | 兼容面板 | x64 | ARM64 |
 | --- | --- | --- |
-| Windows | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-windows-amd64.exe) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-windows-arm64.exe) |
-| macOS | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-darwin-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-darwin-arm64) |
-| Linux | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-linux-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-linux-arm64) |
+| Windows | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.15/agy-dart-upgrade-windows-amd64.exe) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.15/agy-dart-upgrade-windows-arm64.exe) |
+| macOS | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.15/agy-dart-upgrade-darwin-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.15/agy-dart-upgrade-darwin-arm64) |
+| Linux | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.15/agy-dart-upgrade-linux-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.15/agy-dart-upgrade-linux-arm64) |
 
 **安装脚本**
 
@@ -36,30 +37,33 @@
 Windows PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.14/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.15/install.ps1 | iex
 ```
 
 macOS / Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.14/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.15/install.sh | sh
 ```
 
 单项目手动安装请下载对应平台的主程序，在项目根目录运行 `install --project`。主程序的文件名以 `agy-dart-windows-`、`agy-dart-darwin-` 或 `agy-dart-linux-` 开头。
 
 ### English Summary
 
-- Automatically resets exhausted TTL keepalive counters and pending/cold-miss flags on genuine new user turns while preserving the conservative `stopped_bg_pending` guard (#66).
-- Restores custom keepalive count (1–20) and interval (Auto / 4m / 9m / 15m / custom 1–60m) controls across global and per-conversation menus, closes stale drafts on conversation switches, and preserves non-minute intervals when unchanged (#65).
-- Hydrates and syncs saved `ui:lang` preferences into popout windows (removing the default macOS `?lang=en` override), guards unrelated `prefsSeq` updates from overwriting dashboard locale, and localizes the pin toggle button (#65).
-- Path-gates the standalone macOS island smoke job on PRs and deduplicates OS-independent static checks onto Linux without reducing cross-OS coverage (#60).
+- Restores the default 6 exempt file categories (and reset behavior) in preferences, and independently persists and echoes all three desktop notification toggles (watchdog, TTL keepalive, and safety burn alert).
+- Enforces Go popout singleton locking and child-exit synchronization so closing the floating island resets the dashboard button state and repeated clicks focus the existing window instead of spawning duplicates.
+- Clamps keepalive popovers inside narrow sidebars and syncs the dashboard locale when opening popouts without forcing an English fallback.
+- Allows RFC 5180 IPv6 Fake-IP addresses under `AllowFakeIP`, tightens headless subagent transcript detection, and self-heals mislabeled no-workspace primary leases.
 
 <details>
 <summary>技术细节与验证 / Technical Details & Verification</summary>
 
-- **#66 自动续温清零**：复用 `lease.LastUserTurnTs` 单通道信号（不新增数据库键或跨进程写 `context.db.keepalive.json`）；在 `internal/watchdog/monitor.go` 的 `Tick` 与 `KeepaliveInfo` 中对比 `LastUserTurnTs > max(LastSentTs, LastAttemptTs, LastIdleAnchorTs)`，并在 `internal/hooks/pre_invocation.go` 补齐 `StallWatchdog=false && TTLKeepalive=true` 场景的时间戳推进。新增重启落盘直查测试与钩子测试。
-- **#65 自定义续温控件与小窗语言**：后端新增 `cache:ttl_keepalive_global_interval_sec`（`internal/store/metakeys.go`），在 `ActionSetGlobalKA` 中独立校验并持久化 `maxCount` / `intervalSec`，并更新 `internal/watchdog/plan.go` 优先级与 `api-contract.d.ts`；前端新增共享 `KeepaliveControls.tsx`，在 `Topbar.tsx` 绑定会话 ID 并在 `store.ts` 切换会话时收起弹窗；`exactMinutesDraft` + `intervalDirty` 防止非整分钟间隔被四舍五入误改；`page.go` 输出 `lang` 与 `data-saved-lang`，`popout.go` 仅在显式请求时附加 `?lang=`，`store.ts` 记录 `lastSyncedStatusLang` 防止置顶等无关偏好覆盖主面板语言，`#popout-pin-btn` 接入 `popoutPinLabel`/`popoutPinnedLabel`。
-- **#60 CI 优化**：`scripts/ci-scope.mjs` 输出 `mac_island` 并在 `.github/workflows/ci.yml` 门控 `verify-island-mac`（默认 fail-open）；将纯跨平台 `desktope2e --check-features` 与 `dsh/plugin.test.mjs` 收敛至 `runner.os == 'Linux'`。
-- **验证**：经独立 Codex 6.3 Ultra 只读复核与二轮修正；通过 `gofmt -l`、`CGO_ENABLED=0 go vet ./...`、`go test -count=1 ./internal/{watchdog,hooks,sidecar,store,keepalive,lease}/...`、前端 `bun run verify`（含 `tsc`、安全检查、68/68 Vitest 与产物重建）及 `ci-scope.test.mjs` / `dsh/plugin.test.mjs`。
+- **豁免默认 6 组**：`internal/store/preferences.go` 定义 `defaultActiveCategories`（`images`/`documents`/`models3d`/`music`/`video`/`archives`），未配置 `exempt_categories` 时回退默认 6 组（保留显式 `[]` 全取消），`SetExemptions("reset")` 恢复默认 6 组并清空自定义扩展名。
+- **三路桌面弹窗持久化与回显**：`internal/store/metakeys.go` 新增 `KeyWatchdogDesktopNotify()`（`watchdog:desktop_notify`）、`KeyTTLDesktopNotify()`（`cache:ttl_desktop_notify`）、`KeySafetyDesktopNotify()`（`safety_desktop_notify`）与 `ParseMetaBool`；`internal/watchdog/monitor.go`、`internal/hooks/stop.go` 与 `internal/sidecar/{api_types,service,service_part2}.go` 新增 `setTtlDesktopNotify` / `setSafetyDesktopNotify` 与 `desktopNotifyEnabled` / `ttlDesktopNotifyEnabled` 字段；前端 `web/src/dashboard/store.ts` 与 `WatchdogBand.tsx` 解耦三个开关并双向回显。
+- **IPv6 Fake-IP 放行**：`internal/security/ssrf.go` 在 `AllowFakeIP` 的 DNS 解析路径补齐 `2001:2::/48`（RFC 5180）校验，继续拦截直连 IPv6 字面量、`AllowFakeIP=false` 与 ULA `fc00::/7`。
+- **窄栏续温弹窗与悬浮窗语言**：`web/src/dashboard/components/KeepaliveControls.tsx` 新增 `useClampPopoverToViewport` 并接入 `Topbar.tsx` / `KvCacheBand.tsx`；`web/src/dashboard/store.ts` 打开小窗时透传 `theme`/`palette`/`lang`；`internal/sidecar/popout.go` 仅在 `uiLang` 非默认来源时读取配置，未配置时不再强塞 `"en"`。
+- **无工作区主对话子智能体误判修复**：`internal/hooks/stop.go` 收紧无头子智能体特征正则并规范化 `CORTEX_STEP_TYPE_` 步骤类型；当 `conversation_summaries.db` 明确判定非子智能体且无显式父会话信号时，自动清除租约与 `session_workspace` 上残留的 `IsSubagent` 标记。
+- **Go 版悬浮窗单例锁与退出回调**：`internal/sidecar/popout.go` 在锁内维护 `child`/`open`/`opening` 与 `watchChild` 异步 `cmd.Wait()` 退出回调，输出 `PopoutStatus.Open` 与 `FocusedExisting`；`web/src/dashboard/store.ts` 在 `applyIslandStatusSync` 中同步 `st.open` 复位按钮状态。
+- **验证**：`go run ./cmd/gen-ui-types` 零漂移；`bun run verify`（`tsc`、安全审计、7 套件 69/69 Vitest 与产物构建）全绿；`gofmt -l` 与 `CGO_ENABLED=0 go vet ./...` 零问题；全仓 50 个 Go 包 `go test -count=1 ./...`（含 `AGY_DART_REQUIRE_P0=1`）全通过，并通过 `--go-beta` 严格预检。
 
 </details>
