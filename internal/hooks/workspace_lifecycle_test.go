@@ -288,9 +288,9 @@ func TestPreInvocationRecordsUserTurnTsWhenOnlyTTLKeepaliveEnabled(t *testing.T)
 	nowMs := int64(1_798_700_000_000)
 	env := config.MapEnv{
 		Vars: map[string]string{
-			"AGY_DART_DB_PATH":       string(dbPath),
+			"AGY_DART_DB_PATH":        string(dbPath),
 			"AGY_DART_STALL_WATCHDOG": "0",
-			"AGY_DART_TTL_KEEPALIVE": "1",
+			"AGY_DART_TTL_KEEPALIVE":  "1",
 		},
 		HomeDir: t.TempDir(),
 		CwdDir:  wsDir,

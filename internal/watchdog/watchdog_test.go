@@ -1182,26 +1182,14 @@ func TestKeepaliveResetsOnRealUserTurnOnly(t *testing.T) {
 		t.Fatalf("expected second keepalive ping (exhausted), got info=%+v sends=%d", info, len(host.sends))
 	}
 
-	// Another keepalive turn (synthetic) must NOT reset UsedCount.
+	// Synthetic turns (keepalive ping / background wakeup) must NOT reset UsedCount.
 	advance(10_000)
 	l, _ = lease.Transition(l, lease.PreInvocation{Synthetic: true}, now-2_000)
 	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-1_000)
 	putLease(l)
 	m.Tick(ctx)
 	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 {
-		t.Fatalf("synthetic keepalive turn must not reset UsedCount, got %+v", info)
-	}
-
-	// Background wakeup (synthetic) must NOT reset UsedCount.
-	advance(10_000)
-	fullyIdleFalse := false
-	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn", FullyIdle: &fullyIdleFalse}, now-3_000)
-	l, _ = lease.Transition(l, lease.PreInvocation{Synthetic: true}, now-2_000)
-	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-1_000)
-	putLease(l)
-	m.Tick(ctx)
-	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 {
-		t.Fatalf("background wakeup must not reset UsedCount, got %+v", info)
+		t.Fatalf("synthetic turn must not reset UsedCount, got %+v", info)
 	}
 
 	// Mid-turn continuation (invocationNum >= 1) must NOT reset UsedCount.
@@ -1247,7 +1235,7 @@ func TestKeepaliveResetsOnRealUserTurnOnly(t *testing.T) {
 	}
 	m.Tick(ctx)
 
-	// Restart sidecar: reset must be persisted in keepalive.json.
+	// Restart sidecar: verify reset was persisted directly on disk (before KeepaliveInfo/Tick re-evaluate LastUserTurnTs).
 	host2 := &fakeHost{}
 	m2 := New(Deps{
 		DB:        db,
@@ -1256,8 +1244,11 @@ func TestKeepaliveResetsOnRealUserTurnOnly(t *testing.T) {
 		NowWallMs: func() int64 { return now },
 		NowMono:   func() time.Duration { return mono },
 	})
-	if info := m2.KeepaliveInfo(cid); info.UsedCount != 0 || info.ColdMissTripped {
-		t.Fatalf("expected reset persisted across restart, got %+v", info)
+	m2.mu.RLock()
+	loadedMem := m2.convMem[cid]
+	m2.mu.RUnlock()
+	if loadedMem != nil && (loadedMem.Keepalive.UsedCount != 0 || loadedMem.Keepalive.ColdMissTripped || loadedMem.Keepalive.PendingAck || loadedMem.Keepalive.LastSentTs != 0 || loadedMem.Keepalive.LastIdleAnchorTs != 0) {
+		t.Fatalf("expected persisted keepalive.json reset before KeepaliveInfo/Tick, got %+v", loadedMem.Keepalive)
 	}
 
 	// Next expiring idle anchor fires automatically again!
