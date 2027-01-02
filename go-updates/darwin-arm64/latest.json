@@ -1,12 +1,12 @@
 {
-  "version": "2.0.12",
-  "tag": "v2.0.12",
+  "version": "2.0.14",
+  "tag": "v2.0.14",
   "assetName": "agy-dart-darwin-arm64",
-  "assetUrl": "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-darwin-arm64",
-  "assetSha256": "ee0abb1e2b9d9993cd220aa9bdfacc43cc5a88770192ac9463a7bb7bfaa08fcf",
+  "assetUrl": "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-darwin-arm64",
+  "assetSha256": "833e3440d8bce7b6013fbdecdce492b6a13c1bdc299a28539e5e043833b4c007",
   "signatureAlg": "ed25519",
   "signatureKeyId": "v1",
-  "signature": "8U0zZWSksuOm9dUbz/xU8fEkE7ghN1ETZLizp4XrlZ5Z8Jii3ooedvdDD1GdBH/SnCQrugYqoL+KV7pOGz/aDQ==",
-  "releaseUrl": "https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.12",
+  "signature": "Ji5hIOzgoMjUb/DK3js0I3izubzmziYWyKBI4J9mZZrvXeIRfiQHHBwlHKnUL+D73KsSBY2skGb4ZHur4T77Bw==",
+  "releaseUrl": "https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v2.0.14",
   "singleBinary": true
 }
