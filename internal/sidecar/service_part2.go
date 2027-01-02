@@ -160,10 +160,24 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			UILangSource: "sqlite",
 		}, nil
 
-	case watchdog.ActionResetTTLKeepalive, watchdog.ActionResetTTLKeepaliveOverride:
-		rawConv := strField(data, "conversationId")
-		if !isAllowedKeepaliveConvID(rawConv) {
+	case watchdog.ActionResetTTLKeepalive, watchdog.ActionResetTTLKeepaliveOverride, watchdog.ActionSetTTLKeepalive:
+		if !isAllowedKeepaliveConvID(strField(data, "conversationId")) {
 			return nil, badRequest("Invalid 'conversationId' value")
+		}
+		if ua.Kind == watchdog.ActionSetTTLKeepalive {
+			if err := parseKeepaliveFields(data, &ua); err != nil {
+				return nil, err
+			}
+			if fg, hasFg, err := boolField(data, "followGlobal"); err != nil {
+				return nil, err
+			} else if hasFg {
+				ua.FollowGlobal = fg
+			}
+			if rc, hasRc, err := boolField(data, "resetCount"); err != nil {
+				return nil, err
+			} else if hasRc {
+				ua.ResetCount = rc
+			}
 		}
 		if s.deps.Watchdog == nil {
 			return WatchdogKeepaliveResponse{OK: true, Action: action, ConversationID: string(ua.ConversationID)}, nil
@@ -173,18 +187,14 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			return nil, badRequest(err.Error())
 		}
 		ka := s.deps.Watchdog.KeepaliveInfo(res.ConversationID)
-		isCustom := ka.IsCustomOverride
-		kaEn := ka.Enabled
-		kaMax := ka.MaxCount
-		kaIv := ka.IntervalSec
 		return WatchdogKeepaliveResponse{
 			OK:                      true,
 			Action:                  action,
 			ConversationID:          string(res.ConversationID),
-			IsCustomOverride:        &isCustom,
-			TTLKeepaliveEnabled:     &kaEn,
-			TTLKeepaliveMaxCount:    &kaMax,
-			TTLKeepaliveIntervalSec: &kaIv,
+			IsCustomOverride:        &ka.IsCustomOverride,
+			TTLKeepaliveEnabled:     &ka.Enabled,
+			TTLKeepaliveMaxCount:    &ka.MaxCount,
+			TTLKeepaliveIntervalSec: &ka.IntervalSec,
 		}, nil
 
 	case watchdog.ActionSetGlobalKA:
@@ -226,71 +236,6 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			GlobalTtlKeepaliveMaxCount: snap.GlobalKeepaliveMax,
 		}, nil
 
-	case watchdog.ActionSetTTLKeepalive:
-		rawConv := strField(data, "conversationId")
-		if !isAllowedKeepaliveConvID(rawConv) {
-			return nil, badRequest("Invalid 'conversationId' value")
-		}
-		if rawEnabled, exists := data["enabled"]; exists {
-			if rawEnabled == nil {
-				return nil, badRequest("Field 'enabled' must be a boolean")
-			}
-			en, _, err := boolField(data, "enabled")
-			if err != nil {
-				return nil, err
-			}
-			ua.Enabled = &en
-		}
-		if rawMax, exists := data["maxCount"]; exists {
-			n, err := parseStrictKeepaliveInt(rawMax, 1, 20, "Invalid 'maxCount' value: expected integer between 1 and 20")
-			if err != nil {
-				return nil, err
-			}
-			ua.MaxCount = &n
-		}
-		if rawInterval, exists := data["intervalSec"]; exists {
-			if rawInterval == nil {
-				zero := 0
-				ua.IntervalSec = &zero
-			} else {
-				n, err := parseStrictKeepaliveInterval(rawInterval)
-				if err != nil {
-					return nil, err
-				}
-				ua.IntervalSec = &n
-			}
-		}
-		if fg, hasFg, err := boolField(data, "followGlobal"); err != nil {
-			return nil, err
-		} else if hasFg {
-			ua.FollowGlobal = fg
-		}
-		if rc, hasRc, err := boolField(data, "resetCount"); err != nil {
-			return nil, err
-		} else if hasRc {
-			ua.ResetCount = rc
-		}
-		if s.deps.Watchdog == nil {
-			return WatchdogKeepaliveResponse{OK: true, Action: action, ConversationID: string(ua.ConversationID)}, nil
-		}
-		res, err := s.deps.Watchdog.Act(ctx, ua)
-		if err != nil {
-			return nil, badRequest(err.Error())
-		}
-		ka := s.deps.Watchdog.KeepaliveInfo(res.ConversationID)
-		isCustom := ka.IsCustomOverride
-		kaEn := ka.Enabled
-		kaMax := ka.MaxCount
-		kaIv := ka.IntervalSec
-		return WatchdogKeepaliveResponse{
-			OK:                      true,
-			Action:                  action,
-			ConversationID:          string(res.ConversationID),
-			IsCustomOverride:        &isCustom,
-			TTLKeepaliveEnabled:     &kaEn,
-			TTLKeepaliveMaxCount:    &kaMax,
-			TTLKeepaliveIntervalSec: &kaIv,
-		}, nil
 	case watchdog.ActionSetDesktopNotify:
 		if rawEnabled, exists := data["enabled"]; exists {
 			if rawEnabled == nil {
@@ -313,38 +258,11 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 		}
 
 	case watchdog.ActionSetConvKeepalive:
-		rawConv := strField(data, "conversationId")
-		if ua.ConversationID.IsDefaultOrEmpty() || !isAllowedKeepaliveConvID(rawConv) {
+		if ua.ConversationID.IsDefaultOrEmpty() || !isAllowedKeepaliveConvID(strField(data, "conversationId")) {
 			return nil, badRequest("Invalid 'conversationId' value")
 		}
-		if rawEnabled, exists := data["enabled"]; exists {
-			if rawEnabled == nil {
-				return nil, badRequest("Field 'enabled' must be a boolean")
-			}
-			en, _, err := boolField(data, "enabled")
-			if err != nil {
-				return nil, err
-			}
-			ua.Enabled = &en
-		}
-		if rawMax, exists := data["maxCount"]; exists {
-			n, err := parseStrictKeepaliveInt(rawMax, 1, 20, "Invalid 'maxCount' value: expected integer between 1 and 20")
-			if err != nil {
-				return nil, err
-			}
-			ua.MaxCount = &n
-		}
-		if rawInterval, exists := data["intervalSec"]; exists {
-			if rawInterval == nil {
-				zero := 0
-				ua.IntervalSec = &zero
-			} else {
-				n, err := parseStrictKeepaliveInterval(rawInterval)
-				if err != nil {
-					return nil, err
-				}
-				ua.IntervalSec = &n
-			}
+		if err := parseKeepaliveFields(data, &ua); err != nil {
+			return nil, err
 		}
 
 	case watchdog.ActionFocus:
@@ -370,6 +288,39 @@ func isAllowedKeepaliveConvID(rawConv string) bool {
 		return true
 	}
 	return !isReservedIslandConvID(trimmed) && isSafeConvIDValue(trimmed)
+}
+
+func parseKeepaliveFields(data map[string]any, ua *watchdog.UserAction) error {
+	if rawEnabled, exists := data["enabled"]; exists {
+		if rawEnabled == nil {
+			return badRequest("Field 'enabled' must be a boolean")
+		}
+		en, _, err := boolField(data, "enabled")
+		if err != nil {
+			return err
+		}
+		ua.Enabled = &en
+	}
+	if rawMax, exists := data["maxCount"]; exists {
+		n, err := parseStrictKeepaliveInt(rawMax, 1, 20, "Invalid 'maxCount' value: expected integer between 1 and 20")
+		if err != nil {
+			return err
+		}
+		ua.MaxCount = &n
+	}
+	if rawInterval, exists := data["intervalSec"]; exists {
+		if rawInterval == nil {
+			zero := 0
+			ua.IntervalSec = &zero
+		} else {
+			n, err := parseStrictKeepaliveInterval(rawInterval)
+			if err != nil {
+				return err
+			}
+			ua.IntervalSec = &n
+		}
+	}
+	return nil
 }
 
 func parseStrictKeepaliveInt(raw any, minVal, maxVal int, errMsg string) (int, error) {

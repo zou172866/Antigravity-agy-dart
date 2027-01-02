@@ -261,22 +261,8 @@ func ReadLine(r *bufio.Reader, maxBytes int, dst any) error {
 	if maxBytes <= 0 {
 		maxBytes = MaxHandshakeLineBytes
 	}
-	var line []byte
-	for {
-		frag, err := r.ReadSlice('\n')
-		if len(line)+len(frag) > maxBytes {
-			return errors.New("ipc handshake line exceeds size limit")
-		}
-		line = append(line, frag...)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if errors.Is(err, io.EOF) && len(line) > 0 {
-			break
-		}
+	line, err := readLineBounded(r, maxBytes, "ipc handshake line exceeds size limit")
+	if err != nil {
 		return err
 	}
 	trimmed := strings.TrimSpace(string(line))

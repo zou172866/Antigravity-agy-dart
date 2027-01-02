@@ -626,20 +626,29 @@ func TestHostLivenessGuardTwoMissTrigger(t *testing.T) {
 
 	g.CheckPPID()
 	g.CheckPort()
-	if !g.State().SeenPpidAlive || !g.State().SeenPortBusy {
+	g.mu.Lock()
+	seenPpidAlive, seenPortBusy := g.seenPpidAlive, g.seenPortBusy
+	g.mu.Unlock()
+	if !seenPpidAlive || !seenPortBusy {
 		t.Fatalf("expected prior alive observations recorded")
 	}
 
 	aliveVal = false
 	g.CheckPPID()
-	if g.State().PpidMissStreak != 0 || g.State().Triggered {
+	g.mu.Lock()
+	ppidStreak, triggered := g.ppidStreak, g.triggered
+	g.mu.Unlock()
+	if ppidStreak != 0 || triggered {
 		t.Fatalf("must not increment streak inside grace window")
 	}
 
 	now = now.Add(61 * time.Second)
 	g.CheckPPID()
-	if g.State().PpidMissStreak != 1 || g.State().Triggered {
-		t.Fatalf("expected streak=1 without trigger, got %+v", g.State())
+	g.mu.Lock()
+	ppidStreak, triggered = g.ppidStreak, g.triggered
+	g.mu.Unlock()
+	if ppidStreak != 1 || triggered {
+		t.Fatalf("expected streak=1 without trigger, got streak=%d triggered=%v", ppidStreak, triggered)
 	}
 	g.CheckPPID()
 	select {

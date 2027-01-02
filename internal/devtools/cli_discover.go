@@ -19,9 +19,6 @@ import (
 )
 
 const (
-	DefaultDiscoverDays            = DefaultRetroDays
-	DefaultDiscoverRecent          = DefaultRetroRecent
-	DefaultDiscoverMaxBudgetMs     = DefaultRetroMaxBudgetMs
 	maxDiscoverTranscriptBytes     = maxRetroTranscriptBytes
 	maxDiscoverSuggestedRules      = 5
 	discoverSuggestMinTotalBytes   = 4096
@@ -1007,31 +1004,32 @@ func parseDiscoverBoolArg(args map[string]any, keys ...string) (bool, bool) {
 	return false, false
 }
 
-func parseDiscoverIntArg(args map[string]any, keys ...string) (int, bool) {
-	if args == nil {
-		return 0, false
-	}
-	for _, k := range keys {
-		v, ok := args[k]
-		if !ok || v == nil {
-			continue
-		}
-		switch x := v.(type) {
-		case int:
-			return x, true
-		case int64:
+func parseDiscoverFiniteInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case float64:
+		if float64(int(x)) == x {
 			return int(x), true
-		case float64:
-			if float64(int(x)) == x {
-				return int(x), true
-			}
-		case json.Number:
-			if n, err := x.Int64(); err == nil {
-				return int(n), true
-			}
-		case string:
-			s := strings.TrimSpace(decodeDiscoverCommandArg(x))
-			if n, err := strconv.Atoi(s); err == nil {
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return int(n), true
+		}
+	}
+	return 0, false
+}
+
+func parseDiscoverIntArg(args map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		v := args[k]
+		if n, ok := parseDiscoverFiniteInt(v); ok {
+			return n, true
+		}
+		if s, ok := v.(string); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(decodeDiscoverCommandArg(s))); err == nil {
 				return n, true
 			}
 		}
@@ -1052,27 +1050,9 @@ func isDiscoverAsyncOrDaemonCall(args map[string]any, asyncBypassMs int) bool {
 }
 
 func discoverFiniteExitCode(step map[string]any) (int, bool) {
-	if step == nil {
-		return 0, false
-	}
 	for _, k := range []string{"exit_code", "exitCode"} {
-		v, ok := step[k]
-		if !ok || v == nil {
-			continue
-		}
-		switch x := v.(type) {
-		case int:
-			return x, true
-		case int64:
-			return int(x), true
-		case float64:
-			if float64(int(x)) == x {
-				return int(x), true
-			}
-		case json.Number:
-			if n, err := x.Int64(); err == nil {
-				return int(n), true
-			}
+		if n, ok := parseDiscoverFiniteInt(step[k]); ok {
+			return n, true
 		}
 	}
 	return 0, false

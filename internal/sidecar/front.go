@@ -94,11 +94,9 @@ type Route struct {
 }
 
 type Front struct {
-	Name             string
 	Mode             Mode
 	Token            string
 	PageToken        string
-	Methods          func(Kind) []string
 	Serves           func(Kind) bool
 	Guards           []Guard
 	PageCSP          string
@@ -115,22 +113,9 @@ const (
 
 func StandaloneFront(token string) Front {
 	return Front{
-		Name:      "standalone",
 		Mode:      ModeStandalone,
 		Token:     token,
 		PageToken: token,
-		Methods: func(k Kind) []string {
-			switch k {
-			case KindRead:
-				return []string{http.MethodPost, http.MethodGet}
-			case KindMutate:
-				return []string{http.MethodPost}
-			case KindPage, KindAsset, KindStream:
-				return []string{http.MethodGet}
-			default:
-				return nil
-			}
-		},
 		Serves: func(k Kind) bool {
 			return k != KindHostRPC
 		},
@@ -166,20 +151,9 @@ func SidecarAppFront(uiToken string, preloadFn func() []byte) (Front, error) {
 		return Front{}, fmt.Errorf("generate csrf token: %w", err)
 	}
 	return Front{
-		Name:      "sidecar-app",
 		Mode:      ModeSidecarApp,
 		Token:     uiToken,
 		PageToken: string(csrfTok),
-		Methods: func(k Kind) []string {
-			switch k {
-			case KindRead, KindMutate, KindHostRPC:
-				return []string{http.MethodPost}
-			case KindPage, KindAsset:
-				return []string{http.MethodGet}
-			default:
-				return nil
-			}
-		},
 		Serves: func(k Kind) bool {
 			return k != KindStream
 		},

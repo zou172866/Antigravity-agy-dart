@@ -265,8 +265,35 @@ func TestParseRolesAndFlags(t *testing.T) {
 			name: "mcp filtering and schema compat",
 			args: []string{"mcp", "unified", "--profile", "readonly", "--tools", "batch_search,ctx_search", "--schema-compat", "minimal"},
 			check: func(t *testing.T, c Command) {
-				if c.Role != RoleMCP || c.MCPServer != "unified" || c.Profile != "readonly" || c.ToolsRaw != "batch_search,ctx_search" || c.SchemaCompat != "minimal" {
+				if c.Role != RoleMCP || c.MCPServer != "unified" || c.Profile != "readonly" || c.ToolsRaw != "batch_search,ctx_search" || !c.ToolsSet || c.SchemaCompat != "minimal" {
 					t.Fatalf("unexpected mcp cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "mcp empty --tools preserves ToolsSet",
+			args: []string{"mcp", "unified", "--tools", ""},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleMCP || !c.ToolsSet || c.ToolsRaw != "" {
+					t.Fatalf("unexpected mcp empty tools cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "slice inline",
+			args: []string{"slice", "--outline", "a.go"},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleSlice || len(c.SliceOutlines) != 1 || c.SliceOutlines[0] != "a.go" {
+					t.Fatalf("unexpected slice cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name: "check inline",
+			args: []string{"check", "go test ./..."},
+			check: func(t *testing.T, c Command) {
+				if c.Role != RoleCheck || len(c.Positionals) != 1 || c.Positionals[0] != "go test ./..." {
+					t.Fatalf("unexpected check cmd: %+v", c)
 				}
 			},
 		},
@@ -446,6 +473,41 @@ func TestParseRolesAndFlags(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			tc.check(t, cmd)
+		})
+	}
+}
+
+func TestParseFlagErrorMessages(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "missing simple string flag value",
+			args: []string{"install", "--target"},
+			want: "flag --target requires a value",
+		},
+		{
+			name: "unknown flag without value",
+			args: []string{"install", "--bogus"},
+			want: `unknown flag "--bogus"`,
+		},
+		{
+			name: "unknown flag with equals",
+			args: []string{"install", "--bogus=1"},
+			want: `unknown flag "--bogus"`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.args)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tc.want)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("got error %q, want %q", err.Error(), tc.want)
+			}
 		})
 	}
 }

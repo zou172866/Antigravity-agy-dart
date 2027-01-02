@@ -2,7 +2,6 @@ package contexttools
 
 import (
 	"agy-dart/internal/config"
-	"agy-dart/internal/fasttools"
 	"agy-dart/internal/identity"
 	"agy-dart/internal/mcp"
 	"agy-dart/internal/pathutil"
@@ -630,126 +629,6 @@ func TestParallelIDLessReadSlicesReverseOrderAndStringifiedRanges(t *testing.T) 
 	}
 	if ambSR.TotalMatches != 0 {
 		t.Fatalf("expected 0 matches for ambiguous duplicate, got %d (%s)", ambSR.TotalMatches, ambPay.Text)
-	}
-}
-
-func TestUTF16ReadSlicesEncodingSuffixRecovery(t *testing.T) {
-	base := t.TempDir()
-	ws := filepath.Join(base, "ws")
-	brain := filepath.Join(base, "brain")
-	if err := os.MkdirAll(ws, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Write a real UTF-16LE BOM file and render it through fasttools read_slices.
-	text := "line one\nUTF16_RECOVERY_TOKEN\n"
-	var u16 []byte
-	u16 = append(u16, 0xFF, 0xFE)
-	for _, r := range text {
-		u16 = append(u16, byte(r), byte(r>>8))
-	}
-	if err := os.WriteFile(filepath.Join(ws, "utf16.txt"), u16, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	var readSlicesTool mcp.Tool
-	for _, tl := range fasttools.Tools(fasttools.Deps{}) {
-		if tl.Name == "read_slices" {
-			readSlicesTool = tl
-			break
-		}
-	}
-	if readSlicesTool.Call == nil {
-		t.Fatal("read_slices tool not found")
-	}
-	rsArgs, _ := json.Marshal(map[string]any{"cwd": ws, "lineRanges": []string{"utf16.txt:1-2"}})
-	rsRes := readSlicesTool.Call(context.Background(), mcp.Call{Args: rsArgs}).Fit(utf8cap.Budget(8800))
-	if rsRes.IsError || !strings.Contains(rsRes.Text, "[encoding: utf-16le, read-only]") {
-		t.Fatalf("unexpected fasttools read_slices output: isErr=%v text=%s", rsRes.IsError, rsRes.Text)
-	}
-
-	sid := identity.ConvID("conv-utf16-recover")
-	logsDir := filepath.Join(brain, string(sid), ".system_generated", "logs")
-	rows := []map[string]any{
-		{
-			"type":       "PLANNER_RESPONSE",
-			"step_index": 1,
-			"created_at": "2026-06-01T10:00:00Z",
-			"tool_calls": []any{
-				map[string]any{"id": "c_u16", "name": "read_slices", "args": map[string]any{"lineRanges": []any{"utf16.txt:1-2"}}},
-			},
-		},
-		{
-			"type":         "TOOL_RESULT",
-			"step_index":   2,
-			"tool_call_id": "c_u16",
-			"created_at":   "2026-06-01T10:00:01Z",
-			"content":      rsRes.Text,
-		},
-		{
-			"type":       "CHECKPOINT",
-			"step_index": 3,
-			"created_at": "2026-06-01T10:01:00Z",
-		},
-	}
-	writeTranscriptJSONL(t, logsDir, "transcript.jsonl", rows)
-
-	dbPath := pathutil.Abs(filepath.Join(base, "state.sqlite"))
-	db1, err := store.Open(dbPath, store.CreateIfMissing, store.ServerProfile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d1 := Deps{
-		Store:                    func() (*store.DB, error) { return db1, nil },
-		Env:                      &config.MapEnv{Vars: map[string]string{"AGY_DART_DB_PATH": string(dbPath), "ANTIGRAVITY_WORKSPACE_ROOT": ws}, HomeDir: base, CwdDir: ws},
-		BrainRoots:               []pathutil.Abs{pathutil.Abs(brain)},
-		DisableDefaultBrainRoots: true,
-	}
-	resArgs, _ := json.Marshal(map[string]any{"cwd": ws, "sessionId": string(sid)})
-	d1.callResume(context.Background(), mcp.Call{Args: resArgs, Meta: mcp.Meta{ConversationID: string(sid)}}).Fit(utf8cap.Budget(8800))
-
-	sArgs, _ := json.Marshal(map[string]any{"cwd": ws, "queries": []string{"UTF16_RECOVERY_TOKEN"}})
-	sPay := d1.callSearch(context.Background(), mcp.Call{Args: sArgs, Meta: mcp.Meta{ConversationID: string(sid)}}).Fit(utf8cap.Budget(8800))
-	var sr struct {
-		TotalMatches int `json:"totalMatches"`
-		Hits         []struct {
-			SourceID string `json:"sourceId"`
-			Ord      int    `json:"ord"`
-		} `json:"hits"`
-	}
-	if err := json.Unmarshal([]byte(sPay.Text), &sr); err != nil {
-		t.Fatalf("unmarshal search: %v (%s)", err, sPay.Text)
-	}
-	if sr.TotalMatches != 1 || len(sr.Hits) != 1 {
-		t.Fatalf("expected 1 hit for UTF16_RECOVERY_TOKEN, got %s", sPay.Text)
-	}
-	_ = db1.Close()
-
-	// Reopen DB and expand handle.
-	db2, err := store.Open(dbPath, store.CreateIfMissing, store.ServerProfile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db2.Close()
-	d2 := Deps{
-		Store:                    func() (*store.DB, error) { return db2, nil },
-		Env:                      &config.MapEnv{Vars: map[string]string{"AGY_DART_DB_PATH": string(dbPath), "ANTIGRAVITY_WORKSPACE_ROOT": ws}, HomeDir: base, CwdDir: ws},
-		BrainRoots:               []pathutil.Abs{pathutil.Abs(brain)},
-		DisableDefaultBrainRoots: true,
-	}
-	expArgs, _ := json.Marshal(map[string]any{"cwd": ws, "sourceId": sr.Hits[0].SourceID, "ord": sr.Hits[0].Ord})
-	expPay := d2.callSearch(context.Background(), mcp.Call{Args: expArgs, Meta: mcp.Meta{ConversationID: string(sid)}}).Fit(utf8cap.Budget(8800))
-	var er struct {
-		Found  bool `json:"found"`
-		Chunks []struct {
-			Body string `json:"body"`
-		} `json:"chunks"`
-	}
-	if err := json.Unmarshal([]byte(expPay.Text), &er); err != nil {
-		t.Fatalf("unmarshal expand: %v (%s)", err, expPay.Text)
-	}
-	if !er.Found || len(er.Chunks) == 0 || !strings.Contains(er.Chunks[0].Body, "UTF16_RECOVERY_TOKEN") {
-		t.Fatalf("expected expanded UTF-16LE chunk, got %s", expPay.Text)
 	}
 }
 

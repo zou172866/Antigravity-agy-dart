@@ -145,6 +145,8 @@ verify_health() {
   flex-direction: $dir;
 }
 
+.banner { background: url(https://example.com/bg.png); }
+
 @media (min-width: 768px) {
   .container {
     width: 720px;
@@ -235,7 +237,7 @@ public final class UserStore: StoreProtocol {
 			src: `@implementation App
 - (void)load:(NSString *)key
       options:(NSDictionary *)opts {
-    [self fetch:key];
+    [self fetch:key]; // /*
 }
 @end
 int helper() { return 1; }
@@ -329,6 +331,30 @@ async def get_item(item_id: str):
 @pytest.fixture
 def sample_user():
     return UserRecord(1)
+
+@app.route(
+    "/items/a,b#frag(1)",
+    summary="say \"hi), # not comment\"",
+    methods=["GET", "POST"],
+)
+def quoted_route():
+    return "ok"
+
+@app.route(
+    description="""line 1 ) # inside triple
+still inside, \"\"\" escaped, (parens)""",
+    note='it\'s ), # fine',
+    path="/multiline",
+    methods=["PUT", "PATCH"], # trailing comment with ) and "
+)
+def multiline_quoted_route():
+    return "updated"
+
+@registry["""key ) #
+second line"""]
+@router.delete("/after-skip")
+def after_skipped_decorator():
+    return True
 `
 	syms := Symbols("app/routes.py", []byte(src), 2)
 	lineCount := len(strings.Split(strings.TrimSuffix(src, "\n"), "\n"))
@@ -339,6 +365,9 @@ def sample_user():
 		"(route GET|HEAD /health)",
 		"(route GET /items/{item_id})",
 		"(@pytest.fixture)",
+		"(route GET|POST /items/a,b#frag(1))",
+		"(route PUT|PATCH /multiline)",
+		"(route DELETE /after-skip)",
 	}
 	for _, want := range wants {
 		if !strings.Contains(out, want) {

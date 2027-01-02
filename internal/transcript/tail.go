@@ -451,35 +451,36 @@ func isContiguousSubsequence(needle, haystack []string) bool {
 	if len(needle) == 0 || len(needle) > len(haystack) {
 		return false
 	}
+outer:
 	for i := 0; i <= len(haystack)-len(needle); i++ {
-		matched := true
-		for j := range needle {
-			if haystack[i+j] != needle[j] {
-				matched = false
-				break
+		for j, want := range needle {
+			if haystack[i+j] != want {
+				continue outer
 			}
 		}
-		if matched {
-			return true
-		}
+		return true
 	}
 	return false
 }
 
-func MergeUserInputText(topText, itemsText string) string {
-	topLines := splitNonEmptyTrimmedLines(topText)
-	itemLines := splitNonEmptyTrimmedLines(itemsText)
+// PrepareUserInputMerge splits topText and itemsText into non-empty trimmed lines
+// and returns earlyResult with done=true when no merge is needed.
+func PrepareUserInputMerge(topText, itemsText string) (topLines, itemLines []string, earlyResult string, done bool) {
+	topLines = splitNonEmptyTrimmedLines(topText)
+	itemLines = splitNonEmptyTrimmedLines(itemsText)
 	if len(topLines) == 0 {
-		return itemsText
+		return nil, nil, itemsText, true
 	}
-	if len(itemLines) == 0 {
-		return topText
+	if len(itemLines) == 0 || isContiguousSubsequence(itemLines, topLines) {
+		return nil, nil, topText, true
 	}
-	if len(topLines) == len(itemLines) && isContiguousSubsequence(topLines, itemLines) {
-		return topText
-	}
-	if isContiguousSubsequence(itemLines, topLines) {
-		return topText
+	return topLines, itemLines, "", false
+}
+
+func MergeUserInputText(topText, itemsText string) string {
+	topLines, itemLines, direct, done := PrepareUserInputMerge(topText, itemsText)
+	if done {
+		return direct
 	}
 
 	topHasRestrict := false

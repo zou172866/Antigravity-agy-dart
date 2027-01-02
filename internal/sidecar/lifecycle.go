@@ -46,13 +46,6 @@ func ParseLoopbackTarget(lsAddress string) (LoopbackTarget, bool) {
 		}
 		rawHost = u.Hostname()
 		rawPort = u.Port()
-	} else if strings.HasPrefix(trimmed, "[") {
-		h, p, err := net.SplitHostPort(trimmed)
-		if err != nil {
-			return LoopbackTarget{}, false
-		}
-		rawHost = h
-		rawPort = p
 	} else {
 		h, p, err := net.SplitHostPort(trimmed)
 		if err != nil {
@@ -78,8 +71,6 @@ func ParseLoopbackTarget(lsAddress string) (LoopbackTarget, bool) {
 		return LoopbackTarget{}, false
 	}
 }
-
-type LivenessProbeResult *bool
 
 func boolPtr(v bool) *bool { return &v }
 
@@ -149,17 +140,6 @@ type LivenessConfig struct {
 	Now           func() time.Time
 }
 
-type LivenessState struct {
-	Started        bool
-	Stopped        bool
-	Triggered      bool
-	TriggerReason  string
-	SeenPpidAlive  bool
-	SeenPortBusy   bool
-	PpidMissStreak int
-	PortFreeStreak int
-}
-
 type HostLivenessGuard struct {
 	cfg           LivenessConfig
 	target        LoopbackTarget
@@ -169,7 +149,6 @@ type HostLivenessGuard struct {
 	started       bool
 	stopped       bool
 	triggered     bool
-	triggerReason string
 	bootAt        time.Time
 	seenPpidAlive bool
 	seenPortBusy  bool
@@ -264,21 +243,6 @@ func (g *HostLivenessGuard) Stop() {
 	}
 }
 
-func (g *HostLivenessGuard) State() LivenessState {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return LivenessState{
-		Started:        g.started,
-		Stopped:        g.stopped,
-		Triggered:      g.triggered,
-		TriggerReason:  g.triggerReason,
-		SeenPpidAlive:  g.seenPpidAlive,
-		SeenPortBusy:   g.seenPortBusy,
-		PpidMissStreak: g.ppidStreak,
-		PortFreeStreak: g.portStreak,
-	}
-}
-
 func (g *HostLivenessGuard) CheckPPID() {
 	g.mu.Lock()
 	if g.stopped || g.triggered {
@@ -360,7 +324,6 @@ func (g *HostLivenessGuard) triggerLocked(reason string) {
 		return
 	}
 	g.triggered = true
-	g.triggerReason = reason
 	g.stopped = true
 	cancel := g.cancel
 	g.cancel = nil

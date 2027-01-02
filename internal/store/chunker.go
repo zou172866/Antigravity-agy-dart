@@ -741,102 +741,74 @@ func countBracesOutsideStrings(line string, inBlockComment *bool) (openCount, cl
 	return openCount, closeCount
 }
 
+func consumePendingPrefix(trimmed string, braceDepth, maxDepth int, allowAttrs, curEmpty bool, inBlockComment *bool) bool {
+	if braceDepth > maxDepth {
+		return false
+	}
+	if !*inBlockComment {
+		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") ||
+			(allowAttrs && (strings.HasPrefix(trimmed, "@") || strings.HasPrefix(trimmed, "#["))) {
+			if strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed, "*/") {
+				*inBlockComment = true
+			}
+			return true
+		}
+		return false
+	}
+	if !curEmpty {
+		return false
+	}
+	if strings.Contains(trimmed, "*/") {
+		*inBlockComment = false
+	}
+	return true
+}
+
 func chunkGoLines(lines []string, maxBytes int) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	var pending []string
-	pendingStart := -1
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
+	pending, pendingBytes := 0, 0
 	curScope := ""
 	braceDepth := 0
-	inBlockComment := false
-	inDecl := false
+	inBlockComment, inDecl := false, false
 
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
+	flush := func(end int) {
+		c.flush(end, curScope)
 		curScope = ""
 		inDecl = false
 	}
 
 	for idx, line := range lines {
-		lineNum := idx + 1
 		trimmed := strings.TrimSpace(line)
-
-		if braceDepth == 0 && !inBlockComment && (strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*")) {
-			if len(pending) == 0 {
-				pendingStart = lineNum
-			}
-			pending = append(pending, line)
-			if strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed, "*/") {
-				inBlockComment = true
-			}
-			continue
-		}
-		if inBlockComment && braceDepth == 0 && len(cur) == 0 {
-			if len(pending) == 0 {
-				pendingStart = lineNum
-			}
-			pending = append(pending, line)
-			if strings.Contains(trimmed, "*/") {
-				inBlockComment = false
-			}
+		if consumePendingPrefix(trimmed, braceDepth, 0, false, idx-pending == c.start, &inBlockComment) {
+			pending++
+			pendingBytes += len(line) + 1
 			continue
 		}
 
-		var declScope string
-		isDeclStart := false
+		declScope := ""
 		if braceDepth == 0 && !inBlockComment {
 			if m := goFuncRE.FindStringSubmatch(trimmed); len(m) == 3 {
-				isDeclStart = true
 				if m[1] != "" {
-					recv := strings.TrimPrefix(m[1], "*")
-					declScope = "func " + recv + "." + m[2]
+					declScope = "func " + strings.TrimPrefix(m[1], "*") + "." + m[2]
 				} else {
 					declScope = "func " + m[2]
 				}
 			} else if m := goTypeRE.FindStringSubmatch(trimmed); len(m) == 2 {
-				isDeclStart = true
 				declScope = "type " + m[1]
 			} else if m := goConstVarRE.FindStringSubmatch(trimmed); len(m) == 3 {
-				isDeclStart = true
+				declScope = m[1]
 				if m[2] != "" {
-					declScope = m[1] + " " + m[2]
-				} else {
-					declScope = m[1]
+					declScope += " " + m[2]
 				}
 			}
 		}
 
-		if isDeclStart && len(cur) > 0 && (curBytes >= maxBytes/4 || strings.HasPrefix(declScope, "func ") || strings.HasPrefix(declScope, "type ")) {
-			flush(lineNum - 1 - len(pending))
+		if declScope != "" && idx-pending > c.start && (c.size >= maxBytes/4 || strings.HasPrefix(declScope, "func ") || strings.HasPrefix(declScope, "type ")) {
+			flush(idx - pending)
 		}
 
-		if len(pending) > 0 {
-			if len(cur) == 0 {
-				curStart = pendingStart
-			}
-			for _, pl := range pending {
-				cur = append(cur, pl)
-				curBytes += len(pl) + 1
-			}
-			pending = nil
-			pendingStart = -1
-		}
-
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
+		c.size += pendingBytes + len(line) + 1
+		pending, pendingBytes = 0, 0
 		if declScope != "" {
 			if curScope == "" {
 				curScope = declScope
@@ -844,30 +816,18 @@ func chunkGoLines(lines []string, maxBytes int) []Chunk {
 			inDecl = true
 		}
 
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
 		openB, closeB := countBracesOutsideStrings(line, &inBlockComment)
-		braceDepth += openB - closeB
-		if braceDepth < 0 {
-			braceDepth = 0
-		}
+		braceDepth = max(0, braceDepth+openB-closeB)
 
-		if inDecl && braceDepth == 0 && (closeB > 0 || (trimmed == ")" && curBytes >= maxBytes/3)) {
-			flush(lineNum)
-		} else if braceDepth == 0 && curBytes >= maxBytes && trimmed == "" {
-			flush(lineNum)
+		if inDecl && braceDepth == 0 && (closeB > 0 || (trimmed == ")" && c.size >= maxBytes/3)) {
+			flush(idx + 1)
+		} else if braceDepth == 0 && c.size >= maxBytes && trimmed == "" {
+			flush(idx + 1)
 		}
 	}
 
-	if len(pending) > 0 {
-		if len(cur) == 0 {
-			curStart = pendingStart
-		}
-		cur = append(cur, pending...)
-	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), curScope)
+	return c.chunks
 }
 
 type scopeEntry struct {
@@ -925,20 +885,13 @@ func chunkBraceLines(lines []string, maxBytes int) []Chunk {
 }
 
 func chunkBraceGeneric(lines []string, maxBytes int, matchFn func(trimmed string) (isClass, isFn bool, header string)) []Chunk {
-	var chunks []Chunk
-	var cur []string
-	var pending []string
-	pendingStart := -1
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
+	pending, pendingBytes := 0, 0
 	braceDepth := 0
 	var stack []scopeEntry
 	inBlockComment := false
 
 	scopeStr := func() string {
-		if len(stack) == 0 {
-			return ""
-		}
 		parts := make([]string, len(stack))
 		for i, s := range stack {
 			parts[i] = s.header
@@ -946,108 +899,43 @@ func chunkBraceGeneric(lines []string, maxBytes int, matchFn func(trimmed string
 		return strings.Join(parts, " > ")
 	}
 
-	flush := func(endLine int, customScope string) {
-		if len(cur) == 0 {
-			return
-		}
-		sc := customScope
-		if sc == "" {
-			sc = scopeStr()
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     sc,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
 	for idx, line := range lines {
-		lineNum := idx + 1
 		trimmed := strings.TrimSpace(line)
-
-		if braceDepth <= 1 && !inBlockComment && (strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "@") || strings.HasPrefix(trimmed, "#[")) {
-			if len(pending) == 0 {
-				pendingStart = lineNum
-			}
-			pending = append(pending, line)
-			if strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed, "*/") {
-				inBlockComment = true
-			}
-			continue
-		}
-		if inBlockComment && braceDepth <= 1 && len(cur) == 0 {
-			if len(pending) == 0 {
-				pendingStart = lineNum
-			}
-			pending = append(pending, line)
-			if strings.Contains(trimmed, "*/") {
-				inBlockComment = false
-			}
+		if consumePendingPrefix(trimmed, braceDepth, 1, true, idx-pending == c.start, &inBlockComment) {
+			pending++
+			pendingBytes += len(line) + 1
 			continue
 		}
 
 		isClass, isFn, hdr := matchFn(trimmed)
-		if (isClass || isFn) && braceDepth <= 1 && len(cur) > 0 && curBytes >= maxBytes/3 {
-			flush(lineNum-1-len(pending), "")
+		if (isClass || isFn) && braceDepth <= 1 && idx-pending > c.start && c.size >= maxBytes/3 {
+			c.flush(idx-pending, scopeStr())
 		}
 
-		if len(pending) > 0 {
-			if len(cur) == 0 {
-				curStart = pendingStart
-			}
-			for _, pl := range pending {
-				cur = append(cur, pl)
-				curBytes += len(pl) + 1
-			}
-			pending = nil
-			pendingStart = -1
-		}
-
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
+		c.size += pendingBytes + len(line) + 1
+		pending, pendingBytes = 0, 0
 
 		openB, closeB := countBracesOutsideStrings(line, &inBlockComment)
-		if openB > 0 && !inBlockComment {
-			if isClass {
-				stack = append(stack, scopeEntry{header: hdr, depth: braceDepth, isFn: false})
-			} else if isFn {
-				stack = append(stack, scopeEntry{header: hdr, depth: braceDepth, isFn: true})
-			}
+		if openB > 0 && !inBlockComment && (isClass || isFn) {
+			stack = append(stack, scopeEntry{header: hdr, depth: braceDepth, isFn: !isClass})
 		}
-		braceDepth += openB - closeB
-		if braceDepth < 0 {
-			braceDepth = 0
-		}
+		braceDepth = max(0, braceDepth+openB-closeB)
 
 		for len(stack) > 0 && braceDepth <= stack[len(stack)-1].depth {
 			closingScope := scopeStr()
 			closed := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			if closed.isFn {
-				flush(lineNum, closingScope)
-				curStart = lineNum + 1
+				c.flush(idx+1, closingScope)
 			}
 		}
-		if braceDepth == 0 && curBytes >= maxBytes && trimmed == "" {
-			flush(lineNum, "")
-			curStart = lineNum + 1
+		if braceDepth == 0 && c.size >= maxBytes && trimmed == "" {
+			c.flush(idx+1, scopeStr())
 		}
 	}
 
-	if len(pending) > 0 {
-		if len(cur) == 0 {
-			curStart = pendingStart
-		}
-		cur = append(cur, pending...)
-	}
-	flush(len(lines), "")
-	return chunks
+	c.flush(len(lines), scopeStr())
+	return c.chunks
 }
 
 func indentWidth(line string) int {
@@ -1069,20 +957,16 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 		name   string
 		indent int
 	}
-	var chunks []Chunk
-	var cur []string
-	var pending []string
-	pendingStart := -1
-	curStart := 1
-	curBytes := 0
+	c := lineChunker{lines: lines}
+	pending, pendingBytes := 0, 0
 	inDef := false
 	defIndent := 0
 	var classStack []pyClass
 
 	scopeFor := func(fn string) string {
 		parts := make([]string, 0, len(classStack)+1)
-		for _, c := range classStack {
-			parts = append(parts, c.name)
+		for _, cl := range classStack {
+			parts = append(parts, cl.name)
 		}
 		if fn != "" {
 			parts = append(parts, "def "+fn)
@@ -1091,30 +975,13 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 	}
 	curScope := ""
 
-	flush := func(endLine int) {
-		if len(cur) == 0 {
-			return
-		}
-		chunks = append(chunks, Chunk{
-			Scope:     curScope,
-			Body:      strings.Join(cur, "\n"),
-			StartLine: curStart,
-			EndLine:   endLine,
-		})
-		cur = nil
-		curBytes = 0
-	}
-
 	for idx, line := range lines {
-		lineNum := idx + 1
 		trimmed := strings.TrimSpace(line)
 		ind := indentWidth(line)
 
 		if !inDef && (strings.HasPrefix(trimmed, "@") || strings.HasPrefix(trimmed, "#")) {
-			if len(pending) == 0 {
-				pendingStart = lineNum
-			}
-			pending = append(pending, line)
+			pending++
+			pendingBytes += len(line) + 1
 			continue
 		}
 
@@ -1128,13 +995,10 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 		clsM := pyClassRE.FindStringSubmatch(trimmed)
 
 		if len(defM) == 2 || len(clsM) == 2 {
-			if inDef {
-				flush(lineNum - 1)
+			if inDef || len(clsM) == 2 || c.size >= maxBytes/2 {
+				c.flush(idx-pending, curScope)
 				inDef = false
-			} else if len(cur) > 0 && (len(clsM) == 2 || curBytes >= maxBytes/2) {
-				flush(lineNum - 1 - len(pending))
 			}
-
 			if len(clsM) == 2 {
 				classStack = append(classStack, pyClass{name: "class " + clsM[1], indent: ind})
 				curScope = scopeFor("")
@@ -1143,62 +1007,22 @@ func chunkPythonLines(lines []string, maxBytes int) []Chunk {
 				defIndent = ind
 				curScope = scopeFor(defM[1])
 			}
-
-			if len(pending) > 0 {
-				if len(cur) == 0 {
-					curStart = pendingStart
-				}
-				for _, pl := range pending {
-					cur = append(cur, pl)
-					curBytes += len(pl) + 1
-				}
-				pending = nil
-				pendingStart = -1
-			} else if len(cur) == 0 {
-				curStart = lineNum
-			}
-			cur = append(cur, line)
-			curBytes += len(line) + 1
-			continue
-		}
-
-		if inDef && trimmed != "" && ind <= defIndent && !strings.HasPrefix(trimmed, "#") {
-			flush(lineNum - 1)
+		} else if inDef && trimmed != "" && ind <= defIndent && !strings.HasPrefix(trimmed, "#") {
+			c.flush(idx, curScope)
 			inDef = false
 			curScope = scopeFor("")
 		}
 
-		if len(pending) > 0 {
-			if len(cur) == 0 {
-				curStart = pendingStart
-			}
-			for _, pl := range pending {
-				cur = append(cur, pl)
-				curBytes += len(pl) + 1
-			}
-			pending = nil
-			pendingStart = -1
-		}
+		c.size += pendingBytes + len(line) + 1
+		pending, pendingBytes = 0, 0
 
-		if len(cur) == 0 {
-			curStart = lineNum
-		}
-		cur = append(cur, line)
-		curBytes += len(line) + 1
-
-		if !inDef && curBytes >= maxBytes && trimmed == "" {
-			flush(lineNum)
+		if !inDef && c.size >= maxBytes && trimmed == "" {
+			c.flush(idx+1, curScope)
 		}
 	}
 
-	if len(pending) > 0 {
-		if len(cur) == 0 {
-			curStart = pendingStart
-		}
-		cur = append(cur, pending...)
-	}
-	flush(len(lines))
-	return chunks
+	c.flush(len(lines), curScope)
+	return c.chunks
 }
 
 func chunkRubyLines(lines []string, maxBytes int) []Chunk {

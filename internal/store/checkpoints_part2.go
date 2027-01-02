@@ -322,15 +322,9 @@ func redactBatchItems(items []BatchCheckItem) []BatchCheckItem {
 	out := make([]BatchCheckItem, len(items))
 	for i, it := range items {
 		cp := it
-		if cp.Name != "" {
-			cp.Name, _ = security.Redact(cp.Name)
-		}
-		if cp.Command != "" {
-			cp.Command, _ = security.Redact(cp.Command)
-		}
-		if cp.FailureExcerpt != "" {
-			cp.FailureExcerpt, _ = security.Redact(cp.FailureExcerpt)
-		}
+		cp.Name, _ = security.Redact(cp.Name)
+		cp.Command, _ = security.Redact(cp.Command)
+		cp.FailureExcerpt, _ = security.Redact(cp.FailureExcerpt)
 		out[i] = cp
 	}
 	return out
@@ -342,36 +336,20 @@ func redactStringSlice(items []string) []string {
 	}
 	out := make([]string, len(items))
 	for i, s := range items {
-		if s != "" {
-			out[i], _ = security.Redact(s)
-		}
+		out[i], _ = security.Redact(s)
 	}
 	return out
 }
 
 func redactUnresolvedFailure(f UnresolvedFailure) UnresolvedFailure {
 	cp := f
-	if cp.Name != "" {
-		cp.Name, _ = security.Redact(cp.Name)
-	}
-	if cp.Command != "" {
-		cp.Command, _ = security.Redact(cp.Command)
-	}
-	if cp.CheckKey != "" {
-		cp.CheckKey, _ = security.Redact(cp.CheckKey)
-	}
-	if cp.Summary != "" {
-		cp.Summary, _ = security.Redact(cp.Summary)
-	}
-	if cp.FailureExcerpt != "" {
-		cp.FailureExcerpt, _ = security.Redact(cp.FailureExcerpt)
-	}
-	if len(cp.BatchKeys) > 0 {
-		cp.BatchKeys = redactStringSlice(cp.BatchKeys)
-	}
-	if len(cp.BatchCommands) > 0 {
-		cp.BatchCommands = redactBatchItems(cp.BatchCommands)
-	}
+	cp.Name, _ = security.Redact(cp.Name)
+	cp.Command, _ = security.Redact(cp.Command)
+	cp.CheckKey, _ = security.Redact(cp.CheckKey)
+	cp.Summary, _ = security.Redact(cp.Summary)
+	cp.FailureExcerpt, _ = security.Redact(cp.FailureExcerpt)
+	cp.BatchKeys = redactStringSlice(cp.BatchKeys)
+	cp.BatchCommands = redactBatchItems(cp.BatchCommands)
 	return cp
 }
 
@@ -380,27 +358,13 @@ func redactVerificationSlot(slot *VerificationSlot) *VerificationSlot {
 		return nil
 	}
 	cp := *slot
-	if cp.Command != "" {
-		cp.Command, _ = security.Redact(cp.Command)
-	}
-	if cp.Name != "" {
-		cp.Name, _ = security.Redact(cp.Name)
-	}
-	if cp.CheckKey != "" {
-		cp.CheckKey, _ = security.Redact(cp.CheckKey)
-	}
-	if cp.Summary != "" {
-		cp.Summary, _ = security.Redact(cp.Summary)
-	}
-	if cp.FailureExcerpt != "" {
-		cp.FailureExcerpt, _ = security.Redact(cp.FailureExcerpt)
-	}
-	if len(cp.BatchKeys) > 0 {
-		cp.BatchKeys = redactStringSlice(cp.BatchKeys)
-	}
-	if len(cp.BatchCommands) > 0 {
-		cp.BatchCommands = redactBatchItems(cp.BatchCommands)
-	}
+	cp.Command, _ = security.Redact(cp.Command)
+	cp.Name, _ = security.Redact(cp.Name)
+	cp.CheckKey, _ = security.Redact(cp.CheckKey)
+	cp.Summary, _ = security.Redact(cp.Summary)
+	cp.FailureExcerpt, _ = security.Redact(cp.FailureExcerpt)
+	cp.BatchKeys = redactStringSlice(cp.BatchKeys)
+	cp.BatchCommands = redactBatchItems(cp.BatchCommands)
 	if len(cp.UnresolvedFailures) > 0 {
 		redacted := make([]UnresolvedFailure, len(cp.UnresolvedFailures))
 		for i, uf := range cp.UnresolvedFailures {

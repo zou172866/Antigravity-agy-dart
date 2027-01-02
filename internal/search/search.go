@@ -351,15 +351,6 @@ var (
 	utf8KelvinSignBytes = []byte{0xe2, 0x84, 0xaa}
 )
 
-func isASCIIBytes(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
 func bytesContainsASCIIFold(haystack, lowerNeedle []byte) bool {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -467,7 +458,7 @@ func extractPureLiteralBranches(re *syntax.Regexp) ([]literalBranch, bool) {
 		return nil, false
 	case syntax.OpLiteral:
 		lit, fold := literalValue(re)
-		if lit == "" || strings.ContainsAny(lit, "\r\n") || fold && !isASCIIBytes(lit) {
+		if lit == "" || strings.ContainsAny(lit, "\r\n") || fold && !isASCII(lit) {
 			return nil, false
 		}
 		return []literalBranch{makeLiteralBranch(lit, fold)}, true
@@ -540,7 +531,7 @@ func extractBufPreFilter(re *syntax.Regexp) func([]byte) bool {
 				continue
 			}
 			lit, fold := literalValue(sub)
-			if len(lit) <= len(bestLit) || strings.ContainsAny(lit, "\r\n") || fold && !isASCIIBytes(lit) {
+			if len(lit) <= len(bestLit) || strings.ContainsAny(lit, "\r\n") || fold && !isASCII(lit) {
 				continue
 			}
 			bestLit, bestFold = lit, fold
@@ -590,7 +581,7 @@ func buildRegexMatcher(re *regexp.Regexp, multiline bool) compiledMatcher {
 			return m
 		}
 	}
-	if isASCIIBytes(re.String()) {
+	if isASCII(re.String()) {
 		if cre, err := coregex.Compile(re.String()); err == nil {
 			m.cre = cre
 			m.lineBytesFn = cre.Match
@@ -625,7 +616,7 @@ func compileQueryMatcher(q Query) (compiledMatcher, error) {
 		return compiledMatcher{lineBytesFn: fn, mayMatchBuf: fn}, nil
 	}
 	lowNeedle := strings.ToLower(q.Pattern)
-	if isASCIIBytes(q.Pattern) {
+	if isASCII(q.Pattern) {
 		lowerBytes := []byte(lowNeedle)
 		needI := strings.IndexByte(lowNeedle, 'i') >= 0
 		needK := strings.IndexByte(lowNeedle, 'k') >= 0
@@ -691,72 +682,24 @@ func matchContentLines(data []byte, q Query, m compiledMatcher, perFileCap int, 
 		}
 	}
 
-	if contextLines == 0 || summary {
-		count := 0
-		truncated := false
-		var lines []LineMatch
-		if !summary {
-			lines = make([]LineMatch, 0, min(perFileCap, 8))
-		}
-		lineNo := 0
-		for pos := 0; pos < len(data); {
-			lineNo++
-			nl := bytes.IndexByte(data[pos:], '\n')
-			var end, next int
-			if nl < 0 {
-				end = len(data)
-				next = len(data)
-			} else {
-				end = pos + nl
-				next = end + 1
-			}
-			line := data[pos:end]
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
-			}
-			pos = next
-			if !m.lineBytesFn(line) {
-				continue
-			}
-			count++
-			if q.Output == OutputFilesWithMatches {
-				return nil, 1, false
-			}
-			if summary {
-				continue
-			}
-			if len(lines) == perFileCap {
-				truncated = true
-				break
-			}
-			lines = append(lines, LineMatch{LineNumber: lineNo, Text: string(line), IsMatch: true})
-		}
-		if count == 0 || summary {
-			return nil, count, truncated
-		}
-		return lines, len(lines), truncated
-	}
-
 	var previous [maxContextLines][]byte
 	var lines []LineMatch
 	count, through := 0, 0
 	truncated := false
-	for lineNo, pos := 1, 0; pos < len(data); lineNo++ {
-		nl := bytes.IndexByte(data[pos:], '\n')
-		var end, next int
-		if nl < 0 {
-			end = len(data)
-			next = len(data)
-		} else {
-			end = pos + nl
-			next = end + 1
-		}
-		line := data[pos:end]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		pos = next
+	for lineNo := 1; len(data) > 0; lineNo++ {
+		var line []byte
+		line, data, _ = bytes.Cut(data, []byte{'\n'})
+		line = bytes.TrimSuffix(line, []byte{'\r'})
 		hit := !truncated && m.lineBytesFn(line)
+		if summary {
+			if hit {
+				if q.Output == OutputFilesWithMatches {
+					return nil, 1, false
+				}
+				count++
+			}
+			continue
+		}
 		if hit && count == perFileCap {
 			truncated, hit = true, false
 		}
@@ -772,7 +715,7 @@ func matchContentLines(data []byte, q Query, m compiledMatcher, perFileCap int, 
 			lines = append(lines, LineMatch{LineNumber: lineNo, Text: string(line), IsMatch: hit})
 		} else if truncated {
 			break
-		} else {
+		} else if contextLines > 0 {
 			previous[lineNo%len(previous)] = line
 		}
 	}
@@ -975,10 +918,6 @@ func RunIndexed(ws *index.Workspace, q Query) (Result, error) {
 		}
 	}
 	return res, nil
-}
-
-func ColdSearch(root string, q Query) (Result, error) {
-	return ColdSearchCtx(context.Background(), root, q)
 }
 
 func ColdSearchCtx(ctx context.Context, root string, q Query) (Result, error) {
@@ -1229,7 +1168,7 @@ func evalRegexCandidates(ws *index.Workspace, re *syntax.Regexp) ([]uint32, bool
 				acc = cands
 				hasConstraint = true
 			} else {
-				acc = intersectSortedU32(acc, cands)
+				acc = index.IntersectSorted(acc, cands)
 			}
 			if len(acc) == 0 {
 				return []uint32{}, true
@@ -1258,7 +1197,7 @@ func evalRegexCandidates(ws *index.Workspace, re *syntax.Regexp) ([]uint32, bool
 				acc = cands
 				hasConstraint = true
 			} else {
-				acc = intersectSortedU32(acc, cands)
+				acc = index.IntersectSorted(acc, cands)
 			}
 			if len(acc) == 0 {
 				return []uint32{}, true
@@ -1278,49 +1217,11 @@ func evalRegexCandidates(ws *index.Workspace, re *syntax.Regexp) ([]uint32, bool
 			if i == 0 {
 				acc = cands
 			} else {
-				acc = unionSortedU32(acc, cands)
+				acc = index.UnionSorted(acc, cands)
 			}
 		}
 		return acc, true
 	default:
 		return nil, false
 	}
-}
-
-func intersectSortedU32(a, b []uint32) []uint32 {
-	out := make([]uint32, 0, min(len(a), len(b)))
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		if a[i] == b[j] {
-			out = append(out, a[i])
-			i++
-			j++
-		} else if a[i] < b[j] {
-			i++
-		} else {
-			j++
-		}
-	}
-	return out
-}
-
-func unionSortedU32(a, b []uint32) []uint32 {
-	out := make([]uint32, 0, len(a)+len(b))
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		if a[i] == b[j] {
-			out = append(out, a[i])
-			i++
-			j++
-		} else if a[i] < b[j] {
-			out = append(out, a[i])
-			i++
-		} else {
-			out = append(out, b[j])
-			j++
-		}
-	}
-	out = append(out, a[i:]...)
-	out = append(out, b[j:]...)
-	return out
 }

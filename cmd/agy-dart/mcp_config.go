@@ -247,39 +247,18 @@ func buildMCPConfigSnippet(host, server, exe string, args []string) map[string]a
 		entry["timeoutSeconds"] = 310
 	}
 
+	group, key := "mcpServers", "agy-dart"
 	if host == "codex" {
-		key := "agy_dart"
-		switch server {
-		case "fast":
-			key = "agy_dart_fast"
-		case "context":
-			key = "agy_dart_context"
-		}
-		return map[string]any{
-			"mcp_servers": map[string]any{
-				key: entry,
-			},
-		}
+		group, key = "mcp_servers", "agy_dart"
 	}
-
-	key := "agy-dart"
-	switch server {
-	case "fast":
-		key = "agy-dart_fast"
+	if server == "fast" || server == "context" {
 		if host == "agy" {
-			key = "fast"
-		}
-	case "context":
-		key = "agy-dart_context"
-		if host == "agy" {
-			key = "context"
+			key = server
+		} else {
+			key += "_" + server
 		}
 	}
-	return map[string]any{
-		"mcpServers": map[string]any{
-			key: entry,
-		},
-	}
+	return map[string]any{group: map[string]any{key: entry}}
 }
 
 func renderCompactAgentRules(allowedNames []string, exe string) string {

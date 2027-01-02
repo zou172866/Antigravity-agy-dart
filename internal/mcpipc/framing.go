@@ -40,7 +40,7 @@ func (f *Framer) Next() (msg []byte, useContentLength bool, err error) {
 			_, _ = f.r.ReadByte()
 		}
 
-		firstLine, lErr := f.readLineBounded(MaxFrameBytes)
+		firstLine, lErr := readLineBounded(f.r, MaxFrameBytes, "ndjson frame exceeds size limit")
 		if lErr != nil {
 			return nil, false, lErr
 		}
@@ -71,12 +71,12 @@ func (f *Framer) Next() (msg []byte, useContentLength bool, err error) {
 	}
 }
 
-func (f *Framer) readLineBounded(limit int) ([]byte, error) {
+func readLineBounded(r *bufio.Reader, maxBytes int, tooLargeMsg string) ([]byte, error) {
 	var out []byte
 	for {
-		frag, err := f.r.ReadSlice('\n')
-		if len(out)+len(frag) > limit {
-			return nil, errors.New("ndjson frame exceeds size limit")
+		frag, err := r.ReadSlice('\n')
+		if len(out)+len(frag) > maxBytes {
+			return nil, errors.New(tooLargeMsg)
 		}
 		out = append(out, frag...)
 		if err == nil {

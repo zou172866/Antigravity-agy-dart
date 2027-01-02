@@ -1272,3 +1272,50 @@ func TestStopRemoteNotifyAllowPrivateURLs(t *testing.T) {
 	_ = ln.Close()
 	<-done
 }
+
+func TestParseCallTurnInfoCommonFallbackAndExplicitZero(t *testing.T) {
+	rawZero := []byte(`{
+		"invocationNum": 0,
+		"stepIdx": 0,
+		"contextTokens": 0,
+		"lastUserInput": "top-input",
+		"model": "top-model",
+		"common": {
+			"invocationNum": 7,
+			"stepIdx": 9,
+			"contextTokens": 12345,
+			"lastUserInput": "common-input",
+			"model": "common-model"
+		}
+	}`)
+	c, ok := parseCall(PreInvocation, rawZero, config.MapEnv{})
+	if !ok {
+		t.Fatalf("parseCall failed")
+	}
+	if !c.Turn.HasInvocationNum || c.Turn.InvocationNum != 0 ||
+		!c.Turn.HasStepIdx || c.Turn.StepIdx != 0 ||
+		!c.Turn.HasContextTokens || c.Turn.ContextTokens != 0 ||
+		c.Turn.LastUserInput != "top-input" || c.Turn.Model != "top-model" {
+		t.Fatalf("explicit top-level zero/values overwritten by common: %+v", c.Turn)
+	}
+
+	rawFallback := []byte(`{
+		"common": {
+			"invocation_num": 3,
+			"step_index": 4,
+			"context_tokens": 55000,
+			"last_user_input": "from-common",
+			"model_name": "claude-sonnet-4"
+		}
+	}`)
+	c, ok = parseCall(PreInvocation, rawFallback, config.MapEnv{})
+	if !ok {
+		t.Fatalf("parseCall fallback failed")
+	}
+	if !c.Turn.HasInvocationNum || c.Turn.InvocationNum != 3 ||
+		!c.Turn.HasStepIdx || c.Turn.StepIdx != 4 ||
+		!c.Turn.HasContextTokens || c.Turn.ContextTokens != 55000 ||
+		c.Turn.LastUserInput != "from-common" || c.Turn.Model != "claude-sonnet-4" {
+		t.Fatalf("common fallback failed: %+v", c.Turn)
+	}
+}

@@ -351,6 +351,16 @@ func collapseSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func makeLineSymbol(name, kind string, lines []string, startIdx, endLine int) Symbol {
+	return Symbol{
+		Name:      name,
+		Kind:      kind,
+		Signature: compactSig(name, lines, startIdx+1, endLine),
+		StartLine: startIdx + 1,
+		EndLine:   endLine,
+	}
+}
+
 // Capture a whole candidate cheaply. token.IsIdentifier checks Go's Unicode rules.
 const goIdentCandidate = `[\w\x{80}-\x{10FFFF}]+`
 
@@ -449,13 +459,7 @@ func extractJS(lines []string) []Symbol {
 			for j := i + 1; j < end-1 && j < len(lines); j++ {
 				if mm := jsMethodRE.FindStringSubmatch(lines[j]); mm != nil && !jsControlKW[mm[1]] {
 					mEnd := findBraceEnd(lines, j)
-					children = append(children, Symbol{
-						Name:      mm[1],
-						Kind:      "method",
-						Signature: compactSig(mm[1], lines, j+1, mEnd),
-						StartLine: j + 1,
-						EndLine:   mEnd,
-					})
+					children = append(children, makeLineSymbol(mm[1], "method", lines, j, mEnd))
 					j = mEnd - 1
 				}
 			}
@@ -489,25 +493,13 @@ func extractJS(lines []string) []Symbol {
 		}
 		if m := jsFuncRE.FindStringSubmatch(line); m != nil {
 			end := findBraceEnd(lines, i)
-			syms = append(syms, Symbol{
-				Name:      m[1],
-				Kind:      "function",
-				Signature: compactSig(m[1], lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(m[1], "function", lines, i, end))
 			i = end - 1
 			continue
 		}
 		if m := jsVarFnRE.FindStringSubmatch(line); m != nil {
 			end := findBraceEnd(lines, i)
-			syms = append(syms, Symbol{
-				Name:      m[1],
-				Kind:      "function",
-				Signature: compactSig(m[1], lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(m[1], "function", lines, i, end))
 			i = end - 1
 			continue
 		}
@@ -559,46 +551,17 @@ func leadingIndentCols(line string) int {
 
 func consumePyDecoratorExpr(lines []string, startIdx int) int {
 	depth := 0
-	var quote byte
-	triple := false
+	var str pyStringState
 	for idx := startIdx; idx < len(lines) && idx < startIdx+30; idx++ {
 		line := lines[idx]
-		for j := 0; j < len(line); j++ {
-			ch := line[j]
-			if quote != 0 {
-				if triple {
-					if ch == '\\' {
-						j++
-						continue
-					}
-					if j+2 < len(line) && line[j] == quote && line[j+1] == quote && line[j+2] == quote {
-						quote = 0
-						triple = false
-						j += 2
-					}
-					continue
-				}
-				if ch == '\\' {
-					j++
-					continue
-				}
-				if ch == quote {
-					quote = 0
-				}
+		for j := 0; j < len(line); {
+			if inStr, step := str.step(line, j, false); inStr {
+				j += step
 				continue
 			}
+			ch := line[j]
 			if ch == '#' {
 				break
-			}
-			if ch == '\'' || ch == '"' {
-				if j+2 < len(line) && line[j+1] == ch && line[j+2] == ch {
-					quote = ch
-					triple = true
-					j += 2
-				} else {
-					quote = ch
-				}
-				continue
 			}
 			switch ch {
 			case '(', '[', '{':
@@ -608,8 +571,9 @@ func consumePyDecoratorExpr(lines []string, startIdx int) int {
 					depth--
 				}
 			}
+			j++
 		}
-		if quote == 0 && depth == 0 {
+		if str.quote == 0 && depth == 0 {
 			return idx
 		}
 	}
@@ -916,13 +880,7 @@ func extractRust(lines []string) []Symbol {
 			for j := i + 1; j < end; j++ {
 				if fm := rsFnRE.FindStringSubmatch(lines[j]); fm != nil {
 					fEnd := min(findBraceEnd(lines, j), end)
-					children = append(children, Symbol{
-						Name:      fm[1],
-						Kind:      "method",
-						Signature: compactSig(fm[1], lines, j+1, fEnd),
-						StartLine: j + 1,
-						EndLine:   fEnd,
-					})
+					children = append(children, makeLineSymbol(fm[1], "method", lines, j, fEnd))
 					j = fEnd - 1
 				}
 			}
@@ -932,13 +890,7 @@ func extractRust(lines []string) []Symbol {
 		}
 		if m := rsFnRE.FindStringSubmatch(line); m != nil && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
 			end := findBraceEnd(lines, i)
-			syms = append(syms, Symbol{
-				Name:      m[1],
-				Kind:      "function",
-				Signature: compactSig(m[1], lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(m[1], "function", lines, i, end))
 			i = end - 1
 		}
 	nextLine:
@@ -964,13 +916,7 @@ func extractJavaKotlin(lines []string) []Symbol {
 						continue
 					}
 					fEnd := findBraceEnd(lines, j)
-					children = append(children, Symbol{
-						Name:      name,
-						Kind:      "method",
-						Signature: compactSig(name, lines, j+1, fEnd),
-						StartLine: j + 1,
-						EndLine:   fEnd,
-					})
+					children = append(children, makeLineSymbol(name, "method", lines, j, fEnd))
 					j = fEnd - 1
 				}
 			}
@@ -980,13 +926,7 @@ func extractJavaKotlin(lines []string) []Symbol {
 		}
 		if m := jkFunRE.FindStringSubmatch(lines[i]); m != nil && m[1] != "" {
 			end := findBraceEnd(lines, i)
-			syms = append(syms, Symbol{
-				Name:      m[1],
-				Kind:      "function",
-				Signature: compactSig(m[1], lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(m[1], "function", lines, i, end))
 			i = end - 1
 		}
 	}
@@ -1026,13 +966,7 @@ func extractCLike(lines []string) []Symbol {
 		}
 		if m := cFuncRE.FindStringSubmatch(header); m != nil && !jsControlKW[m[1]] {
 			end := findBraceEnd(lines, i)
-			syms = append(syms, Symbol{
-				Name:      m[1],
-				Kind:      "function",
-				Signature: compactSig(m[1], lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(m[1], "function", lines, i, end))
 			i = end - 1
 		}
 	}
@@ -1053,13 +987,7 @@ func extractDart(lines []string) []Symbol {
 			for j := i + 1; j < end-1; j++ {
 				if fm := dartFuncRE.FindStringSubmatch(lines[j]); fm != nil && !jsControlKW[fm[1]] {
 					fEnd := findBraceEnd(lines, j)
-					children = append(children, Symbol{
-						Name:      fm[1],
-						Kind:      "method",
-						Signature: compactSig(fm[1], lines, j+1, fEnd),
-						StartLine: j + 1,
-						EndLine:   fEnd,
-					})
+					children = append(children, makeLineSymbol(fm[1], "method", lines, j, fEnd))
 					j = fEnd - 1
 				}
 			}
@@ -1069,13 +997,7 @@ func extractDart(lines []string) []Symbol {
 		}
 		if m := dartFuncRE.FindStringSubmatch(lines[i]); m != nil && !jsControlKW[m[1]] {
 			end := findBraceEnd(lines, i)
-			syms = append(syms, Symbol{
-				Name:      m[1],
-				Kind:      "function",
-				Signature: compactSig(m[1], lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(m[1], "function", lines, i, end))
 			i = end - 1
 		}
 	}

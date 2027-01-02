@@ -411,61 +411,33 @@ func CompactFailureWithErrorAnchors(text string, maxBytes int) (string, bool) {
 			return
 		}
 		capBytes := usedBytes + allocBudget
-		addedAny := false
+		baseShare := max((allocBudget*65)/100, 160)
+		i, step := start, 1
 		if fromTail {
-			for i := end; i >= start; i-- {
-				if ex, ok := chosen[i]; ok {
-					if prio < ex.prio {
-						ex.prio = prio
-					}
-					addedAny = true
-					continue
-				}
-				rem := capBytes - usedBytes
-				if rem < 24 {
-					break
-				}
-				lineShare := (allocBudget * 65) / 100
-				if lineShare < 160 {
-					lineShare = 160
-				}
-				if lineShare > rem-1 {
-					lineShare = rem - 1
-				}
-				effPrio := prio
-				if (anchorSet[i] || i == numLines-1) && effPrio > 2 {
-					effPrio = 2
-				}
-				if !trySelect(i, capBytes, effPrio, !addedAny || rem >= 96, lineShare, true) {
-					break
+			i, step = end, -1
+		}
+		addedAny := false
+		for ; i >= start && i <= end; i += step {
+			if ex, ok := chosen[i]; ok {
+				if prio < ex.prio {
+					ex.prio = prio
 				}
 				addedAny = true
+				continue
 			}
-		} else {
-			for i := start; i <= end; i++ {
-				if ex, ok := chosen[i]; ok {
-					if prio < ex.prio {
-						ex.prio = prio
-					}
-					addedAny = true
-					continue
-				}
-				rem := capBytes - usedBytes
-				if rem < 24 {
-					break
-				}
-				lineShare := (allocBudget * 65) / 100
-				if lineShare < 160 {
-					lineShare = 160
-				}
-				if lineShare > rem-1 {
-					lineShare = rem - 1
-				}
-				if !trySelect(i, capBytes, prio, !addedAny || rem >= 96, lineShare, false) {
-					break
-				}
-				addedAny = true
+			rem := capBytes - usedBytes
+			if rem < 24 {
+				break
 			}
+			lineShare := min(baseShare, rem-1)
+			effPrio := prio
+			if fromTail && (anchorSet[i] || i == numLines-1) && effPrio > 2 {
+				effPrio = 2
+			}
+			if !trySelect(i, capBytes, effPrio, !addedAny || rem >= 96, lineShare, fromTail) {
+				break
+			}
+			addedAny = true
 		}
 	}
 
@@ -475,20 +447,14 @@ func CompactFailureWithErrorAnchors(text string, maxBytes int) (string, bool) {
 		}
 		startUsed := usedBytes
 		capBytes := startUsed + allocBudget
-		singleCap := (allocBudget * 55) / 100
-		if singleCap < 180 {
-			singleCap = 180
-		}
-		ordered := make([]int, len(b.anchors))
-		copy(ordered, b.anchors)
-		if fromLast {
-			for l, r := 0, len(ordered)-1; l < r; l, r = l+1, r-1 {
-				ordered[l], ordered[r] = ordered[r], ordered[l]
-			}
-		}
-		for _, a := range ordered {
+		singleCap := max((allocBudget*55)/100, 180)
+		for idx := range b.anchors {
 			if capBytes-usedBytes < 32 {
 				break
+			}
+			a := b.anchors[idx]
+			if fromLast {
+				a = b.anchors[len(b.anchors)-1-idx]
 			}
 			trySelect(a, capBytes, anchorPrio, true, singleCap, false)
 			followEnd := a + ctxRadius

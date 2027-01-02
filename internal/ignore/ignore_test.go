@@ -87,7 +87,7 @@ func TestNestedIgnoreOverridesAndNegation(t *testing.T) {
 	}
 }
 
-func TestAgentsHiddenDirExceptionAndReload(t *testing.T) {
+func TestAgentsHiddenDirExceptionAndLoad(t *testing.T) {
 	root := t.TempDir()
 	m := Load(root, ProfileWalk)
 
@@ -107,9 +107,9 @@ func TestAgentsHiddenDirExceptionAndReload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".antigravityignore"), []byte(".agents/private/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m.Reload(root)
+	m = Load(root, ProfileWalk)
 	if !m.Ignored(".agents/private/key.txt", false) {
-		t.Fatal("expected .agents/private/key.txt to be ignored after Reload")
+		t.Fatal("expected .agents/private/key.txt to be ignored after Load")
 	}
 	if m.Ignored(".agents/skills/foo/SKILL.md", false) {
 		t.Fatal("expected .agents/skills/foo/SKILL.md to remain unignored")
@@ -154,10 +154,13 @@ func TestTrailingGlobstarAndNegatedDescendants(t *testing.T) {
 	}
 }
 
-func TestLoadForDirAndSizeCap(t *testing.T) {
+func TestOnDemandDirLoadAndSizeCap(t *testing.T) {
 	root := t.TempDir()
 	sub := filepath.Join(root, "pkg")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, ".gitignore"), []byte("*.generated.txt\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(sub, ".ignore"), []byte("*.gen.go\n"), 0o644); err != nil {
@@ -170,12 +173,17 @@ func TestLoadForDirAndSizeCap(t *testing.T) {
 	}
 
 	m := Load(root, ProfileWalk)
-	m.LoadForDir(sub)
 	if m.Ignored("foo.tmp", false) {
 		t.Fatal("oversized .gitignore should be ignored fail-open")
 	}
 	if !m.Ignored("pkg/types.gen.go", false) {
-		t.Fatal("expected pkg/.ignore rule to apply")
+		t.Fatal("expected pkg/.ignore rule to apply on demand")
+	}
+	if !m.Ignored("pkg/schema.generated.txt", false) {
+		t.Fatal("expected pkg/.gitignore rule to apply on demand")
+	}
+	if m.Ignored("pkg/types.go", false) {
+		t.Fatal("expected non-matching pkg/types.go to remain visible")
 	}
 }
 
@@ -312,47 +320,67 @@ func TestEscapedWildcardsStayLiteral(t *testing.T) {
 	}
 }
 
-func TestConcurrentReloadIgnoredAndLoadForDir(t *testing.T) {
-	rootA := t.TempDir()
-	rootB := t.TempDir()
-	subA := filepath.Join(rootA, "pkg")
-	subB := filepath.Join(rootB, "pkg")
-	for _, d := range []string{subA, subB} {
+func TestConcurrentIgnoredAcrossSubdirs(t *testing.T) {
+	root := t.TempDir()
+	subA := filepath.Join(root, "pkgA")
+	subB := filepath.Join(root, "pkgB")
+	subBDeep := filepath.Join(subB, "deep")
+	for _, d := range []string{subA, subBDeep} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(rootA, ".gitignore"), []byte("*.tmp\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(rootB, ".gitignore"), []byte("*.bak\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(subA, ".ignore"), []byte("*.gen\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(subB, ".ignore"), []byte("*.out\n"), 0o644)
-
-	m := Load(rootA, ProfileWalk)
-	var wg sync.WaitGroup
-	for g := range 4 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := range 50 {
-				if id == 0 {
-					if i%2 == 0 {
-						m.Reload(rootB)
-					} else {
-						m.Reload(rootA)
-					}
-					continue
-				}
-				if i%2 == 0 {
-					m.LoadForDir(subA)
-					_ = m.Ignored("pkg/file.tmp", false)
-				} else {
-					m.LoadForDir(subB)
-					_ = m.Ignored("pkg/file.bak", false)
-				}
-			}
-		}(g)
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.tmp\n!keep.tmp\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
+	if err := os.WriteFile(filepath.Join(subA, ".gitignore"), []byte("*.gen\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subB, ".ignore"), []byte("*.out\n!keep.out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subBDeep, ".gitignore"), []byte("*.deep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	checks := []struct {
+		path  string
+		isDir bool
+		want  bool
+	}{
+		{"pkgA/file.tmp", false, true},
+		{"pkgA/keep.tmp", false, false},
+		{"pkgA/types.gen", false, true},
+		{"pkgA/types.go", false, false},
+		{"pkgB/build.out", false, true},
+		{"pkgB/keep.out", false, false},
+		{"pkgB/types.gen", false, false},
+		{"pkgB/deep/item.deep", false, true},
+		{"pkgB/deep/build.out", false, true},
+		{"pkgB/deep/keep.out", false, false},
+		{"pkgB/deep/item.go", false, false},
+	}
+
+	for round := range 4 {
+		m := Load(root, ProfileWalk)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for i := range 50 {
+					tc := checks[(id+i)%len(checks)]
+					if got := m.Ignored(tc.path, tc.isDir); got != tc.want {
+						t.Errorf("round %d goroutine %d Ignored(%q, %v) = %v, want %v", round, id, tc.path, tc.isDir, got, tc.want)
+					}
+				}
+			}(g)
+		}
+		close(start)
+		wg.Wait()
+	}
 }
 
 func TestGitInfoExcludeAndPrecedence(t *testing.T) {
@@ -383,8 +411,14 @@ func TestGitInfoExcludeAndPrecedence(t *testing.T) {
 	if err := os.WriteFile(excludeFile, []byte("secret.txt\noverride.log\nadded.txt\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m.Reload(root)
+	m = Load(root, ProfileWalk)
 	if !m.Ignored("added.txt", false) {
-		t.Fatal("expected added.txt ignored after Reload reads updated .git/info/exclude")
+		t.Fatal("expected added.txt ignored after Load reads updated .git/info/exclude")
+	}
+	if !m.Ignored("secret.txt", false) {
+		t.Fatal("expected secret.txt to remain ignored after Load")
+	}
+	if m.Ignored("override.log", false) {
+		t.Fatal("expected .gitignore negation to still override .git/info/exclude after Load")
 	}
 }

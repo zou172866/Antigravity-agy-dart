@@ -1,7 +1,6 @@
 package installer
 
 import (
-	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -66,70 +65,37 @@ func hookCommandString(binPath, event string) string {
 	return quoteShellArg(binPath) + " hook " + event
 }
 
+func agyHookEntry(binPath, matcher, event string, timeout int) []map[string]any {
+	hooks := []map[string]any{{
+		"type":    "command",
+		"command": hookCommandString(binPath, event),
+		"timeout": timeout,
+	}}
+	if matcher != "" {
+		return []map[string]any{{"matcher": matcher, "hooks": hooks}}
+	}
+	return hooks
+}
+
 func BuildAgyHooksJSON(binPath string, mode ReadMode) ([]byte, error) {
-	readHook := mode != ModeNoReadHook
 	preMatcher := "run_command|read_file|view_file"
 	postMatcher := postToolUseMatcherWithRead
-	if !readHook {
+	if mode == ModeNoReadHook {
 		preMatcher = "run_command"
 		postMatcher = postToolUseMatcherWithoutRead
 	}
 
 	doc := map[string]any{
 		"agy-dart-lifecycle": map[string]any{
-			"SessionStart": []map[string]any{
-				{
-					"type":    "command",
-					"command": hookCommandString(binPath, "session-start"),
-					"timeout": 8,
-				},
-			},
-			"PreToolUse": []map[string]any{
-				{
-					"matcher": preMatcher,
-					"hooks": []map[string]any{
-						{
-							"type":    "command",
-							"command": hookCommandString(binPath, "pre-tool-use"),
-							"timeout": 10,
-						},
-					},
-				},
-			},
-			"PostToolUse": []map[string]any{
-				{
-					"matcher": postMatcher,
-					"hooks": []map[string]any{
-						{
-							"type":    "command",
-							"command": hookCommandString(binPath, "post-tool-use"),
-							"timeout": 5,
-						},
-					},
-				},
-			},
-			"PreInvocation": []map[string]any{
-				{
-					"type":    "command",
-					"command": hookCommandString(binPath, "pre-invocation"),
-					"timeout": 5,
-				},
-			},
-			"Stop": []map[string]any{
-				{
-					"type":    "command",
-					"command": hookCommandString(binPath, "stop"),
-					"timeout": 5,
-				},
-			},
+			"SessionStart":  agyHookEntry(binPath, "", "session-start", 8),
+			"PreToolUse":    agyHookEntry(binPath, preMatcher, "pre-tool-use", 10),
+			"PostToolUse":   agyHookEntry(binPath, postMatcher, "post-tool-use", 5),
+			"PreInvocation": agyHookEntry(binPath, "", "pre-invocation", 5),
+			"Stop":          agyHookEntry(binPath, "", "stop", 5),
 		},
 	}
 
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func buildEagerToolsMap(names []string) map[string]map[string]bool {
@@ -169,11 +135,7 @@ func BuildAgyMCPConfigJSON(binPath string, loading ToolLoading) ([]byte, error) 
 			"context": contextEntry,
 		},
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func BuildAgyUnifiedMCPConfigJSON(binPath string, loading ToolLoading) ([]byte, error) {
@@ -202,11 +164,7 @@ func BuildAgyUnifiedMCPConfigJSON(binPath string, loading ToolLoading) ([]byte, 
 			"agy-dart": entry,
 		},
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func BuildAgySidecarJSON(binPath string) ([]byte, error) {
@@ -231,11 +189,7 @@ func BuildAgySidecarJSON(binPath string) ([]byte, error) {
 			},
 		},
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	return marshalJSONIndentLF(doc)
 }
 
 func (agyTarget) Desired(l Layout, o Options) []Artifact {
@@ -309,10 +263,9 @@ func (agyTarget) Desired(l Layout, o Options) []Artifact {
 		SrcPrefix: "skills",
 	})
 	artifacts = append(artifacts, Tree{
-		Dst:           pathutil.Abs(filepath.Join(string(l.PluginRoot), "rules")),
-		Src:           bundle,
-		SrcPrefix:     "rules",
-		PreserveGlobs: []string{"*.local.md"},
+		Dst:       pathutil.Abs(filepath.Join(string(l.PluginRoot), "rules")),
+		Src:       bundle,
+		SrcPrefix: "rules",
 	})
 
 	rulesDir := filepath.Join(string(l.PluginRoot), "rules")

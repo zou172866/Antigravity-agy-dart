@@ -113,13 +113,7 @@ func (t ThemeDef) ComicShellInkBorder() uint32 {
 		}
 		return 0xFF07090D
 	}
-	switch t.Palette {
-	case "pandora":
-		return 0xFF141414
-	case "echo3":
-		return 0xFF101929
-	}
-	return 0xFF12161E
+	return t.ComicInkColor()
 }
 
 // ComicStripeColorA is the first hazard-stripe color.
@@ -129,19 +123,16 @@ func (t ThemeDef) ComicStripeColorA() uint32 {
 
 // ComicStripeColorB is the second hazard-stripe color.
 func (t ThemeDef) ComicStripeColorB() uint32 {
-	switch t.Palette {
-	case "pandora":
-		return 0xFF141414
-	case "echo3":
-		if t.IsMocha {
+	if t.IsMocha {
+		switch t.Palette {
+		case "pandora":
+			return 0xFF141414
+		case "echo3":
 			return 0xFF0E0B26
 		}
-		return 0xFF101929
-	}
-	if t.IsMocha {
 		return 0xFF131720
 	}
-	return 0xFF12161E
+	return t.ComicInkColor()
 }
 
 // ComicHeroFillColor is the hero panel fill in comic themes.

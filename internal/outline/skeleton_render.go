@@ -404,8 +404,7 @@ type pyMemberChunk struct {
 	text string
 }
 
-func pyBracketDelta(line string) int {
-	delta := 0
+func scanPyBrackets(line string, depth int, stopColon bool) (int, int) {
 	var q byte
 	for j := 0; j < len(line); j++ {
 		ch := line[j]
@@ -428,12 +427,18 @@ func pyBracketDelta(line string) int {
 		}
 		switch ch {
 		case '(', '[', '{':
-			delta++
+			depth++
 		case ')', ']', '}':
-			delta--
+			if depth > 0 || !stopColon {
+				depth--
+			}
+		case ':':
+			if stopColon && depth == 0 {
+				return depth, j
+			}
 		}
 	}
-	return delta
+	return depth, -1
 }
 
 func extractDataclassFields(lines []string, sym Symbol, hdrEnd int) []pyMemberChunk {
@@ -490,14 +495,14 @@ func extractDataclassFields(lines []string, sym Symbol, hdrEnd int) []pyMemberCh
 		}
 		startLine := i + 1
 		fieldLines := []string{line}
-		depth := pyBracketDelta(line)
+		depth, _ := scanPyBrackets(line, 0, false)
 		for depth > 0 && i+1 < maxLine && len(fieldLines) < 3 {
 			if inChild(i + 2) {
 				break
 			}
 			i++
 			fieldLines = append(fieldLines, lines[i])
-			depth += pyBracketDelta(lines[i])
+			depth, _ = scanPyBrackets(lines[i], depth, false)
 		}
 		if depth > 0 {
 			fieldLines[len(fieldLines)-1] = strings.TrimRight(fieldLines[len(fieldLines)-1], " \t\r") + " ..."
@@ -524,47 +529,11 @@ func collapsePythonCallable(lines []string, startLine, endLine int, isClass bool
 		}
 	}
 	brDepth := 0
-	var q byte
 	maxIdx := min(endIdx, defIdx+5)
 	for i := defIdx; i <= maxIdx; i++ {
 		line := lines[i]
-		colonPos := -1
-		for j := 0; j < len(line); j++ {
-			ch := line[j]
-			if q != 0 {
-				if ch == '\\' {
-					j++
-					continue
-				}
-				if ch == q {
-					q = 0
-				}
-				continue
-			}
-			if ch == '#' {
-				break
-			}
-			if ch == '\'' || ch == '"' {
-				q = ch
-				continue
-			}
-			switch ch {
-			case '(', '[', '{':
-				brDepth++
-			case ')', ']', '}':
-				if brDepth > 0 {
-					brDepth--
-				}
-			case ':':
-				if brDepth == 0 {
-					colonPos = j
-				}
-			}
-			if colonPos >= 0 {
-				break
-			}
-		}
-		q = 0
+		var colonPos int
+		brDepth, colonPos = scanPyBrackets(line, brDepth, true)
 		if colonPos >= 0 {
 			prefix := strings.TrimRight(line[:colonPos+1], " \t\r")
 			if isClass {

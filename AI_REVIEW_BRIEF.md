@@ -12,7 +12,7 @@
 
 | # | 硬不变量 | 核心实现位置 |
 | :-: | :--- | :--- |
-| 1 | **纯 Go 静态单二进制（`CGO_ENABLED=0`）**：零 Node.js 运行期依赖，仅静态链接 8 个 MIT/MIT-0/BSD-3-Clause 模块（`ahocorasick`、`coregex`、`go-json`、`go-sqlite3`、`go-sqlite3-wasm/v6`、`julianday`、`golang.org/x/sys`、`golang.org/x/text`） | `go.mod`、`embed.go` |
+| 1 | **纯 Go 静态单二进制（`CGO_ENABLED=0`）**：零 Node.js 运行期依赖，仅静态链接 10 个 MIT/MIT-0/BSD-3-Clause 模块（`ahocorasick`、`coregex`、`go-json`、`go-yaml`、`go-sqlite3`、`go-sqlite3-wasm/v6`、`julianday`、`mvdan.cc/sh/v3`、`golang.org/x/sys`、`golang.org/x/text`） | `go.mod`、`embed.go` |
 | 2 | **MIT 净室实现**：核心逻辑全部原创或复用 MIT 上游设计，零 AGPL/BUSL/ELv2 源码 | `THIRD_PARTY_NOTICES.md` |
 | 3 | **MCP 单次响应严格 `<= 8.8 KB` UTF-8**：防止超过 Antigravity ~10 KB 落盘阈值，截断不劈裂 UTF-8 多字节字符 | `internal/utf8cap/`、`internal/fasttools/`、`internal/contexttools/` |
 | 4 | **JSON-RPC stdio 零污染（0 字节 stderr）**：`hook` 与 `mcp` 角色启动即静默 stderr，防止破坏宿主 JSON-RPC 管道 | `internal/cli/`、`internal/proc/` |
@@ -27,7 +27,7 @@
 
 - **单一二进制入口（`cmd/agy-dart/main.go`）**：通过子命令分发至 `hook`、`cli-filter`、`mcp`（`fast` / `context` / `unified`）、`sidecar` / `dashboard`、`popout`、`island`、`install` / `uninstall` / `doctor` / `status` / `mode` / `tool-loading`、`outline`、`search`、`slice`、`edit`、`check`、`swarm-brief`、`mcp-config`、`audit`（`cache` / `quota` / `memory` / `prefix-budget` / `harness` / `prompt` / `retro`）、`benchmark`（`cache`）、`version`。
 - **内嵌静态资源（`embed.go`）**：将 `sidecars/dashboard/index.html`、`sidecars/dashboard/ui/*`、`popout-island-mac.js`、`context/ui/diagnostics.html`、`skills/`、`rules/`、`dsh/plugin.mjs`、`plugin.json` 直接打包进 Go 二进制。
-- **独立伴侣与可选原生组件**：Windows 纯 Go 软件 Direct2D 灵动岛（`internal/islandwin/`，由 Sidecar 以 `agy-dart island` 子进程启动，支持 `amd64` 与 `arm64`，零下载）、macOS JXA AppKit/WKWebView 灵动岛（`sidecars/dashboard/popout-island-mac.js`），以及可选的 Windows C hook 快速前端（`native/hook-fast-win/`，由 `build.ps1` 构建，当前未纳入 CI，缺失时自动走 Go 主二进制）。
+- **独立伴侣与可选原生组件**：Windows 纯 Go 软件 Direct2D 灵动岛（`internal/islandwin/`，由 Sidecar 以 `agy-dart island` 子进程启动，支持 `amd64` 与 `arm64`，零下载）、macOS JXA AppKit/WKWebView 灵动岛（`sidecars/dashboard/popout-island-mac.js`），以及可选的 Windows C hook 快速前端（`native/hook-fast-win/`，由 `build.ps1` 动态发现 MSVC/WinSDK 构建并在 Windows CI 中作为 `dist/agy-dart-hook.exe` 上传，缺失时自动走 Go 主二进制）。
 
 ---
 
@@ -47,17 +47,17 @@
 | `internal/devtools/` & `internal/transcript/` & `internal/checkid/` | `audit`（`cache`/`quota`/`memory`/`prefix-budget`/`harness`/`retro`）、`benchmark`（`cache`）与检查命令身份判定 |
 | `internal/installer/` | 跨宿主安装器（Antigravity、DeepSeek Harness、Claude Code、Codex） |
 | `internal/archtest/` | 架构边界、许可证、`THIRD_PARTY_NOTICES.md` 与 Web 安全不变量静态测试 |
-| `native/hook-fast-win/` | 可选 Windows C hook 快速前端（`build.ps1`；当前未纳入 CI，仍包含本机工具链路径） |
+| `native/hook-fast-win/` | 可选 Windows C hook 快速前端（`build.ps1` 动态发现 MSVC/WinSDK；已在 Windows CI 构建并上传 `dist/agy-dart-hook.exe`） |
 
 ---
 
 ## 4. 一键验证命令
 
 ```bash
-gofmt -l cmd internal embed.go embed_test.go
+gofmt -l cmd internal conformance embed.go embed_test.go
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=0 go build -ldflags="-s -w" -o agy-dart ./cmd/agy-dart
+CGO_ENABLED=0 AGY_DART_BIN="$PWD/agy-dart" AGY_DART_REQUIRE_P0=1 go test -count=1 ./...
 ./agy-dart audit prefix-budget --json
 ./agy-dart audit cache --workspace . --no-live --json
 ./agy-dart audit harness --workspace . --json

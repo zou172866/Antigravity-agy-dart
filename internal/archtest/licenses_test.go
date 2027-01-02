@@ -19,14 +19,51 @@ type goModule struct {
 	Main    bool   `json:"Main"`
 }
 
+func linkedExternalModules(t *testing.T, root string, patterns ...string) map[string]string {
+	t.Helper()
+	args := append([]string{"list", "-f", "{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}", "-deps"}, patterns...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
+	}
+	seen := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		modPath := fields[0]
+		modVer := ""
+		if len(fields) > 1 {
+			modVer = fields[1]
+		}
+		seen[modPath] = modVer
+	}
+	if len(seen) == 0 {
+		t.Fatalf("go %s returned 0 linked external modules (broken cwd or query)", strings.Join(args, " "))
+	}
+	return seen
+}
+
 func TestThirdPartyLicensesStrictMITBSD(t *testing.T) {
+	root := repoRootDir(t)
+	linked := linkedExternalModules(t, root, "-test", "./...")
+	for m, v := range linkedExternalModules(t, root, "./cmd/...") {
+		linked[m] = v
+	}
+
 	cmd := exec.Command("go", "list", "-m", "-json", "all")
+	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list -m -json all failed: %v\n%s", err, string(out))
 	}
 
 	dlDir := t.TempDir()
+	checkedLinked := 0
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var mod goModule
@@ -40,6 +77,13 @@ func TestThirdPartyLicensesStrictMITBSD(t *testing.T) {
 		if mod.Main {
 			continue
 		}
+		// Only modules actually compiled/linked into our packages, commands, or tests
+		// enter the artifact; upstream test-only modules in the MVS graph are skipped
+		// here and guaranteed unlinked by linkedExternalModules above.
+		if _, isLinked := linked[mod.Path]; !isLinked {
+			continue
+		}
+		checkedLinked++
 		if mod.Dir == "" {
 			spec := mod.Path
 			if mod.Version != "" {
@@ -58,20 +102,31 @@ func TestThirdPartyLicensesStrictMITBSD(t *testing.T) {
 			mod.Dir = downloaded.Dir
 		}
 
-		licName, licText := readModuleLicense(t, mod.Dir, mod.Path)
-		kind, ok := classifyLicense(licText)
-		if !ok {
-			t.Fatalf("module %s (%s) has disallowed or unrecognized license: %s", mod.Path, licName, kind)
+		licFiles := readModuleLicenses(t, mod.Dir, mod.Path)
+		for _, lf := range licFiles {
+			kind, ok := classifyLicense(lf.text)
+			if !ok {
+				t.Fatalf("linked module %s (%s) has disallowed or unrecognized license: %s", mod.Path, lf.name, kind)
+			}
 		}
+	}
+	if checkedLinked != len(linked) {
+		t.Fatalf("checked %d linked modules, want %d (missing from go list -m all)", checkedLinked, len(linked))
 	}
 }
 
-func readModuleLicense(t *testing.T, dir, modPath string) (string, string) {
+type licenseFile struct {
+	name string
+	text string
+}
+
+func readModuleLicenses(t *testing.T, dir, modPath string) []licenseFile {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("read module dir %s (%s): %v", dir, modPath, err)
 	}
+	var out []licenseFile
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -82,11 +137,25 @@ func readModuleLicense(t *testing.T, dir, modPath string) (string, string) {
 			if err != nil {
 				t.Fatalf("read license %s for %s: %v", e.Name(), modPath, err)
 			}
-			return e.Name(), string(data)
+			out = append(out, licenseFile{name: e.Name(), text: string(data)})
 		}
 	}
-	t.Fatalf("module %s in %s has no LICENSE/COPYING file", modPath, dir)
-	return "", ""
+	if len(out) == 0 {
+		t.Fatalf("module %s in %s has no LICENSE/COPYING file", modPath, dir)
+	}
+	return out
+}
+
+func TestClassifyLicenseRejectsForbidden(t *testing.T) {
+	if kind, ok := classifyLicense("Apache License Version 2.0"); ok || kind != "Apache-2.0" {
+		t.Fatalf("expected Apache-2.0 rejected, got (%q, %v)", kind, ok)
+	}
+	if kind, ok := classifyLicense("GNU General Public License v3"); ok || kind != "GPL" {
+		t.Fatalf("expected GPL rejected, got (%q, %v)", kind, ok)
+	}
+	if kind, ok := classifyLicense("Permission is hereby granted, free of charge"); !ok || kind != "MIT" {
+		t.Fatalf("expected MIT accepted, got (%q, %v)", kind, ok)
+	}
 }
 
 func classifyLicense(text string) (string, bool) {
@@ -138,12 +207,12 @@ func TestThirdPartyNoticesCoversLinkedGoModules(t *testing.T) {
 	}
 	notices := string(noticesRaw)
 
-	cmd := exec.Command("go", "list", "-f", "{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}", "-deps", "./cmd/agy-dart")
+	cmd := exec.Command("go", "list", "-f", "{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}", "-deps", "./cmd/...")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go list -deps ./cmd/agy-dart failed: %v\n%s", err, string(out))
+		t.Fatalf("go list -deps ./cmd/... failed: %v\n%s", err, string(out))
 	}
 
 	seen := make(map[string]string)

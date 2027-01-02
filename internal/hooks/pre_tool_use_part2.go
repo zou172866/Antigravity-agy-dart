@@ -8,6 +8,7 @@ import (
 	"agy-dart/internal/textdiff"
 	"agy-dart/internal/utf8cap"
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -51,7 +52,18 @@ func stripQuotedLiterals(cmd string) string {
 		ch := cmd[i]
 		if ch == '$' && i+1 < len(cmd) && cmd[i+1] == '\'' {
 			b.WriteString(`""`)
-			i = scanANSICQuotedEnd(cmd, i)
+			i += 2
+			for i < len(cmd) {
+				if cmd[i] == '\\' && i+1 < len(cmd) {
+					i += 2
+					continue
+				}
+				if cmd[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
 			continue
 		}
 		if ch == '"' || ch == '\'' {
@@ -74,180 +86,6 @@ func stripQuotedLiterals(cmd string) string {
 		i++
 	}
 	return b.String()
-}
-
-func extractFileDumpTargets(cmdAfterVerb, verb string) []string {
-	var targets []string
-	lowerVerb := strings.ToLower(verb)
-	n := len(cmdAfterVerb)
-	i := 0
-	afterDoubleDash := false
-	skipMode := ""
-
-	isSpace := func(b byte) bool {
-		return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-	}
-	isDelim := func(b byte) bool {
-		return b == ';' || b == '|' || b == '&' || b == '<' || b == '>'
-	}
-	skipToken := func() {
-		for i < n && isSpace(cmdAfterVerb[i]) {
-			i++
-		}
-		for i < n && !isSpace(cmdAfterVerb[i]) && !isDelim(cmdAfterVerb[i]) {
-			c := cmdAfterVerb[i]
-			if c == '$' && i+1 < n && cmdAfterVerb[i+1] == '\'' {
-				i = scanANSICQuotedEnd(cmdAfterVerb, i)
-			} else if c == '"' || c == '\'' {
-				q := c
-				i++
-				for i < n && cmdAfterVerb[i] != q {
-					i++
-				}
-				if i < n && cmdAfterVerb[i] == q {
-					i++
-				}
-			} else if c == '\\' && i+1 < n {
-				i += 2
-			} else {
-				i++
-			}
-		}
-	}
-
-	psPathFlags := map[string]bool{"-path": true, "-literalpath": true, "-lp": true, "-pspath": true}
-	psCommonValueFlags := map[string]bool{
-		"-encoding": true, "-delimiter": true, "-readcount": true, "-filter": true,
-		"-include": true, "-exclude": true, "-erroraction": true, "-warningaction": true,
-		"-informationaction": true, "-progressaction": true, "-errorvariable": true,
-		"-warningvariable": true, "-informationvariable": true, "-outvariable": true,
-		"-outbuffer": true, "-pipelinevariable": true, "-totalcount": true,
-		"-head": true, "-first": true, "-tail": true, "-last": true,
-	}
-	psShortValueFlags := map[string]bool{
-		"-ea": true, "-wa": true, "-infa": true, "-proga": true,
-		"-ev": true, "-wv": true, "-iv": true, "-ov": true, "-ob": true, "-pv": true,
-	}
-	psActionShortFlags := map[string]bool{"-ea": true, "-wa": true, "-infa": true, "-proga": true}
-
-	for i < n {
-		for i < n && isSpace(cmdAfterVerb[i]) {
-			i++
-		}
-		if i >= n || cmdAfterVerb[i] == ';' || cmdAfterVerb[i] == '|' || cmdAfterVerb[i] == '&' {
-			break
-		}
-
-		redirPos := i
-		if (cmdAfterVerb[i] == '0' || cmdAfterVerb[i] == '1') && i+1 < n && (cmdAfterVerb[i+1] == '<' || cmdAfterVerb[i+1] == '>') {
-			redirPos = i + 1
-		}
-		if cmdAfterVerb[redirPos] == '>' {
-			i = redirPos + 1
-			if i < n && cmdAfterVerb[i] == '>' {
-				i++
-			}
-			skipToken()
-			continue
-		}
-		if cmdAfterVerb[redirPos] == '<' {
-			if redirPos+1 < n && cmdAfterVerb[redirPos+1] == '<' {
-				i = redirPos + 2
-				if i < n && (cmdAfterVerb[i] == '-' || cmdAfterVerb[i] == '<') {
-					i++
-				}
-				skipToken()
-				continue
-			}
-			i = redirPos + 1
-			for i < n && isSpace(cmdAfterVerb[i]) {
-				i++
-			}
-			if i >= n || isDelim(cmdAfterVerb[i]) {
-				continue
-			}
-		}
-
-		var tok strings.Builder
-		wasQuoted := false
-		startedWithQuote := i < n && (cmdAfterVerb[i] == '"' || cmdAfterVerb[i] == '\'')
-		for i < n && !isSpace(cmdAfterVerb[i]) && !isDelim(cmdAfterVerb[i]) {
-			ch := cmdAfterVerb[i]
-			if ch == '$' && i+1 < n && cmdAfterVerb[i+1] == '\'' {
-				wasQuoted = true
-				end := scanANSICQuotedEnd(cmdAfterVerb, i)
-				tok.WriteString(cmdAfterVerb[i:end])
-				i = end
-			} else if ch == '"' || ch == '\'' {
-				wasQuoted = true
-				q := ch
-				i++
-				for i < n && cmdAfterVerb[i] != q {
-					tok.WriteByte(cmdAfterVerb[i])
-					i++
-				}
-				if i < n && cmdAfterVerb[i] == q {
-					i++
-				}
-			} else {
-				tok.WriteByte(ch)
-				i++
-			}
-		}
-
-		t := tok.String()
-		if skipMode != "" {
-			if skipMode == "action-only" {
-				skipMode = ""
-				if (t != "" || wasQuoted) && psActionPrefRE.MatchString(t) {
-					continue
-				}
-			} else if t != "" || wasQuoted {
-				skipMode = ""
-				continue
-			}
-		}
-		if t == "" {
-			continue
-		}
-		if !afterDoubleDash && !startedWithQuote {
-			if t == "--" {
-				afterDoubleDash = true
-				continue
-			}
-			if strings.HasPrefix(t, "-") {
-				lowerTok := strings.ToLower(t)
-				if colonIdx := strings.IndexByte(lowerTok, ':'); colonIdx > 1 {
-					flagName := lowerTok[:colonIdx]
-					inlineVal := t[colonIdx+1:]
-					if psPathFlags[flagName] && inlineVal != "" {
-						targets = append(targets, inlineVal)
-					}
-					continue
-				}
-				if psPathFlags[lowerTok] {
-					continue
-				}
-				if psCommonValueFlags[lowerTok] {
-					skipMode = "value"
-					continue
-				}
-				if psShortValueFlags[lowerTok] {
-					if lowerVerb == "cat" {
-						if psActionShortFlags[lowerTok] {
-							skipMode = "action-only"
-						}
-						continue
-					}
-					skipMode = "value"
-					continue
-				}
-				continue
-			}
-		}
-		targets = append(targets, t)
-	}
-	return targets
 }
 
 const (
@@ -291,16 +129,19 @@ func handleReadSlow(rt *Runtime, c Call, db *store.DB) PreToolVerdict {
 		}
 	}
 
-	guard := strings.ToLower(strings.TrimSpace(rt.Config.SensitiveFileGuard))
+	guard := guardMode(rt)
 	if guard == "warn" || guard == "deny" {
 		if sens, reason := detectSensitiveResolved(string(abs)); sens {
+			subject := fmt.Sprintf("%s (%s)", filepath.Base(string(abs)), reason)
 			if guard == "deny" {
-				return Deny(fmt.Sprintf("Sensitive file guard blocked read of %s (%s).", filepath.Base(string(abs)), reason))
+				return Deny(fmt.Sprintf("Sensitive file guard blocked read of %s.", subject))
 			}
-			confirmKey := store.KeySensitiveReadConfirm(string(c.ID.Session), abs)
-			if prev, ok, _ := store.GetMeta(db.Q, confirmKey); !ok || rt.Now()-prev.Ts > defaultConfirmTTLMs {
-				_ = store.SetMeta(db.Q, confirmKey, store.Timed[int]{V: 1, Ts: rt.Now()})
-				return Deny(fmt.Sprintf("Sensitive file guard warning for %s (%s). Re-run the exact same read to confirm.", filepath.Base(string(abs)), reason))
+			if db == nil {
+				return Deny(fmt.Sprintf("Sensitive file guard warning could not be verified (database unavailable) for %s; failing closed.", subject))
+			}
+			if v, blocked := checkSensitiveWarnConfirm(rt, db, string(c.ID.Session), abs, "", subject,
+				fmt.Sprintf("Sensitive file guard warning for %s. Re-run the exact same read to confirm.", subject)); blocked {
+				return v
 			}
 		}
 	}
@@ -374,6 +215,26 @@ func handleReadSlow(rt *Runtime, c Call, db *store.DB) PreToolVerdict {
 	return Allow()
 }
 
+func (rc readCtx) sessionStepContext() (stepIdx *int, turnSeq, ctxTokens *int64) {
+	if rc.call.Turn.HasStepIdx {
+		s := rc.call.Turn.StepIdx
+		stepIdx = &s
+	}
+	convID := cmp.Or(rc.call.ID.Direct, "default")
+	if ts, ok, err := store.GetMeta(rc.db.Q, store.KeyTurnSeq(convID)); err == nil && ok && ts.V >= 0 {
+		v := ts.V
+		turnSeq = &v
+	}
+	if rc.call.Turn.HasContextTokens && rc.call.Turn.ContextTokens > 0 {
+		v := rc.call.Turn.ContextTokens
+		ctxTokens = &v
+	} else if ct, ok, err := store.GetMeta(rc.db.Q, store.KeyCtxTokens(convID)); err == nil && ok && ct.V > 0 {
+		v := ct.V
+		ctxTokens = &v
+	}
+	return stepIdx, turnSeq, ctxTokens
+}
+
 func checkReadDedup(rc readCtx) (PreToolVerdict, bool) {
 	if !rc.rt.Config.ReadDedup || rc.skipDedup {
 		return PreToolVerdict{}, false
@@ -395,25 +256,7 @@ func checkReadDedup(rc readCtx) (PreToolVerdict, bool) {
 		MaxTurnGap:     int64(rc.rt.Config.ReadDedupMaxTurns),
 		MaxDeltaTokens: int64(rc.rt.Config.ReadDedupMaxDeltaTokens),
 	}
-	if rc.call.Turn.HasStepIdx {
-		s := rc.call.Turn.StepIdx
-		win.CurrentStepIdx = &s
-	}
-	convID := rc.call.ID.Direct
-	if convID == "" {
-		convID = "default"
-	}
-	if ts, ok, err := store.GetMeta(rc.db.Q, store.KeyTurnSeq(convID)); err == nil && ok && ts.V >= 0 {
-		v := ts.V
-		win.CurrentTurnSeq = &v
-	}
-	if rc.call.Turn.HasContextTokens && rc.call.Turn.ContextTokens > 0 {
-		v := rc.call.Turn.ContextTokens
-		win.CurrentContextTokens = &v
-	} else if ct, ok, err := store.GetMeta(rc.db.Q, store.KeyCtxTokens(convID)); err == nil && ok && ct.V > 0 {
-		v := ct.V
-		win.CurrentContextTokens = &v
-	}
+	win.CurrentStepIdx, win.CurrentTurnSeq, win.CurrentContextTokens = rc.sessionStepContext()
 	hit, err := rc.db.FindDuplicateRead(rk, win)
 	if err != nil || hit == nil {
 		return PreToolVerdict{}, false
@@ -727,28 +570,7 @@ func isExemptRead(exemptPaths, exemptExts []string, relPosix string) bool {
 
 func recordAllowedRead(rc readCtx) {
 	mtimeMs := float64(rc.info.ModTime().UnixMilli())
-	var readStep *int
-	if rc.call.Turn.HasStepIdx {
-		s := rc.call.Turn.StepIdx
-		readStep = &s
-	}
-	convID := rc.call.ID.Direct
-	if convID == "" {
-		convID = "default"
-	}
-	var readTurnSeq *int64
-	if ts, ok, err := store.GetMeta(rc.db.Q, store.KeyTurnSeq(convID)); err == nil && ok && ts.V >= 0 {
-		v := ts.V
-		readTurnSeq = &v
-	}
-	var readCtxTokens *int64
-	if rc.call.Turn.HasContextTokens && rc.call.Turn.ContextTokens > 0 {
-		v := rc.call.Turn.ContextTokens
-		readCtxTokens = &v
-	} else if ct, ok, err := store.GetMeta(rc.db.Q, store.KeyCtxTokens(convID)); err == nil && ok && ct.V > 0 {
-		v := ct.V
-		readCtxTokens = &v
-	}
+	readStep, readTurnSeq, readCtxTokens := rc.sessionStepContext()
 
 	if rc.hasRange && rc.endLine > 0 {
 		estBytes := rc.info.Size()

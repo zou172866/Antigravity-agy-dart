@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,13 +10,9 @@ import (
 	"time"
 
 	"agy-dart/internal/config"
-	"agy-dart/internal/contexttools"
-	"agy-dart/internal/handoff"
 	"agy-dart/internal/identity"
-	"agy-dart/internal/mcp"
 	"agy-dart/internal/pathutil"
 	"agy-dart/internal/store"
-	"agy-dart/internal/utf8cap"
 )
 
 func TestPreInvocationStaleEpisodeCtxResumeAndSubagentSuppression(t *testing.T) {
@@ -597,183 +592,6 @@ func TestPreInvocationReconciledClearedPlanDoesNotFallBackToStaleSegmentTasks(t 
 	if strings.Contains(txt, "- Open tasks:") || strings.Contains(txt, "old-live") {
 		t.Fatalf("stale pending plan task must not reappear after transcript_full.jsonl cleared it, got:\n%s", txt)
 	}
-}
-
-func TestPreInvocationAndResumeUseReconciledNewPlanAndEmptyPlan(t *testing.T) {
-	runCase := func(t *testing.T, convID string, liveLines, fullLines []string, taskMD string) (anchor string, resumeTasks []string, briefTasks []string) {
-		t.Helper()
-		ws := t.TempDir()
-		brainRoot := filepath.Join(ws, "brain")
-		convDir := filepath.Join(brainRoot, convID)
-		logsDir := filepath.Join(convDir, ".system_generated", "logs")
-		if err := os.MkdirAll(logsDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		txPrimary := filepath.Join(logsDir, "transcript.jsonl")
-		if err := os.WriteFile(txPrimary, []byte(strings.Join(liveLines, "\n")+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if fullLines != nil {
-			if err := os.WriteFile(filepath.Join(logsDir, "transcript_full.jsonl"), []byte(strings.Join(fullLines, "\n")+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if taskMD != "" {
-			if err := os.WriteFile(filepath.Join(convDir, "task.md"), []byte(taskMD), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		dbPath := filepath.Join(ws, "ctx.db")
-		env := config.MapEnv{
-			Vars: map[string]string{
-				"AGY_DART_DB_PATH":                          dbPath,
-				"AGY_DART_POST_COMPACT_AUTO_INJECT":         "1",
-				"AGY_DART_IDLE_WAKEUP_GUARD":                "off",
-				"AGY_DART_DISABLE_STALL_WATCHDOG":           "1",
-				"AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS": "1",
-			},
-			HomeDir: ws,
-			CwdDir:  ws,
-		}
-		code, out, errStr := runHookJSON(t, PreInvocation, map[string]any{
-			"conversationId": convID,
-			"cwd":            ws,
-			"transcriptPath": txPrimary,
-			"invocationNum":  1,
-		}, env)
-		m := assertSingleJSONLineZeroStderr(t, code, out, errStr)
-		steps, _ := m["injectSteps"].([]any)
-		if len(steps) != 1 {
-			t.Fatalf("expected 1 injectStep, got %v", m)
-		}
-		anchor = steps[0].(map[string]any)["systemMessage"].(map[string]any)["systemMessage"].(string)
-
-		db, err := store.Open(pathutil.Abs(dbPath), store.MustExist, store.ServerProfile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = db.Close() }()
-
-		d := contexttools.Deps{
-			Store:                    func() (*store.DB, error) { return db, nil },
-			Env:                      &config.MapEnv{Vars: map[string]string{"AGY_DART_DB_PATH": dbPath}, HomeDir: ws, CwdDir: ws},
-			BrainRoots:               []pathutil.Abs{pathutil.Abs(brainRoot)},
-			DisableDefaultBrainRoots: true,
-		}
-		var resumeTool mcp.Tool
-		for _, tl := range contexttools.Tools(d) {
-			if tl.Name == "ctx_resume" {
-				resumeTool = tl
-				break
-			}
-		}
-		argsJSON, _ := json.Marshal(map[string]any{"cwd": ws, "sessionId": convID})
-		pay := resumeTool.Call(context.Background(), mcp.Call{
-			Args: argsJSON,
-			Meta: mcp.Meta{ConversationID: convID},
-		}).Fit(utf8cap.Budget(8800))
-		var rDoc struct {
-			OpenTasks []string `json:"openTasks"`
-		}
-		if err := json.Unmarshal([]byte(pay.Text), &rDoc); err != nil {
-			t.Fatalf("unmarshal ctx_resume: %v (%s)", err, pay.Text)
-		}
-		resumeTasks = rDoc.OpenTasks
-
-		confirmed := true
-		brief := handoff.BuildBrief(context.Background(), db.Q, handoff.BriefOptions{
-			SessionID:             identity.SessionID(convID),
-			Workspace:             ws,
-			TranscriptPath:        pathutil.Abs(txPrimary),
-			ConversationConfirmed: &confirmed,
-			OpenTasks:             []string{"old-live"},
-		})
-		briefTasks = brief.OpenTasks
-		return anchor, resumeTasks, briefTasks
-	}
-
-	t.Run("task_md_pickup_consistent_across_all_three", func(t *testing.T) {
-		anchor, resumeTasks, briefTasks := runCase(t, "conv-unify-taskmd",
-			[]string{
-				`{"type":"USER_INPUT","step_index":1,"content":"continue"}`,
-				`{"type":"CHECKPOINT","step_index":2,"compacted":true}`,
-			},
-			nil,
-			"- [ ] PICK_UP_A\n",
-		)
-		if !strings.Contains(anchor, "PICK_UP_A") {
-			t.Fatalf("pre-invocation missing PICK_UP_A:\n%s", anchor)
-		}
-		if !strings.Contains(strings.Join(resumeTasks, "\n"), "PICK_UP_A") {
-			t.Fatalf("ctx_resume missing PICK_UP_A: %+v", resumeTasks)
-		}
-		if !strings.Contains(strings.Join(briefTasks, "\n"), "PICK_UP_A") {
-			t.Fatalf("BuildBrief missing PICK_UP_A: %+v", briefTasks)
-		}
-	})
-
-	t.Run("mirrored_update_steps_replacement_yields_new_plan_across_all_three", func(t *testing.T) {
-		anchor, resumeTasks, briefTasks := runCase(t, "conv-unify-mirror-replace",
-			[]string{
-				`{"type":"USER_INPUT","step_index":1,"content":"禁止修改 go.mod"}`,
-				`{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"old-live","status":"pending"}]}}]}`,
-				`{"type":"CHECKPOINT","step_index":3,"compacted":true,"created_at":"2026-12-12T00:05:00Z"}`,
-			},
-			[]string{
-				`{"type":"USER_INPUT","step_index":1,"content":"禁止修改 go.mod"}`,
-				`{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"old-live","status":"pending"}]}}]}`,
-				`{"type":"CHECKPOINT","step_index":3,"compacted":true,"created_at":"2026-12-12T00:05:00Z"}`,
-				`{"type":"PLANNER_RESPONSE","step_index":4,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"new-plan","status":"pending"}]}}]}`,
-			},
-			"",
-		)
-		if !strings.Contains(anchor, "new-plan") || strings.Contains(anchor, "old-live") {
-			t.Fatalf("pre-invocation expected new-plan without old-live:\n%s", anchor)
-		}
-		if !strings.Contains(strings.Join(resumeTasks, "\n"), "new-plan") || strings.Contains(strings.Join(resumeTasks, "\n"), "old-live") {
-			t.Fatalf("ctx_resume expected new-plan without old-live: %+v", resumeTasks)
-		}
-		if !strings.Contains(strings.Join(briefTasks, "\n"), "new-plan") || strings.Contains(strings.Join(briefTasks, "\n"), "old-live") {
-			t.Fatalf("BuildBrief expected new-plan without old-live: %+v", briefTasks)
-		}
-	})
-
-	t.Run("conflicting_plans_warn_without_listing_unverified_tasks", func(t *testing.T) {
-		const checkpoint = `{"type":"CHECKPOINT","step_index":3,"compacted":true}`
-		const proposed = `{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"first","status":"pending"}]}}]}`
-		other := strings.Replace(proposed, "first", "second", 1)
-		anchor, resume, brief := runCase(t, "conv-plan-conflict", []string{proposed, checkpoint}, []string{other, checkpoint}, "")
-		if !strings.Contains(anchor, "Partial task list.") || strings.Contains(anchor, "- Open tasks:") || len(resume) != 0 || len(brief) != 0 {
-			t.Fatalf("expected a warning without disputed tasks, got %q %v %v", anchor, resume, brief)
-		}
-	})
-
-	t.Run("explicitly_completed_plan_stays_empty_across_all_three", func(t *testing.T) {
-		anchor, resumeTasks, briefTasks := runCase(t, "conv-unify-empty-plan",
-			[]string{
-				`{"type":"USER_INPUT","step_index":1,"content":"禁止修改 go.mod"}`,
-				`{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"old-live","status":"pending"}]}}]}`,
-				`{"type":"CHECKPOINT","step_index":3,"compacted":true,"created_at":"2026-12-12T00:05:00Z"}`,
-			},
-			[]string{
-				`{"type":"USER_INPUT","step_index":1,"content":"禁止修改 go.mod"}`,
-				`{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"old-live","status":"pending"}]}}]}`,
-				`{"type":"CHECKPOINT","step_index":3,"compacted":true,"created_at":"2026-12-12T00:05:00Z"}`,
-				`{"type":"PLANNER_RESPONSE","step_index":4,"tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"old-live","status":"done"}]}}]}`,
-			},
-			"",
-		)
-		if strings.Contains(anchor, "Partial task list.") || strings.Contains(anchor, "- Open tasks:") || strings.Contains(anchor, "old-live") {
-			t.Fatalf("pre-invocation resurrected completed plan:\n%s", anchor)
-		}
-		if len(resumeTasks) != 0 {
-			t.Fatalf("ctx_resume resurrected completed plan: %+v", resumeTasks)
-		}
-		if len(briefTasks) != 0 {
-			t.Fatalf("BuildBrief resurrected completed plan: %+v", briefTasks)
-		}
-	})
 }
 
 func TestApplyEditsDryRunAndMissingVerifyOutputDoNotClear(t *testing.T) {

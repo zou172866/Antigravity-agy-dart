@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"agy-dart/internal/identity"
 	"agy-dart/internal/lease"
 	"agy-dart/internal/notify"
 	"agy-dart/internal/quota"
@@ -56,32 +55,13 @@ func newSchemaGen() *schemaGen {
 			reflect.TypeOf(store.PurgeScope("")):        "PurgeScope",
 		},
 		namedTSByType: map[reflect.Type]string{
-			reflect.TypeOf(quota.Snapshot{}):          "QuotaSnapshot",
-			reflect.TypeOf(quota.Pool{}):              "QuotaPool",
-			reflect.TypeOf(quota.Bucket{}):            "QuotaBucket",
-			reflect.TypeOf(update.State{}):            "UpdateState",
-			reflect.TypeOf(update.Release{}):          "UpdateRelease",
-			reflect.TypeOf(watchdog.SessionStatus{}):  "WatchdogSessionStatus",
-			reflect.TypeOf(watchdog.ActionResult{}):   "WatchdogActionResult",
-			reflect.TypeOf(store.DBStats{}):           "DBStats",
-			reflect.TypeOf(store.StatsBreakdown{}):    "StatsBreakdown",
-			reflect.TypeOf(store.ROIReport{}):         "ROIReport",
-			reflect.TypeOf(store.FeatureROIMetric{}):  "FeatureROIMetric",
-			reflect.TypeOf(store.NetROIReport{}):      "NetROIReport",
-			reflect.TypeOf(store.CLIStatsReport{}):    "CLIStatsReport",
-			reflect.TypeOf(store.CLIRuleStats{}):      "CLIRuleStats",
-			reflect.TypeOf(store.CLIDayStats{}):       "CLIDayStats",
-			reflect.TypeOf(store.DoctorInfo{}):        "DoctorInfo",
-			reflect.TypeOf(store.StorageHealth{}):     "StorageHealth",
-			reflect.TypeOf(store.SessionCheckpoint{}): "SessionCheckpoint",
-			reflect.TypeOf(store.VerificationSlot{}):  "VerificationSlot",
-			reflect.TypeOf(store.SourceSummary{}):     "SourceSummary",
-			reflect.TypeOf(store.EventRow{}):          "EventRow",
-			reflect.TypeOf(store.Chunk{}):             "Chunk",
-			reflect.TypeOf(store.Hit{}):               "Hit",
-			reflect.TypeOf(store.PurgeResult{}):       "PurgeResult",
-			reflect.TypeOf(store.MaintenanceResult{}): "MaintenanceResult",
-			reflect.TypeOf(store.UIAppearance{}):      "UIAppearance",
+			reflect.TypeOf(quota.Snapshot{}):         "QuotaSnapshot",
+			reflect.TypeOf(quota.Pool{}):             "QuotaPool",
+			reflect.TypeOf(quota.Bucket{}):           "QuotaBucket",
+			reflect.TypeOf(update.State{}):           "UpdateState",
+			reflect.TypeOf(update.Release{}):         "UpdateRelease",
+			reflect.TypeOf(watchdog.SessionStatus{}): "WatchdogSessionStatus",
+			reflect.TypeOf(watchdog.ActionResult{}):  "WatchdogActionResult",
 		},
 		visited: make(map[reflect.Type]bool),
 		structs: make(map[string]dtsStruct),
@@ -314,9 +294,6 @@ func (g *schemaGen) resolveType(t reflect.Type) (string, error) {
 		return enumName, nil
 	}
 	if t == reflect.TypeOf(time.Time{}) {
-		return "string", nil
-	}
-	if t == reflect.TypeOf(identity.ConvID("")) || t == reflect.TypeOf(identity.SessionID("")) {
 		return "string", nil
 	}
 

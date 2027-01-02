@@ -38,18 +38,37 @@ var (
 	snippetTokenRE    = lazyre.New(`[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*|[\x{3040}-\x{30ff}\x{3400}-\x{9fff}\x{ac00}-\x{d7af}\x{f900}-\x{faff}]{2,}`)
 )
 
-const chunkMetaInsertBatchSize = 32
+const (
+	chunkMetaInsertBatchSize    = 32
+	chunkMeta157InsertBatchSize = 16
+)
 
 var (
 	memSessionCacheMu sync.RWMutex
 	memSessionCache   = make(map[string][]string)
 
-	chunkMetaFullBatchSQL = buildChunkMetaInsertSQL(chunkMetaInsertBatchSize)
+	chunkMetaFullBatchSQL    = buildChunkMetaInsertSQL(chunkMetaInsertBatchSize)
+	chunkMeta157FullBatchSQL = buildChunkMeta157InsertSQL(chunkMeta157InsertBatchSize)
 )
 
 func buildChunkMetaInsertSQL(rows int) string {
 	const prefix = "INSERT OR REPLACE INTO chunk_meta (source_id, ord, start_line, end_line, scope) VALUES "
 	const tuple = "(?,?,?,?,?)"
+	var b strings.Builder
+	b.Grow(len(prefix) + rows*(len(tuple)+1))
+	b.WriteString(prefix)
+	for i := 0; i < rows; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(tuple)
+	}
+	return b.String()
+}
+
+func buildChunkMeta157InsertSQL(rows int) string {
+	const prefix = "INSERT INTO chunk_meta (source_id, session_id, worktree, agent, ord, body, title, start_line, end_line, scope) VALUES "
+	const tuple = "(?,?,?,?,?,?,?,?,?,?)"
 	var b strings.Builder
 	b.Grow(len(prefix) + rows*(len(tuple)+1))
 	b.WriteString(prefix)
@@ -443,6 +462,87 @@ func (q Q) IndexContent(in IndexInput) (SourceRef, error) {
 		}
 	} else {
 		chunks = ChunkContentDetailed(in.Content, MaxChunkBytes, lbl, in.IsMarkdown)
+	}
+
+	if q.isV157 {
+		if !isFresh {
+			if _, err := q.qe.Exec("DELETE FROM chunk_meta WHERE source_id = ?", id); err != nil {
+				return SourceRef{}, err
+			}
+			if _, err := q.qe.Exec("DELETE FROM sources WHERE id = ?", id); err != nil {
+				return SourceRef{}, err
+			}
+		}
+
+		if len(chunks) > 0 {
+			var metaFullStmt *sql.Stmt
+			var err error
+			if len(chunks) >= chunkMeta157InsertBatchSize*2 {
+				metaFullStmt, err = q.qe.Prepare(chunkMeta157FullBatchSQL)
+				if err != nil {
+					return SourceRef{}, err
+				}
+				defer metaFullStmt.Close()
+			}
+			args := make([]any, 0, min(len(chunks), chunkMeta157InsertBatchSize)*10)
+			for start := 0; start < len(chunks); start += chunkMeta157InsertBatchSize {
+				end := min(start+chunkMeta157InsertBatchSize, len(chunks))
+				n := end - start
+				args = args[:0]
+				for i := start; i < end; i++ {
+					ch := chunks[i]
+					title := ch.Title
+					if title == "" {
+						if ch.Scope != "" && ch.Scope != lbl {
+							title = lbl + " :: " + ch.Scope
+						} else {
+							title = lbl
+						}
+					}
+					startLine := ch.StartLine
+					if startLine <= 0 {
+						startLine = 1
+					}
+					endLine := ch.EndLine
+					if endLine < startLine {
+						endLine = startLine
+					}
+					args = append(args, id, sid, wt, ag, i, ch.Body, title, startLine, endLine, ch.Scope)
+				}
+				if n == chunkMeta157InsertBatchSize && metaFullStmt != nil {
+					if _, err := metaFullStmt.Exec(args...); err != nil {
+						return SourceRef{}, err
+					}
+				} else {
+					sqlStr := chunkMeta157FullBatchSQL
+					if n != chunkMeta157InsertBatchSize {
+						sqlStr = buildChunkMeta157InsertSQL(n)
+					}
+					if _, err := q.qe.Exec(sqlStr, args...); err != nil {
+						return SourceRef{}, err
+					}
+				}
+			}
+		}
+
+		// INSERT INTO sources fires source_index_fts (AFTER INSERT ON sources) to populate
+		// both external-content FTS5 tables (chunks & chunks_tri) zero-copy inside SQLite.
+		if _, err := q.qe.Exec(`
+			INSERT INTO sources (
+				id, session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts, content_hash
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, id, sid, wt, ag, kind, lbl, totalBytes, len(chunks), now, isoDate, now, contentHash); err != nil {
+			return SourceRef{}, err
+		}
+
+		return SourceRef{
+			SourceID:     id,
+			BytesTotal:   totalBytes,
+			ChunkCount:   len(chunks),
+			Label:        lbl,
+			ContentHash:  contentHash,
+			Deduplicated: false,
+		}, nil
 	}
 
 	if !isFresh {
@@ -918,8 +1018,12 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 		if joinSources {
 			joinSQL = "LEFT JOIN sources s ON s.id = c.source_id"
 		}
+		cjkTable, cjkIDCol := "chunks", "c.rowid"
+		if q.isV157 {
+			cjkTable, cjkIDCol = "chunk_meta", "c.chunk_id"
+		}
 		rankedStreams = append(rankedStreams, fmt.Sprintf(`
-			SELECT c.source_id, c.ord, c.rowid AS porter_id, NULL AS tri_id,
+			SELECT c.source_id, c.ord, %s AS porter_id, NULL AS tri_id,
 			       row_number() OVER (
 			         ORDER BY
 			           CASE WHEN instr(lower(coalesce(c.title, '')), ?) > 0 THEN 0 ELSE 1 END ASC,
@@ -927,10 +1031,10 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 			           c.source_id ASC,
 			           c.ord ASC
 			       ) AS position
-			FROM chunks c
+			FROM %s c
 			%s
 			WHERE %s
-		`, joinSQL, strings.Join(conds, " AND ")))
+		`, cjkIDCol, cjkTable, joinSQL, strings.Join(conds, " AND ")))
 	}
 
 	if len(rankedStreams) == 0 {
@@ -946,28 +1050,50 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 			ORDER BY createdTs DESC, srcRowid DESC, f.ord DESC`
 		orderSQL = "page.createdTs DESC, page.srcRowid DESC, page.ord DESC"
 	}
-	// IndexContent writes both FTS tables in chunk order. For trigram-only hits,
-	// use the rowid to find the title only if the source and ordinal agree.
-	// Older indexes with different rowids still use the fallback below.
-	sqlText := fmt.Sprintf(`
-		WITH ranked AS (%s),
-		fused AS MATERIALIZED (
-			SELECT source_id AS sourceId, ord, max(porter_id) AS porterRowid, max(tri_id) AS triRowid,
-			       sum(1.0 / (? + position)) AS rrfScore, count(*) AS matches
-			FROM ranked GROUP BY source_id, ord
-		),
-		page AS (%s LIMIT ? OFFSET ?)
-		SELECT totals.totalMatches, page.sourceId, page.ord, page.porterRowid, page.triRowid, page.rrfScore, page.matches,
-		       COALESCE(ct.body, cp.body, ''), COALESCE(cp.title, ''),
-		       COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
-		FROM (SELECT count(*) AS totalMatches FROM fused) totals
-		LEFT JOIN page ON 1
-		LEFT JOIN chunks cp ON cp.rowid = COALESCE(page.porterRowid, page.triRowid)
-		       AND cp.source_id = page.sourceId AND cp.ord = page.ord
-		LEFT JOIN chunks_tri ct ON ct.rowid = page.triRowid AND page.porterRowid IS NULL
-		LEFT JOIN chunk_meta cm ON cm.source_id = page.sourceId AND cm.ord = page.ord
-		ORDER BY %s
-	`, strings.Join(rankedStreams, " UNION ALL "), pageSQL, orderSQL)
+	var sqlText string
+	if q.isV157 {
+		// In schema 157, both external-content FTS5 tables share chunk_meta.chunk_id as rowid,
+		// so a single PK lookup returns body, title, and line/scope metadata together.
+		sqlText = fmt.Sprintf(`
+			WITH ranked AS (%s),
+			fused AS MATERIALIZED (
+				SELECT source_id AS sourceId, ord, max(porter_id) AS porterRowid, max(tri_id) AS triRowid,
+				       sum(1.0 / (? + position)) AS rrfScore, count(*) AS matches
+				FROM ranked GROUP BY source_id, ord
+			),
+			page AS (%s LIMIT ? OFFSET ?)
+			SELECT totals.totalMatches, page.sourceId, page.ord, page.porterRowid, page.triRowid, page.rrfScore, page.matches,
+			       COALESCE(cm.body, ''), COALESCE(cm.title, ''),
+			       COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
+			FROM (SELECT count(*) AS totalMatches FROM fused) totals
+			LEFT JOIN page ON 1
+			LEFT JOIN chunk_meta cm ON cm.chunk_id = COALESCE(page.porterRowid, page.triRowid)
+			ORDER BY %s
+		`, strings.Join(rankedStreams, " UNION ALL "), pageSQL, orderSQL)
+	} else {
+		// IndexContent writes both FTS tables in chunk order. For trigram-only hits,
+		// use the rowid to find the title only if the source and ordinal agree.
+		// Older indexes with different rowids still use the fallback below.
+		sqlText = fmt.Sprintf(`
+			WITH ranked AS (%s),
+			fused AS MATERIALIZED (
+				SELECT source_id AS sourceId, ord, max(porter_id) AS porterRowid, max(tri_id) AS triRowid,
+				       sum(1.0 / (? + position)) AS rrfScore, count(*) AS matches
+				FROM ranked GROUP BY source_id, ord
+			),
+			page AS (%s LIMIT ? OFFSET ?)
+			SELECT totals.totalMatches, page.sourceId, page.ord, page.porterRowid, page.triRowid, page.rrfScore, page.matches,
+			       COALESCE(ct.body, cp.body, ''), COALESCE(cp.title, ''),
+			       COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
+			FROM (SELECT count(*) AS totalMatches FROM fused) totals
+			LEFT JOIN page ON 1
+			LEFT JOIN chunks cp ON cp.rowid = COALESCE(page.porterRowid, page.triRowid)
+			       AND cp.source_id = page.sourceId AND cp.ord = page.ord
+			LEFT JOIN chunks_tri ct ON ct.rowid = page.triRowid AND page.porterRowid IS NULL
+			LEFT JOIN chunk_meta cm ON cm.source_id = page.sourceId AND cm.ord = page.ord
+			ORDER BY %s
+		`, strings.Join(rankedStreams, " UNION ALL "), pageSQL, orderSQL)
+	}
 
 	rows, err := q.qe.Query(sqlText, bindings...)
 	if err != nil {
@@ -1032,11 +1158,13 @@ func (q Q) Search(s SearchQuery) (SearchResult, error) {
 
 	for _, rh := range rawHits {
 		body, title := rh.body, rh.title
-		if body == "" && rh.triRowid.Valid {
-			_ = q.qe.QueryRow("SELECT body FROM chunks_tri WHERE rowid = ? LIMIT 1", rh.triRowid.Int64).Scan(&body)
-		}
-		if title == "" {
-			_ = q.qe.QueryRow("SELECT title FROM chunks WHERE source_id = ? AND ord = ? LIMIT 1", rh.sourceID, rh.ord).Scan(&title)
+		if !q.isV157 {
+			if body == "" && rh.triRowid.Valid {
+				_ = q.qe.QueryRow("SELECT body FROM chunks_tri WHERE rowid = ? LIMIT 1", rh.triRowid.Int64).Scan(&body)
+			}
+			if title == "" {
+				_ = q.qe.QueryRow("SELECT title FROM chunks WHERE source_id = ? AND ord = ? LIMIT 1", rh.sourceID, rh.ord).Scan(&title)
+			}
 		}
 		if title == "" {
 			title = rh.sourceID
@@ -1449,13 +1577,23 @@ func (q Q) ChunkWindow(req ChunkWindowQuery) (*ChunkWindowResult, error) {
 
 	startOrd := max(0, req.Ord-effCtx)
 	endOrd := min(src.chunkCount-1, req.Ord+effCtx)
-	rows, err := q.qe.Query(`
-		SELECT c.ord, c.body, c.title, COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
-		FROM chunks c
-		LEFT JOIN chunk_meta cm ON cm.source_id = c.source_id AND cm.ord = c.ord
-		WHERE c.source_id = ? AND c.ord >= ? AND c.ord <= ?
-		ORDER BY c.ord ASC
-	`, src.id, startOrd, endOrd)
+	var rows *sql.Rows
+	if q.isV157 {
+		rows, err = q.qe.Query(`
+			SELECT ord, body, title, COALESCE(start_line, 0), COALESCE(end_line, 0), COALESCE(scope, '')
+			FROM chunk_meta
+			WHERE source_id = ? AND ord >= ? AND ord <= ?
+			ORDER BY ord ASC
+		`, src.id, startOrd, endOrd)
+	} else {
+		rows, err = q.qe.Query(`
+			SELECT c.ord, c.body, c.title, COALESCE(cm.start_line, 0), COALESCE(cm.end_line, 0), COALESCE(cm.scope, '')
+			FROM chunks c
+			LEFT JOIN chunk_meta cm ON cm.source_id = c.source_id AND cm.ord = c.ord
+			WHERE c.source_id = ? AND c.ord >= ? AND c.ord <= ?
+			ORDER BY c.ord ASC
+		`, src.id, startOrd, endOrd)
+	}
 	if err != nil {
 		return nil, err
 	}

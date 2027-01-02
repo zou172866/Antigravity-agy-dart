@@ -1,6 +1,10 @@
 import type {
   HandoffBriefDTO,
   LocalizedTextDTO,
+  PromptAnchors,
+  PromptArtifact,
+  PromptCheck,
+  PromptSource,
   UILocale,
   UnresolvedFailure,
   VerificationSlot,
@@ -16,45 +20,10 @@ export interface HandoffGreetingPref {
   custom: string;
 }
 
-export interface SemanticPromptArtifact {
-  name: string;
-  path: string;
-}
-
-export interface SemanticPromptCheck {
-  kind: string;
-  command?: string;
-  firstErrorLine?: string;
-  summary?: string;
-  sourceId?: string;
-}
-
-export interface SemanticPromptSource {
-  id: string;
-  label: string;
-}
-
-export interface SemanticPromptAnchors {
-  confirmed: boolean;
-  conversationId?: string;
-  sessionId?: string;
-  workspace?: string;
-  branch?: string;
-  sampledAt?: string;
-  gitHeadStatus?: string;
-  gitHead?: string;
-  gitDirtyEntries?: number | null;
-  artifacts?: SemanticPromptArtifact[];
-  nextTasks?: string[];
-  modifiedFiles?: string[];
-  modifiedFileCount?: number | null;
-  failingChecks?: SemanticPromptCheck[];
-  passingChecks?: SemanticPromptCheck[];
-  recentSources?: SemanticPromptSource[];
-  stallSummary?: string;
-  resumeSameWindow?: string;
-  resumeCrossWindow?: string;
-}
+export type SemanticPromptArtifact = PromptArtifact;
+export type SemanticPromptCheck = PromptCheck;
+export type SemanticPromptSource = PromptSource;
+export type SemanticPromptAnchors = PromptAnchors;
 
 export interface SemanticPromptInput {
   confirmedConversation: boolean;
@@ -511,6 +480,25 @@ function attachUnresolvedBadge(msg: string, badge: string, lang: UILocale): stri
   return lang === 'zh' ? `${msg}（${badge}）` : `${msg} (${badge})`;
 }
 
+function appendFailingPromptChecks(
+  items: readonly (VerificationSlot | UnresolvedFailure)[],
+  defaultKind: 'test' | 'build',
+  badge: string,
+  lang: UILocale,
+  failingChecks: SemanticPromptCheck[]
+): void {
+  items.forEach((item, idx) => {
+    const rawMsg = redactOptionalPromptField(firstNonEmptyLine(item.failureExcerpt) || item.summary);
+    const msg = idx === 0 ? attachUnresolvedBadge(rawMsg, badge, lang) : rawMsg;
+    failingChecks.push({
+      kind: ('kind' in item && item.kind) || defaultKind,
+      command: redactOptionalPromptField(item.command) || undefined,
+      firstErrorLine: msg || undefined,
+      sourceId: redactOptionalPromptField(item.sourceId) || undefined,
+    });
+  });
+}
+
 function appendPromptChecksForSlot(
   kind: 'test' | 'build',
   slot: VerificationSlot | null | undefined,
@@ -531,71 +519,31 @@ function appendPromptChecksForSlot(
     });
     if (totalUnresolved === 0) return;
 
-    const omitted = Math.max(0, totalUnresolved - failures.length);
     if (failures.length > 0) {
+      const omitted = Math.max(0, totalUnresolved - failures.length);
       const badge = formatUnresolvedBadge(totalUnresolved, omitted, lang);
-      failures.forEach((f, idx) => {
-        const fk = f.kind || kind;
-        const cmd = redactOptionalPromptField(f.command);
-        const rawMsg = redactOptionalPromptField(firstNonEmptyLine(f.failureExcerpt) || f.summary);
-        const msg = idx === 0 ? attachUnresolvedBadge(rawMsg, badge, lang) : rawMsg;
-        const srcId = redactOptionalPromptField(f.sourceId);
-        failingChecks.push({
-          kind: fk,
-          command: cmd || undefined,
-          firstErrorLine: msg || undefined,
-          sourceId: srcId || undefined,
-        });
-      });
+      appendFailingPromptChecks(failures, kind, badge, lang, failingChecks);
       return;
     }
 
-    const srcId = redactOptionalPromptField(slot.previousFailure?.sourceId || slot.sourceId);
     failingChecks.push({
       kind,
       summary:
         lang === 'zh'
           ? `未解决 ${totalUnresolved} 项失败（详情已省略；调用 ctx_resume 恢复）`
           : `${totalUnresolved} unresolved failure(s) omitted; recover via ctx_resume`,
-      sourceId: srcId || undefined,
+      sourceId: redactOptionalPromptField(slot.previousFailure?.sourceId || slot.sourceId) || undefined,
     });
     return;
   }
 
   const slotInFailures = failures.some((f) => slotMatchesFailure(slot, f));
-  const shownCount = failures.length > 0 ? failures.length + (slotInFailures ? 0 : 1) : 1;
-  const effectiveTotal = Math.max(totalUnresolved, shownCount);
-  const omitted = Math.max(0, effectiveTotal - shownCount);
+  const items = slotInFailures ? failures : [slot, ...failures];
+  const effectiveTotal = Math.max(totalUnresolved, items.length);
+  const omitted = Math.max(0, effectiveTotal - items.length);
   const badge =
     effectiveTotal > 1 || omitted > 0 ? formatUnresolvedBadge(effectiveTotal, omitted, lang) : '';
-  let badged = false;
-
-  const pushFailure = (
-    fk: string,
-    command: string | undefined,
-    excerpt: string | undefined,
-    summary: string | undefined,
-    sourceId: string | undefined
-  ): void => {
-    const cmd = redactOptionalPromptField(command);
-    const rawMsg = redactOptionalPromptField(firstNonEmptyLine(excerpt) || summary);
-    const msg = !badged && badge ? attachUnresolvedBadge(rawMsg, badge, lang) : rawMsg;
-    if (badge) badged = true;
-    const srcId = redactOptionalPromptField(sourceId);
-    failingChecks.push({
-      kind: fk,
-      command: cmd || undefined,
-      firstErrorLine: msg || undefined,
-      sourceId: srcId || undefined,
-    });
-  };
-
-  if (failures.length === 0 || !slotInFailures) {
-    pushFailure(kind, slot.command, slot.failureExcerpt, slot.summary, slot.sourceId);
-  }
-  for (const f of failures) {
-    pushFailure(f.kind || kind, f.command, f.failureExcerpt, f.summary, f.sourceId);
-  }
+  appendFailingPromptChecks(items, kind, badge, lang, failingChecks);
 }
 
 // The brief DTO carries a five-task preview, without a separate total.

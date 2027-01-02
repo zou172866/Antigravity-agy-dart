@@ -319,25 +319,7 @@ func (d Deps) callIndex(ctx context.Context, c mcp.Call) mcp.Reply {
 			fields = append(fields, stablejson.Field{Key: "sensitiveFileWarning", Value: sensitiveWarning})
 		}
 		fields = append(fields, stablejson.Field{Key: "message", Value: msg})
-
-		evBytes := ref.BytesTotal
-		if ref.Deduplicated {
-			evBytes = 0
-		}
-		reply = recordReply(c, tx.Q, newShedReply(fields), store.Event{
-			SessionID:        sessionID,
-			Worktree:         string(cr.Logical()),
-			Agent:            "antigravity",
-			Kind:             "index",
-			Tool:             "ctx_index",
-			ExecutionReceipt: executionReceipt,
-			SourceID:         ref.SourceID,
-			Path:             metaPath,
-			OK:               true,
-			Bytes:            evBytes,
-			Body:             msg,
-			SandboxBytes:     evBytes,
-		})
+		reply = recordIndexReply(c, tx.Q, fields, sessionID, string(cr.Logical()), executionReceipt, metaPath, msg, ref)
 		return nil
 	}); err != nil {
 		return mcp.Errorf("Tool error (ctx_index): %v", err)
@@ -589,25 +571,7 @@ func (d Deps) indexDirectory(
 			fields = append(fields, stablejson.Field{Key: "redactedSecrets", Value: redactedCount})
 		}
 		fields = append(fields, stablejson.Field{Key: "message", Value: msg})
-
-		evBytes := ref.BytesTotal
-		if ref.Deduplicated {
-			evBytes = 0
-		}
-		reply = recordReply(c, tx.Q, newShedReply(fields), store.Event{
-			SessionID:        sessionID,
-			Worktree:         string(cr.Logical()),
-			Agent:            "antigravity",
-			Kind:             "index",
-			Tool:             "ctx_index",
-			ExecutionReceipt: executionReceipt,
-			SourceID:         ref.SourceID,
-			Path:             rawPath,
-			OK:               true,
-			Bytes:            evBytes,
-			Body:             msg,
-			SandboxBytes:     evBytes,
-		})
+		reply = recordIndexReply(c, tx.Q, fields, sessionID, string(cr.Logical()), executionReceipt, rawPath, msg, ref)
 		return nil
 	}); err != nil {
 		return mcp.Errorf("Tool error (ctx_index): %v", err)
@@ -620,12 +584,31 @@ func (d Deps) indexDirectory(
 	return reply
 }
 
-func recordReply(c mcp.Call, q store.Q, reply mcp.Reply, event store.Event) mcp.Reply {
-	ready, payload := c.PrepareReply(reply)
+func recordIndexReply(c mcp.Call, q store.Q, fields stablejson.Ordered, sessionID identity.SessionID,
+	worktree, executionReceipt, path, msg string, ref store.SourceRef) mcp.Reply {
+	ready, payload := c.PrepareReply(newShedReply(fields))
 	if !payload.IsError {
-		event.BindReply(payload.Text)
-		event.ReturnedBytes = len(payload.Text)
-		_, _ = q.RecordEvent(event)
+		evBytes := ref.BytesTotal
+		if ref.Deduplicated {
+			evBytes = 0
+		}
+		ev := store.Event{
+			SessionID:        sessionID,
+			Worktree:         worktree,
+			Agent:            "antigravity",
+			Kind:             "index",
+			Tool:             "ctx_index",
+			ExecutionReceipt: executionReceipt,
+			SourceID:         ref.SourceID,
+			Path:             path,
+			OK:               true,
+			Bytes:            evBytes,
+			Body:             msg,
+			SandboxBytes:     evBytes,
+		}
+		ev.BindReply(payload.Text)
+		ev.ReturnedBytes = len(payload.Text)
+		_, _ = q.RecordEvent(ev)
 	}
 	return ready
 }
@@ -1109,7 +1092,6 @@ func (d Deps) jitIndexTargets(
 		}
 	}
 
-	anon := isAnonymousSession(sessionID)
 	effDepth := clampScanDepth(depthArg)
 	dirStats := make(map[string]*dirOversizeEntry)
 	anyDirTruncated := false
@@ -1133,43 +1115,22 @@ func (d Deps) jitIndexTargets(
 			contentHash := hex.EncodeToString(sum[:])
 
 			mk := jitMetaKey(sessionID, string(cr.Logical()), "url:"+safeURL)
-			prev, ok, _ := store.GetMeta(db.Q, mk)
-			redactionStale := snap.SecretRedaction && !prev.Redacted
-			hasDedicatedID := ok && prev.SourceID != "" && strings.HasPrefix(prev.SourceID, "jit_") && db.SourceExists(prev.SourceID)
-			if hasDedicatedID && !redactionStale && prev.ContentHash == contentHash {
-				db.TouchSource(prev.SourceID, d.now().UnixMilli())
-				addID(prev.SourceID)
+			prev, prevID := jitPrevSource(db, mk)
+			if prevID != "" && (!snap.SecretRedaction || prev.Redacted) && prev.ContentHash == contentHash {
+				db.TouchSource(prevID, d.now().UnixMilli())
+				addID(prevID)
 				continue
 			}
 
-			prevID := ""
-			if hasDedicatedID {
-				prevID = prev.SourceID
-			}
-
-			var ref store.SourceRef
-			if uErr := db.Update(ctx, func(tx *store.Tx) error {
-				var iErr error
-				ref, iErr = tx.IndexContent(store.IndexInput{
-					SessionID: sessionID,
-					Worktree:  string(cr.Logical()),
-					Agent:     "antigravity",
-					Kind:      "web",
-					Label:     safeURL,
-					Content:   processed,
-					SourceID:  prevID,
-					Dedup:     false,
-					JIT:       true,
-				})
-				if iErr != nil {
-					return iErr
-				}
-				return store.SetMeta(tx.Q, mk, store.JITSourceMeta{
-					SourceID:    ref.SourceID,
-					ContentHash: contentHash,
-					Redacted:    snap.SecretRedaction,
-				})
-			}); uErr != nil {
+			ref, uErr := jitCommitIndex(ctx, db, mk, store.IndexInput{
+				SessionID: sessionID,
+				Worktree:  string(cr.Logical()),
+				Kind:      "web",
+				Label:     safeURL,
+				Content:   processed,
+				SourceID:  prevID,
+			}, store.JITSourceMeta{Redacted: snap.SecretRedaction})
+			if uErr != nil {
 				return nil, nil, indexedFresh, uErr
 			}
 			if !ref.Deduplicated {
@@ -1304,7 +1265,7 @@ func (d Deps) jitIndexTargets(
 			}
 
 			for _, cand := range cands {
-				srcID, fresh, fErr := d.jitIndexFile(ctx, db, cr, snap, sessionID, anon, cand.absPath, cand.realPath, cand.mtimeNs, cand.size, false)
+				srcID, fresh, fErr := d.jitIndexFile(ctx, db, cr, snap, sessionID, cand.absPath, cand.realPath, cand.mtimeNs, cand.size, false)
 				if fErr != nil {
 					continue // skip unreadable/binary files inside directory
 				}
@@ -1344,7 +1305,7 @@ func (d Deps) jitIndexTargets(
 			}
 		}
 
-		srcID, fresh, fErr := d.jitIndexFile(ctx, db, cr, snap, sessionID, anon, absPath, realAbs, st.ModTime().UnixNano(), st.Size(), true)
+		srcID, fresh, fErr := d.jitIndexFile(ctx, db, cr, snap, sessionID, absPath, realAbs, st.ModTime().UnixNano(), st.Size(), true)
 		if fErr != nil {
 			return nil, nil, indexedFresh, fmt.Errorf("%s: %w", rawTarget, fErr)
 		}
@@ -1366,18 +1327,15 @@ func (d Deps) jitIndexFile(
 	cr pathutil.ConfirmedRoot,
 	snap config.Snapshot,
 	sessionID identity.SessionID,
-	anon bool,
 	absPath, realAbs string,
 	mtimeNs, size int64,
 	strictSingle bool,
 ) (sourceID string, indexedFresh bool, err error) {
 	mk := jitMetaKey(sessionID, string(cr.Logical()), "file:"+normalizeJITPath(realAbs))
-	prev, ok, _ := store.GetMeta(db.Q, mk)
-	redactionStale := snap.SecretRedaction && !prev.Redacted
-	hasDedicatedID := ok && prev.SourceID != "" && strings.HasPrefix(prev.SourceID, "jit_") && db.SourceExists(prev.SourceID)
-	if hasDedicatedID && !redactionStale && prev.MtimeNs == mtimeNs && prev.Size == size {
-		db.TouchSource(prev.SourceID, d.now().UnixMilli())
-		return prev.SourceID, false, nil
+	prev, prevID := jitPrevSource(db, mk)
+	if prevID != "" && (!snap.SecretRedaction || prev.Redacted) && prev.MtimeNs == mtimeNs && prev.Size == size {
+		db.TouchSource(prevID, d.now().UnixMilli())
+		return prevID, false, nil
 	}
 
 	rawBytes, rErr := os.ReadFile(absPath)
@@ -1399,39 +1357,44 @@ func (d Deps) jitIndexFile(
 		textToIndex, _ = security.Redact(textToIndex)
 	}
 
-	prevID := ""
-	if hasDedicatedID {
-		prevID = prev.SourceID
-	}
-
-	var ref store.SourceRef
-	if uErr := db.Update(ctx, func(tx *store.Tx) error {
-		var iErr error
-		ref, iErr = tx.IndexContent(store.IndexInput{
-			SessionID: sessionID,
-			Worktree:  string(cr.Logical()),
-			Agent:     "antigravity",
-			Kind:      "file",
-			Label:     label,
-			Content:   textToIndex,
-			SourceID:  prevID,
-			Dedup:     false,
-			JIT:       true,
-		})
-		if iErr != nil {
-			return iErr
-		}
-		return store.SetMeta(tx.Q, mk, store.JITSourceMeta{
-			SourceID:    ref.SourceID,
-			MtimeNs:     mtimeNs,
-			Size:        size,
-			ContentHash: ref.ContentHash,
-			Redacted:    snap.SecretRedaction,
-		})
-	}); uErr != nil {
+	ref, uErr := jitCommitIndex(ctx, db, mk, store.IndexInput{
+		SessionID: sessionID,
+		Worktree:  string(cr.Logical()),
+		Kind:      "file",
+		Label:     label,
+		Content:   textToIndex,
+		SourceID:  prevID,
+	}, store.JITSourceMeta{MtimeNs: mtimeNs, Size: size, Redacted: snap.SecretRedaction})
+	if uErr != nil {
 		return "", false, uErr
 	}
 	return ref.SourceID, true, nil
+}
+
+func jitPrevSource(db *store.DB, mk store.MetaKey[store.JITSourceMeta]) (store.JITSourceMeta, string) {
+	prev, ok, _ := store.GetMeta(db.Q, mk)
+	if ok && strings.HasPrefix(prev.SourceID, "jit_") && db.SourceExists(prev.SourceID) {
+		return prev, prev.SourceID
+	}
+	return prev, ""
+}
+
+func jitCommitIndex(ctx context.Context, db *store.DB, mk store.MetaKey[store.JITSourceMeta], in store.IndexInput, meta store.JITSourceMeta) (store.SourceRef, error) {
+	in.Agent = "antigravity"
+	in.Dedup = false
+	in.JIT = true
+	var ref store.SourceRef
+	err := db.Update(ctx, func(tx *store.Tx) error {
+		var iErr error
+		ref, iErr = tx.IndexContent(in)
+		if iErr != nil {
+			return iErr
+		}
+		meta.SourceID = ref.SourceID
+		meta.ContentHash = ref.ContentHash
+		return store.SetMeta(tx.Q, mk, meta)
+	})
+	return ref, err
 }
 
 func jitMetaKey(sessionID identity.SessionID, worktree, target string) store.MetaKey[store.JITSourceMeta] {

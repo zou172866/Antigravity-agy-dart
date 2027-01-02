@@ -131,79 +131,45 @@ func (m *PopoutManager) SyncAppearance(theme, palette, lang string, bumpPrefs bo
 	}
 }
 
-func (m *PopoutManager) resolveShowQuotaLocked() bool {
-	if m.showQuota != nil {
-		return *m.showQuota
+func (m *PopoutManager) resolveBoolPrefLocked(slot **bool, key store.MetaKey[string], fallback bool) bool {
+	if *slot != nil {
+		return **slot
 	}
 	if m.db != nil {
-		if raw, ok, err := store.GetMeta(m.db.Q, store.KeyIslandShowQuota()); err == nil && ok {
-			if raw == "0" {
-				v := false
-				m.showQuota = &v
-				return false
-			}
-			if raw == "1" {
-				v := true
-				m.showQuota = &v
-				return true
-			}
+		if raw, ok, err := store.GetMeta(m.db.Q, key); err == nil && ok && (raw == "0" || raw == "1") {
+			v := raw == "1"
+			*slot = &v
+			return v
 		}
 	}
-	return true
-}
-
-func (m *PopoutManager) resolveHostOnlyLocked() bool {
-	if m.hostOnly != nil {
-		return *m.hostOnly
-	}
-	if m.db != nil {
-		if raw, ok, err := store.GetMeta(m.db.Q, store.KeyIslandHostOnly()); err == nil && ok {
-			if raw == "0" {
-				v := false
-				m.hostOnly = &v
-				return false
-			}
-			if raw == "1" {
-				v := true
-				m.hostOnly = &v
-				return true
-			}
-		}
-	}
-	return true
+	return fallback
 }
 
 func (m *PopoutManager) resolveAutoLaunchLocked() bool {
-	var cfgSnap config.Snapshot
-	hasCfg := false
+	fallback := false
 	if m.cfg != nil {
-		cfgSnap = m.cfg.Current()
-		hasCfg = true
+		cfgSnap := m.cfg.Current()
 		if cfgSnap.SourceOf("islandAutoLaunch") == config.SourceEnv {
 			return cfgSnap.IslandAutoLaunch
 		}
+		fallback = cfgSnap.IslandAutoLaunch
 	}
-	if m.autoLaunch != nil {
-		return *m.autoLaunch
+	return m.resolveBoolPrefLocked(&m.autoLaunch, store.KeyIslandAutoLaunch(), fallback)
+}
+
+func (m *PopoutManager) setBoolPref(enabled *bool, key store.MetaKey[string], slot **bool) PopoutStatus {
+	if enabled == nil {
+		return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
 	}
+	v := *enabled
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db != nil {
-		if raw, ok, err := store.GetMeta(m.db.Q, store.KeyIslandAutoLaunch()); err == nil && ok {
-			if raw == "0" {
-				v := false
-				m.autoLaunch = &v
-				return false
-			}
-			if raw == "1" {
-				v := true
-				m.autoLaunch = &v
-				return true
-			}
-		}
+		_ = store.SetMeta(m.db.Q, key, bool01(v))
 	}
-	if hasCfg {
-		return cfgSnap.IslandAutoLaunch
-	}
-	return false
+	*slot = &v
+	m.prefsSeq++
+	return m.statusLocked()
 }
 
 func (m *PopoutManager) resolveAppearanceLocked() (theme, palette, lang string) {
@@ -286,8 +252,8 @@ func (m *PopoutManager) statusLocked() PopoutStatus {
 		Theme:                theme,
 		Palette:              palette,
 		Lang:                 lang,
-		ShowQuota:            m.resolveShowQuotaLocked(),
-		HostOnly:             m.resolveHostOnlyLocked(),
+		ShowQuota:            m.resolveBoolPrefLocked(&m.showQuota, store.KeyIslandShowQuota(), true),
+		HostOnly:             m.resolveBoolPrefLocked(&m.hostOnly, store.KeyIslandHostOnly(), true),
 		AutoLaunch:           m.resolveAutoLaunchLocked(),
 		PrefsSeq:             m.prefsSeq,
 		FocusSeq:             m.focusSeq,
@@ -368,59 +334,15 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 		m.mu.Unlock()
 		return st
 	case "setshowquota":
-		if req.Enabled == nil {
-			return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
-		}
-		v := *req.Enabled
-		m.mu.Lock()
-		if m.db != nil {
-			val := "0"
-			if v {
-				val = "1"
-			}
-			_ = store.SetMeta(m.db.Q, store.KeyIslandShowQuota(), val)
-		}
-		m.showQuota = &v
-		m.prefsSeq++
-		st := m.statusLocked()
-		m.mu.Unlock()
-		return st
+		return m.setBoolPref(req.Enabled, store.KeyIslandShowQuota(), &m.showQuota)
 	case "sethostonly":
-		if req.Enabled == nil {
-			return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
-		}
-		v := *req.Enabled
-		m.mu.Lock()
-		if m.db != nil {
-			val := "0"
-			if v {
-				val = "1"
-			}
-			_ = store.SetMeta(m.db.Q, store.KeyIslandHostOnly(), val)
-		}
-		m.hostOnly = &v
-		m.prefsSeq++
-		st := m.statusLocked()
-		m.mu.Unlock()
-		return st
+		return m.setBoolPref(req.Enabled, store.KeyIslandHostOnly(), &m.hostOnly)
 	case "setautolaunch":
-		if req.Enabled == nil {
-			return PopoutStatus{OK: false, Error: "Field 'enabled' must be a boolean"}
+		st := m.setBoolPref(req.Enabled, store.KeyIslandAutoLaunch(), &m.autoLaunch)
+		if st.OK && req.Enabled != nil {
+			v := *req.Enabled
+			st.PersistedAutoLaunch = &v
 		}
-		v := *req.Enabled
-		m.mu.Lock()
-		if m.db != nil {
-			val := "0"
-			if v {
-				val = "1"
-			}
-			_ = store.SetMeta(m.db.Q, store.KeyIslandAutoLaunch(), val)
-		}
-		m.autoLaunch = &v
-		m.prefsSeq++
-		st := m.statusLocked()
-		st.PersistedAutoLaunch = &v
-		m.mu.Unlock()
 		return st
 	case "theme", "settheme":
 		theme := strings.ToLower(strings.TrimSpace(req.Theme))
@@ -504,48 +426,46 @@ func bool01(v bool) string {
 	return "0"
 }
 
+func applyPopoutPrefOverrides(st PopoutStatus, req PopoutRequest) PopoutStatus {
+	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
+		st.Theme = t
+	}
+	if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
+		st.Palette = p
+	}
+	if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
+		st.Lang = l
+	}
+	if req.AlwaysOnTop != nil {
+		st.AlwaysOnTop = *req.AlwaysOnTop
+	}
+	if req.FocusOnly != nil {
+		st.HostOnly = *req.FocusOnly
+	}
+	return st
+}
+
 // buildWindowsIslandEnv produces the exact environment contract read by internal/islandwin/config.go.
 // Tokens and API base URLs are passed strictly via process environment, never CLI argv.
 func buildWindowsIslandEnv(baseURL, token string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
-	theme := st.Theme
-	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
-		theme = t
-	}
-	palette := st.Palette
-	if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
-		palette = p
-	}
-	lang := st.Lang
-	if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
-		lang = l
-	}
-	pin := st.AlwaysOnTop
-	if req.AlwaysOnTop != nil {
-		pin = *req.AlwaysOnTop
-	}
-	showQuota := st.ShowQuota
+	st = applyPopoutPrefOverrides(st, req)
 	if req.ShowQuota != nil {
-		showQuota = *req.ShowQuota
+		st.ShowQuota = *req.ShowQuota
 	}
-	hostOnly := st.HostOnly
-	if req.FocusOnly != nil {
-		hostOnly = *req.FocusOnly
-	}
-	autoLaunch := st.AutoLaunch
 	if req.AutoLaunch != nil {
-		autoLaunch = *req.AutoLaunch
+		st.AutoLaunch = *req.AutoLaunch
 	}
 
 	env := []string{
 		"AGY_DART_ISLAND_API_BASE=" + strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		"AGY_DART_ISLAND_TOKEN=" + token,
-		"AGY_DART_ISLAND_THEME=" + theme,
-		"AGY_DART_ISLAND_PALETTE=" + palette,
-		"AGY_DART_ISLAND_LANG=" + lang,
-		"AGY_DART_ISLAND_PIN=" + bool01(pin),
-		"AGY_DART_ISLAND_SHOW_QUOTA=" + bool01(showQuota),
-		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(hostOnly),
-		"AGY_DART_ISLAND_AUTO_LAUNCH=" + bool01(autoLaunch),
+		"AGY_DART_ISLAND_THEME=" + st.Theme,
+		"AGY_DART_ISLAND_PALETTE=" + st.Palette,
+		"AGY_DART_ISLAND_LANG=" + st.Lang,
+		"AGY_DART_ISLAND_PIN=" + bool01(st.AlwaysOnTop),
+		"AGY_DART_ISLAND_SHOW_QUOTA=" + bool01(st.ShowQuota),
+		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(st.HostOnly),
+		"AGY_DART_ISLAND_AUTO_LAUNCH=" + bool01(st.AutoLaunch),
 	}
 	if parentPID > 1 {
 		env = append(env, "AGY_DART_ISLAND_PARENT_PID="+strconv.Itoa(parentPID))
@@ -559,45 +479,26 @@ func buildWindowsIslandEnv(baseURL, token string, st PopoutStatus, req PopoutReq
 // <meta name="agy-dart-token"> into HTML, and ?token= would make api-client.ts misclassify
 // the island as sidecar-app (skipping SSE and sending dual auth headers).
 func buildMacOSIslandEnv(baseURL string, st PopoutStatus, req PopoutRequest, parentPID int) []string {
-	theme := st.Theme
-	if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
-		theme = t
-	}
-	palette := st.Palette
-	if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
-		palette = p
-	}
-	lang := st.Lang
-	if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
-		lang = l
-	}
-	pin := st.AlwaysOnTop
-	if req.AlwaysOnTop != nil {
-		pin = *req.AlwaysOnTop
-	}
-	hostOnly := st.HostOnly
-	if req.FocusOnly != nil {
-		hostOnly = *req.FocusOnly
-	}
+	st = applyPopoutPrefOverrides(st, req)
 
 	q := url.Values{}
 	q.Set("popout", "1")
 	q.Set("frameless", "1")
-	if theme != "" {
-		q.Set("theme", theme)
+	if st.Theme != "" {
+		q.Set("theme", st.Theme)
 	}
-	if palette != "" {
-		q.Set("palette", palette)
+	if st.Palette != "" {
+		q.Set("palette", st.Palette)
 	}
-	if lang != "" {
-		q.Set("lang", lang)
+	if st.Lang != "" {
+		q.Set("lang", st.Lang)
 	}
 	islandURL := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/?" + q.Encode()
 
 	env := []string{
 		"AGY_DART_ISLAND_URL=" + islandURL,
-		"AGY_DART_ISLAND_PIN=" + bool01(pin),
-		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(hostOnly),
+		"AGY_DART_ISLAND_PIN=" + bool01(st.AlwaysOnTop),
+		"AGY_DART_ISLAND_HOST_ONLY=" + bool01(st.HostOnly),
 	}
 	if parentPID > 1 {
 		env = append(env, "AGY_DART_ISLAND_PARENT_PID="+strconv.Itoa(parentPID))

@@ -98,7 +98,3 @@ export function t(locale: Locale, key: I18nKey, vars?: I18nVars): string {
   const template = dict[key] ?? MESSAGES.en[key] ?? key;
   return formatMessage(template, vars);
 }
-
-export function createTranslator(locale: Locale): (key: I18nKey, vars?: I18nVars) => string {
-  return (key, vars) => t(locale, key, vars);
-}

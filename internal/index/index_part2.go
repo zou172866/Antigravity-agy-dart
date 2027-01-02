@@ -84,14 +84,6 @@ func (p *Pool) Get(root pathutil.Abs) *Workspace {
 	return ws
 }
 
-func (p *Pool) Put(ws *Workspace) {
-	key := NormalizeRoot(ws.root)
-	p.mu.Lock()
-	evicted := p.putLocked(key, ws)
-	p.mu.Unlock()
-	evicted.Close()
-}
-
 func (p *Pool) EnableWatch() {
 	if p == nil {
 		return
@@ -307,21 +299,6 @@ func (p *Pool) Invalidate(root pathutil.Abs, paths []pathutil.Abs) error {
 		return ws.Invalidate(paths)
 	}
 	return nil
-}
-
-func (p *Pool) Warm(root pathutil.Abs) {
-	p.EnsureAsync(root)
-}
-
-func (p *Pool) EnsureAsync(root pathutil.Abs) {
-	key := NormalizeRoot(root)
-	p.mu.Lock()
-	if p.entries[key] != nil {
-		p.mu.Unlock()
-		return
-	}
-	p.startFlightLocked(key, root)
-	p.mu.Unlock()
 }
 
 func (p *Pool) WaitBrief(root pathutil.Abs, d time.Duration) *Workspace {

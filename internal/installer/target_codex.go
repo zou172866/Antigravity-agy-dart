@@ -377,11 +377,8 @@ func (codexTarget) Precondition(l Layout, _ Options, readFile func(pathutil.Abs)
 		}
 		return err
 	}
-	rest, err := removeCodexBlock(raw, nil, false)
-	if err != nil {
-		return err
-	}
-	return checkCodexUnmanaged(string(rest), false)
+	_, err = removeCodexBlock(raw, nil, false)
+	return err
 }
 
 func (codexTarget) Desired(l Layout, o Options) []Artifact {
@@ -398,11 +395,8 @@ func (codexTarget) Desired(l Layout, o Options) []Artifact {
 			Body:   body,
 			Anchor: BlockAnchorAppend,
 			Precondition: func(fileBytes []byte) error {
-				rest, err := removeCodexBlock(fileBytes, nil, false)
-				if err != nil {
-					return err
-				}
-				return checkCodexUnmanaged(string(rest), false)
+				_, err := removeCodexBlock(fileBytes, nil, false)
+				return err
 			},
 			Verify: func(gotBody []byte) (bool, error) {
 				normGot := strings.TrimRight(strings.ReplaceAll(string(gotBody), "\r\n", "\n"), "\n")

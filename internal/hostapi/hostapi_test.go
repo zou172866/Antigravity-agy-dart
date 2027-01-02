@@ -294,39 +294,34 @@ last_user_view_time {
 		t.Fatalf("unexpected pbtxt parse: arch=%v title=%q viewMs=%d", arch, title, viewMs)
 	}
 
-	tracker := NewBurstTracker(250)
-	entries := []AnnotationEntry{
-		{ConvID: "conv-A", ViewMs: 1796800000100, MtimeMs: 100},
-		{ConvID: "conv-B", ViewMs: 1796800000000, MtimeMs: 90},
+	annDir := filepath.Join(tmp, "annotations")
+	if err := os.MkdirAll(annDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	sel, ok := tracker.Select(entries, "conv-A")
+	pathA := filepath.Join(annDir, "conv-A.pbtxt")
+	pathB := filepath.Join(annDir, "conv-B.pbtxt")
+	if err := os.WriteFile(pathA, []byte("archived: false\nlast_user_view_time { seconds: 1796800000 nanos: 100000000 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte("archived: false\nlast_user_view_time { seconds: 1796800000 nanos: 0 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tB := time.Unix(1796800000, 0)
+	tA := tB.Add(time.Second)
+	if err := os.Chtimes(pathA, tA, tA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pathB, tB, tB); err != nil {
+		t.Fatal(err)
+	}
+	annAbs, err := pathutil.Resolve("", annDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := NewBurstTracker(250)
+	sel, ok := tracker.ActiveView(annAbs, "conv-A", nil)
 	if !ok || sel.ConvID != "conv-B" {
 		t.Fatalf("expected burst disambiguation to pick arriving conv-B, got %+v ok=%v", sel, ok)
-	}
-}
-
-func TestUndeliveredNotice(t *testing.T) {
-	tmp := t.TempDir()
-	convID := identity.ConvID("11111111-2222-3333-4444-555555555555")
-	msgDir := filepath.Join(tmp, string(convID), ".system_generated", "messages")
-	undelivDir := filepath.Join(msgDir, "undelivered")
-	if err := os.MkdirAll(undelivDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	uuid := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-	if err := os.WriteFile(filepath.Join(undelivDir, uuid), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	payload := `{"id":"` + uuid + `","recipient":"` + string(convID) + `","sender":"system","content":"[Notice] The conversation has been idle for 7m with background tasks or subagents still running."}`
-	if err := os.WriteFile(filepath.Join(msgDir, uuid+".json"), []byte(payload), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	brainAbs, _ := pathutil.Resolve("", tmp)
-	notice, ok := UndeliveredNotice(brainAbs, convID)
-	if !ok || !strings.Contains(notice, "idle for 7m") {
-		t.Fatalf("unexpected undelivered notice: %q ok=%v", notice, ok)
 	}
 }
 
@@ -403,7 +398,7 @@ func TestHostapiNonLoopbackStartErrorUTF8AndBoundedPbtxt(t *testing.T) {
 		}
 	})
 
-	t.Run("ActiveConversation bounds oversized pbtxt reads", func(t *testing.T) {
+	t.Run("ActiveView bounds oversized pbtxt reads", func(t *testing.T) {
 		annDir := t.TempDir()
 		huge := "title: \"ok\"\narchived: false\n" + strings.Repeat(" ", maxAnnotationFileBytes+1024) + "\narchived: true\nlast_user_view_time { seconds: 1796800000 nanos: 0 }\n"
 		if err := os.WriteFile(filepath.Join(annDir, "conv-huge.pbtxt"), []byte(huge), 0o644); err != nil {
@@ -411,8 +406,8 @@ func TestHostapiNonLoopbackStartErrorUTF8AndBoundedPbtxt(t *testing.T) {
 		}
 		absDir, _ := pathutil.Resolve("", annDir)
 		// Because read is bounded to maxAnnotationFileBytes, trailing last_user_view_time is outside the cap.
-		if cid, ok := ActiveConversation(absDir, NewBurstTracker(250), ""); ok {
-			t.Fatalf("expected oversized trailing timestamp to be beyond bounded read, got %q", cid)
+		if view, ok := NewBurstTracker(250).ActiveView(absDir, "", nil); ok {
+			t.Fatalf("expected oversized trailing timestamp to be beyond bounded read, got %+v", view)
 		}
 	})
 

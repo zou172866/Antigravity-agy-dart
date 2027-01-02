@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,18 +174,10 @@ func (p *SseParser) processLine(line []byte, lineOverflow bool, out []string) []
 		}
 	}
 	if len(line) == 0 {
-		if p.eventDropped {
-			p.droppedEvents++
-		} else if p.overflow {
-			p.truncatedEvents++
-		}
 		if p.hasData && !p.eventDropped {
 			out = append(out, string(p.dataBuf))
 		}
-		p.dataBuf = nil
-		p.hasData = false
-		p.overflow = false
-		p.eventDropped = false
+		p.Flush()
 		return out
 	}
 	if !bytes.HasPrefix(line, []byte("data:")) {
@@ -227,7 +220,6 @@ func (p *SseParser) processLine(line []byte, lineOverflow bool, out []string) []
 // one dispatched.
 type SnapshotDeduplicator struct {
 	mu       sync.Mutex
-	hasLast  bool
 	lastJSON string
 }
 
@@ -240,18 +232,16 @@ func (d *SnapshotDeduplicator) ShouldDispatch(rawJSON string, force bool) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !force && d.hasLast && d.lastJSON == rawJSON {
+	if !force && d.lastJSON == rawJSON {
 		return false
 	}
 	d.lastJSON = rawJSON
-	d.hasLast = true
 	return true
 }
 
 // Reset forgets the last dispatched payload.
 func (d *SnapshotDeduplicator) Reset() {
 	d.mu.Lock()
-	d.hasLast = false
 	d.lastJSON = ""
 	d.mu.Unlock()
 }
@@ -460,13 +450,6 @@ func (c *NetClient) spawn(fn func()) bool {
 	return true
 }
 
-func (c *NetClient) removeEventAt(i int) {
-	copy(c.events[i:], c.events[i+1:])
-	last := len(c.events) - 1
-	c.events[last] = NetEvent{}
-	c.events = c.events[:last]
-}
-
 func (c *NetClient) pushEvent(ev NetEvent) {
 	if c.stopped.Load() {
 		return
@@ -484,16 +467,14 @@ func (c *NetClient) pushEvent(ev NetEvent) {
 			}
 		}
 		if postCount >= maxPendingPostResults && oldestPost >= 0 {
-			c.removeEventAt(oldestPost)
+			c.events = slices.Delete(c.events, oldestPost, oldestPost+1)
 		}
 	} else {
 		// Coalesce superseded snapshots/status events so modal UI loops cannot
 		// pile up 1 MiB payloads while waiting to drain.
-		for i := len(c.events) - 1; i >= 0; i-- {
-			if c.events[i].Kind == ev.Kind {
-				c.removeEventAt(i)
-			}
-		}
+		c.events = slices.DeleteFunc(c.events, func(e NetEvent) bool {
+			return e.Kind == ev.Kind
+		})
 	}
 	c.events = append(c.events, ev)
 	c.eventMu.Unlock()

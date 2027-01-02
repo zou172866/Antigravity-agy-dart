@@ -1,7 +1,9 @@
 package security
 
 import (
-	"agy-dart/internal/lazyre"
+	"fmt"
+	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"unicode"
@@ -9,865 +11,373 @@ import (
 	"unicode/utf8"
 )
 
-const MaxCustomRegexLength = 256
+const (
+	// MaxCustomRegexLength caps user-supplied regex patterns in bytes.
+	MaxCustomRegexLength = 256
 
-const maxNonDetChoiceBits = 12
+	maxASTDepth  = 32
+	maxRepeatMin = 100
+	maxRepeatMax = 200
+	maxProgInsts = 512
+)
 
-type regexQuantifier struct {
-	end              int
-	min              int
-	max              int
-	isRepeating      bool
-	isUnbounded      bool
-	isVariableRepeat bool
-	minZero          bool
-	invalid          bool
-}
-
-type charSet struct {
-	ascii         [4]uint32
-	nonASCIISpace bool
-	nonASCIIWild  bool
-	nonASCIICodes map[rune]struct{}
-}
-
-func csEmpty() charSet {
-	return charSet{}
-}
-
-func csClone(c charSet) charSet {
-	out := c
-	if c.nonASCIICodes != nil {
-		out.nonASCIICodes = make(map[rune]struct{}, len(c.nonASCIICodes))
-		for k := range c.nonASCIICodes {
-			out.nonASCIICodes[k] = struct{}{}
-		}
+// CompileUserRegex validates and compiles a user-supplied regex for Go's RE2 engine.
+// It enforces max length, rejects unsupported JS lookarounds and backreferences,
+// translates JS \cX and \u escapes, and blocks nested/ambiguous repetitions or
+// oversized compiled RE2 programs without false-positiving normal search patterns.
+func CompileUserRegex(pattern string, caseSensitive, multiline bool) (*regexp.Regexp, error) {
+	if pattern == "" || len(pattern) > MaxCustomRegexLength {
+		return nil, fmt.Errorf("Unsafe regex: empty or exceeds maximum length")
 	}
-	return out
+
+	translated, err := translateJSToRE2(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	flags := ""
+	if !caseSensitive {
+		flags += "i"
+	}
+	if multiline {
+		flags += "ms"
+	}
+	fullPattern := translated
+	if flags != "" {
+		fullPattern = "(?" + flags + ")" + translated
+	}
+
+	parsed, err := syntax.Parse(fullPattern, syntax.Perl)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex: %w", err)
+	}
+
+	// Validate AST structure and quantifier bounds before Simplify() expands {m,n}.
+	if err := validateAST(parsed, false, nil, 0); err != nil {
+		return nil, err
+	}
+
+	prog, err := syntax.Compile(parsed.Simplify())
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex: %w", err)
+	}
+	if len(prog.Inst) > maxProgInsts {
+		return nil, fmt.Errorf("Unsafe regex: compiled pattern exceeds complexity budget (%d instructions)", len(prog.Inst))
+	}
+
+	re, err := regexp.Compile(fullPattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex: %w", err)
+	}
+	return re, nil
 }
 
-func makeCsAll() charSet {
-	return charSet{
-		ascii:         [4]uint32{0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
-		nonASCIISpace: true,
-		nonASCIIWild:  true,
-	}
-}
+func translateJSToRE2(pattern string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(pattern))
+	inClass := false
 
-func (c *charSet) addBitRaw(code int) {
-	c.ascii[uint(code)>>5] |= 1 << (uint(code) & 31)
-}
-
-func (c *charSet) addNonASCIICode(r rune) {
-	if c.nonASCIIWild {
-		return
-	}
-	if c.nonASCIICodes == nil {
-		c.nonASCIICodes = make(map[rune]struct{})
-	}
-	c.nonASCIICodes[r] = struct{}{}
-	if len(c.nonASCIICodes) > 32 {
-		c.nonASCIIWild = true
-		c.nonASCIICodes = nil
-	}
-}
-
-func (c *charSet) addCode(code rune, ignoreCase, inUnicode bool) {
-	if code >= 0 && code < 128 {
-		c.addBitRaw(int(code))
-		if ignoreCase {
-			if code >= 'A' && code <= 'Z' {
-				c.addBitRaw(int(code + 32))
-			} else if code >= 'a' && code <= 'z' {
-				c.addBitRaw(int(code - 32))
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if ch == '\\' {
+			if i+1 >= len(pattern) {
+				b.WriteByte('\\')
+				continue
 			}
-			if inUnicode {
-				if code == 'S' || code == 's' {
-					c.addNonASCIICode(0x017f)
-				} else if code == 'K' || code == 'k' {
-					c.addNonASCIICode(0x212a)
+			nx := pattern[i+1]
+			if !inClass && nx == 'Q' {
+				if end := strings.Index(pattern[i+2:], `\E`); end >= 0 {
+					b.WriteString(pattern[i : i+4+end])
+					i += 3 + end
+					continue
 				}
-			}
-		}
-		return
-	}
-	if code >= 128 {
-		if unicode.IsSpace(code) {
-			c.nonASCIISpace = true
-			return
-		}
-		c.addNonASCIICode(code)
-		if ignoreCase {
-			hi := unicode.ToUpper(code)
-			if hi >= 128 {
-				c.addNonASCIICode(hi)
-			} else if inUnicode {
-				c.addBitRaw(int(hi))
-				if hi >= 'A' && hi <= 'Z' {
-					c.addBitRaw(int(hi + 32))
-				} else if hi >= 'a' && hi <= 'z' {
-					c.addBitRaw(int(hi - 32))
-				}
-			}
-			lo := unicode.ToLower(code)
-			if inUnicode {
-				if lo >= 128 {
-					c.addNonASCIICode(lo)
-				} else {
-					c.addBitRaw(int(lo))
-					if lo >= 'A' && lo <= 'Z' {
-						c.addBitRaw(int(lo + 32))
-					} else if lo >= 'a' && lo <= 'z' {
-						c.addBitRaw(int(lo - 32))
-					}
-				}
-			} else if lo >= 128 && unicode.ToUpper(lo) == hi {
-				c.addNonASCIICode(lo)
-			}
-		}
-	}
-}
-
-func csFromCode(code rune, ignoreCase, inUnicode bool) charSet {
-	var c charSet
-	c.addCode(code, ignoreCase, inUnicode)
-	return c
-}
-
-func (c charSet) hasNonASCII() bool {
-	return c.nonASCIISpace || c.nonASCIIWild || len(c.nonASCIICodes) > 0
-}
-
-func (c *charSet) unionInto(src charSet) {
-	c.ascii[0] |= src.ascii[0]
-	c.ascii[1] |= src.ascii[1]
-	c.ascii[2] |= src.ascii[2]
-	c.ascii[3] |= src.ascii[3]
-	if src.nonASCIISpace {
-		c.nonASCIISpace = true
-	}
-	if src.nonASCIIWild {
-		c.nonASCIIWild = true
-		c.nonASCIICodes = nil
-	} else if !c.nonASCIIWild && len(src.nonASCIICodes) > 0 {
-		for cp := range src.nonASCIICodes {
-			c.addNonASCIICode(cp)
-			if c.nonASCIIWild {
+				b.WriteString(pattern[i:])
 				break
 			}
+			if !inClass && (nx >= '1' && nx <= '9' || (nx == 'k' && i+2 < len(pattern) && pattern[i+2] == '<')) {
+				return "", fmt.Errorf("unsupported syntax (backreference) in RE2: %q", pattern)
+			}
+			if nx == 'c' {
+				if i+2 < len(pattern) {
+					ctrl := pattern[i+2]
+					if (ctrl >= 'A' && ctrl <= 'Z') || (ctrl >= 'a' && ctrl <= 'z') ||
+						(inClass && ((ctrl >= '0' && ctrl <= '9') || ctrl == '_')) {
+						fmt.Fprintf(&b, `\x%02x`, ctrl%32)
+						i += 2
+						continue
+					}
+				}
+				return "", fmt.Errorf("invalid regex: invalid control escape in %q", pattern)
+			}
+			if nx == 'u' {
+				n, err := writeUnicodeEscape(&b, pattern, i)
+				if err != nil {
+					return "", err
+				}
+				i += n - 1
+				continue
+			}
+			if inClass && nx == 'b' {
+				b.WriteString(`\x08`)
+				i++
+				continue
+			}
+			_, w := utf8.DecodeRuneInString(pattern[i+1:])
+			b.WriteString(pattern[i : i+1+w])
+			i += w
+			continue
 		}
+
+		if !inClass {
+			if ch == '[' {
+				inClass = true
+				b.WriteByte('[')
+				if i+1 < len(pattern) && pattern[i+1] == '^' {
+					b.WriteByte('^')
+					i++
+				}
+				if i+1 < len(pattern) && pattern[i+1] == ']' {
+					b.WriteByte(']')
+					i++
+				}
+				continue
+			}
+			if ch == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
+				if i+2 < len(pattern) && pattern[i+2] == ')' {
+					return "", fmt.Errorf("invalid regex: empty inline flag directive in %q", pattern)
+				}
+				if (i+2 < len(pattern) && (pattern[i+2] == '=' || pattern[i+2] == '!')) ||
+					(i+3 < len(pattern) && pattern[i+2] == '<' && (pattern[i+3] == '=' || pattern[i+3] == '!')) {
+					return "", fmt.Errorf("unsupported syntax (lookaround) in RE2: %q", pattern)
+				}
+			}
+		} else if ch == '[' && i+1 < len(pattern) && pattern[i+1] == ':' {
+			if closeIdx := strings.Index(pattern[i+2:], ":]"); closeIdx >= 0 {
+				b.WriteString(pattern[i : i+4+closeIdx])
+				i += 3 + closeIdx
+				continue
+			}
+		} else if ch == ']' {
+			inClass = false
+		}
+		b.WriteByte(ch)
 	}
+	return b.String(), nil
 }
 
-func csOverlaps(a, b charSet) bool {
-	if (a.ascii[0]&b.ascii[0]) != 0 ||
-		(a.ascii[1]&b.ascii[1]) != 0 ||
-		(a.ascii[2]&b.ascii[2]) != 0 ||
-		(a.ascii[3]&b.ascii[3]) != 0 ||
-		(a.nonASCIISpace && b.nonASCIISpace) ||
-		(a.nonASCIIWild && b.nonASCIIWild) {
-		return true
+func writeUnicodeEscape(b *strings.Builder, src string, pos int) (int, error) {
+	if pos+2 < len(src) && src[pos+2] == '{' {
+		closeRel := strings.IndexByte(src[pos+3:], '}')
+		if closeRel <= 0 {
+			return 0, fmt.Errorf("invalid regex: invalid unicode escape in %q", src)
+		}
+		cp, err := strconv.ParseUint(src[pos+3:pos+3+closeRel], 16, 32)
+		if err != nil || cp > unicode.MaxRune {
+			return 0, fmt.Errorf("invalid regex: invalid unicode escape in %q", src)
+		}
+		fmt.Fprintf(b, `\x{%x}`, cp)
+		return 4 + closeRel, nil
 	}
-	if a.nonASCIIWild && len(b.nonASCIICodes) > 0 {
-		return true
-	}
-	if b.nonASCIIWild && len(a.nonASCIICodes) > 0 {
-		return true
-	}
-	for cp := range a.nonASCIICodes {
-		if _, ok := b.nonASCIICodes[cp]; ok {
-			return true
+	if pos+5 < len(src) {
+		if hi, err := strconv.ParseUint(src[pos+2:pos+6], 16, 16); err == nil {
+			if hi >= 0xd800 && hi <= 0xdbff && pos+11 < len(src) && src[pos+6] == '\\' && src[pos+7] == 'u' {
+				if lo, err := strconv.ParseUint(src[pos+8:pos+12], 16, 16); err == nil && lo >= 0xdc00 && lo <= 0xdfff {
+					fmt.Fprintf(b, `\x{%x}`, utf16.DecodeRune(rune(hi), rune(lo)))
+					return 12, nil
+				}
+			}
+			fmt.Fprintf(b, `\x{%04x}`, hi)
+			return 6, nil
 		}
 	}
-	return false
+	return 0, fmt.Errorf("invalid regex: invalid unicode escape in %q", src)
 }
 
-func csEquals(a, b charSet) bool {
-	if a.ascii != b.ascii || a.nonASCIISpace != b.nonASCIISpace || a.nonASCIIWild != b.nonASCIIWild {
-		return false
+func validateAST(re *syntax.Regexp, inRepeat bool, loopFollow []rune, depth int) error {
+	if depth > maxASTDepth {
+		return fmt.Errorf("Unsafe regex: nesting exceeds maximum depth")
 	}
-	if len(a.nonASCIICodes) != len(b.nonASCIICodes) {
-		return false
-	}
-	for cp := range a.nonASCIICodes {
-		if _, ok := b.nonASCIICodes[cp]; !ok {
-			return false
+	switch re.Op {
+	case syntax.OpRepeat:
+		if re.Min > maxRepeatMin || (re.Max >= 0 && re.Max > maxRepeatMax) {
+			return fmt.Errorf("Unsafe regex: excessive quantifier bounds")
 		}
-	}
-	return true
-}
-
-func (c charSet) isEmpty() bool {
-	return (c.ascii[0]|c.ascii[1]|c.ascii[2]|c.ascii[3]) == 0 &&
-		!c.nonASCIISpace && !c.nonASCIIWild && len(c.nonASCIICodes) == 0
-}
-
-func buildRangeCs(ranges [][2]rune, nonASCIISpace, nonASCIIWild bool) charSet {
-	var c charSet
-	for _, r := range ranges {
-		for code := r[0]; code <= r[1]; code++ {
-			c.addCode(code, true, false)
-		}
-	}
-	c.nonASCIISpace = nonASCIISpace
-	c.nonASCIIWild = nonASCIIWild
-	if nonASCIIWild {
-		c.nonASCIICodes = nil
-	}
-	return c
-}
-
-func invertCs(c charSet, nonASCIISpace, nonASCIIWild bool) charSet {
-	return charSet{
-		ascii:         [4]uint32{^c.ascii[0], ^c.ascii[1], ^c.ascii[2], ^c.ascii[3]},
-		nonASCIISpace: nonASCIISpace,
-		nonASCIIWild:  nonASCIIWild,
-	}
-}
-
-var (
-	csDigit    = buildRangeCs([][2]rune{{'0', '9'}}, false, false)
-	csNonDigit = invertCs(csDigit, true, true)
-	csWord     = buildRangeCs([][2]rune{{'0', '9'}, {'A', 'Z'}, {'_', '_'}, {'a', 'z'}}, false, false)
-	csWordIU   = func() charSet {
-		c := csClone(csWord)
-		c.addNonASCIICode(0x017f)
-		c.addNonASCIICode(0x212a)
-		return c
-	}()
-	csNonWord  = invertCs(csWord, true, true)
-	csSpace    = buildRangeCs([][2]rune{{9, 13}, {32, 32}}, true, false)
-	csNonSpace = invertCs(csSpace, false, true)
-	csAll      = makeCsAll()
-	csDot      = func() charSet {
-		c := makeCsAll()
-		c.ascii[0] &^= (1 << 10) | (1 << 13)
-		return c
-	}()
-)
-
-var (
-	braceQuantRE   = lazyre.New(`^\{(\d+)(?:,(\d*))?\}`)
-	uBraceRE       = lazyre.New(`^\{([0-9a-fA-F]+)\}`)
-	uPropRE        = lazyre.New(`^\{([A-Za-z0-9_=]+)\}`)
-	modGroupRE     = lazyre.New(`^([ims]*)(?:-([ims]*))?:`)
-	modDirectiveRE = lazyre.New(`^([ims]*)(?:-([ims]*))?\)`)
-)
-
-func readQuantifier(src string, pos int) *regexQuantifier {
-	if pos >= len(src) {
-		return nil
-	}
-	ch := src[pos]
-	if ch == '+' || ch == '*' {
-		lazy := 0
-		if pos+1 < len(src) && src[pos+1] == '?' {
-			lazy = 1
-		}
-		return &regexQuantifier{
-			end:              pos + 1 + lazy,
-			isRepeating:      true,
-			isUnbounded:      true,
-			isVariableRepeat: true,
-			minZero:          ch == '*',
-		}
-	}
-	if ch == '?' {
-		lazy := 0
-		if pos+1 < len(src) && src[pos+1] == '?' {
-			lazy = 1
-		}
-		return &regexQuantifier{
-			end:     pos + 1 + lazy,
-			minZero: true,
-		}
-	}
-	if ch == '{' {
-		m := braceQuantRE.FindStringSubmatch(src[pos:])
-		if m == nil {
+		if re.Max == 0 {
 			return nil
 		}
-		minVal, err := strconv.Atoi(m[1])
-		if err != nil {
-			return &regexQuantifier{invalid: true}
-		}
-		hasComma := strings.Contains(m[0], ",")
-		isUnbounded := false
-		maxVal := minVal
-		if m[2] != "" {
-			maxVal, err = strconv.Atoi(m[2])
-			if err != nil {
-				return &regexQuantifier{invalid: true}
+		if re.Max == 1 {
+			if re.Min == 0 && inRepeat && rangesOverlap(firstRanges(re.Sub[0]), loopFollow) {
+				return fmt.Errorf("Unsafe regex: ambiguous optional inside repetition")
 			}
-		} else if hasComma {
-			isUnbounded = true
-			maxVal = 1<<30 - 1
+			return validateAST(re.Sub[0], inRepeat, loopFollow, depth+1)
 		}
-		if minVal > 100 || (!isUnbounded && (maxVal > 200 || maxVal < minVal)) {
-			return &regexQuantifier{invalid: true}
+		fallthrough
+	case syntax.OpStar, syntax.OpPlus:
+		if inRepeat {
+			return fmt.Errorf("Unsafe regex: nested quantifier")
 		}
-		nextPos := pos + len(m[0])
-		lazy := 0
-		if nextPos < len(src) && src[nextPos] == '?' {
-			lazy = 1
+		if canMatchEmpty(re.Sub[0]) {
+			return fmt.Errorf("Unsafe regex: quantified nullable subexpression")
 		}
-		return &regexQuantifier{
-			end:              nextPos + lazy,
-			min:              minVal,
-			max:              maxVal,
-			isRepeating:      isUnbounded || maxVal > 1,
-			isUnbounded:      isUnbounded,
-			isVariableRepeat: isUnbounded || (maxVal > 1 && maxVal > minVal),
-			minZero:          minVal == 0,
+		return validateAST(re.Sub[0], true, firstRanges(re.Sub[0]), depth+1)
+	case syntax.OpQuest:
+		if inRepeat && rangesOverlap(firstRanges(re.Sub[0]), loopFollow) {
+			return fmt.Errorf("Unsafe regex: ambiguous optional inside repetition")
+		}
+		return validateAST(re.Sub[0], inRepeat, loopFollow, depth+1)
+	case syntax.OpCapture:
+		return validateAST(re.Sub[0], inRepeat, loopFollow, depth+1)
+	case syntax.OpConcat:
+		follow := loopFollow
+		for i := len(re.Sub) - 1; i >= 0; i-- {
+			sub := re.Sub[i]
+			if err := validateAST(sub, inRepeat, follow, depth+1); err != nil {
+				return err
+			}
+			if inRepeat {
+				fr := firstRanges(sub)
+				if canMatchEmpty(sub) {
+					follow = unionRanges(fr, follow)
+				} else {
+					follow = fr
+				}
+			}
+		}
+	case syntax.OpAlternate:
+		if inRepeat {
+			var seen []rune
+			hasEmpty := false
+			for _, sub := range re.Sub {
+				hasEmpty = hasEmpty || canMatchEmpty(sub)
+				fr := firstRanges(sub)
+				if rangesOverlap(seen, fr) {
+					return fmt.Errorf("Unsafe regex: ambiguous alternation inside repetition")
+				}
+				seen = unionRanges(seen, fr)
+			}
+			if hasEmpty && rangesOverlap(seen, loopFollow) {
+				return fmt.Errorf("Unsafe regex: ambiguous optional alternation inside repetition")
+			}
+		}
+		for _, sub := range re.Sub {
+			if err := validateAST(sub, inRepeat, loopFollow, depth+1); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-type parsedEscape struct {
-	end            int
-	isChar         bool
-	isZeroWidth    bool
-	code           rune
-	cs             charSet
-	coversSpace    bool
-	coversNonSpace bool
-	approx         bool
-}
-
-func isHexDigit(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
-func parseEscape(src string, pos int, inClass, ignoreCase, inUnicode, inUnicodeSets bool) (parsedEscape, bool) {
-	if pos+1 >= len(src) {
-		return parsedEscape{}, false
-	}
-	c := src[pos+1]
-	if !inClass && ((c >= '1' && c <= '9') || (c == 'k' && pos+2 < len(src) && src[pos+2] == '<')) {
-		return parsedEscape{}, false
-	}
-	if inUnicodeSets && inClass && c == 'q' {
-		return parsedEscape{}, false
-	}
-	if !inClass && (c == 'b' || c == 'B') {
-		return parsedEscape{end: pos + 2, isZeroWidth: true}, true
-	}
-	switch c {
-	case 'd':
-		return parsedEscape{end: pos + 2, cs: csDigit}, true
-	case 'D':
-		return parsedEscape{end: pos + 2, cs: csNonDigit, coversSpace: true, coversNonSpace: true}, true
-	case 'w':
-		cs := csWord
-		if ignoreCase && inUnicode {
-			cs = csWordIU
-		}
-		return parsedEscape{end: pos + 2, cs: cs}, true
-	case 'W':
-		return parsedEscape{end: pos + 2, cs: csNonWord, coversSpace: true, coversNonSpace: true}, true
-	case 's':
-		return parsedEscape{end: pos + 2, cs: csSpace, coversSpace: true}, true
-	case 'S':
-		return parsedEscape{end: pos + 2, cs: csNonSpace, coversNonSpace: true}, true
-	case 'n':
-		return parsedEscape{end: pos + 2, isChar: true, code: 10, cs: csFromCode(10, ignoreCase, inUnicode)}, true
-	case 'r':
-		return parsedEscape{end: pos + 2, isChar: true, code: 13, cs: csFromCode(13, ignoreCase, inUnicode)}, true
-	case 't':
-		return parsedEscape{end: pos + 2, isChar: true, code: 9, cs: csFromCode(9, ignoreCase, inUnicode)}, true
-	case 'f':
-		return parsedEscape{end: pos + 2, isChar: true, code: 12, cs: csFromCode(12, ignoreCase, inUnicode)}, true
-	case 'v':
-		return parsedEscape{end: pos + 2, isChar: true, code: 11, cs: csFromCode(11, ignoreCase, inUnicode)}, true
-	case 'b':
-		if inClass {
-			return parsedEscape{end: pos + 2, isChar: true, code: 8, cs: csFromCode(8, ignoreCase, inUnicode)}, true
-		}
-	}
-
-	if c == 'x' && pos+3 < len(src) && isHexDigit(src[pos+2]) && isHexDigit(src[pos+3]) {
-		v, _ := strconv.ParseInt(src[pos+2:pos+4], 16, 32)
-		code := rune(v)
-		return parsedEscape{end: pos + 4, isChar: true, code: code, cs: csFromCode(code, ignoreCase, inUnicode)}, true
-	}
-	if inUnicode && c == 'u' && pos+2 < len(src) && src[pos+2] == '{' {
-		m := uBraceRE.FindStringSubmatch(src[pos+2:])
-		if m == nil {
-			return parsedEscape{}, false
-		}
-		v, err := strconv.ParseInt(m[1], 16, 32)
-		if err != nil || v < 0 || v > 0x10ffff {
-			return parsedEscape{}, false
-		}
-		code := rune(v)
-		return parsedEscape{end: pos + 2 + len(m[0]), isChar: true, code: code, cs: csFromCode(code, ignoreCase, inUnicode)}, true
-	}
-	if c == 'u' && pos+5 < len(src) && isHexDigit(src[pos+2]) && isHexDigit(src[pos+3]) && isHexDigit(src[pos+4]) && isHexDigit(src[pos+5]) {
-		v, _ := strconv.ParseInt(src[pos+2:pos+6], 16, 32)
-		code := rune(v)
-		end := pos + 6
-		if inUnicode && code >= 0xd800 && code <= 0xdbff && pos+11 < len(src) &&
-			src[pos+6] == '\\' && src[pos+7] == 'u' &&
-			isHexDigit(src[pos+8]) && isHexDigit(src[pos+9]) && isHexDigit(src[pos+10]) && isHexDigit(src[pos+11]) {
-			lo, _ := strconv.ParseInt(src[pos+8:pos+12], 16, 32)
-			if lo >= 0xdc00 && lo <= 0xdfff {
-				code = utf16.DecodeRune(code, rune(lo))
-				end = pos + 12
+func canMatchEmpty(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary,
+		syntax.OpStar, syntax.OpQuest:
+		return true
+	case syntax.OpRepeat:
+		return re.Min == 0 || canMatchEmpty(re.Sub[0])
+	case syntax.OpPlus, syntax.OpCapture:
+		return canMatchEmpty(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if !canMatchEmpty(sub) {
+				return false
 			}
 		}
-		return parsedEscape{end: end, isChar: true, code: code, cs: csFromCode(code, ignoreCase, inUnicode)}, true
-	}
-	if inUnicode && c == 'u' {
-		return parsedEscape{}, false
-	}
-	if inUnicode && (c == 'p' || c == 'P') {
-		m := uPropRE.FindStringSubmatch(src[pos+2:])
-		if m == nil {
-			return parsedEscape{}, false
-		}
-		return parsedEscape{end: pos + 2 + len(m[0]), cs: csAll, approx: true}, true
-	}
-	if c == 'c' {
-		if pos+2 < len(src) {
-			nx := src[pos+2]
-			okASCII := (nx >= 'A' && nx <= 'Z') || (nx >= 'a' && nx <= 'z') || (inClass && ((nx >= '0' && nx <= '9') || nx == '_'))
-			if okASCII {
-				code := rune(nx % 32)
-				return parsedEscape{end: pos + 3, isChar: true, code: code, cs: csFromCode(code, ignoreCase, inUnicode)}, true
+		return true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			if canMatchEmpty(sub) {
+				return true
 			}
 		}
-		return parsedEscape{}, false
+	case syntax.OpLiteral:
+		return len(re.Rune) == 0
 	}
-	if c == '0' || (inClass && c >= '1' && c <= '7') {
-		val := int(c - '0')
-		end := pos + 2
-		for end < len(src) && end < pos+4 && src[end] >= '0' && src[end] <= '7' {
-			nextVal := val*8 + int(src[end]-'0')
-			if nextVal > 255 {
+	return false
+}
+
+func firstRanges(re *syntax.Regexp) []rune {
+	switch re.Op {
+	case syntax.OpLiteral:
+		if len(re.Rune) == 0 {
+			return nil
+		}
+		r := re.Rune[0]
+		out := []rune{r, r}
+		if re.Flags&syntax.FoldCase != 0 {
+			for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+				out = unionRanges(out, []rune{f, f})
+			}
+		}
+		return out
+	case syntax.OpCharClass:
+		return re.Rune
+	case syntax.OpAnyChar:
+		return []rune{0, unicode.MaxRune}
+	case syntax.OpAnyCharNotNL:
+		return []rune{0, '\n' - 1, '\n' + 1, unicode.MaxRune}
+	case syntax.OpCapture, syntax.OpStar, syntax.OpPlus, syntax.OpQuest:
+		return firstRanges(re.Sub[0])
+	case syntax.OpRepeat:
+		if re.Max == 0 {
+			return nil
+		}
+		return firstRanges(re.Sub[0])
+	case syntax.OpConcat:
+		var out []rune
+		for _, sub := range re.Sub {
+			out = unionRanges(out, firstRanges(sub))
+			if !canMatchEmpty(sub) {
 				break
 			}
-			val = nextVal
-			end++
 		}
-		code := rune(val)
-		return parsedEscape{end: end, isChar: true, code: code, cs: csFromCode(code, ignoreCase, inUnicode)}, true
+		return out
+	case syntax.OpAlternate:
+		var out []rune
+		for _, sub := range re.Sub {
+			out = unionRanges(out, firstRanges(sub))
+		}
+		return out
 	}
-	code := rune(c)
-	return parsedEscape{end: pos + 2, isChar: true, code: code, cs: csFromCode(code, ignoreCase, inUnicode)}, true
+	return nil
 }
 
-func parseCharClass(src string, startPos int, ignoreCase, inUnicode, inUnicodeSets bool) (int, charSet, bool) {
-	p := startPos + 1
-	if p >= len(src) {
-		return 0, charSet{}, false
-	}
-	negated := false
-	if src[p] == '^' {
-		negated = true
-		p++
-	}
-	var cs charSet
-	coversSpace := false
-	coversNonSpace := false
-	hasApprox := false
-
-	readItem := func(idx int) (parsedEscape, bool) {
-		if src[idx] == '\\' {
-			return parseEscape(src, idx, true, ignoreCase, inUnicode, inUnicodeSets)
-		}
-		r, w := utf8.DecodeRuneInString(src[idx:])
-		return parsedEscape{end: idx + w, isChar: true, code: r, cs: csFromCode(r, ignoreCase, inUnicode)}, true
-	}
-
-	merge := func(item parsedEscape) {
-		cs.unionInto(item.cs)
-		if item.coversSpace {
-			coversSpace = true
-		}
-		if item.coversNonSpace {
-			coversNonSpace = true
-		}
-		if item.approx {
-			hasApprox = true
+func rangesOverlap(a, b []rune) bool {
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		if a[i+1] < b[j] {
+			i += 2
+		} else if b[j+1] < a[i] {
+			j += 2
+		} else {
+			return true
 		}
 	}
-
-	for p < len(src) && src[p] != ']' {
-		if inUnicodeSets && (src[p] == '[' || (p+1 < len(src) && ((src[p] == '&' && src[p+1] == '&') || (src[p] == '-' && src[p+1] == '-')))) {
-			return 0, charSet{}, false
-		}
-		first, ok := readItem(p)
-		if !ok {
-			return 0, charSet{}, false
-		}
-		p = first.end
-		if first.isChar && p < len(src) && src[p] == '-' && p+1 < len(src) && src[p+1] != ']' {
-			if inUnicodeSets && src[p+1] == '-' {
-				return 0, charSet{}, false
-			}
-			second, ok := readItem(p + 1)
-			if !ok {
-				return 0, charSet{}, false
-			}
-			if second.isChar {
-				if second.code < first.code {
-					return 0, charSet{}, false
-				}
-				asciiEnd := second.code
-				if asciiEnd > 127 {
-					asciiEnd = 127
-				}
-				for code := first.code; code <= asciiEnd; code++ {
-					cs.addCode(code, ignoreCase, inUnicode)
-				}
-				if second.code >= 128 {
-					cs.nonASCIISpace = true
-					cs.nonASCIIWild = true
-					cs.nonASCIICodes = nil
-					if ignoreCase && inUnicode {
-						if first.code <= 0x017f && second.code >= 0x017f {
-							cs.addCode(0x017f, true, true)
-						}
-						if first.code <= 0x212a && second.code >= 0x212a {
-							cs.addCode(0x212a, true, true)
-						}
-					}
-				}
-				p = second.end
-				continue
-			}
-			merge(first)
-			cs.addCode('-', ignoreCase, inUnicode)
-			merge(second)
-			p = second.end
-			continue
-		}
-		merge(first)
-	}
-
-	if p >= len(src) || src[p] != ']' {
-		return 0, charSet{}, false
-	}
-	if negated {
-		if hasApprox {
-			return p + 1, csAll, true
-		}
-		return p + 1, invertCs(cs, !coversSpace, !coversNonSpace), true
-	}
-	return p + 1, cs, true
+	return false
 }
 
-type prevEntry struct {
-	cs   charSet
-	seps []charSet
-}
-
-func clonePrevEntry(e prevEntry) prevEntry {
-	var seps []charSet
-	if len(e.seps) > 0 {
-		seps = make([]charSet, len(e.seps))
-		copy(seps, e.seps)
-	}
-	return prevEntry{cs: csClone(e.cs), seps: seps}
-}
-
-func sepsEqual(a, b []charSet) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !csEquals(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func addPrevEntry(list *[]prevEntry, entry prevEntry) {
-	if entry.cs.isEmpty() {
-		return
-	}
-	l := *list
-	if len(l) == 1 && csEquals(l[0].cs, csAll) && len(l[0].seps) == 0 {
-		return
-	}
-	if (csEquals(entry.cs, csAll) && len(entry.seps) == 0) || len(l) >= 16 {
-		*list = []prevEntry{{cs: csAll}}
-		return
-	}
-	for idx := range l {
-		if !csEquals(l[idx].cs, entry.cs) {
-			continue
-		}
-		if len(l[idx].seps) == 0 {
-			return
-		}
-		if len(entry.seps) == 0 {
-			l[idx] = prevEntry{cs: entry.cs}
-			return
-		}
-		if sepsEqual(l[idx].seps, entry.seps) {
-			return
-		}
-	}
-	*list = append(l, clonePrevEntry(entry))
-}
-
-func clonePrevList(list []prevEntry) []prevEntry {
-	if len(list) == 0 {
-		return nil
-	}
-	out := make([]prevEntry, len(list))
-	for i, e := range list {
-		out[i] = clonePrevEntry(e)
-	}
-	return out
-}
-
-func unionPrevLists(a, b []prevEntry) []prevEntry {
+func unionRanges(a, b []rune) []rune {
 	if len(a) == 0 {
-		return clonePrevList(b)
+		return b
 	}
 	if len(b) == 0 {
-		return clonePrevList(a)
+		return a
 	}
-	out := clonePrevList(a)
-	for _, it := range b {
-		addPrevEntry(&out, it)
-	}
-	return out
-}
-
-func entryConflictsWithCs(e prevEntry, cs charSet) bool {
-	if !csOverlaps(e.cs, cs) {
-		return false
-	}
-	for _, sep := range e.seps {
-		if !csOverlaps(sep, cs) {
-			return false
-		}
-	}
-	return true
-}
-
-func prevOverlapsCs(list []prevEntry, cs charSet) bool {
-	if len(list) == 0 || cs.isEmpty() {
-		return false
-	}
-	for _, p := range list {
-		if entryConflictsWithCs(p, cs) {
-			return true
-		}
-	}
-	return false
-}
-
-func rawPrevOverlapsCs(list []prevEntry, cs charSet) bool {
-	if len(list) == 0 || cs.isEmpty() {
-		return false
-	}
-	for _, p := range list {
-		if csOverlaps(p.cs, cs) {
-			return true
-		}
-	}
-	return false
-}
-
-func retainOverlappingPrev(list []prevEntry, cs charSet) []prevEntry {
-	if len(list) == 0 || cs.isEmpty() {
-		return nil
-	}
-	var kept []prevEntry
-	for _, p := range list {
-		if csOverlaps(p.cs, cs) {
-			addPrevEntry(&kept, p)
-		}
-	}
-	return kept
-}
-
-func filterOverlappingPrev(list []prevEntry, cs charSet) []prevEntry {
-	if len(list) == 0 || cs.isEmpty() {
-		return nil
-	}
-	var kept []prevEntry
-	for _, p := range list {
-		if csOverlaps(p.cs, cs) {
-			var nextSeps []charSet
-			if len(p.seps) > 0 {
-				nextSeps = append(nextSeps, p.seps...)
-			}
-			if len(nextSeps) < 4 {
-				has := false
-				for _, s := range nextSeps {
-					if csEquals(s, cs) {
-						has = true
-						break
-					}
-				}
-				if !has {
-					nextSeps = append(nextSeps, cs)
-				}
-			}
-			addPrevEntry(&kept, prevEntry{cs: p.cs, seps: nextSeps})
-		}
-	}
-	return kept
-}
-
-func foldAltBranch(raw string, ignoreCase, inUnicode bool) string {
-	if !ignoreCase {
-		return raw
-	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
-		if !inUnicode {
-			hi := unicode.ToUpper(r)
-			if !(r >= 128 && hi < 128) {
-				b.WriteRune(hi)
-			} else {
-				b.WriteRune(r)
-			}
-			continue
-		}
-		switch r {
-		case 0x017f:
-			b.WriteRune('s')
-		case 0x212a:
-			b.WriteRune('k')
-		default:
-			b.WriteRune(unicode.ToLower(unicode.ToUpper(r)))
-		}
-	}
-	return b.String()
-}
-
-func hasAmbiguousAlternation(branches []string, ignoreCase, inUnicode bool) bool {
-	if len(branches) < 2 {
-		return false
-	}
-	seen := make([]string, 0, len(branches))
-	seenSet := make(map[string]bool, len(branches))
-	seenFirst := make([]charSet, 0, len(branches))
-
-	for _, raw := range branches {
-		if raw == "" {
-			return true
-		}
-		if strings.ContainsAny(raw, `.[\\+*?{(^$`) {
-			return true
-		}
-		b := foldAltBranch(raw, ignoreCase, inUnicode)
-		if seenSet[b] {
-			return true
-		}
-		for _, prev := range seen {
-			if strings.HasPrefix(prev, b) || strings.HasPrefix(b, prev) {
-				return true
-			}
-		}
-		firstCode, _ := utf8.DecodeRuneInString(raw)
-		firstCs := csFromCode(firstCode, ignoreCase, inUnicode)
-		for _, prevCs := range seenFirst {
-			if csOverlaps(prevCs, firstCs) {
-				return true
-			}
-		}
-		seenSet[b] = true
-		seen = append(seen, b)
-		seenFirst = append(seenFirst, firstCs)
-	}
-	return false
-}
-
-type preOptEntry struct {
-	cs         charSet
-	bits       int
-	unanchored bool
-	upgraded   bool
-}
-
-func clonePreOpt(list []preOptEntry) []preOptEntry {
-	if len(list) == 0 {
-		return nil
-	}
-	out := make([]preOptEntry, len(list))
-	for i, e := range list {
-		out[i] = preOptEntry{cs: csClone(e.cs), bits: e.bits, unanchored: e.unanchored, upgraded: e.upgraded}
-	}
-	return out
-}
-
-func mergePreOptionalInto(target *[]preOptEntry, src []preOptEntry) {
-	for _, item := range src {
-		dup := false
-		for _, t := range *target {
-			if t.bits == item.bits && t.unanchored == item.unanchored && csEquals(t.cs, item.cs) {
-				dup = true
-				break
-			}
-		}
-		if dup {
-			continue
-		}
-		if len(*target) >= 16 {
-			last := &(*target)[len(*target)-1]
-			last.cs.unionInto(item.cs)
-			last.bits += item.bits
-			if last.bits > maxNonDetChoiceBits {
-				last.bits = maxNonDetChoiceBits
-			}
-			last.unanchored = last.unanchored || item.unanchored
-			last.upgraded = false
+	out := make([]rune, 0, len(a)+len(b))
+	var lo, hi rune
+	for i, j := 0, 0; i < len(a) || j < len(b); {
+		if j >= len(b) || (i < len(a) && a[i] <= b[j]) {
+			lo, hi, i = a[i], a[i+1], i+2
 		} else {
-			*target = append(*target, preOptEntry{cs: csClone(item.cs), bits: item.bits, unanchored: item.unanchored})
+			lo, hi, j = b[j], b[j+1], j+2
+		}
+		if n := len(out); n > 0 && lo <= out[n-1]+1 {
+			if hi > out[n-1] {
+				out[n-1] = hi
+			}
+		} else {
+			out = append(out, lo, hi)
 		}
 	}
-}
-
-type regexFrame struct {
-	isLookaround                  bool
-	inMultiline                   bool
-	inDotAll                      bool
-	inIgnoreCase                  bool
-	inUnicode                     bool
-	incomingAnchoredStart         bool
-	curAnchoredStart              bool
-	allBranchesAnchored           bool
-	lookaroundVarPrevs            []prevEntry
-	incomingPrev                  []prevEntry
-	curPrev                       []prevEntry
-	curEmpty                      bool
-	branchEndPrevs                [][]prevEntry
-	canMatchEmpty                 bool
-	allChars                      charSet
-	startCs                       charSet
-	hasAtoms                      bool
-	hasQuantifier                 bool
-	hasOptionalQuantifier         bool
-	hasNestedGroup                bool
-	usedSpaceWildcard             bool
-	hasAlternation                bool
-	hasAmbiguousAlt               bool
-	branches                      []string
-	curBranch                     string
-	incomingNonDetBits            int
-	branchMaxNonDetBits           int
-	incomingUnanchoredCharged     bool
-	branchAnyUnanchoredCharged    bool
-	incomingAnchoredOverlap       bool
-	branchAnyAnchoredOverlap      bool
-	incomingBarrierBypass         int
-	branchMaxBarrierBypass        int
-	incomingSpaceWildcard         bool
-	branchAnySpaceWildcard        bool
-	incomingPreOptionalChoices    []preOptEntry
-	branchMergedPreOptionalChoice []preOptEntry
-}
-
-func IsSafeRegex(pattern string) (bool, string) {
-	return IsSafeRegexWithFlags(pattern, "i")
+	return out
 }

@@ -45,6 +45,13 @@ type Q struct {
 	path                    string
 	diag                    *diag.Log
 	readWorkspace, readReal string
+	isV157                  bool
+}
+
+// IsSchema157 reports whether this query handle targets a schema v157 database
+// (external-content FTS5 backed by chunk_meta).
+func (q Q) IsSchema157() bool {
+	return q.isV157
 }
 
 // ForSessionReads scopes recovery (including the brief's independent reads)
@@ -84,6 +91,15 @@ func (db *DB) DBPath() string {
 		return ""
 	}
 	return db.path
+}
+
+// IsSchema157 reports whether the database uses schema v157
+// (external-content FTS5 backed by chunk_meta).
+func (db *DB) IsSchema157() bool {
+	if db == nil {
+		return false
+	}
+	return db.isV157
 }
 
 func (db *DB) SetDiag(l *diag.Log) {
@@ -157,9 +173,10 @@ func (db *DB) runImmediateOnce(ctx context.Context, fn func(*Tx) error) error {
 
 	tx := &Tx{
 		Q: Q{
-			qe:   connQE{ctx: ctx, conn: conn},
-			path: db.path,
-			diag: db.diag,
+			qe:     connQE{ctx: ctx, conn: conn},
+			path:   db.path,
+			diag:   db.diag,
+			isV157: db.isV157,
 		},
 	}
 

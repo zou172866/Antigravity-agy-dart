@@ -62,7 +62,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          unformatted=$(gofmt -l cmd internal embed.go embed_test.go .agents/skills)
+          unformatted=$(gofmt -l cmd internal conformance embed.go embed_test.go .agents/skills)
           if [ -n "$unformatted" ]; then
             echo "Unformatted Go files:" >&2
             echo "$unformatted" >&2
@@ -82,14 +82,33 @@ jobs:
       - name: Run Go tests with race detector (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: go test -race -count=1 ./...
+        run: |
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tmp_bin="$tmp_dir/agy-dart"
+          CGO_ENABLED=0 go build -o "$tmp_bin" ./cmd/agy-dart
+          AGY_DART_BIN="$tmp_bin" AGY_DART_REQUIRE_P0=1 go test -race -count=1 ./...
 
       - name: Run Go tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:CGO_ENABLED = '0'
-          go test -count=1 ./...
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-dart-ci-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+          $tmpBin = Join-Path $tmpDir "agy-dart.exe"
+          try {
+            go build -o $tmpBin ./cmd/agy-dart
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:AGY_DART_BIN = $tmpBin
+            $env:AGY_DART_REQUIRE_P0 = '1'
+            go test -count=1 ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:AGY_DART_BIN -ErrorAction SilentlyContinue
+            Remove-Item Env:AGY_DART_REQUIRE_P0 -ErrorAction SilentlyContinue
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Run verify-agy-dart desktope2e checks
         shell: bash

@@ -188,31 +188,15 @@ func (d Deps) callExecute(ctx context.Context, c mcp.Call) mcp.Reply {
 		label = fmt.Sprintf("%s script (%dms)", lang.String(), elapsedMs)
 	}
 
-	var sourceID string
-	var deduplicated bool
-	if dbErr == nil && db != nil && fullBytes > 0 {
-		_ = db.Update(ctx, func(tx *store.Tx) error {
-			ref, iErr := tx.IndexContent(store.IndexInput{
-				SessionID: sessionID,
-				Worktree:  string(cr.Logical()),
-				Agent:     "antigravity",
-				Kind:      "execution",
-				Label:     label,
-				Content:   fullOutput,
-				Dedup:     !anon,
-			})
-			if iErr == nil {
-				sourceID = ref.SourceID
-				deduplicated = ref.Deduplicated
-			}
-			return iErr
-		})
-		if execSnap != nil && sourceID != "" {
-			execSnap.Discard()
-		}
-	} else if execSnap != nil {
-		execSnap.Discard()
-	}
+	ref := indexExecutionOutput(ctx, db, dbErr, execSnap, store.IndexInput{
+		SessionID: sessionID,
+		Worktree:  string(cr.Logical()),
+		Agent:     "antigravity",
+		Kind:      "execution",
+		Label:     label,
+		Content:   fullOutput,
+		Dedup:     !anon,
+	})
 
 	const previewCap = min(execPreviewBytes*2, maxInlinePreview)
 
@@ -223,7 +207,7 @@ func (d Deps) callExecute(ctx context.Context, c mcp.Call) mcp.Reply {
 	if truncated && !out.Truncated && filters.IsJSONLike(previewOutput) {
 		if crushed, ok := filters.CrushJSONWithOptions(previewOutput, filters.CrushOptions{
 			MaxBytes:        min(previewCap, 6200),
-			SourceID:        sourceID,
+			SourceID:        ref.SourceID,
 			EmittedRawBytes: emittedRawBytes,
 		}); ok {
 			returnedText = crushed.Text
@@ -235,8 +219,8 @@ func (d Deps) callExecute(ctx context.Context, c mcp.Call) mcp.Reply {
 	}
 
 	if (truncated || out.Truncated) && !crushedJSON {
-		if sourceID != "" {
-			returnedText += fmt.Sprintf("\n\n... [truncated to protect context window; full output indexed into %s. Use ctx_search(queries: [...], sourceId: %q) to query it]", sourceID, sourceID)
+		if ref.SourceID != "" {
+			returnedText += fmt.Sprintf("\n\n... [truncated to protect context window; full output indexed into %s. Use ctx_search(queries: [...], sourceId: %q) to query it]", ref.SourceID, ref.SourceID)
 		} else {
 			returnedText += "\n\n... [truncated to protect context window]"
 		}
@@ -257,8 +241,8 @@ func (d Deps) callExecute(ctx context.Context, c mcp.Call) mcp.Reply {
 		stablejson.Field{Key: "elapsedMs", Value: elapsedMs},
 		stablejson.Field{Key: "language", Value: lang.String()},
 		stablejson.Field{Key: "intent", Value: nullableStr(wireIntent)},
-		stablejson.Field{Key: "sourceId", Value: nullableStr(sourceID)},
-		stablejson.Field{Key: "deduplicated", Value: deduplicated},
+		stablejson.Field{Key: "sourceId", Value: nullableStr(ref.SourceID)},
+		stablejson.Field{Key: "deduplicated", Value: ref.Deduplicated},
 	)
 	if crushedJSON {
 		fields = append(fields, stablejson.Field{Key: "crushedJson", Value: true})
@@ -291,7 +275,7 @@ func (d Deps) callExecute(ctx context.Context, c mcp.Call) mcp.Reply {
 		Kind:             "execution",
 		Tool:             "ctx_execute",
 		ExecutionReceipt: executionReceipt,
-		SourceID:         sourceID,
+		SourceID:         ref.SourceID,
 		Key:              lang.String(),
 		Path:             expandedFile,
 		OK:               out.OK,
@@ -404,31 +388,15 @@ func (d Deps) callBatch(ctx context.Context, c mcp.Call) mcp.Reply {
 		executionReceipt = randomReceiptHex()
 	}
 
-	var sourceID string
-	var deduplicated bool
-	if dbErr == nil && db != nil && len(combined) > 0 {
-		_ = db.Update(ctx, func(tx *store.Tx) error {
-			ref, iErr := tx.IndexContent(store.IndexInput{
-				SessionID: sessionID,
-				Worktree:  string(cr.Logical()),
-				Agent:     "antigravity",
-				Kind:      "batch",
-				Label:     fmt.Sprintf("batch: %d commands", len(cmdList)),
-				Content:   combined,
-				Dedup:     !anon,
-			})
-			if iErr == nil {
-				sourceID = ref.SourceID
-				deduplicated = ref.Deduplicated
-			}
-			return iErr
-		})
-		if batchSnap != nil && sourceID != "" {
-			batchSnap.Discard()
-		}
-	} else if batchSnap != nil {
-		batchSnap.Discard()
-	}
+	ref := indexExecutionOutput(ctx, db, dbErr, batchSnap, store.IndexInput{
+		SessionID: sessionID,
+		Worktree:  string(cr.Logical()),
+		Agent:     "antigravity",
+		Kind:      "batch",
+		Label:     fmt.Sprintf("batch: %d commands", len(cmdList)),
+		Content:   combined,
+		Dedup:     !anon,
+	})
 
 	var returnedContent string
 	var batchFit bodyFitter
@@ -436,15 +404,15 @@ func (d Deps) callBatch(ctx context.Context, c mcp.Call) mcp.Reply {
 	if len(failed) > 0 {
 		notice = fmt.Sprintf("[%d failed, first %s]", len(failed), firstFailure)
 	}
-	if len(args.Queries) > 0 && dbErr == nil && db != nil && sourceID != "" {
+	if len(args.Queries) > 0 && dbErr == nil && db != nil && ref.SourceID != "" {
 		sRes, sErr := db.Search(store.SearchQuery{
 			Queries:   []string(args.Queries),
-			SourceID:  sourceID,
+			SourceID:  ref.SourceID,
 			SessionID: sessionID,
 			Limit:     10,
 		})
 		if sErr == nil {
-			returnedContent, batchFit = previewMatches(sRes, sourceID, notice)
+			returnedContent, batchFit = previewMatches(sRes, ref.SourceID, notice)
 		} else {
 			returnedContent = notice
 		}
@@ -457,7 +425,7 @@ func (d Deps) callBatch(ctx context.Context, c mcp.Call) mcp.Reply {
 			}
 		}
 		var preview func(string, int) string
-		returnedContent, preview = previewBatch(sections, failed, notice, sourceID)
+		returnedContent, preview = previewBatch(sections, failed, notice, ref.SourceID)
 		batchFit = fitPreview(preview)
 	}
 
@@ -468,8 +436,8 @@ func (d Deps) callBatch(ctx context.Context, c mcp.Call) mcp.Reply {
 	}
 	fields = append(fields,
 		stablejson.Field{Key: "commandsRun", Value: len(cmdList)},
-		stablejson.Field{Key: "sourceId", Value: nullableStr(sourceID)},
-		stablejson.Field{Key: "deduplicated", Value: deduplicated},
+		stablejson.Field{Key: "sourceId", Value: nullableStr(ref.SourceID)},
+		stablejson.Field{Key: "deduplicated", Value: ref.Deduplicated},
 		stablejson.Field{Key: "rawBytes", Value: totalRawBytes},
 		stablejson.Field{Key: "returnedBytes", Value: len(wireContent)},
 	)
@@ -494,7 +462,7 @@ func (d Deps) callBatch(ctx context.Context, c mcp.Call) mcp.Reply {
 		Kind:             "batch",
 		Tool:             "ctx_batch",
 		ExecutionReceipt: executionReceipt,
-		SourceID:         sourceID,
+		SourceID:         ref.SourceID,
 		OK:               len(failed) == 0,
 		Bytes:            int(totalRawBytes),
 		Body:             returnedContent,
@@ -608,6 +576,22 @@ func executionTexts(text string, redactLocal bool) (local, wire string, localHit
 		return safe, safe, hits
 	}
 	return text, safe, 0
+}
+
+func indexExecutionOutput(ctx context.Context, db *store.DB, dbErr error, snap *sandbox.ExecutionSnapshot, in store.IndexInput) (ref store.SourceRef) {
+	if dbErr == nil && db != nil && in.Content != "" {
+		if err := db.Update(ctx, func(tx *store.Tx) error {
+			var iErr error
+			ref, iErr = tx.IndexContent(in)
+			return iErr
+		}); err != nil || ref.SourceID == "" {
+			return store.SourceRef{}
+		}
+	}
+	if snap != nil {
+		snap.Discard()
+	}
+	return ref
 }
 
 func recordExecutionReply(ctx context.Context, c mcp.Call, db *store.DB, reply mcp.Reply, event store.Event) mcp.Reply {

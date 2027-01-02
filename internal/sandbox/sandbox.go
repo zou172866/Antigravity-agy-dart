@@ -116,9 +116,7 @@ type Job struct {
 	Env          []string
 	EnvAllowlist []string
 	Stdin        io.Reader
-	Archive      *LargeOutputArchive
 	Snapshot     *ExecutionSnapshot
-	SourceID     string
 }
 
 type Output struct {
@@ -135,22 +133,12 @@ type Output struct {
 	Truncated     bool
 	PEMRedactions int
 	Elapsed       time.Duration
-	SourceID      string
 }
 
 type RuntimeInfo struct {
 	Available bool   `json:"available"`
 	Path      string `json:"path,omitempty"`
 	Version   string `json:"version,omitempty"`
-}
-
-func ShellExec(ctx context.Context, command string, dir pathutil.Abs, timeout time.Duration) (Output, error) {
-	return Run(ctx, Job{
-		Language: Shell,
-		Code:     command,
-		Dir:      dir,
-		Timeout:  timeout,
-	})
 }
 
 func ShellExecWithEnv(ctx context.Context, command string, dir pathutil.Abs, timeout time.Duration, env []string) (Output, error) {
@@ -198,16 +186,6 @@ func Run(ctx context.Context, j Job) (Output, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxCap
 	}
-	captureHeadMax := maxBytes
-	if j.Archive != nil {
-		if rem := j.Archive.Remaining(); rem > int64(captureHeadMax) {
-			if rem > DefaultArchiveMaxBytes {
-				captureHeadMax = int(DefaultArchiveMaxBytes)
-			} else {
-				captureHeadMax = int(rem)
-			}
-		}
-	}
 	tailMax := maxBytes / 2
 	if tailMax > maxTailCap {
 		tailMax = maxTailCap
@@ -229,7 +207,7 @@ func Run(ctx context.Context, j Job) (Output, error) {
 	if runtime.GOOS == "windows" && strings.TrimSpace(j.File) == "" && j.Stdin == nil && len(j.Args) == 0 &&
 		(j.Language == Shell || j.Language == Pwsh || j.Language == PowerShell) {
 		if j.Language == Shell {
-			if directSpec, ok := tryDirectWindowsExecSpec(j.Code, workdir, childEnv, proc.Capture{HeadMax: captureHeadMax, TailMax: tailMax}, timeout); ok {
+			if directSpec, ok := tryDirectWindowsExecSpec(j.Code, workdir, childEnv, proc.Capture{HeadMax: maxBytes, TailMax: tailMax}, timeout); ok {
 				return runSpecWithSnapshot(ctx, directSpec, j, maxBytes)
 			}
 		}
@@ -240,14 +218,14 @@ func Run(ctx context.Context, j Job) (Output, error) {
 				Dir:        workdir,
 				Env:        childEnv,
 				PreferPwsh: preferPwsh,
-				Capture:    proc.Capture{HeadMax: captureHeadMax, TailMax: tailMax},
+				Capture:    proc.Capture{HeadMax: maxBytes, TailMax: tailMax},
 				Timeout:    timeout,
 			}
 			return runPooledWithSnapshot(ctx, poolOpts, j, maxBytes)
 		}
 	}
 
-	spec, cleanup, err := buildSpec(j, workdir, childEnv, timeout, captureHeadMax, tailMax)
+	spec, cleanup, err := buildSpec(j, workdir, childEnv, timeout, maxBytes, tailMax)
 	if cleanup != nil {
 		defer cleanup()
 	}
@@ -263,82 +241,53 @@ func Run(ctx context.Context, j Job) (Output, error) {
 	return runSpecWithSnapshot(ctx, spec, j, maxBytes)
 }
 
-func runSpecWithSnapshot(ctx context.Context, spec proc.Spec, j Job, maxBytes int) (Output, error) {
-	if j.Snapshot != nil {
-		outPem := security.NewPEMStreamFilter()
-		errPem := security.NewPEMStreamFilter()
-		var outMu, errMu sync.Mutex
-		spec.OnStdout = func(chunk []byte) {
-			outMu.Lock()
-			filtered := outPem.Write(chunk)
-			outMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stdout", filtered)
-			}
+func newSnapshotStream(snap *ExecutionSnapshot, stream string) (write func([]byte), flush func()) {
+	pem := security.NewPEMStreamFilter()
+	var mu sync.Mutex
+	write = func(chunk []byte) {
+		mu.Lock()
+		filtered := pem.Write(chunk)
+		mu.Unlock()
+		if len(filtered) > 0 {
+			snap.Push(stream, filtered)
 		}
-		spec.OnStderr = func(chunk []byte) {
-			errMu.Lock()
-			filtered := errPem.Write(chunk)
-			errMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stderr", filtered)
-			}
-		}
-		res, runErr := proc.Run(ctx, spec)
-		outMu.Lock()
-		if rem := outPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stdout", rem)
-		}
-		outMu.Unlock()
-		errMu.Lock()
-		if rem := errPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stderr", rem)
-		}
-		errMu.Unlock()
-		return finalizeOutput(res, runErr, maxBytes, j.Archive, j.SourceID)
 	}
+	flush = func() {
+		mu.Lock()
+		if rem := pem.Flush(); len(rem) > 0 {
+			snap.Push(stream, rem)
+		}
+		mu.Unlock()
+	}
+	return write, flush
+}
 
+func runSpecWithSnapshot(ctx context.Context, spec proc.Spec, j Job, maxBytes int) (Output, error) {
+	if j.Snapshot == nil {
+		res, runErr := proc.Run(ctx, spec)
+		return finalizeOutput(res, runErr, maxBytes)
+	}
+	var flushOut, flushErr func()
+	spec.OnStdout, flushOut = newSnapshotStream(j.Snapshot, "stdout")
+	spec.OnStderr, flushErr = newSnapshotStream(j.Snapshot, "stderr")
 	res, runErr := proc.Run(ctx, spec)
-	return finalizeOutput(res, runErr, maxBytes, j.Archive, j.SourceID)
+	flushOut()
+	flushErr()
+	return finalizeOutput(res, runErr, maxBytes)
 }
 
 func runPooledWithSnapshot(ctx context.Context, opts proc.PowerShellPoolOptions, j Job, maxBytes int) (Output, error) {
-	if j.Snapshot != nil {
-		outPem := security.NewPEMStreamFilter()
-		errPem := security.NewPEMStreamFilter()
-		var outMu, errMu sync.Mutex
-		opts.OnStdout = func(chunk []byte) {
-			outMu.Lock()
-			filtered := outPem.Write(chunk)
-			outMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stdout", filtered)
-			}
-		}
-		opts.OnStderr = func(chunk []byte) {
-			errMu.Lock()
-			filtered := errPem.Write(chunk)
-			errMu.Unlock()
-			if len(filtered) > 0 {
-				j.Snapshot.Push("stderr", filtered)
-			}
-		}
+	if j.Snapshot == nil {
 		res, runErr := proc.RunPowerShellPooled(ctx, opts)
-		outMu.Lock()
-		if rem := outPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stdout", rem)
-		}
-		outMu.Unlock()
-		errMu.Lock()
-		if rem := errPem.Flush(); len(rem) > 0 {
-			j.Snapshot.Push("stderr", rem)
-		}
-		errMu.Unlock()
-		return finalizeOutput(res, runErr, maxBytes, j.Archive, j.SourceID)
+		return finalizeOutput(res, runErr, maxBytes)
 	}
-
+	var flushOut, flushErr func()
+	opts.OnStdout, flushOut = newSnapshotStream(j.Snapshot, "stdout")
+	opts.OnStderr, flushErr = newSnapshotStream(j.Snapshot, "stderr")
 	res, runErr := proc.RunPowerShellPooled(ctx, opts)
-	return finalizeOutput(res, runErr, maxBytes, j.Archive, j.SourceID)
+	flushOut()
+	flushErr()
+	return finalizeOutput(res, runErr, maxBytes)
 }
 
 func leadingParamOrExitHost(code string) bool {
@@ -439,12 +388,9 @@ func splitSimpleWindowsTokens(s string) ([]string, bool) {
 	return out, true
 }
 
-func finalizeOutput(res proc.Result, runErr error, maxBytes int, archive *LargeOutputArchive, sourceID string) (Output, error) {
-	if sourceID == "" && archive != nil {
-		sourceID = fmt.Sprintf("exec-%d", time.Now().UnixNano())
-	}
-	outFiltered, outRedactions := filterAndSpill(res.Stdout, maxBytes, archive, sourceID, "stdout")
-	errFiltered, errRedactions := filterAndSpill(res.Stderr, maxBytes, archive, sourceID, "stderr")
+func finalizeOutput(res proc.Result, runErr error, maxBytes int) (Output, error) {
+	outFiltered, outRedactions := filterStream(res.Stdout, maxBytes)
+	errFiltered, errRedactions := filterStream(res.Stderr, maxBytes)
 
 	exitCode := res.ExitCode
 	if res.TimedOut {
@@ -473,7 +419,6 @@ func finalizeOutput(res proc.Result, runErr error, maxBytes int, archive *LargeO
 		Truncated:     outFiltered.truncated || errFiltered.truncated,
 		PEMRedactions: outRedactions + errRedactions,
 		Elapsed:       res.Elapsed,
-		SourceID:      sourceID,
 	}, runErr
 }
 
@@ -483,7 +428,7 @@ type filteredStream struct {
 	truncated bool
 }
 
-func filterAndSpill(c proc.Captured, maxBytes int, archive *LargeOutputArchive, sourceID, streamName string) (filteredStream, int) {
+func filterStream(c proc.Captured, maxBytes int) (filteredStream, int) {
 	f := security.NewPEMStreamFilter()
 	var buf bytes.Buffer
 	const chunkSize = 4096
@@ -496,17 +441,6 @@ func filterAndSpill(c proc.Captured, maxBytes int, archive *LargeOutputArchive, 
 	}
 	buf.Write(f.Flush())
 	filtered := buf.Bytes()
-
-	if archive != nil && len(filtered) > maxBytes {
-		streamKey := sourceID
-		if streamName != "stdout" {
-			streamKey = sourceID + ":" + streamName
-		}
-		if st, err := archive.StartStream(streamKey); err == nil {
-			_, _ = st.Write(filtered)
-			_ = st.Finish()
-		}
-	}
 
 	truncated := c.Truncated || len(filtered) > maxBytes
 	headBytes := filtered
@@ -777,10 +711,6 @@ func invokePowerShellFileSpec(targetPath string, args []string, workdir string, 
 		Capture: capture,
 		Timeout: timeout,
 	}, nil, nil
-}
-
-func resolvePowerShellBinary() (string, error) {
-	return proc.ResolvePowerShellBinary(true, nil)
 }
 
 func needsUTF8BomStaging(raw []byte) bool {

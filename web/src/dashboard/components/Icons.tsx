@@ -28,34 +28,6 @@ export function RefreshIcon(): JSX.Element {
   );
 }
 
-export function PaletteIcon(): JSX.Element {
-  return (
-    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M8 2a6 6 0 1 0 0 12c.9 0 1.4-.5 1.4-1.2 0-.4-.2-.8-.4-1.1-.2-.3-.1-.7.3-.9.5-.2 1.2-.2 2-.2A2.7 2.7 0 0 0 14 7.9 6 6 0 0 0 8 2z"
-        stroke="currentColor"
-        stroke-width="1.3"
-      />
-      <circle cx="5.2" cy="6.6" r="0.9" fill="currentColor" />
-      <circle cx="8.2" cy="5" r="0.9" fill="currentColor" />
-      <circle cx="11" cy="6.8" r="0.9" fill="currentColor" />
-    </svg>
-  );
-}
-
-export function StarIcon(): JSX.Element {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M8 1.7l1.95 3.95 4.35.63-3.15 3.07.74 4.34L8 11.64l-3.89 2.05.74-4.34L1.7 6.28l4.35-.63L8 1.7z"
-        stroke="currentColor"
-        stroke-width="1.3"
-        stroke-linejoin="round"
-      />
-    </svg>
-  );
-}
-
 export function WindowPopoutIcon(): JSX.Element {
   return (
     <svg
@@ -84,46 +56,6 @@ export function ThemeModeIcon({
   mode: UIThemeMode;
   className?: string;
 }): JSX.Element {
-  if (mode === 'light') {
-    return (
-      <svg
-        class={className}
-        width="12"
-        height="12"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        aria-hidden="true"
-      >
-        <circle cx="12" cy="12" r="4" />
-        <path
-          stroke-linecap="round"
-          d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"
-        />
-      </svg>
-    );
-  }
-  if (mode === 'mocha') {
-    return (
-      <svg
-        class={className}
-        width="12"
-        height="12"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        aria-hidden="true"
-      >
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
-        />
-      </svg>
-    );
-  }
   return (
     <svg
       class={className}
@@ -135,8 +67,26 @@ export function ThemeModeIcon({
       stroke-width="2"
       aria-hidden="true"
     >
-      <circle cx="12" cy="12" r="9" />
-      <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" />
+      {mode === 'light' ? (
+        <>
+          <circle cx="12" cy="12" r="4" />
+          <path
+            stroke-linecap="round"
+            d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"
+          />
+        </>
+      ) : mode === 'mocha' ? (
+        <path
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+        />
+      ) : (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" />
+        </>
+      )}
     </svg>
   );
 }

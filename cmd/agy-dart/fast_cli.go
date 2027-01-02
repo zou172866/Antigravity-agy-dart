@@ -236,11 +236,7 @@ func parseToolJSONPayload(raw []byte, role cli.Role) (map[string]any, error) {
 
 	switch v := parsed.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(v))
-		for k, val := range v {
-			out[k] = val
-		}
-		return out, nil
+		return v, nil
 	case []any:
 		switch role {
 		case cli.RoleSearch:
@@ -331,13 +327,7 @@ func applyJSONFlagOverrides(cmd cli.Command, payload map[string]any) {
 		if cmd.EditMaxVerifyChars > 0 {
 			payload["maxVerifyChars"] = cmd.EditMaxVerifyChars
 		} else if cmd.HasMaxChars {
-			v := cmd.MaxChars
-			if v < 300 {
-				v = 300
-			} else if v > 7500 {
-				v = 7500
-			}
-			payload["maxVerifyChars"] = v
+			payload["maxVerifyChars"] = min(max(cmd.MaxChars, 300), 7500)
 		}
 	}
 }
@@ -393,9 +383,6 @@ func buildInlineToolPayload(cmd cli.Command, effectiveCwd string) map[string]any
 			queries = append(queries, q)
 		}
 		payload["queries"] = queries
-		if cmd.HasMaxChars {
-			payload["maxChars"] = cmd.MaxChars
-		}
 
 	case cli.RoleSlice:
 		var lineRanges []string
@@ -415,12 +402,6 @@ func buildInlineToolPayload(cmd cli.Command, effectiveCwd string) map[string]any
 		}
 		if len(lineRanges) > 0 {
 			payload["lineRanges"] = lineRanges
-		}
-		if cmd.SliceMode != "" {
-			payload["mode"] = cmd.SliceMode
-		}
-		if cmd.HasMaxChars {
-			payload["maxChars"] = cmd.MaxChars
 		}
 
 	case cli.RoleEdit:
@@ -449,12 +430,11 @@ func buildInlineToolPayload(cmd cli.Command, effectiveCwd string) map[string]any
 			})
 		}
 		payload["edits"] = edits
-		applyJSONFlagOverrides(cmd, payload)
 
 	case cli.RoleCheck:
 		payload["commands"] = cmd.Positionals
-		applyJSONFlagOverrides(cmd, payload)
 	}
+	applyJSONFlagOverrides(cmd, payload)
 	return payload
 }
 

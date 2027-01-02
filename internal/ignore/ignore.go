@@ -140,63 +140,6 @@ func (m *Matcher) IncludeDist(rel string) {
 	m.explicitDist = rel
 }
 
-func (m *Matcher) Reload(root string) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if root != "" {
-		m.root = filepath.Clean(root)
-	}
-	m.dirRules = make(map[string][]rule)
-	m.loadedDirs = make(map[string]bool)
-	m.totalRules = 0
-	if m.root != "" {
-		m.loadDirLocked("")
-	}
-}
-
-func (m *Matcher) LoadForDir(dir string) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.root == "" {
-		return
-	}
-	relDir, ok := m.normalizeRelDirLocked(dir)
-	if !ok {
-		return
-	}
-	m.loadDirLocked(relDir)
-}
-
-func (m *Matcher) normalizeRelDirLocked(dir string) (string, bool) {
-	if dir == "" || dir == "." {
-		return "", true
-	}
-	if filepath.IsAbs(dir) {
-		rel, err := filepath.Rel(m.root, filepath.Clean(dir))
-		if err != nil {
-			return "", false
-		}
-		dir = filepath.ToSlash(rel)
-	} else {
-		dir = strings.ReplaceAll(dir, "\\", "/")
-	}
-	dir = strings.TrimPrefix(dir, "./")
-	dir = strings.Trim(dir, "/")
-	if dir == "" || dir == "." {
-		return "", true
-	}
-	if dir == ".." || strings.HasPrefix(dir, "../") {
-		return "", false
-	}
-	return dir, true
-}
-
 func (m *Matcher) readIgnoreFileLocked(p string) []rule {
 	if m.totalRules >= maxTotalRules {
 		return nil

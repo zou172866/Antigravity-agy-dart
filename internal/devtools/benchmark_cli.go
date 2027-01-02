@@ -132,14 +132,10 @@ func BenchmarkCLI(ctx context.Context, _ config.Env, opts CLIBenchmarkOptions) (
 			durs = append(durs, time.Since(t0))
 			outLen = len(out)
 		}
-		p50, p95 := calcPercentilesMs(durs)
-		rep.Cases = append(rep.Cases, CLIBenchmarkCase{
+		rep.recordCase(durs, CLIBenchmarkCase{
 			Name:        fc.name,
 			Category:    "filter",
 			Mode:        "in-process",
-			Iterations:  iters,
-			P50Ms:       p50,
-			P95Ms:       p95,
 			InputBytes:  len(fc.input),
 			OutputBytes: outLen,
 		})
@@ -246,14 +242,10 @@ func BenchmarkCLI(ctx context.Context, _ config.Env, opts CLIBenchmarkOptions) (
 				}
 				outLen = len(out)
 			}
-			p50, p95 := calcPercentilesMs(durs)
-			rep.Cases = append(rep.Cases, CLIBenchmarkCase{
+			rep.recordCase(durs, CLIBenchmarkCase{
 				Name:        hs.name,
 				Category:    "hook",
 				Mode:        hookMode,
-				Iterations:  iters,
-				P50Ms:       p50,
-				P95Ms:       p95,
 				InputBytes:  len(hs.payload),
 				OutputBytes: outLen,
 				Note:        hs.describeNote,
@@ -286,14 +278,10 @@ func BenchmarkCLI(ctx context.Context, _ config.Env, opts CLIBenchmarkOptions) (
 		}
 		rawOutBytes = n
 	}
-	rawP50, rawP95 := calcPercentilesMs(rawDurs)
-	rep.Cases = append(rep.Cases, CLIBenchmarkCase{
+	rep.recordCase(rawDurs, CLIBenchmarkCase{
 		Name:        "e2e_raw_cmd_baseline",
 		Category:    "e2e",
 		Mode:        "shell",
-		Iterations:  iters,
-		P50Ms:       rawP50,
-		P95Ms:       rawP95,
 		InputBytes:  len(e2eLogText),
 		OutputBytes: rawOutBytes,
 		Note:        "unfiltered shell baseline (~128 KiB log)",
@@ -345,14 +333,10 @@ func BenchmarkCLI(ctx context.Context, _ config.Env, opts CLIBenchmarkOptions) (
 		}
 		e2eOutBytes = len(out)
 	}
-	e2eP50, e2eP95 := calcPercentilesMs(e2eDurs)
-	rep.Cases = append(rep.Cases, CLIBenchmarkCase{
+	rep.recordCase(e2eDurs, CLIBenchmarkCase{
 		Name:        "e2e_cli_filter_fts",
 		Category:    "e2e",
 		Mode:        cliFilterMode,
-		Iterations:  iters,
-		P50Ms:       e2eP50,
-		P95Ms:       e2eP95,
 		InputBytes:  rawOutBytes,
 		OutputBytes: e2eOutBytes,
 		Note:        "cli-filter + FTS5 index + telemetry (~128 KiB log)",
@@ -529,6 +513,12 @@ func mapEnvToSlice(m config.MapEnv) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func (r *CLIBenchmarkReport) recordCase(durs []time.Duration, c CLIBenchmarkCase) {
+	c.Iterations = r.Iterations
+	c.P50Ms, c.P95Ms = calcPercentilesMs(durs)
+	r.Cases = append(r.Cases, c)
 }
 
 func calcPercentilesMs(durs []time.Duration) (p50, p95 float64) {

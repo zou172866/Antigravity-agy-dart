@@ -12,6 +12,7 @@ package islandwin
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -300,18 +301,11 @@ func ParseSmokeExitMs(raw string) int {
 	if s == "" || len(s) > 6 {
 		return 0
 	}
-	val := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0
-		}
-		val = val*10 + int(c-'0')
-	}
-	if val < 200 || val > 30000 {
+	val, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || val < 200 || val > 30000 {
 		return 0
 	}
-	return val
+	return int(val)
 }
 
 // SanitizeMutexSuffix returns raw (trimmed) when it matches
@@ -432,17 +426,7 @@ func LoadConfigFromEnv(args []string, lookupEnv func(string) (string, bool)) Isl
 	cfg.IsDemoMode = trimASCII(get(EnvDemo)) == "1"
 
 	if rawPid := trimASCII(get(EnvParentPID)); rawPid != "" && len(rawPid) <= 10 {
-		var parsed uint64
-		ok := true
-		for i := 0; i < len(rawPid); i++ {
-			c := rawPid[i]
-			if c < '0' || c > '9' {
-				ok = false
-				break
-			}
-			parsed = parsed*10 + uint64(c-'0')
-		}
-		if ok && parsed > 1 && parsed <= 0xFFFFFFFF {
+		if parsed, err := strconv.ParseUint(rawPid, 10, 32); err == nil && parsed > 1 {
 			cfg.ParentPID = uint32(parsed)
 		}
 	}

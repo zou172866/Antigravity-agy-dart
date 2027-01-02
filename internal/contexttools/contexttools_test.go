@@ -523,6 +523,44 @@ func TestIndexSearchExecuteBatchResumeStatsPurgeE2E(t *testing.T) {
 		}
 	}
 
+	// A PEM key spanning a 4096-byte chunk boundary must be redacted during
+	// execution, indexed safely, and keep its non-secret suffix searchable.
+	const pemSecret = "MIIEowIBAAKCAQEA1234567890abcdef"
+	const pemSuffix = "pem_boundary_suffix_token"
+	pemPayload := strings.Repeat("A", 4085) +
+		"-----BEGIN RSA PRIVATE KEY-----\n" + pemSecret + "\n-----END RSA PRIVATE KEY-----\n" +
+		pemSuffix + "\n"
+	pemExec, _ := call("ctx_execute", map[string]any{
+		"language": "shell",
+		"code":     catFile("pem.log", []byte(pemPayload)),
+	}, nil)
+	pemSrcID, _ := pemExec["sourceId"].(string)
+	pemOut, _ := pemExec["output"].(string)
+	if pemExec["ok"] != true || pemSrcID == "" || pemExec["redactedSecrets"] != float64(1) ||
+		strings.Contains(pemOut, pemSecret) || !strings.Contains(pemOut, "[REDACTED:PRIVATE_KEY]") {
+		t.Fatalf("cross-4096B PEM execution failed redaction/indexing: ok=%v sourceId=%q redacted=%v", pemExec["ok"], pemSrcID, pemExec["redactedSecrets"])
+	}
+	pemSearch, _ := call("ctx_search", map[string]any{
+		"queries":  []string{pemSuffix},
+		"sourceId": pemSrcID,
+	}, nil)
+	pemHits, _ := pemSearch["hits"].([]any)
+	if len(pemHits) == 0 {
+		t.Fatalf("cross-4096B PEM non-secret suffix not searchable by sourceId=%q: %v", pemSrcID, pemSearch)
+	}
+	pemHit := pemHits[0].(map[string]any)
+	pemSnippet, _ := pemHit["snippet"].(string)
+	if pemHit["sourceId"] != pemSrcID || !strings.Contains(pemSnippet, pemSuffix) || strings.Contains(pemSnippet, pemSecret) {
+		t.Fatalf("unexpected PEM suffix search hit for sourceId=%q: %v", pemSrcID, pemHit)
+	}
+	pemLeak, _ := call("ctx_search", map[string]any{
+		"queries":  []string{pemSecret},
+		"sourceId": pemSrcID,
+	}, nil)
+	if pemLeak["returned"] != float64(0) {
+		t.Fatalf("raw PEM body leaked into indexed store for sourceId=%q: %v", pemSrcID, pemLeak)
+	}
+
 	// The label limit cuts through this synthetic token unless redaction runs first.
 	const fixtureToken = "ghp_0123456789abcdef0123456789abcdef0123"
 	execMeta, _ := call("ctx_execute", map[string]any{
@@ -948,5 +986,79 @@ func TestExplicitRecallAttributionWireVerification(t *testing.T) {
 	// Ordinary ctx_search must NOT initialize cli_recall_tracking_since_seq watermark.
 	if _, ok, metaErr := store.GetMeta(db.Q, store.KeyCLIRecallTrackingSinceSeq()); metaErr != nil || ok {
 		t.Fatalf("ctx_search must not write cli_recall_tracking_since_seq watermark (ok=%v err=%v)", ok, metaErr)
+	}
+}
+
+func TestIndexEventDedupAndPaths(t *testing.T) {
+	h := newTestHarness(t, mcp.Compact, nil)
+	db, err := h.deps.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.wsDir, "note.txt"), []byte("hello normal index\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(h.wsDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "a.txt"), []byte("hello dir index\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pc := startPipeServer(t, h, "2.0.1")
+	namedMeta := map[string]any{"conversationId": "conv-idx-dedup"}
+	fetchIndexEvents := func() []store.EventRow {
+		var out []store.EventRow
+		for seq := int64(1); seq <= 50; seq++ {
+			ev, gErr := db.Q.GetEventBySeq(seq, "all")
+			if gErr != nil {
+				t.Fatal(gErr)
+			}
+			if ev != nil && ev.Kind == "index" {
+				out = append(out, *ev)
+			}
+		}
+		return out
+	}
+
+	f1, _, _ := pc.callTool("ctx_index", map[string]any{"cwd": h.wsDir, "path": "note.txt"}, namedMeta)
+	f2, _, _ := pc.callTool("ctx_index", map[string]any{"cwd": h.wsDir, "path": "note.txt"}, namedMeta)
+	d1, _, _ := pc.callTool("ctx_index", map[string]any{"cwd": h.wsDir, "path": "sub"}, namedMeta)
+	d2, _, _ := pc.callTool("ctx_index", map[string]any{"cwd": h.wsDir, "path": "sub"}, namedMeta)
+	anonF, _, _ := pc.callTool("ctx_index", map[string]any{"cwd": h.wsDir, "path": "note.txt"}, nil)
+	anonD, _, _ := pc.callTool("ctx_index", map[string]any{"cwd": h.wsDir, "path": "sub"}, nil)
+
+	if f1["deduplicated"] != false || f2["deduplicated"] != true || d1["deduplicated"] != false || d2["deduplicated"] != true {
+		t.Fatalf("unexpected dedup flags: f1=%v f2=%v d1=%v d2=%v", f1["deduplicated"], f2["deduplicated"], d1["deduplicated"], d2["deduplicated"])
+	}
+	if anonF["deduplicated"] != false || anonF["executionReceipt"] == "" || anonD["deduplicated"] != false || anonD["executionReceipt"] == "" {
+		t.Fatalf("anonymous indexing must not dedup and must emit executionReceipt: anonF=%v anonD=%v", anonF, anonD)
+	}
+
+	evs := fetchIndexEvents()
+	if len(evs) != 6 {
+		t.Fatalf("expected 6 index events, got %d: %+v", len(evs), evs)
+	}
+	fileBytes := int(f1["bytesTotal"].(float64))
+	dirBytes := int(d1["bytesTotal"].(float64))
+	want := []struct {
+		path    string
+		bytes   int
+		receipt string
+		srcID   string
+	}{
+		{"note.txt", fileBytes, "", f1["sourceId"].(string)},
+		{"note.txt", 0, "", f2["sourceId"].(string)},
+		{"sub", dirBytes, "", d1["sourceId"].(string)},
+		{"sub", 0, "", d2["sourceId"].(string)},
+		{"note.txt", fileBytes, anonF["executionReceipt"].(string), anonF["sourceId"].(string)},
+		{"sub", dirBytes, anonD["executionReceipt"].(string), anonD["sourceId"].(string)},
+	}
+	for i, w := range want {
+		ev := evs[i]
+		if ev.Tool != "ctx_index" || !ev.OK || ev.Path != w.path || ev.Bytes != w.bytes || ev.SandboxBytes != w.bytes || ev.ExecutionReceipt != w.receipt || ev.SourceID != w.srcID || ev.ReturnedBytes <= 0 {
+			t.Fatalf("event[%d] mismatch: got=%+v want=%+v", i, ev, w)
+		}
 	}
 }

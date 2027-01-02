@@ -132,18 +132,78 @@ The following pure-Go modules were authored from scratch under the MIT License f
 
 ## 5. Go Compile-Time / Statically Linked Modules
 
-The `agy-dart` Go binary compiles and statically links the following 8 Go modules (MIT / MIT-0 / BSD-3-Clause, verified via `go list -deps ./cmd/agy-dart`; all 21 external modules in `go list -m all` including test/tooling transitive dependencies are license-checked by `internal/archtest/licenses_test.go`):
+The `agy-dart` Go binary compiles and statically links the following 10 Go modules (MIT / MIT-0 / BSD-3-Clause, verified via `go list -deps ./cmd/agy-dart`; all external linked modules are license-checked by `internal/archtest/licenses_test.go`):
 
 | Module | Version | License | Purpose |
 | :--- | :--- | :---: | :--- |
 | **[github.com/coregx/ahocorasick](https://github.com/coregx/ahocorasick)** | `v0.3.1` | MIT | Multi-pattern string matching (transitive dependency of `coregex`) |
 | **[github.com/coregx/coregex](https://github.com/coregx/coregex)** | `v0.12.30` | MIT | Linear-time regex search engine |
 | **[github.com/goccy/go-json](https://github.com/goccy/go-json)** | `v0.12.0` | MIT | Fast JSON encoder/decoder used in structured output compaction |
+| **[github.com/goccy/go-yaml](https://github.com/goccy/go-yaml)** | `v1.19.2` | MIT | Pure-Go YAML 1.2 lexer/parser/AST used for DSH `cordis.patch.yml` verification |
 | **[github.com/ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)** | `v0.38.2` | MIT | Pure-Go (`CGO_ENABLED=0`) SQLite3 + FTS5 driver |
 | **[github.com/ncruces/go-sqlite3-wasm/v6](https://github.com/ncruces/go-sqlite3-wasm/v6)** | `v6.7.35401` | MIT-0 | Embedded SQLite3 WebAssembly binary |
 | **[github.com/ncruces/julianday](https://github.com/ncruces/julianday)** | `v1.0.0` | MIT | Julian day number conversion for SQLite |
 | **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** | `v0.50.0` | BSD-3-Clause | Low-level OS system call wrappers |
 | **[golang.org/x/text](https://pkg.go.dev/golang.org/x/text)** | `v0.45.0` | BSD-3-Clause | Pure-Go UTF-16 & GB18030 text decoders |
+| **[mvdan.cc/sh/v3](https://github.com/mvdan/sh)** | `v3.15.0` | BSD-3-Clause | Pure-Go Bash/POSIX shell parser (`mvdan.cc/sh/v3/syntax`) used for shell security analysis |
+
+### 5.1 mvdan.cc/sh/v3 (BSD-3-Clause License)
+
+```text
+Copyright (c) 2016, Daniel Martí. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### 5.2 github.com/goccy/go-yaml (MIT License)
+
+```text
+MIT License
+
+Copyright (c) 2019 Masaaki Goshima
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ---
 

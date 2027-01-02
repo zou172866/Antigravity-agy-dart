@@ -17,34 +17,12 @@ func isASCII(s string) bool {
 	return true
 }
 
-func asciiLower(s string) string {
-	hasUpper := false
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			hasUpper = true
-			break
-		}
-	}
-	if !hasUpper {
-		return s
-	}
-	b := make([]byte, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b[i] = c
-	}
-	return string(b)
-}
-
 func subsequenceCost(needle, haystack string) (int, bool) {
 	if needle == "" {
 		return 2147483647, true
 	}
 	if isASCII(needle) && isASCII(haystack) {
-		q, h := asciiLower(needle), asciiLower(haystack)
+		q, h := strings.ToLower(needle), strings.ToLower(haystack)
 		if idx := strings.Index(h, q); idx >= 0 {
 			return contiguousCost(idx), true
 		}

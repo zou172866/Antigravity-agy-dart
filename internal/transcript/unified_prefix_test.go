@@ -1,6 +1,9 @@
 package transcript
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestUnifiedMCPPrefixNormalization(t *testing.T) {
 	checkCases := []struct {
@@ -30,19 +33,19 @@ func TestUnifiedMCPPrefixNormalization(t *testing.T) {
 		t.Fatalf("stripTXHostNamespace unified ctx_execute = %q", got)
 	}
 
+	ws := t.TempDir()
 	for _, srv := range []string{"agy-dart_fast", "agy-dart", "agy-dart_unified", "agy-dart_agy-dart"} {
-		paths, _ := extractReadTargets(map[string]any{
-			"name": "call_mcp_tool",
-			"arguments": map[string]any{
-				"ServerName": srv,
-				"ToolName":   "read_slices",
-				"Arguments": map[string]any{
-					"outlines": []any{"foo.go"},
-				},
-			},
-		}, "", nil)
-		if len(paths) != 1 || paths[0] != "foo.go" {
-			t.Fatalf("extractReadTargets for ServerName=%q got %v, want [foo.go]", srv, paths)
+		tx := writeTempTranscript(t, []string{
+			fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":0,"tool_calls":[{"id":"c1","name":"call_mcp_tool","arguments":{"ServerName":%q,"ToolName":"read_slices","Arguments":{"outlines":["foo.go"]}}}]}`, srv),
+			`{"type":"TOOL_RESULT","step_index":1,"tool_call_id":"c1","content":"ok"}`,
+			`{"type":"CHECKPOINT","step_index":2,"created_at":"2026-01-01T00:05:00Z","content":"# Resuming from a compaction"}`,
+		})
+		rep, err := ScanActiveSegment(tx, SegmentScanOptions{WorkspaceRoot: ws, Cwd: ws})
+		if err != nil {
+			t.Fatalf("ScanActiveSegment for ServerName=%q failed: %v", srv, err)
+		}
+		if len(rep.HotFiles) != 1 || rep.HotFiles[0].Path != "foo.go" {
+			t.Fatalf("ScanActiveSegment for ServerName=%q got %+v, want [foo.go]", srv, rep.HotFiles)
 		}
 	}
 }
