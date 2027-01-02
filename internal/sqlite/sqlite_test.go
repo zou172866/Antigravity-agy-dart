@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestFTS5PorterTrigramAndWAL(t *testing.T) {
@@ -241,5 +243,68 @@ func TestReadOnlyURIPathEscapesHashAndPercent(t *testing.T) {
 	}
 	if _, err := ro.Exec(`INSERT INTO notes VALUES ('should-fail')`); err == nil {
 		t.Fatal("expected write to fail on ReadOnly DB")
+	}
+}
+
+func TestBackupToSafety(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src.db")
+	rw, err := Open(src, Options{})
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	if _, err := rw.Exec(`CREATE TABLE notes (id INT PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'snap-ok');`); err != nil {
+		_ = rw.Close()
+		t.Fatalf("seed src: %v", err)
+	}
+	// Keep rw open with uncheckpointed WAL data to verify WAL-safe read-only VACUUM INTO.
+	dst := filepath.Join(tmp, "snap.db")
+	if err := BackupTo(src, dst, 5*time.Second); err != nil {
+		_ = rw.Close()
+		t.Fatalf("BackupTo: %v", err)
+	}
+	_ = rw.Close()
+
+	// Snapshot must be readable and WAL-free.
+	if _, err := os.Stat(dst + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("expected WAL-free snapshot, found -wal sidecar")
+	}
+	ro, err := Open(dst, Options{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Open snapshot: %v", err)
+	}
+	var body string
+	if err := ro.QueryRow(`SELECT body FROM notes WHERE id = 1`).Scan(&body); err != nil || body != "snap-ok" {
+		_ = ro.Close()
+		t.Fatalf("snapshot body=%q err=%v, want snap-ok", body, err)
+	}
+	_ = ro.Close()
+
+	// Refuses to overwrite existing destination file without modifying it.
+	sentinel := []byte("preserve-existing-backup")
+	existing := filepath.Join(tmp, "existing.db")
+	if err := os.WriteFile(existing, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := BackupTo(src, existing, 5*time.Second); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected os.ErrExist on existing target, got %v", err)
+	}
+	if got, _ := os.ReadFile(existing); string(got) != string(sentinel) {
+		t.Fatalf("existing backup was modified")
+	}
+
+	// Refuses to overwrite when only a sidecar (-wal/-shm/-journal) exists.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		target := filepath.Join(tmp, "sidecar_"+suffix+".db")
+		sidecar := target + suffix
+		if err := os.WriteFile(sidecar, sentinel, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := BackupTo(src, target, 5*time.Second); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist when %s exists, got %v", suffix, err)
+		}
+		if got, _ := os.ReadFile(sidecar); string(got) != string(sentinel) {
+			t.Fatalf("sidecar %s was modified", suffix)
+		}
 	}
 }

@@ -20,9 +20,11 @@ const (
 	CurrentSchemaUserVersion = Schema157UserVersion
 	SchemaVersion            = "3"
 
-	// defaultFreshSchema157 creates brand-new empty databases on schema 157
-	// (external-content FTS5 backed by chunk_meta and A2 batch triggers).
-	defaultFreshSchema157 = true
+	// defaultFreshSchema157 controls whether brand-new empty databases opened via
+	// Open() initialize on schema 157. Kept false for safe staged rollout (Stage 3);
+	// callers can opt in explicitly via Open157(), while Open() and OpenReadOnly()
+	// auto-detect and seamlessly serve existing schema 157 databases.
+	defaultFreshSchema157 = false
 
 	MaxChunkBytes          = 4096
 	SnippetMaxBytes        = 2048
@@ -61,7 +63,19 @@ var ErrNoDB = errors.New("context.db does not exist")
 
 // Open opens context.db with the requested Presence and Profile.
 // MustExist checks os.Stat before touching SQLite so hook fast-paths preserve the 0-SQLite invariant.
+// Existing schema 157 databases are auto-detected and opened with isV157=true.
 func Open(path pathutil.Abs, p Presence, prof Profile) (*DB, error) {
+	return openWithFreshSchema(path, p, prof, defaultFreshSchema157)
+}
+
+// Open157 opens context.db and initializes a brand-new empty database on schema 157
+// (external-content FTS5 backed by chunk_meta and A2 batch triggers). Existing
+// schema 156 databases are never implicitly mutated to 157 in place.
+func Open157(path pathutil.Abs, p Presence, prof Profile) (*DB, error) {
+	return openWithFreshSchema(path, p, prof, true)
+}
+
+func openWithFreshSchema(path pathutil.Abs, p Presence, prof Profile, fresh157 bool) (*DB, error) {
 	if path == "" {
 		return nil, errors.New("store: empty db path")
 	}
@@ -92,7 +106,7 @@ func Open(path pathutil.Abs, p Presence, prof Profile) (*DB, error) {
 		prof: prof,
 	}
 
-	if err := d.ensureSchema(); err != nil {
+	if err := d.ensureSchemaWithFresh(fresh157); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
@@ -340,6 +354,10 @@ func isBrandNewEmptyDB(qe queryExecer, uv int) (bool, error) {
 }
 
 func (db *DB) ensureSchema() error {
+	return db.ensureSchemaWithFresh(defaultFreshSchema157)
+}
+
+func (db *DB) ensureSchemaWithFresh(fresh157 bool) error {
 	var uv int
 	if err := db.raw.QueryRow("PRAGMA user_version").Scan(&uv); err == nil {
 		if uv == Schema157UserVersion && db.probeFastPath157WithUV(uv) {
@@ -368,7 +386,7 @@ func (db *DB) ensureSchema() error {
 	if err != nil {
 		return err
 	}
-	if empty && defaultFreshSchema157 {
+	if empty && fresh157 {
 		err := db.ensureSchema157()
 		if err == nil {
 			return nil
@@ -877,9 +895,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_tri USING fts5(
 `
 
 const triggers157DDL = `
-CREATE TRIGGER IF NOT EXISTS source_index_fts AFTER INSERT ON sources
-WHEN (SELECT count(*) FROM chunk_meta WHERE source_id = NEW.id) > 0
-BEGIN
+CREATE TRIGGER IF NOT EXISTS source_index_fts AFTER INSERT ON sources BEGIN
 	SELECT CASE WHEN (SELECT count(*) FROM chunk_meta WHERE source_id = NEW.id) != NEW.chunk_count
 	THEN RAISE(ABORT, 'chunk count mismatch') END;
 	INSERT INTO chunks(rowid, source_id, session_id, worktree, agent, ord, body, title)

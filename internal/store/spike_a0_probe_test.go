@@ -450,6 +450,9 @@ func runOneProbe(t *testing.T, model string, docs []corpusDoc, porterQ, triQ []s
 }
 
 func TestSpikeA0Probe(t *testing.T) {
+	if os.Getenv("SPIKE_A0_BENCH") != "1" {
+		t.Skip("set SPIKE_A0_BENCH=1 to run 3-round A0 benchmark")
+	}
 	docs := loadMixedCorpus(t)
 	totalBytes, totalChunks := 0, 0
 	for _, d := range docs {

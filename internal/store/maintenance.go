@@ -506,13 +506,37 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		deleted += n
 		return nil
 	}
+	deleteChunks157 := func(whereSQL string, args ...any) error {
+		countSQL := "SELECT COUNT(*) FROM chunk_meta WHERE start_line IS NOT NULL"
+		delSQL := "DELETE FROM chunk_meta"
+		if whereSQL != "" {
+			countSQL += " AND (" + whereSQL + ")"
+			delSQL += " WHERE " + whereSQL
+		}
+		var metaCount int64
+		if err := q.qe.QueryRow(countSQL, args...).Scan(&metaCount); err != nil {
+			return err
+		}
+		res, err := q.qe.Exec(delSQL, args...)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		// SQLite RowsAffected() excludes rows removed by chunk_meta_ad triggers on
+		// chunks and chunks_tri. Count 2*n (FTS tables) + metaCount (legacy chunk_meta
+		// parity for rows with non-NULL line metadata).
+		deleted += 2*n + metaCount
+		return nil
+	}
 
 	switch p.Scope {
 	case PurgeAll:
 		var chunkStmts []string
 		if q.isV157 {
+			if err := deleteChunks157(""); err != nil {
+				return PurgeResult{}, err
+			}
 			chunkStmts = []string{
-				"DELETE FROM chunk_meta",
 				"INSERT INTO chunks(chunks) VALUES('rebuild')",
 				"INSERT INTO chunks_tri(chunks_tri) VALUES('rebuild')",
 			}
@@ -567,7 +591,7 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		// Select the same sources for each FTS table before deleting their metadata.
 		since := appStartISO(p.SinceTs)
 		if q.isV157 {
-			if err := execCount("DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE "+appSourceFilter+")", p.SinceTs, since); err != nil {
+			if err := deleteChunks157("source_id IN (SELECT id FROM sources WHERE "+appSourceFilter+")", p.SinceTs, since); err != nil {
 				return PurgeResult{}, err
 			}
 		} else {
@@ -605,8 +629,8 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		wtExpr := worktreeMatchSQL("worktree")
 		repoExpr := worktreeMatchSQL("workspace_dir")
 		if q.isV157 {
-			if err := execCount(
-				fmt.Sprintf("DELETE FROM chunk_meta WHERE %s OR source_id IN (SELECT id FROM sources WHERE %s)", wtExpr, wtExpr),
+			if err := deleteChunks157(
+				fmt.Sprintf("%s OR source_id IN (SELECT id FROM sources WHERE %s)", wtExpr, wtExpr),
 				normWt, normWt,
 			); err != nil {
 				return PurgeResult{}, err
@@ -641,7 +665,7 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 		}
 		var sessionTables []string
 		if q.isV157 {
-			if err := execCount("DELETE FROM chunk_meta WHERE session_id = ? OR source_id IN (SELECT id FROM sources WHERE session_id = ?)", sid, sid); err != nil {
+			if err := deleteChunks157("session_id = ? OR source_id IN (SELECT id FROM sources WHERE session_id = ?)", sid, sid); err != nil {
 				return PurgeResult{}, err
 			}
 			sessionTables = []string{"sources", "events", "file_reads", "file_snapshots", "ghost_interceptions", "session_checkpoints"}
@@ -691,19 +715,19 @@ func (q Q) Purge(p PurgeSpec) (PurgeResult, error) {
 			return PurgeResult{}, err
 		}
 		deleted += evDeleted
-		staleChunkSQL := []string{
-			"DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
-			"DELETE FROM chunks_tri WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
-			"DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
-		}
 		if q.isV157 {
-			staleChunkSQL = []string{
-				"DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
-			}
-		}
-		for _, stmt := range staleChunkSQL {
-			if err := execCount(stmt, cutoffMs); err != nil {
+			if err := deleteChunks157("source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)", cutoffMs); err != nil {
 				return PurgeResult{}, err
+			}
+		} else {
+			for _, stmt := range []string{
+				"DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+				"DELETE FROM chunks_tri WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+				"DELETE FROM chunk_meta WHERE source_id IN (SELECT id FROM sources WHERE accessed_ts < ?)",
+			} {
+				if err := execCount(stmt, cutoffMs); err != nil {
+					return PurgeResult{}, err
+				}
 			}
 		}
 		for _, item := range []struct {

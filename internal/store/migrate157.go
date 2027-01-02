@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,8 +17,8 @@ import (
 )
 
 // migrateStageHook is an optional test-only callback invoked at key migration
-// stages ("after_backup", "after_shadow_copy", "after_chunk_meta",
-// "after_fts_rebuild", "before_commit"). It is always nil in production.
+// stages ("after_shadow_copy", "after_backup", "after_chunk_meta",
+// "after_fts_rebuild", "before_commit", "after_commit"). It is always nil in production.
 var migrateStageHook func(stage string)
 
 func callMigrateStageHook(stage string) {
@@ -27,10 +28,11 @@ func callMigrateStageHook(stage string) {
 }
 
 // Migrate156To157 atomically migrates a schema 156 database at src156 into a
-// schema 157 database at dst157 via an isolated shadow copy. It never mutates
-// src156 in place; on any error, temporary shadow files are cleaned up and
-// src156 and dst157 remain untouched.
+// brand-new schema 157 database at dst157 via a single point-in-time snapshot
+// and an isolated shadow copy. It never mutates src156 in place and refuses to
+// overwrite any pre-existing dst157, backup156, or their SQLite sidecars.
 func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
+	const op = "migrate156->157"
 	if src156 == "" {
 		return errors.New("store: migrate156->157: empty source path")
 	}
@@ -38,48 +40,60 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 		return errors.New("store: migrate156->157: empty destination path")
 	}
 	if sameMigrationPath(src156, dst157) {
-		return fmt.Errorf("store: migrate156->157: refusing in-place migration (src == dst == %q)", src156)
+		return fmt.Errorf("store: %s: refusing in-place migration (src == dst == %q)", op, src156)
 	}
 	if backup156 != "" {
 		if sameMigrationPath(backup156, src156) {
-			return fmt.Errorf("store: migrate156->157: backup path must differ from source %q", src156)
+			return fmt.Errorf("store: %s: backup path must differ from source %q", op, src156)
 		}
 		if sameMigrationPath(backup156, dst157) {
-			return fmt.Errorf("store: migrate156->157: backup path must differ from destination %q", dst157)
+			return fmt.Errorf("store: %s: backup path must differ from destination %q", op, dst157)
 		}
 	}
 
 	srcRaw := string(src156)
 	if info, err := os.Stat(srcRaw); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("store: migrate156->157: %w", ErrNoDB)
+			return fmt.Errorf("store: %s: %w", op, ErrNoDB)
 		}
-		return fmt.Errorf("store: migrate156->157: stat source %q: %w", srcRaw, err)
+		return fmt.Errorf("store: %s: stat source %q: %w", op, srcRaw, err)
 	} else if info.IsDir() {
-		return fmt.Errorf("store: migrate156->157: source %q is a directory", srcRaw)
+		return fmt.Errorf("store: %s: source %q is a directory", op, srcRaw)
 	}
 
-	shadowPath := string(dst157) + ".tmp"
-	if sameMigrationPath(pathutil.Abs(shadowPath), src156) {
-		return fmt.Errorf("store: migrate156->157: shadow path collides with source %q", src156)
+	dstRaw := string(dst157)
+	if err := ensureNoExistingDBTarget(dstRaw, "destination", op); err != nil {
+		return err
 	}
-	if backup156 != "" && sameMigrationPath(pathutil.Abs(shadowPath), backup156) {
-		return fmt.Errorf("store: migrate156->157: shadow path collides with backup %q", backup156)
+	if backup156 != "" {
+		if err := ensureNoExistingDBTarget(string(backup156), "backup", op); err != nil {
+			return err
+		}
 	}
 
 	busyTimeout := ServerProfile.busyTimeout()
 
-	// Pre-validate source read-only before writing backup156 or shadow files.
-	if err := precheckReadOnly(srcRaw, busyTimeout, validateMigrationSource156); err != nil {
+	// Pre-validate source schema and legacy consistency read-only before creating any files.
+	if err := precheckReadOnly(srcRaw, busyTimeout, func(qe queryExecer) error {
+		if err := validateMigrationSource156(qe); err != nil {
+			return err
+		}
+		return validateLegacy156Consistency(qe)
+	}); err != nil {
 		return err
 	}
 
-	if backup156 != "" {
-		if err := sqlite.BackupTo(srcRaw, string(backup156), busyTimeout); err != nil {
-			return fmt.Errorf("store: migrate156->157: create backup %q: %w", backup156, err)
+	dstDir := filepath.Dir(dstRaw)
+	if dstDir != "" && dstDir != "." {
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return fmt.Errorf("store: %s: mkdir %q: %w", op, dstDir, err)
 		}
 	}
-	callMigrateStageHook("after_backup")
+
+	shadowPath, err := reserveUniqueTempPath(dstDir, ".migrate157-*.tmp")
+	if err != nil {
+		return fmt.Errorf("store: %s: allocate shadow path in %q: %w", op, dstDir, err)
+	}
 
 	cleanupShadow := true
 	defer func() {
@@ -88,14 +102,24 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 		}
 	}()
 
+	// Take ONE consistent, WAL-free point-in-time snapshot of src156.
 	if err := sqlite.BackupTo(srcRaw, shadowPath, busyTimeout); err != nil {
-		return fmt.Errorf("store: migrate156->157: create shadow %q: %w", shadowPath, err)
+		return fmt.Errorf("store: %s: create snapshot %q: %w", op, shadowPath, err)
 	}
 	callMigrateStageHook("after_shadow_copy")
 
+	// Publish backup156 by atomically copying the exact same static snapshot before
+	// opening shadowPath for mutation so backup156 and pre-migration shadow are byte-identical.
+	if backup156 != "" {
+		if err := copyFileAtomicNoOverwrite(shadowPath, string(backup156), op); err != nil {
+			return err
+		}
+	}
+	callMigrateStageHook("after_backup")
+
 	shadowDB, err := sqlite.Open(shadowPath, sqlite.Options{BusyTimeout: busyTimeout})
 	if err != nil {
-		return fmt.Errorf("store: migrate156->157: open shadow %q: %w", shadowPath, err)
+		return fmt.Errorf("store: %s: open shadow %q: %w", op, shadowPath, err)
 	}
 	defer func() {
 		if shadowDB != nil {
@@ -107,15 +131,18 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 		if err := validateMigrationSource156(qe); err != nil {
 			return err
 		}
+		if err := validateLegacy156Consistency(qe); err != nil {
+			return err
+		}
 		if err := ensureCoreColumnsAndIndexes(qe); err != nil {
-			return fmt.Errorf("store: migrate156->157: ensure core columns: %w", err)
+			return fmt.Errorf("store: %s: ensure core columns: %w", op, err)
 		}
 
 		if _, err := qe.Exec("ALTER TABLE chunk_meta RENAME TO chunk_meta_v156_old;"); err != nil {
-			return fmt.Errorf("store: migrate156->157: rename legacy chunk_meta: %w", err)
+			return fmt.Errorf("store: %s: rename legacy chunk_meta: %w", op, err)
 		}
 		if _, err := qe.Exec(chunkMeta157DDL); err != nil {
-			return fmt.Errorf("store: migrate156->157: create v157 chunk_meta: %w", err)
+			return fmt.Errorf("store: %s: create v157 chunk_meta: %w", op, err)
 		}
 		if _, err := qe.Exec(`
 			INSERT INTO chunk_meta (
@@ -137,7 +164,7 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 			  ON cm.source_id = c.source_id AND cm.ord = CAST(COALESCE(c.ord, 0) AS INTEGER)
 			ORDER BY c.source_id, CAST(COALESCE(c.ord, 0) AS INTEGER);
 		`); err != nil {
-			return fmt.Errorf("store: migrate156->157: copy chunks into chunk_meta: %w", err)
+			return fmt.Errorf("store: %s: copy chunks into chunk_meta: %w", op, err)
 		}
 		callMigrateStageHook("after_chunk_meta")
 
@@ -146,16 +173,16 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 			DROP TABLE chunks;
 			DROP TABLE chunks_tri;
 		`); err != nil {
-			return fmt.Errorf("store: migrate156->157: drop legacy chunk tables: %w", err)
+			return fmt.Errorf("store: %s: drop legacy chunk tables: %w", op, err)
 		}
 		if _, err := qe.Exec(ftsTables157DDL); err != nil {
-			return fmt.Errorf("store: migrate156->157: create v157 fts tables: %w", err)
+			return fmt.Errorf("store: %s: create v157 fts tables: %w", op, err)
 		}
 		if _, err := qe.Exec("INSERT INTO chunks(chunks) VALUES('rebuild');"); err != nil {
-			return fmt.Errorf("store: migrate156->157: rebuild chunks fts: %w", err)
+			return fmt.Errorf("store: %s: rebuild chunks fts: %w", op, err)
 		}
 		if _, err := qe.Exec("INSERT INTO chunks_tri(chunks_tri) VALUES('rebuild');"); err != nil {
-			return fmt.Errorf("store: migrate156->157: rebuild chunks_tri fts: %w", err)
+			return fmt.Errorf("store: %s: rebuild chunks_tri fts: %w", op, err)
 		}
 		callMigrateStageHook("after_fts_rebuild")
 
@@ -163,19 +190,19 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 			INSERT INTO meta(key, value) VALUES ('schema_version', '3')
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value;
 		`); err != nil {
-			return fmt.Errorf("store: migrate156->157: set schema_version: %w", err)
+			return fmt.Errorf("store: %s: set schema_version: %w", op, err)
 		}
 		if _, err := qe.Exec(triggers157DDL); err != nil {
-			return fmt.Errorf("store: migrate156->157: install v157 triggers: %w", err)
+			return fmt.Errorf("store: %s: install v157 triggers: %w", op, err)
 		}
 		if _, err := qe.Exec(v157GuardTriggerDDL); err != nil {
-			return fmt.Errorf("store: migrate156->157: install v157_guard: %w", err)
+			return fmt.Errorf("store: %s: install v157_guard: %w", op, err)
 		}
-		if err := verifySQLiteAndFTSIntegrity(qe, "migrate156->157"); err != nil {
+		if err := verifySQLiteAndFTSIntegrity(qe, op); err != nil {
 			return err
 		}
 		if _, err := qe.Exec("PRAGMA user_version = 157;"); err != nil {
-			return fmt.Errorf("store: migrate156->157: set user_version=157: %w", err)
+			return fmt.Errorf("store: %s: set user_version=157: %w", op, err)
 		}
 		callMigrateStageHook("before_commit")
 		return nil
@@ -183,7 +210,9 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 		return err
 	}
 
-	if err := finalizeShadowPublish(&shadowDB, shadowPath, string(dst157), "migrate156->157"); err != nil {
+	if err := finalizeShadowPublish(&shadowDB, shadowPath, dstRaw, op, func() {
+		callMigrateStageHook("after_commit")
+	}); err != nil {
 		return err
 	}
 	cleanupShadow = false
@@ -191,9 +220,11 @@ func Migrate156To157(src156, dst157, backup156 pathutil.Abs) error {
 }
 
 // Rollback157To156 atomically converts a schema 157 database at src157 back to
-// schema 156 at dst156 via an isolated shadow copy, preserving exact legacy
-// NULL-omission semantics for chunk_meta rows without line/scope metadata.
+// a brand-new schema 156 database at dst156 via an isolated shadow copy,
+// preserving exact legacy NULL-omission semantics for chunk_meta rows without
+// line/scope metadata. It refuses to overwrite any existing dst156 or sidecars.
 func Rollback157To156(src157, dst156 pathutil.Abs) error {
+	const op = "rollback157->156"
 	if src157 == "" {
 		return errors.New("store: rollback157->156: empty source path")
 	}
@@ -201,28 +232,40 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 		return errors.New("store: rollback157->156: empty destination path")
 	}
 	if sameMigrationPath(src157, dst156) {
-		return fmt.Errorf("store: rollback157->156: refusing in-place rollback (src == dst == %q)", src157)
+		return fmt.Errorf("store: %s: refusing in-place rollback (src == dst == %q)", op, src157)
 	}
 
 	srcRaw := string(src157)
 	if info, err := os.Stat(srcRaw); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("store: rollback157->156: %w", ErrNoDB)
+			return fmt.Errorf("store: %s: %w", op, ErrNoDB)
 		}
-		return fmt.Errorf("store: rollback157->156: stat source %q: %w", srcRaw, err)
+		return fmt.Errorf("store: %s: stat source %q: %w", op, srcRaw, err)
 	} else if info.IsDir() {
-		return fmt.Errorf("store: rollback157->156: source %q is a directory", srcRaw)
+		return fmt.Errorf("store: %s: source %q is a directory", op, srcRaw)
 	}
 
-	shadowPath := string(dst156) + ".tmp"
-	if sameMigrationPath(pathutil.Abs(shadowPath), src157) {
-		return fmt.Errorf("store: rollback157->156: shadow path collides with source %q", src157)
+	dstRaw := string(dst156)
+	if err := ensureNoExistingDBTarget(dstRaw, "destination", op); err != nil {
+		return err
 	}
 
 	busyTimeout := ServerProfile.busyTimeout()
 
 	if err := precheckReadOnly(srcRaw, busyTimeout, validateRollbackSource157); err != nil {
 		return err
+	}
+
+	dstDir := filepath.Dir(dstRaw)
+	if dstDir != "" && dstDir != "." {
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return fmt.Errorf("store: %s: mkdir %q: %w", op, dstDir, err)
+		}
+	}
+
+	shadowPath, err := reserveUniqueTempPath(dstDir, ".rollback156-*.tmp")
+	if err != nil {
+		return fmt.Errorf("store: %s: allocate shadow path in %q: %w", op, dstDir, err)
 	}
 
 	cleanupShadow := true
@@ -233,12 +276,12 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 	}()
 
 	if err := sqlite.BackupTo(srcRaw, shadowPath, busyTimeout); err != nil {
-		return fmt.Errorf("store: rollback157->156: create shadow %q: %w", shadowPath, err)
+		return fmt.Errorf("store: %s: create shadow %q: %w", op, shadowPath, err)
 	}
 
 	shadowDB, err := sqlite.Open(shadowPath, sqlite.Options{BusyTimeout: busyTimeout})
 	if err != nil {
-		return fmt.Errorf("store: rollback157->156: open shadow %q: %w", shadowPath, err)
+		return fmt.Errorf("store: %s: open shadow %q: %w", op, shadowPath, err)
 	}
 	defer func() {
 		if shadowDB != nil {
@@ -257,7 +300,7 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 			DROP TRIGGER IF EXISTS chunk_meta_ad;
 			DROP TRIGGER IF EXISTS chunk_meta_au;
 		`); err != nil {
-			return fmt.Errorf("store: rollback157->156: drop v157 triggers: %w", err)
+			return fmt.Errorf("store: %s: drop v157 triggers: %w", op, err)
 		}
 
 		if _, err := qe.Exec(`
@@ -266,14 +309,14 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 			DROP INDEX IF EXISTS idx_chunk_meta_session;
 			ALTER TABLE chunk_meta RENAME TO chunk_meta_v157_old;
 		`); err != nil {
-			return fmt.Errorf("store: rollback157->156: prepare legacy schema swap: %w", err)
+			return fmt.Errorf("store: %s: prepare legacy schema swap: %w", op, err)
 		}
 
 		if _, err := qe.Exec(chunkMeta156DDL); err != nil {
-			return fmt.Errorf("store: rollback157->156: create v156 chunk_meta: %w", err)
+			return fmt.Errorf("store: %s: create v156 chunk_meta: %w", op, err)
 		}
 		if _, err := qe.Exec(ftsTablesDDL); err != nil {
-			return fmt.Errorf("store: rollback157->156: create v156 fts tables: %w", err)
+			return fmt.Errorf("store: %s: create v156 fts tables: %w", op, err)
 		}
 
 		if _, err := qe.Exec(`
@@ -282,7 +325,7 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 			FROM chunk_meta_v157_old
 			ORDER BY chunk_id;
 		`); err != nil {
-			return fmt.Errorf("store: rollback157->156: populate v156 chunks: %w", err)
+			return fmt.Errorf("store: %s: populate v156 chunks: %w", op, err)
 		}
 		if _, err := qe.Exec(`
 			INSERT INTO chunks_tri (source_id, session_id, ord, body)
@@ -290,7 +333,7 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 			FROM chunk_meta_v157_old
 			ORDER BY chunk_id;
 		`); err != nil {
-			return fmt.Errorf("store: rollback157->156: populate v156 chunks_tri: %w", err)
+			return fmt.Errorf("store: %s: populate v156 chunks_tri: %w", op, err)
 		}
 		if _, err := qe.Exec(`
 			INSERT INTO chunk_meta (source_id, ord, start_line, end_line, scope)
@@ -299,30 +342,30 @@ func Rollback157To156(src157, dst156 pathutil.Abs) error {
 			WHERE start_line IS NOT NULL
 			ORDER BY source_id, ord;
 		`); err != nil {
-			return fmt.Errorf("store: rollback157->156: populate v156 chunk_meta: %w", err)
+			return fmt.Errorf("store: %s: populate v156 chunk_meta: %w", op, err)
 		}
 
 		if _, err := qe.Exec("DROP TABLE chunk_meta_v157_old;"); err != nil {
-			return fmt.Errorf("store: rollback157->156: drop chunk_meta_v157_old: %w", err)
+			return fmt.Errorf("store: %s: drop chunk_meta_v157_old: %w", op, err)
 		}
 		if _, err := qe.Exec(`
 			INSERT INTO meta(key, value) VALUES ('schema_version', '3')
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value;
 		`); err != nil {
-			return fmt.Errorf("store: rollback157->156: set schema_version: %w", err)
+			return fmt.Errorf("store: %s: set schema_version: %w", op, err)
 		}
-		if err := verifySQLiteAndFTSIntegrity(qe, "rollback157->156"); err != nil {
+		if err := verifySQLiteAndFTSIntegrity(qe, op); err != nil {
 			return err
 		}
 		if _, err := qe.Exec("PRAGMA user_version = 156;"); err != nil {
-			return fmt.Errorf("store: rollback157->156: set user_version=156: %w", err)
+			return fmt.Errorf("store: %s: set user_version=156: %w", op, err)
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
 
-	if err := finalizeShadowPublish(&shadowDB, shadowPath, string(dst156), "rollback157->156"); err != nil {
+	if err := finalizeShadowPublish(&shadowDB, shadowPath, dstRaw, op, nil); err != nil {
 		return err
 	}
 	cleanupShadow = false
@@ -362,6 +405,118 @@ func validateMigrationSource156(qe queryExecer) error {
 			return fmt.Errorf("store: migrate156->157: source missing required v156 table %q", req)
 		}
 	}
+	return nil
+}
+
+// validateLegacy156Consistency verifies that legacy chunks, chunks_tri, and sources
+// agree before dropping the legacy FTS tables. Any orphan trigram row, body mismatch,
+// duplicate (source_id, ord) key, or source chunk_count contradiction aborts cleanly.
+func validateLegacy156Consistency(qe queryExecer) error {
+	var chunksCount, triCount int64
+	if err := qe.QueryRow("SELECT COUNT(*) FROM chunks").Scan(&chunksCount); err != nil {
+		return fmt.Errorf("store: migrate156->157: count legacy chunks: %w", err)
+	}
+	if err := qe.QueryRow("SELECT COUNT(*) FROM chunks_tri").Scan(&triCount); err != nil {
+		return fmt.Errorf("store: migrate156->157: count legacy chunks_tri: %w", err)
+	}
+	if chunksCount != triCount {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: chunks=%d != chunks_tri=%d", chunksCount, triCount)
+	}
+
+	var dupChunks, dupTri int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*) FROM (
+			SELECT COALESCE(source_id, '') AS sid, CAST(COALESCE(ord, 0) AS INTEGER) AS ord
+			FROM chunks
+			GROUP BY sid, ord
+			HAVING COUNT(*) > 1
+		)
+	`).Scan(&dupChunks); err != nil {
+		return fmt.Errorf("store: migrate156->157: check duplicate legacy chunks: %w", err)
+	}
+	if dupChunks > 0 {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: %d duplicate (source_id, ord) keys in chunks", dupChunks)
+	}
+
+	if err := qe.QueryRow(`
+		SELECT COUNT(*) FROM (
+			SELECT COALESCE(source_id, '') AS sid, CAST(COALESCE(ord, 0) AS INTEGER) AS ord
+			FROM chunks_tri
+			GROUP BY sid, ord
+			HAVING COUNT(*) > 1
+		)
+	`).Scan(&dupTri); err != nil {
+		return fmt.Errorf("store: migrate156->157: check duplicate legacy chunks_tri: %w", err)
+	}
+	if dupTri > 0 {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: %d duplicate (source_id, ord) keys in chunks_tri", dupTri)
+	}
+
+	var chunksOnly, triOnly int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*) FROM (
+			SELECT COALESCE(source_id, '') AS source_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(body, '') AS body
+			FROM chunks
+			EXCEPT
+			SELECT COALESCE(source_id, '') AS source_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(body, '') AS body
+			FROM chunks_tri
+		)
+	`).Scan(&chunksOnly); err != nil {
+		return fmt.Errorf("store: migrate156->157: diff legacy chunks vs chunks_tri: %w", err)
+	}
+	if err := qe.QueryRow(`
+		SELECT COUNT(*) FROM (
+			SELECT COALESCE(source_id, '') AS source_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(body, '') AS body
+			FROM chunks_tri
+			EXCEPT
+			SELECT COALESCE(source_id, '') AS source_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(body, '') AS body
+			FROM chunks
+		)
+	`).Scan(&triOnly); err != nil {
+		return fmt.Errorf("store: migrate156->157: diff legacy chunks_tri vs chunks: %w", err)
+	}
+	if chunksOnly > 0 || triOnly > 0 {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: chunks_only=%d tri_only=%d on (source_id, ord, body)", chunksOnly, triOnly)
+	}
+
+	var orphanChunks int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*)
+		FROM chunks c
+		LEFT JOIN sources s ON s.id = COALESCE(c.source_id, '')
+		WHERE s.id IS NULL
+	`).Scan(&orphanChunks); err != nil {
+		return fmt.Errorf("store: migrate156->157: check orphan legacy chunks: %w", err)
+	}
+	if orphanChunks > 0 {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: %d orphan chunk rows missing parent source", orphanChunks)
+	}
+
+	var sourceCountMismatches int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*)
+		FROM sources s
+		LEFT JOIN (
+			SELECT COALESCE(source_id, '') AS source_id, COUNT(*) AS cnt
+			FROM chunks
+			GROUP BY COALESCE(source_id, '')
+		) c ON c.source_id = s.id
+		WHERE COALESCE(c.cnt, 0) != s.chunk_count
+	`).Scan(&sourceCountMismatches); err != nil {
+		return fmt.Errorf("store: migrate156->157: check sources.chunk_count consistency: %w", err)
+	}
+	if sourceCountMismatches > 0 {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: %d sources rows disagree with actual chunk count", sourceCountMismatches)
+	}
+
 	return nil
 }
 
@@ -434,7 +589,95 @@ func verifySQLiteAndFTSIntegrity(qe queryExecer, op string) error {
 	return nil
 }
 
-func finalizeShadowPublish(shadowDBPtr **sql.DB, shadowPath, dstPath, op string) error {
+func ensureNoExistingDBTarget(targetPath, label, op string) error {
+	for _, p := range []string{targetPath, targetPath + "-wal", targetPath + "-shm", targetPath + "-journal"} {
+		if _, err := os.Lstat(p); err == nil {
+			return fmt.Errorf("store: %s: refusing to overwrite existing %s path %q: %w", op, label, p, os.ErrExist)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("store: %s: stat %s %q: %w", op, label, p, err)
+		}
+	}
+	return nil
+}
+
+func reserveUniqueTempPath(dir, pattern string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	p := f.Name()
+	closeErr := f.Close()
+	removeErr := os.Remove(p)
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return "", removeErr
+	}
+	return p, nil
+}
+
+func copyFileAtomicNoOverwrite(srcPath, dstPath, op string) error {
+	if err := ensureNoExistingDBTarget(dstPath, "backup", op); err != nil {
+		return err
+	}
+	dstDir := filepath.Dir(dstPath)
+	if dstDir != "" && dstDir != "." {
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return fmt.Errorf("store: %s: mkdir backup dir %q: %w", op, dstDir, err)
+		}
+	}
+
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("store: %s: open snapshot %q: %w", op, srcPath, err)
+	}
+	defer func() {
+		if in != nil {
+			_ = in.Close()
+		}
+	}()
+
+	tmpFile, err := os.CreateTemp(dstDir, ".backup156-*.tmp")
+	if err != nil {
+		return fmt.Errorf("store: %s: create temp backup in %q: %w", op, dstDir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(tmpFile, in); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("store: %s: copy snapshot to backup temp %q: %w", op, tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("store: %s: sync backup temp %q: %w", op, tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("store: %s: close backup temp %q: %w", op, tmpPath, err)
+	}
+	closeInErr := in.Close()
+	in = nil
+	if closeInErr != nil {
+		return fmt.Errorf("store: %s: close snapshot %q: %w", op, srcPath, closeInErr)
+	}
+
+	if err := ensureNoExistingDBTarget(dstPath, "backup", op); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("store: %s: publish backup %q -> %q: %w", op, tmpPath, dstPath, err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func finalizeShadowPublish(shadowDBPtr **sql.DB, shadowPath, dstPath, op string, onAfterCommit func()) error {
 	shadowDB := *shadowDBPtr
 	var busy, logPages, checkpointed int
 	if err := shadowDB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
@@ -460,18 +703,16 @@ func finalizeShadowPublish(shadowDBPtr **sql.DB, shadowPath, dstPath, op string)
 		return fmt.Errorf("store: %s: sync shadow %q: %w", op, shadowPath, err)
 	}
 
-	if dir := filepath.Dir(dstPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("store: %s: mkdir %q: %w", op, dir, err)
-		}
+	if onAfterCommit != nil {
+		onAfterCommit()
+	}
+
+	if err := ensureNoExistingDBTarget(dstPath, "destination", op); err != nil {
+		return err
 	}
 
 	if err := os.Rename(shadowPath, dstPath); err != nil {
 		return fmt.Errorf("store: %s: rename %q -> %q: %w", op, shadowPath, dstPath, err)
-	}
-
-	for _, sidecar := range []string{dstPath + "-wal", dstPath + "-shm", dstPath + "-journal"} {
-		_ = os.Remove(sidecar)
 	}
 	return nil
 }
