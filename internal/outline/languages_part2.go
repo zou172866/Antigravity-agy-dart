@@ -620,7 +620,7 @@ func parseHTMLAttrs(attrText string) (attrs map[string]string, vueSlot string) {
 						i++
 					}
 				} else if ch == '{' {
-					eb := findMatchingBrace(attrText, i)
+					eb := findMatchingBrace(attrText, i, i+templateLookahead)
 					if eb >= 0 {
 						val = attrText[i : eb+1]
 						i = eb + 1
@@ -649,8 +649,11 @@ func parseHTMLAttrs(attrText string) (attrs map[string]string, vueSlot string) {
 
 const templateLookahead = 2000
 
-func findMatchingBrace(text string, start int) int {
-	lim := min(len(text), start+templateLookahead)
+func findMatchingBrace(text string, start, lim int) int {
+	lim = min(len(text), lim)
+	if start >= lim || strings.IndexByte(text[start:lim], '}') < 0 {
+		return -1
+	}
 	depth := 0
 	var q byte
 	for i := start; i < lim; i++ {
@@ -946,7 +949,7 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		if mode == "svelte" && !noCloseBrace {
 			if relBr := strings.IndexByte(text[i:lt], '{'); relBr >= 0 {
 				bp := i + relBr
-				if endBr := findMatchingBrace(text, bp); endBr >= 0 {
+				if endBr := findMatchingBrace(text, bp, bp+templateLookahead); endBr >= 0 {
 					i = endBr + 1
 					continue
 				}
@@ -1106,35 +1109,10 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 		headerLim := min(n, nameEnd+8192)
 		j := nameEnd
 		var q byte
-		brDepth := 0
-		var brQ byte
-		brEsc := false
 		var lastUnq byte
 		foundGt := false
 		for j < headerLim {
 			c := text[j]
-			if brDepth > 0 {
-				if brEsc {
-					brEsc = false
-				} else if brQ != 0 {
-					if c == '\\' {
-						brEsc = true
-					} else if c == brQ {
-						brQ = 0
-					}
-				} else if c == '"' || c == '\'' || c == '`' {
-					brQ = c
-				} else if c == '{' {
-					brDepth++
-				} else if c == '}' {
-					brDepth--
-					if brDepth == 0 {
-						lastUnq = '}'
-					}
-				}
-				j++
-				continue
-			}
 			if q != 0 {
 				if c == q {
 					q = 0
@@ -1151,15 +1129,12 @@ func extractTemplateSymbols(rawLines []string, mode string) []Symbol {
 				continue
 			}
 			if c == '{' {
-				relR := strings.IndexByte(text[j:headerLim], '}')
-				if relR < 0 {
-					foundGt = false
+				endBr := findMatchingBrace(text, j, headerLim)
+				if endBr < 0 {
 					break
 				}
-				brDepth = 1
-				brQ = 0
-				brEsc = false
-				j++
+				lastUnq = '}'
+				j = endBr + 1
 				continue
 			}
 			if c == '<' || (j+1 < n && ((c == '&' && text[j+1] == '&') || (c == '|' && text[j+1] == '|') || (c == '=' && text[j+1] == '>'))) {
@@ -1405,13 +1380,7 @@ func extractSwift(lines []string) []Symbol {
 					if !hasBraceSoon(lines, j) {
 						fEnd = j + 1
 					}
-					children = append(children, Symbol{
-						Name:      name,
-						Kind:      "method",
-						Signature: compactSig(name, lines, j+1, fEnd),
-						StartLine: j + 1,
-						EndLine:   fEnd,
-					})
+					children = append(children, makeLineSymbol(name, "method", lines, j, fEnd))
 					if fEnd > j+1 {
 						j = fEnd - 1
 					}
@@ -1444,13 +1413,7 @@ func extractSwift(lines []string) []Symbol {
 			if !hasBraceSoon(lines, i) {
 				end = i + 1
 			}
-			syms = append(syms, Symbol{
-				Name:      name,
-				Kind:      "function",
-				Signature: compactSig(name, lines, i+1, end),
-				StartLine: i + 1,
-				EndLine:   end,
-			})
+			syms = append(syms, makeLineSymbol(name, "function", lines, i, end))
 			if end > i+1 {
 				i = end - 1
 			}
