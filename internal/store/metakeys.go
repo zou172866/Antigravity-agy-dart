@@ -581,6 +581,10 @@ func KeyKeepaliveGlobalMax() MetaKey[int64] {
 	return int64Str("cache:ttl_keepalive_global_max_count")
 }
 
+func KeyKeepaliveGlobalIntervalSec() MetaKey[int64] {
+	return int64Str("cache:ttl_keepalive_global_interval_sec")
+}
+
 func KeyKeepaliveLastNonZeroMax() MetaKey[int64] {
 	return int64Str("cache:ttl_keepalive_last_nonzero_max")
 }

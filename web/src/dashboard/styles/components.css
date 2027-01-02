@@ -758,7 +758,38 @@
   }
 
   .keepalive-global-group {
+    position: relative;
     background: var(--bg-subtle);
+  }
+
+  .keepalive-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .keepalive-num-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-variant-numeric: lining-nums tabular-nums;
+  }
+
+  .keepalive-apply-btn {
+    flex: 0 0 auto;
+    justify-content: center;
+    padding: 4px 9px;
+    white-space: nowrap;
+  }
+
+  .keepalive-apply-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .keepalive-global-label {

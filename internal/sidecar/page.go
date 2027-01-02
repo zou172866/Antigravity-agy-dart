@@ -109,11 +109,23 @@ func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance 
 		buf.Write(seg.before)
 		switch seg.kind {
 		case pagePartHTMLOpen:
-			hasAttrs := popout || (hasSQLiteAppearance && (appearance.Theme != "" || appearance.Palette != "" || appearance.HandoffGreeting != ""))
+			savedLang := ""
+			if hasSQLiteAppearance {
+				if low := strings.ToLower(strings.TrimSpace(appearance.Lang)); validUILocales[low] {
+					savedLang = low
+				}
+			}
+			hasAttrs := popout || (hasSQLiteAppearance && (appearance.Theme != "" || appearance.Palette != "" || appearance.HandoffGreeting != "" || savedLang != ""))
 			if !hasAttrs {
 				buf.WriteString(htmlOpenMarker)
 			} else {
-				buf.WriteString(`<html lang="en"`)
+				buf.WriteString(`<html lang="`)
+				if savedLang != "" {
+					buf.WriteString(savedLang)
+				} else {
+					buf.WriteString("en")
+				}
+				buf.WriteByte('"')
 				if popout {
 					buf.WriteString(` data-popout="1"`)
 				}
@@ -126,6 +138,11 @@ func (p PageRenderer) Render(appearance store.UIAppearance, hasSQLiteAppearance 
 					if appearance.Palette != "" {
 						buf.WriteString(` data-saved-palette="`)
 						buf.WriteString(html.EscapeString(appearance.Palette))
+						buf.WriteByte('"')
+					}
+					if savedLang != "" {
+						buf.WriteString(` data-saved-lang="`)
+						buf.WriteString(savedLang)
 						buf.WriteByte('"')
 					}
 					if appearance.HandoffGreeting != "" {

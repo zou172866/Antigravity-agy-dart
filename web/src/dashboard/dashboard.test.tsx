@@ -3106,4 +3106,148 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     expect(diagRequestedSessions.length).toBeGreaterThan(0);
     expect(diagRequestedSessions.every((sid) => sid === 'conv-locked-new')).toBe(true);
   });
+
+  it('syncs popout locale from status.lang, localizes #popout-pin-btn, and supports custom keepalive count & interval', async () => {
+    localStorage.clear();
+    document.documentElement.setAttribute('data-popout', '1');
+    document.documentElement.removeAttribute('data-saved-lang');
+
+    const calls: CallRecord[] = [];
+    const baseFetch = createMockBackend(calls);
+    const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://127.0.0.1').pathname;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      if (path === '/api/watchdog') {
+        calls.push({ path, body });
+        return jsonResp({
+          ok: true,
+          enabled: true,
+          globalTtlKeepaliveMaxCount: 5,
+          globalTtlKeepaliveIntervalSec: 540,
+          sessions: [],
+        });
+      }
+      if (path === '/api/island-state' || path === '/api/island-stream') {
+        calls.push({ path, body });
+        if (path === '/api/island-stream') {
+          return new Response('', { status: 404 });
+        }
+        return jsonResp({
+          ok: true,
+          status: {
+            ok: true,
+            alwaysOnTop: true,
+            alwaysOnTopSupported: true,
+            popoutUrl: 'http://127.0.0.1:4242/?popout=1',
+            windowTitle: 'agy-dart Dynamic Island',
+            showQuota: true,
+            hostOnly: true,
+            autoLaunch: false,
+            theme: 'light',
+            palette: 'macaron',
+            lang: 'zh',
+            prefsSeq: 2,
+            focusSeq: 0,
+          },
+          autoFollow: true,
+          activeConversationId: 'conv-ka-1',
+          activeConversationTitle: 'KA Session',
+          activePhase: 'IDLE',
+          isBusy: false,
+          hasUsage: true,
+          contextTokens: 50000,
+          windowTokens: 200000,
+          contextPct: 25,
+          watermark: 'ok',
+          ttlRemainingSec: 200,
+          ttlMaxSec: 300,
+          keepalive: { enabled: true, usedCount: 1, maxCount: 5, intervalSec: 240 },
+          quota: { available: false },
+          sessions: [],
+        });
+      }
+      if (path === '/api/watchdog/action') {
+        calls.push({ path, body });
+        return jsonResp({ ok: true, action: body?.action, globalTtlKeepaliveMaxCount: 7, globalTtlKeepaliveIntervalSec: 720 });
+      }
+      return baseFetch(input, init);
+    };
+
+    const client = new ApiClient({ fetchImpl: wrappedFetch, doc: document, locationSearch: '?popout=1' });
+    const store = createDashboardStore({
+      api: client,
+      doc: document,
+      win: window,
+      storage: localStorage,
+      locationSearch: '?popout=1',
+      pollIntervalMs: 60_000,
+    });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    // 1. Popout synced lang='zh' and localized #popout-pin-btn.
+    expect(store.getState().locale).toBe('zh');
+    expect(document.documentElement.lang).toBe('zh');
+    expect(document.getElementById('popout-pin-btn')?.textContent?.trim()).toBe('已置顶');
+
+    // 2. Global keepalive popover supports custom count (1-20) and interval (Auto / 4m / 9m / 15m / Custom 1-60m).
+    const globalMenuBtn = document.getElementById('kv-global-keepalive-menu-btn') as HTMLButtonElement | null;
+    expect(globalMenuBtn).not.toBeNull();
+    globalMenuBtn!.click();
+    await flushUi();
+
+    const hasAction = (match: Record<string, unknown>) =>
+      calls.some((c) => {
+        if (c.path !== '/api/watchdog/action' || !c.body || typeof c.body !== 'object') return false;
+        const b = c.body as Record<string, unknown>;
+        return Object.entries(match).every(([k, v]) => b[k] === v);
+      });
+
+    const globalCountInput = document.getElementById('kv-global-keepalive-count-input') as HTMLInputElement;
+    globalCountInput.value = '7';
+    globalCountInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    (document.getElementById('kv-global-keepalive-count-apply') as HTMLButtonElement).click();
+    await flushUi();
+    expect(hasAction({ action: 'setGlobalKeepalive', maxCount: 7 })).toBe(true);
+
+    const globalIvInput = document.getElementById('kv-global-keepalive-interval-input') as HTMLInputElement;
+    globalIvInput.value = '12';
+    globalIvInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    (document.getElementById('kv-global-keepalive-interval-apply') as HTMLButtonElement).click();
+    await flushUi();
+    expect(hasAction({ action: 'setGlobalKeepalive', intervalSec: 720 })).toBe(true);
+
+    // 3. Per-conversation keepalive popover supports custom count (1-20) and interval (Auto / 4m / 9m / 15m / Custom 1-60m).
+    (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
+    await flushUi();
+
+    const convCountInput = document.getElementById('kv-keepalive-count-input') as HTMLInputElement;
+    convCountInput.value = '13';
+    convCountInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    (document.getElementById('kv-keepalive-count-apply') as HTMLButtonElement).click();
+    await flushUi();
+    expect(hasAction({ action: 'setTtlKeepalive', maxCount: 13 })).toBe(true);
+
+    (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
+    await flushUi();
+    const convIvInput = document.getElementById('kv-keepalive-interval-input') as HTMLInputElement;
+    convIvInput.value = '6';
+    convIvInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    (document.getElementById('kv-keepalive-interval-apply') as HTMLButtonElement).click();
+    await flushUi();
+    expect(hasAction({ action: 'setTtlKeepalive', intervalSec: 360 })).toBe(true);
+
+    document.documentElement.removeAttribute('data-popout');
+  });
 });

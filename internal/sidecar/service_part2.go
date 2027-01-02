@@ -215,25 +215,40 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			}
 			ua.Enabled = &en
 		}
+		if rawInterval, exists := data["intervalSec"]; exists {
+			if rawInterval == nil {
+				zero := 0
+				ua.IntervalSec = &zero
+			} else {
+				n, err := parseStrictKeepaliveInterval(rawInterval)
+				if err != nil {
+					return nil, err
+				}
+				ua.IntervalSec = &n
+			}
+		}
 		if s.deps.Watchdog == nil {
 			maxVal := 0
 			if ua.MaxCount != nil {
 				maxVal = *ua.MaxCount
 			}
 			return WatchdogGlobalKeepaliveResponse{
-				OK:                         true,
-				Action:                     action,
-				GlobalTtlKeepaliveMaxCount: maxVal,
+				OK:                            true,
+				Action:                        action,
+				GlobalTtlKeepaliveMaxCount:    maxVal,
+				GlobalTtlKeepaliveIntervalSec: ua.IntervalSec,
 			}, nil
 		}
 		if _, err := s.deps.Watchdog.Act(ctx, ua); err != nil {
 			return nil, badRequest(err.Error())
 		}
 		snap := s.deps.Watchdog.Snapshot()
+		globalInterval := snap.GlobalKeepaliveIntervalSec
 		return WatchdogGlobalKeepaliveResponse{
-			OK:                         true,
-			Action:                     action,
-			GlobalTtlKeepaliveMaxCount: snap.GlobalKeepaliveMax,
+			OK:                            true,
+			Action:                        action,
+			GlobalTtlKeepaliveMaxCount:    snap.GlobalKeepaliveMax,
+			GlobalTtlKeepaliveIntervalSec: &globalInterval,
 		}, nil
 
 	case watchdog.ActionSetDesktopNotify:

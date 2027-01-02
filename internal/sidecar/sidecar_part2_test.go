@@ -779,6 +779,46 @@ func TestSetGlobalKeepalivePersistsAcrossRestartAndHydratesWatchdog(t *testing.T
 		t.Fatalf("expected hydrated globalTtlKeepaliveMaxCount=5 after reload, got %+v (body=%s)", wdResp, recWd.Body.String())
 	}
 
+	// Setting intervalSec alone persists cache:ttl_keepalive_global_interval_sec without resetting maxCount.
+	recIv := post(h2, "/api/watchdog/action", `{"action":"setGlobalKeepalive","intervalSec":240}`)
+	if recIv.Code != http.StatusOK {
+		t.Fatalf("setGlobalKeepalive intervalSec 240: got %d (%s)", recIv.Code, recIv.Body.String())
+	}
+	if recBad := post(h2, "/api/watchdog/action", `{"action":"setGlobalKeepalive","intervalSec":30}`); recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for intervalSec=30, got %d (%s)", recBad.Code, recBad.Body.String())
+	}
+	h3 := makeHandler()
+	recWdIv := post(h3, "/api/watchdog", `{}`)
+	if recWdIv.Code != http.StatusOK {
+		t.Fatalf("/api/watchdog after interval reload: got %d (%s)", recWdIv.Code, recWdIv.Body.String())
+	}
+	var wdIvResp struct {
+		OK                            bool `json:"ok"`
+		GlobalTtlKeepaliveMaxCount    int  `json:"globalTtlKeepaliveMaxCount"`
+		GlobalTtlKeepaliveIntervalSec *int `json:"globalTtlKeepaliveIntervalSec"`
+	}
+	if err := json.Unmarshal(recWdIv.Body.Bytes(), &wdIvResp); err != nil {
+		t.Fatal(err)
+	}
+	if !wdIvResp.OK || wdIvResp.GlobalTtlKeepaliveMaxCount != 5 || wdIvResp.GlobalTtlKeepaliveIntervalSec == nil || *wdIvResp.GlobalTtlKeepaliveIntervalSec != 240 {
+		t.Fatalf("expected maxCount=5 and intervalSec=240 after reload, got %+v (body=%s)", wdIvResp, recWdIv.Body.String())
+	}
+	recIsland := post(h3, "/api/island-state", `{"autoFollow":true}`)
+	if recIsland.Code != http.StatusOK {
+		t.Fatalf("/api/island-state: got %d (%s)", recIsland.Code, recIsland.Body.String())
+	}
+	var islandResp struct {
+		Keepalive struct {
+			IntervalSec *int `json:"intervalSec"`
+		} `json:"keepalive"`
+	}
+	if err := json.Unmarshal(recIsland.Body.Bytes(), &islandResp); err != nil {
+		t.Fatal(err)
+	}
+	if islandResp.Keepalive.IntervalSec == nil || *islandResp.Keepalive.IntervalSec != 240 {
+		t.Fatalf("expected island keepalive.intervalSec=240, got %+v (body=%s)", islandResp, recIsland.Body.String())
+	}
+
 	// Setting maxCount=0 turns global keepalive off and persists 0.
 	recOff := post(h2, "/api/watchdog/action", `{"action":"setGlobalKeepalive","maxCount":0,"enabled":false}`)
 	if recOff.Code != http.StatusOK {

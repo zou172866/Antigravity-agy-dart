@@ -13,6 +13,7 @@ import type {
 import { ApiClient } from '../shared/api-client';
 import {
   detectInitialLocale,
+  normalizeLocale,
   saveLocale,
   t,
   type Locale,
@@ -106,6 +107,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
   const initialLocale = detectInitialLocale({
     search: locationSearch,
     storage,
+    doc,
   });
 
   let initialThemeMode: UIThemeMode = 'auto';
@@ -179,6 +181,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     appearanceMenuOpen: false,
     updateSourceMenuOpen: false,
     keepaliveMenuOpen: false,
+    globalKeepaliveMenuOpen: false,
     updateSource: readUpdateSource(storage),
     autoUpdateEnabled: false,
     autoUpdateAvailable: false,
@@ -205,6 +208,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
     globalKeepaliveHydrated: false,
     globalKeepaliveMax: 0,
+    globalKeepaliveIntervalSec: 0,
     ttlNotifyEnabled: readBoolPref(storage, TTL_NOTIFY_KEY, false),
     warmPending: false,
     errorViewerOpen: false,
@@ -283,6 +287,8 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
   let handoffGreetingEpoch = 0;
   let globalKeepaliveActionSeq = 0;
   let inFlightGlobalKeepaliveCount = 0;
+  let globalKeepaliveIntervalSeq = 0;
+  let inFlightGlobalKeepaliveIntervalCount = 0;
 
   let dragSuppressClickUntil = 0;
   let lastPrefsSeq = -1;
@@ -593,6 +599,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     if (manual) patch({ refreshing: true });
     frameless.markPolled();
     const reqGlobalKeepaliveSeq = globalKeepaliveActionSeq;
+    const reqGlobalIntervalSeq = globalKeepaliveIntervalSeq;
     const sessionId = currentSessionId();
     const scope = state.scope;
 
@@ -693,6 +700,16 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
           next.globalKeepaliveMax = Math.max(0, Math.min(20, Math.floor(rawGlobalMax)));
         }
       }
+      const rawGlobalInterval = watchdogRes.value.globalTtlKeepaliveIntervalSec;
+      if (typeof rawGlobalInterval === 'number' && Number.isFinite(rawGlobalInterval)) {
+        if (
+          inFlightGlobalKeepaliveIntervalCount === 0 &&
+          globalKeepaliveIntervalSeq === reqGlobalIntervalSeq
+        ) {
+          const iv = Math.floor(rawGlobalInterval);
+          next.globalKeepaliveIntervalSec = iv >= 60 && iv <= 3600 ? iv : 0;
+        }
+      }
       anySuccess = true;
     } else {
       recordFailure('watchdog', watchdogRes.reason);
@@ -786,6 +803,29 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         }
         if (typeof st.autoLaunch === 'boolean') {
           patchState.islandAutoLaunch = st.autoLaunch;
+        }
+        const syncedLang = normalizeLocale(st.lang);
+        const explicitQueryLang = normalizeLocale(searchParams.get('lang'));
+        if (
+          syncedLang &&
+          !explicitQueryLang &&
+          (state.isPopoutWindow || !firstSync) &&
+          syncedLang !== state.locale
+        ) {
+          patchState.locale = syncedLang;
+          saveLocale(syncedLang, storage);
+          if (doc) {
+            doc.documentElement.lang = syncedLang;
+            doc.title = t(syncedLang, 'pageTitle');
+          }
+          if (!state.disconnected && lastPartialFailedEndpoints.length > 0) {
+            patchState.lastError = t(syncedLang, 'partialRefreshError', {
+              endpoints: lastPartialFailedEndpoints.join(', '),
+              err: lastPartialErrorRaw || 'unknown error',
+            });
+          } else if (state.disconnected && lastDisconnectedFallback) {
+            patchState.lastError = t(syncedLang, 'disconnected');
+          }
         }
       }
       const nextFocusSeq = Number.isFinite(st.focusSeq) ? st.focusSeq : 0;
@@ -1049,6 +1089,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         appearanceMenuOpen: open,
         updateSourceMenuOpen: open ? false : state.updateSourceMenuOpen,
         keepaliveMenuOpen: open ? false : state.keepaliveMenuOpen,
+        globalKeepaliveMenuOpen: open ? false : state.globalKeepaliveMenuOpen,
       });
     },
     setUpdateSourceMenuOpen: (open) => {
@@ -1056,6 +1097,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         updateSourceMenuOpen: open,
         appearanceMenuOpen: open ? false : state.appearanceMenuOpen,
         keepaliveMenuOpen: open ? false : state.keepaliveMenuOpen,
+        globalKeepaliveMenuOpen: open ? false : state.globalKeepaliveMenuOpen,
       });
     },
     setKeepaliveMenuOpen: (open) => {
@@ -1063,6 +1105,15 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         keepaliveMenuOpen: open,
         appearanceMenuOpen: open ? false : state.appearanceMenuOpen,
         updateSourceMenuOpen: open ? false : state.updateSourceMenuOpen,
+        globalKeepaliveMenuOpen: open ? false : state.globalKeepaliveMenuOpen,
+      });
+    },
+    setGlobalKeepaliveMenuOpen: (open) => {
+      patch({
+        globalKeepaliveMenuOpen: open,
+        appearanceMenuOpen: open ? false : state.appearanceMenuOpen,
+        updateSourceMenuOpen: open ? false : state.updateSourceMenuOpen,
+        keepaliveMenuOpen: open ? false : state.keepaliveMenuOpen,
       });
     },
     setUpdateSource: (source) => {
@@ -1246,6 +1297,28 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
         }
       } finally {
         inFlightGlobalKeepaliveCount = Math.max(0, inFlightGlobalKeepaliveCount - 1);
+      }
+    },
+    setGlobalKeepaliveInterval: async (intervalSec) => {
+      if (!state.globalKeepaliveHydrated) return;
+      const raw = Math.round(intervalSec);
+      const normalized = raw <= 0 ? 0 : Math.max(60, Math.min(3600, raw));
+      if (normalized === state.globalKeepaliveIntervalSec) return;
+      const prevInterval = state.globalKeepaliveIntervalSec;
+      const reqSeq = ++globalKeepaliveIntervalSeq;
+      inFlightGlobalKeepaliveIntervalCount += 1;
+      patch({ globalKeepaliveIntervalSec: normalized });
+      try {
+        await api.request('/api/watchdog/action', {
+          action: 'setGlobalKeepalive' as WatchdogAction,
+          intervalSec: normalized,
+        });
+      } catch {
+        if (globalKeepaliveIntervalSeq === reqSeq) {
+          patch({ globalKeepaliveIntervalSec: prevInterval });
+        }
+      } finally {
+        inFlightGlobalKeepaliveIntervalCount = Math.max(0, inFlightGlobalKeepaliveIntervalCount - 1);
       }
     },
     setTtlKeepalive: async (opts) => {

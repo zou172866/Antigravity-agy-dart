@@ -347,6 +347,7 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 	case "theme", "settheme":
 		theme := strings.ToLower(strings.TrimSpace(req.Theme))
 		palette := strings.ToLower(strings.TrimSpace(req.Palette))
+		lang := strings.ToLower(strings.TrimSpace(req.Lang))
 		if action == "settheme" || theme != "" {
 			if !validEffectiveThemes[theme] {
 				return PopoutStatus{OK: false, Error: "Field 'theme' must be 'light' or 'mocha'"}
@@ -355,12 +356,18 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 		if palette != "" && !validUIPalettes[palette] {
 			return PopoutStatus{OK: false, Error: "Field 'palette' must be a supported palette"}
 		}
+		if lang != "" && !validUILocales[lang] {
+			return PopoutStatus{OK: false, Error: "Field 'lang' must be 'zh' or 'en'"}
+		}
 		m.mu.Lock()
 		if theme != "" {
 			m.theme = theme
 		}
 		if palette != "" {
 			m.palette = palette
+		}
+		if lang != "" {
+			m.lang = lang
 		}
 		m.prefsSeq++
 		st := m.statusLocked()
