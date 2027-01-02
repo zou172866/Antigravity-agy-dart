@@ -315,7 +315,8 @@ func SplitShellClauses(cmd string) ([]string, bool) {
 	return clauses, hasOr
 }
 
-func firstPipeStage(clause string) string {
+// FirstPipeStage returns the first pipeline stage before an unquoted '|'.
+func FirstPipeStage(clause string) string {
 	if !strings.ContainsRune(clause, '|') {
 		return strings.TrimSpace(clause)
 	}
@@ -352,6 +353,8 @@ func firstPipeStage(clause string) string {
 	}
 	return strings.TrimSpace(clause)
 }
+
+func firstPipeStage(clause string) string { return FirstPipeStage(clause) }
 
 func stripEnvPrefix(stage string) string {
 	s := strings.TrimSpace(stage)

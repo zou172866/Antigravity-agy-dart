@@ -1085,43 +1085,7 @@ func (q Q) QueryWorkspaceWorktrees(sessionID string, sinceTs *int64, limit int) 
 	return out
 }
 
-func firstPipeStageFast(clause string) string {
-	if !strings.ContainsRune(clause, '|') {
-		return strings.TrimSpace(clause)
-	}
-	inSingle := false
-	inDouble := false
-	escaped := false
-	for i := 0; i < len(clause); i++ {
-		ch := clause[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if ch == '\\' && !inSingle {
-			if i+1 < len(clause) {
-				next := clause[i+1]
-				if next == '"' || next == '\'' || (!inDouble && (next == ' ' || next == '\t')) {
-					escaped = true
-					continue
-				}
-			}
-			continue
-		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			continue
-		}
-		if !inSingle && !inDouble && ch == '|' {
-			return strings.TrimSpace(clause[:i])
-		}
-	}
-	return strings.TrimSpace(clause)
-}
+func firstPipeStageFast(clause string) string { return checkid.FirstPipeStage(clause) }
 
 func stripEnvPrefixSimple(stage string) string {
 	s := strings.TrimSpace(stage)
