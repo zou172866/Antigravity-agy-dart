@@ -796,9 +796,13 @@ func TestSpikeACrashKillConsistency(t *testing.T) {
 		"before_commit",
 		"after_commit",
 	}
+	reps := 1
+	if os.Getenv("SPIKE_A_BENCH") == "1" {
+		reps = 3
+	}
 	kills := 0
 	for _, stage := range stages {
-		for rep := 0; rep < 3; rep++ {
+		for rep := 0; rep < reps; rep++ {
 			dst := pathutil.Abs(filepath.Join(tmp, fmt.Sprintf("dst_%s_%d.db", stage, rep)))
 			bak := pathutil.Abs(filepath.Join(tmp, fmt.Sprintf("bak_%s_%d.db", stage, rep)))
 			cmd := exec.Command(os.Args[0], "-test.run=^TestSpikeACrashKillChild$", "-test.count=1")
@@ -908,7 +912,7 @@ func TestSpikeAOpenReadOnlyZeroWrite(t *testing.T) {
 	}
 }
 
-func selectBalancedCorpus(all []corpusDoc, maxGoDocs int) []corpusDoc {
+func selectBalancedCorpus(all []corpusDoc, maxGoDocs, maxOtherDocs int) []corpusDoc {
 	var goDocs, otherDocs []corpusDoc
 	for _, d := range all {
 		if strings.HasSuffix(d.label, ".go") {
@@ -917,20 +921,29 @@ func selectBalancedCorpus(all []corpusDoc, maxGoDocs int) []corpusDoc {
 			otherDocs = append(otherDocs, d)
 		}
 	}
-	if len(goDocs) > maxGoDocs {
-		// Spread evenly across Go packages instead of taking only the first alphabetic package.
-		picked := make([]corpusDoc, 0, maxGoDocs)
-		for i := 0; i < maxGoDocs; i++ {
-			idx := (i * len(goDocs)) / maxGoDocs
-			picked = append(picked, goDocs[idx])
+	pickEven := func(docs []corpusDoc, limit int) []corpusDoc {
+		if limit <= 0 || len(docs) <= limit {
+			return docs
 		}
-		goDocs = picked
+		picked := make([]corpusDoc, 0, limit)
+		for i := 0; i < limit; i++ {
+			idx := (i * len(docs)) / limit
+			picked = append(picked, docs[idx])
+		}
+		return picked
 	}
-	return append(goDocs, otherDocs...)
+	return append(pickEven(goDocs, maxGoDocs), pickEven(otherDocs, maxOtherDocs)...)
 }
 
 func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
-	docs := selectBalancedCorpus(loadMixedCorpus(t), 90)
+	benchMode := os.Getenv("SPIKE_A_BENCH") == "1"
+	maxGoDocs, maxOtherDocs := 8, 9
+	minNonEmpty, cwCount, steadyRuns, freshRuns := 30, 6, 15, 5
+	if benchMode {
+		maxGoDocs, maxOtherDocs = 90, 0
+		minNonEmpty, cwCount, steadyRuns, freshRuns = 150, 20, 400, 100
+	}
+	docs := selectBalancedCorpus(loadMixedCorpus(t), maxGoDocs, maxOtherDocs)
 	tmp := t.TempDir()
 	p156 := pathutil.Abs(filepath.Join(tmp, "eq156.db"))
 	p157 := pathutil.Abs(filepath.Join(tmp, "eq157.db"))
@@ -993,13 +1006,19 @@ func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
 	// Build 200+ diverse Go-layer Search() queries with explicit Scope ("worktree", "session", "all"),
 	// covering Porter, Trigram substrings, 2-char & 3-char CJK, multi-term, pagination, and Reverse.
 	baseTerms := []string{
-		"context", "search", "snapshot", "security", "sqlite", "timeout",
-		"budget", "sandbox", "permission", "session", "worktree", "source",
-		"chunk_meta", "source_id", "session_id", "filepath", "strings", "errors",
-		"return", "struct", "error", "config", "cache", "store",
-		"hook", "event", "index", "query", "limit", "bytes",
-		"灵动岛", "上下文", "配额", "安全", "测试", "保活", "校验", "索引",
-		"permission denied", "worker=sandbox",
+		"context", "search", "error", "return", "struct",
+		"灵动岛", "上下文", "配额", "permission denied", "worker=sandbox",
+	}
+	if benchMode {
+		baseTerms = []string{
+			"context", "search", "snapshot", "security", "sqlite", "timeout",
+			"budget", "sandbox", "permission", "session", "worktree", "source",
+			"chunk_meta", "source_id", "session_id", "filepath", "strings", "errors",
+			"return", "struct", "error", "config", "cache", "store",
+			"hook", "event", "index", "query", "limit", "bytes",
+			"灵动岛", "上下文", "配额", "安全", "测试", "保活", "校验", "索引",
+			"permission denied", "worker=sandbox",
+		}
 	}
 	var queries []SearchQuery
 	for i, term := range baseTerms {
@@ -1053,16 +1072,16 @@ func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
 			t.Fatalf("q[%d] (%+v) 156 vs migrated-157 mismatch!\n156: %s\nmig: %s", qi, sq, b156, bMig)
 		}
 	}
-	if nonEmptyQueries < 150 {
-		t.Fatalf("expected at least 150 non-empty queries, got %d/%d", nonEmptyQueries, len(queries))
+	if nonEmptyQueries < minNonEmpty {
+		t.Fatalf("expected at least %d non-empty queries, got %d/%d", minNonEmpty, nonEmptyQueries, len(queries))
 	}
 
-	// ChunkWindow parity on 20 sources with explicit Scope: "worktree" across ALL THREE DBs.
+	// ChunkWindow parity with explicit Scope: "worktree" across ALL THREE DBs.
 	var cw156, cw157 []float64
-	if len(srcIDs) < 20 {
-		t.Fatalf("expected at least 20 corpus sources, got %d", len(srcIDs))
+	if len(srcIDs) < cwCount {
+		t.Fatalf("expected at least %d corpus sources, got %d", cwCount, len(srcIDs))
 	}
-	for i := 0; i < 20; i++ {
+	for i := 0; i < cwCount; i++ {
 		cwQ := ChunkWindowQuery{SourceID: srcIDs[i], Ord: 0, Around: 2, Scope: "worktree", Worktree: "/repo"}
 		t0 := time.Now()
 		w156, err := db156.ChunkWindow(cwQ)
@@ -1130,7 +1149,7 @@ func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
 		hdb := openHookDB(hp, is157)
 		defer hdb.Close()
 		var durs []float64
-		for i := 0; i < 400; i++ {
+		for i := 0; i < steadyRuns; i++ {
 			ts := time.Now()
 			ref, err := hdb.IndexContent(IndexInput{
 				SessionID: "hook-sess", Worktree: "/repo", Agent: "claude", Kind: "execution",
@@ -1152,7 +1171,7 @@ func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
 
 	runFreshOpenHookBench := func(hp pathutil.Abs, is157 bool) []float64 {
 		var durs []float64
-		for i := 0; i < 100; i++ {
+		for i := 0; i < freshRuns; i++ {
 			ts := time.Now()
 			hdb, err := Open(hp, MustExist, HookProfile)
 			if err != nil {
@@ -1194,17 +1213,19 @@ func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
 	slices.Sort(f156)
 	slices.Sort(f157)
 
-	fmt.Printf("GO_LAYER_EQUIVALENCE=100%% (queries=%d non_empty=%d chunk_windows=20 docs=%d: 156==native157==migrated157)\n", len(queries), nonEmptyQueries, len(docs))
+	fmt.Printf("GO_LAYER_EQUIVALENCE=100%% (queries=%d non_empty=%d chunk_windows=%d docs=%d: 156==native157==migrated157)\n", len(queries), nonEmptyQueries, cwCount, len(docs))
 	fmt.Printf("INDEX_CORPUS: 156=%.1fms 157=%.1fms (%+.1f%%)\n", idx156Ms, idx157Ms, (idx157Ms-idx156Ms)/idx156Ms*100)
 	fmt.Printf("COMPACT_DB:   156=%.2fMiB 157=%.2fMiB (%+.1f%%)\n", float64(sz156)/(1<<20), float64(sz157)/(1<<20), float64(sz157-sz156)/float64(sz156)*100)
 	fmt.Printf("SEARCH_P95:   156=%.1fus 157=%.1fus (%+.1f%%)\n", p95Float(lat156), p95Float(lat157), (p95Float(lat157)-p95Float(lat156))/p95Float(lat156)*100)
 	fmt.Printf("WINDOW_P95:   156=%.1fus 157=%.1fus (%+.1f%%)\n", p95Float(cw156), p95Float(cw157), (p95Float(cw157)-p95Float(cw156))/p95Float(cw156)*100)
-	fmt.Printf("HOOK_STEADY(n=400,HookProfile): 156 med=%.2fms p99=%.2fms | 157 med=%.2fms (%+.1f%%) p99=%.2fms (%+.1f%%)\n",
+	fmt.Printf("HOOK_STEADY(n=%d,HookProfile): 156 med=%.2fms p99=%.2fms | 157 med=%.2fms (%+.1f%%) p99=%.2fms (%+.1f%%)\n",
+		steadyRuns,
 		h156[len(h156)/2], h156[int(float64(len(h156)-1)*0.99)],
 		h157[len(h157)/2], (h157[len(h157)/2]-h156[len(h156)/2])/h156[len(h156)/2]*100,
 		h157[int(float64(len(h157)-1)*0.99)], (h157[int(float64(len(h157)-1)*0.99)]-h156[int(float64(len(h156)-1)*0.99)])/h156[int(float64(len(h156)-1)*0.99)]*100,
 	)
-	fmt.Printf("HOOK_FRESH_OPEN_WRITE_CLOSE(n=100,HookProfile): 156 med=%.2fms p99=%.2fms | 157 med=%.2fms (%+.1f%%) p99=%.2fms (%+.1f%%)\n",
+	fmt.Printf("HOOK_FRESH_OPEN_WRITE_CLOSE(n=%d,HookProfile): 156 med=%.2fms p99=%.2fms | 157 med=%.2fms (%+.1f%%) p99=%.2fms (%+.1f%%)\n",
+		freshRuns,
 		f156[len(f156)/2], f156[int(float64(len(f156)-1)*0.99)],
 		f157[len(f157)/2], (f157[len(f157)/2]-f156[len(f156)/2])/f156[len(f156)/2]*100,
 		f157[int(float64(len(f157)-1)*0.99)], (f157[int(float64(len(f157)-1)*0.99)]-f156[int(float64(len(f156)-1)*0.99)])/f156[int(float64(len(f156)-1)*0.99)]*100,

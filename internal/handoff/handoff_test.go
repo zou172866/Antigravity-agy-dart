@@ -212,10 +212,14 @@ func TestExtractUserConstraints_MultiBacktickAndMixedBullets(t *testing.T) {
 	}
 
 	huge := strings.Repeat("`a` ", 4000) + "Do not break linear time."
+	limit := 200 * time.Millisecond
+	if raceDetectorEnabled {
+		limit = time.Second
+	}
 	start := time.Now()
 	_ = extractUserConstraints([]string{huge}, false, false)
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("extractUserConstraints took too long (%v) on large input", elapsed)
+	if elapsed := time.Since(start); elapsed > limit {
+		t.Fatalf("extractUserConstraints took too long (%v > %v) on large input", elapsed, limit)
 	}
 }
 

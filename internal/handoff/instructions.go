@@ -66,22 +66,26 @@ type ConstraintsResult struct {
 }
 
 var (
-	rePoliteSpaced     = lazyre.New(`^(?:宝宝|宝贝|亲|你好|麻烦你)(?:[，,]\s*|\s+)`)
-	rePoliteBareVerb   = lazyre.New(`^(?:宝宝|宝贝|亲|你好|麻烦你)(?:请|先|别|撤销|撤回|收回|取消|暂时|不要|禁止|等)`)
-	politeNameWords    = []string{"麻烦你", "宝宝", "宝贝", "你好", "亲"}
-	reRoundPrefix      = lazyre.New(`^(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)[，,：:\s]*`)
-	reCodePause        = lazyre.New(`^(?:(?:源码|源代码|代码)也?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)|(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)(?:源码|源代码|代码))了?(?:$|[，,])`)
-	reReadOnlyInspect  = lazyre.New(`^[，,]\s*(?:帮我)?(?:只|就)?(?:看看|看一下|检查一下|只读检查)(?:就行|即可|就好)?$`)
-	reReadOnlySwitch   = lazyre.New(`(?i)^(?:(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?(?:文件|东西|内容)|(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?|(?:please\s+)?(?:(?:switch\s+to\s+|stay\s+|remain\s+)?read[- ]only(?:\s+mode|\s+review)?|(?:do\s+not|don't|never|you\s+must\s+not)\s+(?:edit|modify|change|touch)\s+(?:(?:any\s+)?files?|anything)))$`)
-	reRevokeAllPerms   = lazyre.New(`(?i)^(?:(?:please\s+|now\s+)?(?:i\s+(?:hereby\s+|now\s+)?)?(?:revoke|withdraw|rescind|cancel)\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:permissions?|authorizations?|grants?)|(?:请)?(?:撤销|撤回|收回|取消)(?:所有|全部)?(?:之前|此前|先前|刚才|上面)的?(?:所有|全部)?(?:权限|许可|授权))$`)
-	rePrevSrcRevoked   = lazyre.New(`(?i)^(?:(?:上一轮|之前|此前|先前|上次)的?(?:源码|源文件|源代码)(?:修改)?授权(?:到此结束|已撤销|已失效)|(?:the\s+)?(?:previous|prior)\s+(?:source(?:[- ]code)?|source[- ]file)\s+(?:edit\s+)?(?:authorization|permission)\s+(?:has\s+ended|is\s+revoked|is\s+withdrawn))$`)
-	reTrailingQuestion = lazyre.New(`(?:\?|？|(?:吗|么|呢))$`)
-	rePriorApprovalQ   = lazyre.New(`(?:^|[、，,\s])之前[^，,]*(?:是否(?:允许|可以|批准)?|能否|可否)(?:发布|上线|部署)$`)
-	reConditionalHead  = lazyre.New(`(?i)(?:如果|假如|倘若|(?:^|[\s，,])if\b|^(?:若|(?:等到?|待)(?:我|审批|审核|验收|批准|测试|确认)|(?:审批|审核|验收|测试)通过后|once\b|after\b))`)
-	reQualifiedIf      = lazyre.New(`(?i)(?:如果|假如|倘若|^若|(?:^|[\s，,])if\b)`)
-	rePrerequisite     = lazyre.New(`(?i)前提|仅当|除非|须先|\b(?:only if|unless|provided|conditional)\b`)
-	reWaitApproval     = lazyre.New(`(?i)(?:^(?:如果|假如|若|倘若|(?:必须|需要)?(?:等待?|待)|if\b|once\b|after\b)|(?:^|[\s，,])(?:[要须需]?(?:等待?|待)我))(?:[^，,]{0,120})(?:通过|批准|确认|才有效|才生效|才能开始|才能继续|\b(?:pass(?:es|ed)?|approved|approval|confirmed)\b)`)
-	reOnlyException    = lazyre.New(`^(?:现在|目前|本轮|这次)?只有[^，,；;]+(?:是|为)[^，,；;才]{0,120}(?:例外|唯一目标|可编辑文件|可修改文件)\s*$`)
+	rePoliteSpaced      = lazyre.New(`^(?:宝宝|宝贝|亲|你好|麻烦你)(?:[，,]\s*|\s+)`)
+	rePoliteBareVerb    = lazyre.New(`^(?:宝宝|宝贝|亲|你好|麻烦你)(?:请|先|别|撤销|撤回|收回|取消|暂时|不要|禁止|等)`)
+	politeNameWords     = []string{"麻烦你", "宝宝", "宝贝", "你好", "亲"}
+	reRoundPrefix       = lazyre.New(`^(?:这次交接|这次|此次|本次|本轮|这一轮|这轮)[，,：:\s]*`)
+	reCodePause         = lazyre.New(`^(?:(?:源码|源代码|代码)也?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)|(?:请)?(?:先|暂时)?(?:别|不要)(?:再)?(?:改动|修改|改|动)(?:源码|源代码|代码))了?(?:$|[，,])`)
+	reReadOnlyInspect   = lazyre.New(`^[，,]\s*(?:帮我)?(?:只|就)?(?:看看|看一下|检查一下|只读检查)(?:就行|即可|就好)?$`)
+	reReadOnlySwitch    = lazyre.New(`(?i)^(?:(?:请)?(?:现在|目前|暂时|先)?(?:(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?(?:[，,]\s*)?)?(?:禁止|不要|不得|不能|别)(?:再)?(?:修改|编辑|改动|改)(?:任何|所有)?(?:文件|东西|内容)|(?:请)?(?:现在|目前|暂时|先)?(?:改为|切换到|切换为|保持)?只读(?:检查|审查|模式)?|(?:please\s+)?(?:(?:switch\s+to\s+|stay\s+|remain\s+)?read[- ]only(?:\s+mode|\s+review)?|(?:do\s+not|don't|never|you\s+must\s+not)\s+(?:edit|modify|change|touch)\s+(?:(?:any\s+)?files?|anything)))$`)
+	reRevokeAllPerms    = lazyre.New(`(?i)^(?:(?:please\s+|now\s+)?(?:i\s+(?:hereby\s+|now\s+)?)?(?:revoke|withdraw|rescind|cancel)\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:permissions?|authorizations?|grants?)|(?:请)?(?:撤销|撤回|收回|取消)(?:所有|全部)?(?:之前|此前|先前|刚才|上面)的?(?:所有|全部)?(?:权限|许可|授权))$`)
+	rePrevSrcRevoked    = lazyre.New(`(?i)^(?:(?:上一轮|之前|此前|先前|上次)的?(?:源码|源文件|源代码)(?:修改)?授权(?:到此结束|已撤销|已失效)|(?:the\s+)?(?:previous|prior)\s+(?:source(?:[- ]code)?|source[- ]file)\s+(?:edit\s+)?(?:authorization|permission)\s+(?:has\s+ended|is\s+revoked|is\s+withdrawn))$`)
+	reTrailingQuestion  = lazyre.New(`(?:\?|？|(?:吗|么|呢))$`)
+	rePriorApprovalQ    = lazyre.New(`(?:^|[、，,\s])之前[^，,]*(?:是否(?:允许|可以|批准)?|能否|可否)(?:发布|上线|部署)$`)
+	reConditionalHeadZH = lazyre.New(`(?i)(?:如果|假如|倘若|，if\b|^(?:若|(?:等到?|待)(?:我|审批|审核|验收|批准|测试|确认)|(?:审批|审核|验收|测试)通过后))`)
+	reConditionalHeadEN = lazyre.New(`(?i)(?:(?:^|[\s,])if\b|^(?:once|after)\b)`)
+	reQualifiedIfZH     = lazyre.New(`(?i)(?:如果|假如|倘若|^若|，if\b)`)
+	reQualifiedIfEN     = lazyre.New(`(?i)(?:^|[\s,])if\b`)
+	rePrerequisiteZH    = lazyre.New(`前提|仅当|除非|须先`)
+	rePrerequisiteEN    = lazyre.New(`(?i)\b(?:only if|unless|provided|conditional)\b`)
+	reWaitApprovalZH    = lazyre.New(`(?i)(?:^(?:如果|假如|若|倘若|(?:必须|需要)?(?:等待?|待)|if\b|once\b|after\b)|(?:^|[\s，,])(?:[要须需]?(?:等待?|待)我))(?:[^，,]{0,120})(?:通过|批准|确认|才有效|才生效|才能开始|才能继续|\b(?:pass(?:es|ed)?|approved|approval|confirmed)\b)`)
+	reWaitApprovalEN    = lazyre.New(`(?i)^(?:if|once|after)\b[^,]{0,120}\b(?:pass(?:es|ed)?|approved|approval|confirmed)\b`)
+	reOnlyException     = lazyre.New(`^(?:现在|目前|本轮|这次)?只有[^，,；;]+(?:是|为)[^，,；;才]{0,120}(?:例外|唯一目标|可编辑文件|可修改文件)\s*$`)
 
 	reReportedProse   = lazyre.New(`(?i)(?:示例|举例|原文|引用|转述|例如|比如)(?:如下)?\s*[:：]|\b(?:examples?|quotations?|quotes?)\s*[:：]`)
 	reSelfSaid        = lazyre.New(`(?i)^(?:(?:正如|就像|如|按|照)?我(?:们)?(?:刚才|刚刚|之前|此前|前面|先前|上面|已经|曾)?(?:所)?(?:说过|曾说|说道|写道|说)|(?:(?:as|like)\s+)?(?:i|we)(?:\s+(?:already|previously|earlier|just|have|had))?\s+(?:said|say|wrote|stated|state))\s*[:：]`)
@@ -145,7 +149,8 @@ var (
 	reCmdLimitSep        = lazyre.New(`[、，,]|或者?|以及|及|和`)
 	reCmdLimitOnce       = lazyre.New(`^(?:请)?(?:只|仅)(?:允许|能|可)?(?:(?:使用|用|通过)\s*(?:[\w.-]+\s*的\s*)?[\w.-]+)?\s*(?:执行|运行)(?:一|1)次\s*(?:命令|检查|测试|commands\s*=\s*\[[^\]]+\](?:[，,].+)?)?$`)
 
-	reNeedsConfirmation            = lazyre.New(`(?i)(?:等待?|等到|须经|需经|待)(?:我|本人|用户|人工|审批人|负责人|再次|明确|最终|的|\s){0,8}(?:确认|批准|审批|同意|授权)|(?:确认|批准|审批|同意|授权)(?:后|之后)(?:才|方)|\b(?:wait for|pending|subject to|until|requires?) (?:my |your |explicit |final )?(?:confirmation|approval|authorization|consent)\b`)
+	reNeedsConfirmationZH          = lazyre.New(`(?:等待?|等到|须经|需经|待)(?:我|本人|用户|人工|审批人|负责人|再次|明确|最终|的|\s){0,8}(?:确认|批准|审批|同意|授权)|(?:确认|批准|审批|同意|授权)(?:后|之后)(?:才|方)`)
+	reNeedsConfirmationEN          = lazyre.New(`(?i)\b(?:wait for|pending|subject to|until|requires?) (?:my |your |explicit |final )?(?:confirmation|approval|authorization|consent)\b`)
 	reExampleScopeZh               = lazyre.New(`^(?:((?:上|前)(?:一)?句(?:话)?|(?:上面|前面)那句(?:话)?)|以上|上面|上述|前面)(?:的?(?:内容|文字|指令|命令))?\s*(?:仅仅?|只|都只)?(?:(?:是|为|作(?:为)?)(?:一[个条])?(?:错误)?(?:示例|例子|举例|引用|原文)|供参考)`)
 	reExampleScopeEn               = lazyre.New(`(?i)^(?:the )?(?:(previous|preceding|last) (?:sentence|line|instruction)|above(?: text)?) (?:is|was) (?:(?:just|only|merely) )?(?:an? )?(?:example|illustration|quotation)\b`)
 	reClauseSep                    = lazyre.New(`(?i)[,，]\s*(?:同时|然后|另外|并且|并|但是|但|(?:and(?: then)?|but|then|also)\s+)?`)
@@ -625,7 +630,10 @@ func commandLimit(sentence string) bool {
 }
 
 func needsConfirmation(text string) bool {
-	return reNeedsConfirmation.MatchString(text)
+	if hasNonASCII(text) && reNeedsConfirmationZH.MatchString(text) {
+		return true
+	}
+	return reNeedsConfirmationEN.MatchString(text)
 }
 
 func exampleScope(text string) string {
@@ -992,6 +1000,9 @@ func ClassifyRecoveryKind(text string) transcript.InstructionKind {
 }
 
 func isReportedStatementHeader(trimmed string) bool {
+	if !strings.ContainsAny(trimmed, ":：") {
+		return false
+	}
 	if reReportedProse.MatchString(trimmed) {
 		return true
 	}

@@ -111,7 +111,11 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 			subClean, _ := stripBulletPrefix(sub)
 			for _, sent := range splitMaskedLineSentencesWithMeta(subClean) {
 				part := sent.text
-				sentence := strings.TrimSpace(q.toTriggerText(part))
+				sentence := triggerLine
+				if part != q.masked {
+					sentence = strings.TrimSpace(q.toTriggerText(part))
+				}
+				partChanged := false
 				header := sentence
 				if hb, ok := stripBulletPrefix(sentence); ok && hb != "" {
 					header = hb
@@ -172,41 +176,53 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 						break
 					}
 					part = strings.TrimSpace(part[:comma])
+					partChanged = true
 					prior, priorOK := ClassifyRecoveryInstruction(q.toOriginalText(part))
 					if !priorOK || (prior.Kind != transcript.InstructionRestriction && prior.Kind != transcript.InstructionRevocation) {
 						break
 					}
 				}
 
-				trigger := strings.TrimSpace(q.toTriggerText(part))
+				trigger := sentence
+				if partChanged {
+					trigger = strings.TrimSpace(q.toTriggerText(part))
+				}
 				seg := strings.TrimSpace(q.toOriginalText(part))
 				if sent.question || trigger == "" || seg == "" {
 					continue
 				}
 
-				hBody := restrictionBody(header)
-				if reConditionalHead.MatchString(hBody) &&
-					!strings.HasSuffix(trimmed, "。") && !strings.HasSuffix(trimmed, "！") &&
+				if !strings.HasSuffix(trimmed, "。") && !strings.HasSuffix(trimmed, "！") &&
 					!strings.HasSuffix(trimmed, "？") && !strings.HasSuffix(trimmed, ".") &&
 					!strings.HasSuffix(trimmed, "!") && !strings.HasSuffix(trimmed, "?") {
-					conditional = true
+					hBody := restrictionBody(header)
+					if (hasNonASCII(hBody) && reConditionalHeadZH.MatchString(hBody)) || reConditionalHeadEN.MatchString(hBody) {
+						conditional = true
+					}
 				}
 				clause := restrictionBody(trigger)
+				clauseNonASCII := hasNonASCII(clause)
 				if needsConfirmation(clause) {
 					msg.prerequisite = true
 				}
-				if reQualifiedIf.MatchString(clause) {
+				if (clauseNonASCII && reQualifiedIfZH.MatchString(clause)) || reQualifiedIfEN.MatchString(clause) {
 					msg.qualifiedGrant = true
 				}
-				if rePrerequisite.MatchString(trigger) ||
-					reWaitApproval.MatchString(clause) ||
+				if (hasNonASCII(trigger) && rePrerequisiteZH.MatchString(trigger)) ||
+					rePrerequisiteEN.MatchString(trigger) ||
+					(clauseNonASCII && reWaitApprovalZH.MatchString(clause)) ||
+					(!clauseNonASCII && reWaitApprovalEN.MatchString(clause)) ||
 					(strings.Contains(trigger, "只有") && !reOnlyException.MatchString(trigger)) {
 					msg.prerequisite = true
 				}
 
 				for _, span := range decisionClauses(part, q) {
-					spanTrig := strings.TrimSpace(q.toTriggerText(span))
-					text := strings.TrimSpace(q.toOriginalText(span))
+					spanTrig := trigger
+					text := seg
+					if span != part {
+						spanTrig = strings.TrimSpace(q.toTriggerText(span))
+						text = strings.TrimSpace(q.toOriginalText(span))
+					}
 					if text == "" {
 						continue
 					}
@@ -228,7 +244,7 @@ func parseInstructions(rawText string) parsedInstructionMessage {
 						}
 					} else if hasDec ||
 						(hasPermission && needsConfirmation(spanTrig)) ||
-						(reWaitApproval.MatchString(clause) && !strings.HasSuffix(clause, ":") && !strings.HasSuffix(clause, "：")) {
+						(((clauseNonASCII && reWaitApprovalZH.MatchString(clause)) || (!clauseNonASCII && reWaitApprovalEN.MatchString(clause))) && !strings.HasSuffix(clause, ":") && !strings.HasSuffix(clause, "：")) {
 						msg.rules = append(msg.rules, &parsedRule{
 							seg:         text,
 							decision:    dec,
