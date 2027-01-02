@@ -9,6 +9,7 @@ import (
 	"agy-dart/internal/identity"
 	"agy-dart/internal/lease"
 	"agy-dart/internal/pathutil"
+	"agy-dart/internal/sqlite"
 	"agy-dart/internal/store"
 )
 
@@ -129,5 +130,129 @@ func TestWatchdogHooksLateBackgroundPost(t *testing.T) {
 		if err != nil || !ok || l.Phase != tc.phase || l.ActiveToolCallID != string(tc.id) {
 			t.Errorf("late post left %s/%q ok=%v err=%v, want %s/%s", l.Phase, l.ActiveToolCallID, ok, err, tc.phase, tc.id)
 		}
+	}
+}
+
+func TestStopNoWorkspacePrimaryNotMislabeledSubagent(t *testing.T) {
+	db, baseEnv := watchdogHookFixture(t)
+	tmp := t.TempDir()
+	// No-workspace environment: empty CwdDir and empty cwd in payload.
+	env := config.MapEnv{
+		HomeDir: baseEnv.HomeDir,
+		CwdDir:  "",
+		Vars: map[string]string{
+			"AGY_DART_DB_PATH":        baseEnv.Vars["AGY_DART_DB_PATH"],
+			"AGY_DART_STALL_WATCHDOG": "1",
+		},
+	}
+
+	// 1. No-workspace primary chat whose prompt & system message mention subagent/send_message/invoke_subagent.
+	txDir := filepath.Join(baseEnv.HomeDir, ".gemini", "antigravity", "brain", "conv-noworkspace", ".system_generated", "logs")
+	if err := os.MkdirAll(txDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	txPath := filepath.Join(txDir, "transcript.jsonl")
+	txContent := `{"type":"CORTEX_STEP_TYPE_USER_INPUT","content":"帮我排查一下 isSubagent / invoke_subagent / send_message 为什么把无工作区主对话误标了"}` + "\n" +
+		`{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","source":"SYSTEM","content":"[Notice] The conversation has been idle with background subagent tasks."}` + "\n" +
+		`{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","usage":{"input_tokens":12000,"output_tokens":100}}` + "\n"
+	if err := os.WriteFile(txPath, []byte(txContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	preCode, preOut, preErr := runHookJSON(t, PreInvocation, map[string]any{
+		"conversationId": "conv-noworkspace",
+		"invocationNum":  0,
+		"lastUserInput":  "帮我排查一下 subagent 和 invoke_subagent 为什么把无工作区主对话误标了",
+		"transcriptPath": txPath,
+	}, env)
+	assertSingleJSONLineZeroStderr(t, preCode, preOut, preErr)
+
+	stopCode, stopOut, stopErr := runHookJSON(t, Stop, map[string]any{
+		"conversationId": "conv-noworkspace",
+		"lastUserInput":  "帮我排查一下 subagent 和 invoke_subagent 为什么把无工作区主对话误标了",
+		"transcriptPath": txPath,
+	}, env)
+	assertSingleJSONLineZeroStderr(t, stopCode, stopOut, stopErr)
+
+	l, ok, err := store.GetMeta(db.Q, store.KeyWatchdogLease("conv-noworkspace"))
+	if err != nil || !ok {
+		t.Fatalf("missing lease for conv-noworkspace: ok=%v err=%v", ok, err)
+	}
+	if l.IsSubagent {
+		t.Fatalf("no-workspace primary conversation was mislabeled IsSubagent=true: %+v", l)
+	}
+
+	// 2. Previously poisoned no-workspace primary lease heals when conversation_summaries.db confirms primary.
+	sumDBPath := filepath.Join(tmp, "conversation_summaries.db")
+	sumDB, err := sqlite.Open(sumDBPath, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sumDB.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT,
+		workspace_uris TEXT,
+		parent_conversation_id TEXT,
+		nesting_depth INTEGER,
+		agent_name TEXT,
+		killed INTEGER,
+		archived INTEGER
+	);
+	INSERT INTO conversation_summaries VALUES ('conv-poisoned', 'No Workspace Chat', '', '', 0, 'antigravity', 0, 0);`)
+	_ = sumDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMeta(db.Q, store.KeyWatchdogLease("conv-poisoned"), lease.Lease{
+		V:              1,
+		ConversationID: "conv-poisoned",
+		Phase:          lease.LLMInflight,
+		IsSubagent:     true,
+		UpdatedTs:      1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	envWithSum := config.MapEnv{
+		HomeDir: baseEnv.HomeDir,
+		CwdDir:  "",
+		Vars: map[string]string{
+			"AGY_DART_DB_PATH":         baseEnv.Vars["AGY_DART_DB_PATH"],
+			"AGY_DART_SUMMARY_DB_PATH": sumDBPath,
+			"AGY_DART_STALL_WATCHDOG":  "1",
+		},
+	}
+	hCode, hOut, hErr := runHookJSON(t, Stop, map[string]any{
+		"conversationId": "conv-poisoned",
+		"lastUserInput":  "继续聊聊这个话题",
+	}, envWithSum)
+	assertSingleJSONLineZeroStderr(t, hCode, hOut, hErr)
+	healed, ok, err := store.GetMeta(db.Q, store.KeyWatchdogLease("conv-poisoned"))
+	if err != nil || !ok || healed.IsSubagent {
+		t.Fatalf("poisoned primary lease failed to self-heal: ok=%v err=%v lease=%+v", ok, err, healed)
+	}
+
+	// 3. Genuine headless finish prompt and swarm genesis system message MUST still be flagged as subagent.
+	swarmTx := filepath.Join(tmp, "swarm.jsonl")
+	_ = os.WriteFile(swarmTx, []byte(
+		`{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","source":"SYSTEM","content":"<swarm_brief>You are a swarm worker owning module A.</swarm_brief>"}`+"\n",
+	), 0o600)
+	sCode, sOut, sErr := runHookJSON(t, Stop, map[string]any{
+		"conversationId": "conv-real-swarm",
+		"transcriptPath": swarmTx,
+	}, env)
+	assertSingleJSONLineZeroStderr(t, sCode, sOut, sErr)
+	swarmLease, ok, err := store.GetMeta(db.Q, store.KeyWatchdogLease("conv-real-swarm"))
+	if err != nil || !ok || !swarmLease.IsSubagent {
+		t.Fatalf("real swarm worker should be IsSubagent=true: ok=%v err=%v lease=%+v", ok, err, swarmLease)
+	}
+
+	headlessCode, headlessOut, headlessErr := runHookJSON(t, Stop, map[string]any{
+		"conversationId": "conv-real-headless",
+		"lastUserInput":  "Audit module B. When you are done, call the finish tool with your result.",
+	}, env)
+	assertSingleJSONLineZeroStderr(t, headlessCode, headlessOut, headlessErr)
+	headlessLease, ok, err := store.GetMeta(db.Q, store.KeyWatchdogLease("conv-real-headless"))
+	if err != nil || !ok || !headlessLease.IsSubagent {
+		t.Fatalf("real headless worker should be IsSubagent=true: ok=%v err=%v lease=%+v", ok, err, headlessLease)
 	}
 }

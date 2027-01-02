@@ -1,4 +1,5 @@
 import type { JSX } from 'preact';
+import { useRef } from 'preact/hooks';
 import type { SearchScope, UIPalette, UIThemeMode } from '../../generated/api-contract';
 import { t, type I18nKey } from '../../shared/i18n';
 import { PALETTE_ORDER, THEME_MODES } from '../../shared/theme';
@@ -18,7 +19,11 @@ import {
   ThemeModeIcon,
   WindowPopoutIcon,
 } from './Icons';
-import { formatKeepaliveIntervalShort, KeepaliveControls } from './KeepaliveControls';
+import {
+  formatKeepaliveIntervalShort,
+  KeepaliveControls,
+  useClampPopoverToViewport,
+} from './KeepaliveControls';
 
 interface TopbarProps {
   state: DashboardState;
@@ -81,6 +86,8 @@ function quotaFillClass(level: QuotaLevel): string {
 
 export function Topbar({ state, store }: TopbarProps): JSX.Element {
   const { locale } = state;
+  const keepalivePopoverRef = useRef<HTMLDivElement | null>(null);
+  useClampPopoverToViewport(keepalivePopoverRef, state.keepaliveMenuOpen);
 
   const quotaSnap =
     state.quota && 'quota' in state.quota ? state.quota.quota : state.island?.quota;
@@ -406,7 +413,7 @@ export function Topbar({ state, store }: TopbarProps): JSX.Element {
                 {keepaliveIntervalShort ? `${keepaliveIntervalShort} ▾` : '▾'}
               </button>
               {state.keepaliveMenuOpen && (
-                <div class="fold-menu" id="kv-keepalive-popover" role="menu">
+                <div class="fold-menu" id="kv-keepalive-popover" ref={keepalivePopoverRef} role="menu">
                   <KeepaliveControls
                     key={keepaliveConvId || '__unbound__'}
                     locale={locale}

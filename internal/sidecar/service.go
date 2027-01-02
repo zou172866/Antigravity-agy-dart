@@ -801,12 +801,36 @@ func (s *Service) matchesSessionWorkspace(convID, briefWorkspace string) bool {
 	return pathutil.Key(binding.Real()) == pathutil.Key(briefRoot.Real())
 }
 
+func (s *Service) resolveDesktopNotifyMeta(cfgField string, cfgVal bool, key store.MetaKey[string]) bool {
+	cfg := s.loadConfigSnapshot("")
+	if src := cfg.SourceOf(cfgField); src == config.SourceEnv || src == config.SourceEnvLegacy || src == config.SourceEnvDisable {
+		return cfgVal
+	}
+	if s.deps.DB != nil {
+		if raw, ok, err := store.GetMeta(s.deps.DB.Q, key); err == nil && ok {
+			if parsed, valid := store.ParseMetaBool(raw); valid {
+				return parsed
+			}
+		}
+	}
+	return cfgVal
+}
+
 func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[string]any) (any, error) {
 	if err := validateStringFields(data, "scope", "conversationId", "sessionId"); err != nil {
 		return nil, err
 	}
 	if s.deps.Watchdog == nil {
-		return WatchdogResponse{OK: true, Enabled: false, Sessions: []watchdog.SessionStatus{}}, nil
+		cfg := s.loadConfigSnapshot("")
+		dn := s.resolveDesktopNotifyMeta("watchdogDesktopNotify", cfg.WatchdogDesktopNotify, store.KeyWatchdogDesktopNotify())
+		tn := s.resolveDesktopNotifyMeta("ttlDesktopNotify", cfg.TTLDesktopNotify, store.KeyTTLDesktopNotify())
+		return WatchdogResponse{
+			OK:                      true,
+			Enabled:                 false,
+			DesktopNotifyEnabled:    &dn,
+			TTLDesktopNotifyEnabled: &tn,
+			Sessions:                []watchdog.SessionStatus{},
+		}, nil
 	}
 	snap := s.deps.Watchdog.Snapshot()
 	sessions := make([]watchdog.SessionStatus, 0, len(snap.Sessions))
@@ -817,6 +841,8 @@ func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[st
 	busy := snap.KeepaliveBusy
 	globalMax := snap.GlobalKeepaliveMax
 	globalInterval := snap.GlobalKeepaliveIntervalSec
+	desktopNotify := snap.DesktopNotifyEnabled
+	ttlDesktopNotify := snap.TTLDesktopNotifyEnabled
 	var alert *TaskLogAlert
 	if scope, id, err := resolveSessionScope(data); err == nil && scope == "conversation" && snap.WatchdogEnabled {
 		alert = s.taskLogs.check(s.deps.Env, string(id), s.loadConfigSnapshot(""), time.Now())
@@ -825,6 +851,8 @@ func (s *Service) handleWatchdog(_ context.Context, _ *http.Request, data map[st
 		TaskLogAlert:                  alert,
 		OK:                            true,
 		Enabled:                       snap.WatchdogEnabled,
+		DesktopNotifyEnabled:          &desktopNotify,
+		TTLDesktopNotifyEnabled:       &ttlDesktopNotify,
 		LastTickTs:                    &lastTick,
 		KeepaliveBusy:                 &busy,
 		GlobalTtlKeepaliveMaxCount:    &globalMax,
@@ -837,10 +865,10 @@ func (s *Service) handleSafetyAudit(_ context.Context, _ *http.Request, data map
 	if err := validateStringFields(data, "cwd"); err != nil {
 		return nil, err
 	}
+	cfgSnap := s.loadConfigSnapshot("")
 	var paths []pathutil.Abs
 	if s.deps.Config != nil {
-		snap := s.deps.Config.Current()
-		for _, p := range snap.SafetyLogPaths {
+		for _, p := range cfgSnap.SafetyLogPaths {
 			if abs, err := pathutil.Resolve("", p); err == nil {
 				paths = append(paths, abs)
 			}
@@ -850,10 +878,12 @@ func (s *Service) handleSafetyAudit(_ context.Context, _ *http.Request, data map
 	if err != nil {
 		return nil, err
 	}
+	safetyNotify := s.resolveDesktopNotifyMeta("safetyDesktopNotify", cfgSnap.SafetyDesktopNotify, store.KeySafetyDesktopNotify())
 	return SafetyAuditResponse{
-		OK:     true,
-		Status: res.Status,
-		Audit:  safetyAuditFromDomain(res),
+		OK:                   true,
+		Status:               res.Status,
+		DesktopNotifyEnabled: &safetyNotify,
+		Audit:                safetyAuditFromDomain(res),
 	}, nil
 }
 
@@ -943,7 +973,6 @@ func (s *Service) buildIslandSnapshot(ctx context.Context, convID string, autoFo
 			HostOnly:    true,
 			Theme:       "light",
 			Palette:     "macaron",
-			Lang:        "en",
 		}
 	}
 	var qSnap quota.Snapshot

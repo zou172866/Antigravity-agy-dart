@@ -251,7 +251,7 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 			GlobalTtlKeepaliveIntervalSec: &globalInterval,
 		}, nil
 
-	case watchdog.ActionSetDesktopNotify:
+	case watchdog.ActionSetDesktopNotify, watchdog.ActionSetTTLDesktopNotify, watchdog.ActionSetSafetyDesktopNotify:
 		if rawEnabled, exists := data["enabled"]; exists {
 			if rawEnabled == nil {
 				return nil, badRequest("Field 'enabled' must be a boolean")
@@ -261,6 +261,19 @@ func (s *Service) handleWatchdogAction(ctx context.Context, _ *http.Request, dat
 				return nil, err
 			}
 			ua.Enabled = &en
+		}
+		if s.deps.Watchdog == nil {
+			if ua.Enabled != nil && s.deps.DB != nil {
+				switch ua.Kind {
+				case watchdog.ActionSetDesktopNotify:
+					_ = store.SetMeta(s.deps.DB.Q, store.KeyWatchdogDesktopNotify(), strconv.FormatBool(*ua.Enabled))
+				case watchdog.ActionSetTTLDesktopNotify:
+					_ = store.SetMeta(s.deps.DB.Q, store.KeyTTLDesktopNotify(), strconv.FormatBool(*ua.Enabled))
+				case watchdog.ActionSetSafetyDesktopNotify:
+					_ = store.SetMeta(s.deps.DB.Q, store.KeySafetyDesktopNotify(), bool01(*ua.Enabled))
+				}
+			}
+			return WatchdogFallbackActionResponse{OK: true, Action: action}, nil
 		}
 
 	case watchdog.ActionSnooze:

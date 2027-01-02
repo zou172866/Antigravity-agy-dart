@@ -1,8 +1,45 @@
 import type { JSX } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useState } from 'preact/hooks';
 import { t, type Locale } from '../../shared/i18n';
 
 export const KEEPALIVE_INTERVAL_PRESETS = [0, 240, 540, 900] as const;
+
+export function useClampPopoverToViewport(
+  ref: { current: HTMLDivElement | null },
+  open: boolean
+): void {
+  useLayoutEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const el = ref.current;
+    if (!el) return;
+    const clamp = () => {
+      el.classList.remove('is-align-left');
+      el.style.transform = '';
+      const margin = 8;
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+      if (vw <= margin * 2) return;
+      let rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      if (rect.left < margin) {
+        el.classList.add('is-align-left');
+        rect = el.getBoundingClientRect();
+      }
+      let dx = 0;
+      if (rect.right > vw - margin) {
+        dx = vw - margin - rect.right;
+      }
+      if (rect.left + dx < margin) {
+        dx = margin - rect.left;
+      }
+      if (dx !== 0) {
+        el.style.transform = `translateX(${Math.round(dx)}px)`;
+      }
+    };
+    clamp();
+    window.addEventListener('resize', clamp);
+    return () => window.removeEventListener('resize', clamp);
+  }, [open, ref]);
+}
 
 export function formatKeepaliveIntervalShort(intervalSec: number): string {
   if (!Number.isFinite(intervalSec) || intervalSec <= 0) return '';

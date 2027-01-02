@@ -22,6 +22,8 @@ var categoryExtensions = sync.OnceValue(func() map[string][]string {
 	return m
 })
 
+var defaultActiveCategories = []string{"images", "documents", "models3d", "music", "video", "archives"}
+
 type Preferences struct {
 	Paused             bool
 	CutoffSource       string
@@ -39,7 +41,7 @@ func settingsSuffix(sess identity.SessionID) string {
 // Keep the v1 keys. One indexed query supplies a consistent view even when
 // a different process changes the scope or exemptions at the same time.
 func (q Q) Preferences(sess identity.SessionID, cfg config.Snapshot) (Preferences, error) {
-	p := Preferences{Categories: []string{}, Custom: []string{}, CutoffSource: cfg.SourceOf("maxReadBytes").String(), Config: cfg}
+	p := Preferences{Categories: slices.Clone(defaultActiveCategories), Custom: []string{}, CutoffSource: cfg.SourceOf("maxReadBytes").String(), Config: cfg}
 	suffix := settingsSuffix(sess)
 	keys := []string{"cutoff", "paused", "cli_filter", "read_dedup", "custom_exempt_ext", "exempt_categories", "exempt_ext"}
 	suffixes := []string{suffix}
@@ -113,10 +115,16 @@ func (q Q) Preferences(sess identity.SessionID, cfg config.Snapshot) (Preference
 		if err := json.Unmarshal([]byte(v), &p.Custom); err != nil {
 			return p, err
 		}
+		if p.Custom == nil {
+			p.Custom = []string{}
+		}
 	}
 	if v := get("exempt_categories"); v != "" {
 		if err := json.Unmarshal([]byte(v), &p.Categories); err != nil {
 			return p, err
+		}
+		if p.Categories == nil {
+			p.Categories = []string{}
 		}
 	}
 	if cfg.SourceOf("exemptExtensions") < config.SourceEnvLegacy {
@@ -173,7 +181,7 @@ func (q Q) SetExemptions(sess identity.SessionID, p Preferences, action, ext str
 	ext = strings.ToLower(strings.TrimSpace(ext))
 	switch action {
 	case "reset":
-		p.Categories = []string{}
+		p.Categories = slices.Clone(defaultActiveCategories)
 		p.Custom = []string{}
 	case "toggleCategory":
 		if _, ok := categoryExtensions()[ext]; !ok {

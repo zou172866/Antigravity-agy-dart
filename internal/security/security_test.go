@@ -664,6 +664,34 @@ func TestSSRFIPsAndFetch(t *testing.T) {
 		t.Errorf("Fake-IP exception must be DNS-only, got %v", err)
 	}
 
+	fakeIPv6Lookup := func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("2001:2::44")}, nil
+	}
+	if _, _, err := validateFetchTargetWithLookup(t.Context(), "https://example.org/", false, fakeIPv6Lookup); err == nil {
+		t.Error("web fetch accepted a reserved IPv6 Fake-IP address")
+	}
+	v6Policy := NetPolicy{LookupFunc: fakeIPv6Lookup}
+	if _, err := Dial(v6Policy)(ctxCanceled, "tcp", "example.org:443"); err == nil || !strings.Contains(err.Error(), "blocked SSRF DNS") {
+		t.Errorf("default dialer should block IPv6 Fake-IP, got %v", err)
+	}
+	v6Policy.AllowFakeIP = true
+	v6Dial := Dial(v6Policy)
+	if _, err := v6Dial(ctxCanceled, "tcp", "raw.githubusercontent.com:443"); !errors.Is(err, context.Canceled) {
+		t.Errorf("AllowFakeIP should allow DNS-resolved IPv6 Fake-IP 2001:2::44, got %v", err)
+	}
+	if _, err := v6Dial(ctxCanceled, "tcp", "[2001:2::44]:443"); err == nil || !strings.Contains(err.Error(), "blocked SSRF target IP") {
+		t.Errorf("IPv6 Fake-IP exception must be DNS-only, got %v", err)
+	}
+	ulaPolicy := NetPolicy{
+		AllowFakeIP: true,
+		LookupFunc: func(context.Context, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("fc00::1")}, nil
+		},
+	}
+	if _, err := Dial(ulaPolicy)(ctxCanceled, "tcp", "example.org:443"); err == nil || !strings.Contains(err.Error(), "blocked SSRF DNS") {
+		t.Errorf("AllowFakeIP must still block IPv6 ULA fc00::1, got %v", err)
+	}
+
 	hops := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

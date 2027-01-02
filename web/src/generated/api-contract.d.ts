@@ -11,7 +11,7 @@ export type UILocale = "en" | "zh";
 export type UIPalette = "candy" | "classic" | "echo3" | "kairos" | "macaron" | "pandora" | "sakura" | "unit00";
 export type UIThemeMode = "auto" | "light" | "mocha";
 export type UpdateSource = "auto" | "cn" | "official";
-export type WatchdogAction = "clearAllActive" | "focus" | "manualKeepalive" | "markIdle" | "resetTtlKeepalive" | "resetTtlKeepaliveOverride" | "setConvKeepalive" | "setDesktopNotify" | "setGlobalKeepalive" | "setTtlKeepalive" | "setUiAppearance" | "setUiLang" | "snooze";
+export type WatchdogAction = "clearAllActive" | "focus" | "manualKeepalive" | "markIdle" | "resetTtlKeepalive" | "resetTtlKeepaliveOverride" | "setConvKeepalive" | "setDesktopNotify" | "setGlobalKeepalive" | "setSafetyDesktopNotify" | "setTtlDesktopNotify" | "setTtlKeepalive" | "setUiAppearance" | "setUiLang" | "snooze";
 
 export type EndpointKind = "host_rpc" | "mutate" | "read" | "stream";
 
@@ -492,6 +492,8 @@ export interface PopoutRequest {
 
 export interface PopoutStatus {
   ok: boolean;
+  open: boolean;
+  focusedExisting?: boolean;
   alwaysOnTop: boolean;
   alwaysOnTopSupported: boolean;
   popoutUrl: string;
@@ -655,6 +657,7 @@ export interface SafetyAuditRequest {
 export interface SafetyAuditResponse {
   ok: boolean;
   status: string;
+  desktopNotifyEnabled?: boolean | null;
   audit: SafetyAuditDTO;
 }
 
@@ -1029,6 +1032,8 @@ export interface WatchdogResponse {
   taskLogAlert?: TaskLogAlert | null;
   ok: boolean;
   enabled: boolean;
+  desktopNotifyEnabled?: boolean | null;
+  ttlDesktopNotifyEnabled?: boolean | null;
   lastTickTs?: number | null;
   keepaliveBusy?: boolean | null;
   globalTtlKeepaliveMaxCount?: number | null;
@@ -1110,6 +1115,8 @@ export interface WatchdogActionOverloads {
   "setConvKeepalive": { request: WatchdogActionRequest; response: WatchdogActionResult | WatchdogFallbackActionResponse };
   "setDesktopNotify": { request: WatchdogActionRequest; response: WatchdogActionResult | WatchdogFallbackActionResponse };
   "setGlobalKeepalive": { request: WatchdogActionRequest; response: WatchdogGlobalKeepaliveResponse };
+  "setSafetyDesktopNotify": { request: WatchdogActionRequest; response: WatchdogActionResult | WatchdogFallbackActionResponse };
+  "setTtlDesktopNotify": { request: WatchdogActionRequest; response: WatchdogActionResult | WatchdogFallbackActionResponse };
   "setTtlKeepalive": { request: WatchdogActionRequest; response: WatchdogKeepaliveResponse };
   "setUiAppearance": { request: WatchdogActionRequest; response: WatchdogUIAppearanceResponse };
   "setUiLang": { request: WatchdogActionRequest; response: WatchdogUILangResponse };

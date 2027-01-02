@@ -895,7 +895,7 @@ func TestStopSubagentDetectionWatermarkAndMemoryDistill(t *testing.T) {
 	// Create a subagent transcript and a high-watermark primary transcript.
 	subTx := filepath.Join(tmp, "subagent.jsonl")
 	_ = os.WriteFile(subTx, []byte(
-		`{"type":"USER_INPUT","content":"Act as a subagent and invoke_subagent to finish"}`+"\n"+
+		`{"type":"USER_INPUT","content":"Audit module X. When you are done, call the finish tool with your result."}`+"\n"+
 			`{"type":"PLANNER_RESPONSE","usage":{"input_tokens":180000,"output_tokens":200}}`+"\n",
 	), 0o644)
 

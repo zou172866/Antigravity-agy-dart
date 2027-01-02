@@ -697,6 +697,30 @@ func KeyPendingJump() MetaKey[PendingJump] {
 	return jsonOf[PendingJump]("watchdog:pending_jump")
 }
 
+func KeyWatchdogDesktopNotify() MetaKey[string] {
+	return raw("watchdog:desktop_notify")
+}
+
+func KeyTTLDesktopNotify() MetaKey[string] {
+	return raw("cache:ttl_desktop_notify")
+}
+
+func KeySafetyDesktopNotify() MetaKey[string] {
+	return raw("safety_desktop_notify")
+}
+
+// ParseMetaBool parses persisted boolean preference values ("true"/"false"/"1"/"0").
+func ParseMetaBool(rawVal string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(rawVal)) {
+	case "true", "1":
+		return true, true
+	case "false", "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func KeyLastMaintenanceTs() MetaKey[int64] {
 	return int64Str("last_maintenance_ts")
 }

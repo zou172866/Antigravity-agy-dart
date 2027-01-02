@@ -69,6 +69,7 @@ func IsBlockedHostname(host string) bool {
 
 var (
 	fakeIPv4Prefix                = netip.MustParsePrefix("198.18.0.0/15")
+	fakeIPv6Prefix                = netip.MustParsePrefix("2001:2::/48")
 	privateOrReservedIPv4Prefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("10.0.0.0/8"),
@@ -96,7 +97,7 @@ var (
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 		netip.MustParsePrefix("100::/64"),
 		netip.MustParsePrefix("2001::/32"),
-		netip.MustParsePrefix("2001:2::/48"),
+		fakeIPv6Prefix,
 		netip.MustParsePrefix("2001:10::/28"),
 		netip.MustParsePrefix("2001:20::/28"),
 		netip.MustParsePrefix("2001:db8::/32"),
@@ -248,8 +249,9 @@ func Dial(policy NetPolicy) func(ctx context.Context, network, addr string) (net
 		}
 		for _, ip := range ips {
 			if !policy.AllowPrivate && IsPrivateOrReservedIP(ip) {
-				addr, _ := netip.AddrFromSlice(ip)
-				if policy.AllowFakeIP && fakeIPv4Prefix.Contains(addr.Unmap()) {
+				addr, ok := netip.AddrFromSlice(ip)
+				unmapped := addr.Unmap()
+				if policy.AllowFakeIP && ok && (fakeIPv4Prefix.Contains(unmapped) || fakeIPv6Prefix.Contains(unmapped)) {
 					continue
 				}
 				return nil, fmt.Errorf("blocked SSRF DNS resolution for %q -> %q", host, ip.String())

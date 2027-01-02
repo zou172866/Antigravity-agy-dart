@@ -2,6 +2,7 @@ package store
 
 import (
 	"agy-dart/internal/config"
+	"slices"
 	"testing"
 )
 
@@ -76,5 +77,64 @@ func TestDashboardPreferencePriority(t *testing.T) {
 	p, e = db.Preferences("mine", cfg)
 	if e != nil || !p.Config.AutoUpdateInstall {
 		t.Fatal("lost preference", e)
+	}
+}
+
+func TestPreferencesDefaultExemptCategoriesAndReset(t *testing.T) {
+	db := openTestDB(t)
+	env := config.MapEnv{HomeDir: t.TempDir(), CwdDir: t.TempDir(), Vars: map[string]string{}}
+	cfg := config.Load(env)
+
+	wantDefault := []string{"images", "documents", "models3d", "music", "video", "archives"}
+
+	p, err := db.Preferences("mine", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.Categories, wantDefault) {
+		t.Fatalf("default Categories = %v, want %v", p.Categories, wantDefault)
+	}
+	if !slices.Contains(p.Config.ExemptExtensions, ".png") || !slices.Contains(p.Config.ExemptExtensions, ".zip") {
+		t.Fatalf("default ExemptExtensions missing expected media/archive exts: %v", p.Config.ExemptExtensions)
+	}
+	if slices.Contains(p.Config.ExemptExtensions, ".go") {
+		t.Fatalf("default ExemptExtensions must not include code category (.go): %v", p.Config.ExemptExtensions)
+	}
+
+	// Explicitly disabling all categories must persist as empty, not snap back to defaults.
+	for _, cat := range wantDefault {
+		cur, err := db.Preferences("mine", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetExemptions("mine", cur, "toggleCategory", cat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pEmpty, err := db.Preferences("mine", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pEmpty.Categories) != 0 {
+		t.Fatalf("explicitly disabled Categories = %v, want []", pEmpty.Categories)
+	}
+
+	// Add a custom extension then reset: must restore default 6 categories and clear custom.
+	if err := db.SetExemptions("mine", pEmpty, "add", ".custom"); err != nil {
+		t.Fatal(err)
+	}
+	pCustom, err := db.Preferences("mine", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetExemptions("mine", pCustom, "reset", ""); err != nil {
+		t.Fatal(err)
+	}
+	pReset, err := db.Preferences("mine", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pReset.Categories, wantDefault) || len(pReset.Custom) != 0 {
+		t.Fatalf("after reset: Categories=%v Custom=%v, want %v and []", pReset.Categories, pReset.Custom, wantDefault)
 	}
 }

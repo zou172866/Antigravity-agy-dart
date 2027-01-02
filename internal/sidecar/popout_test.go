@@ -33,7 +33,11 @@ func envSliceToMap(env []string) map[string]string {
 // islandReportEnv names the file a re-executed test binary writes its launch
 // report to. launchCompanionProcess starts os.Executable(), which under
 // "go test" is the test binary itself.
-const islandReportEnv = "AGY_DART_TEST_ISLAND_REPORT"
+const (
+	islandReportEnv    = "AGY_DART_TEST_ISLAND_REPORT"
+	islandHoldFileEnv  = "AGY_DART_TEST_ISLAND_HOLD_FILE"
+	islandCountFileEnv = "AGY_DART_TEST_ISLAND_COUNT_FILE"
+)
 
 type islandLaunchReport struct {
 	Args []string
@@ -50,23 +54,38 @@ func TestMain(m *testing.M) {
 }
 
 func reportIslandLaunch(path string) int {
-	if path == "" {
-		return 1
-	}
-	rep := islandLaunchReport{Args: os.Args[1:], Env: map[string]string{}}
-	for k, v := range envSliceToMap(os.Environ()) {
-		if strings.HasPrefix(k, "AGY_DART_ISLAND_") {
-			rep.Env[k] = v
+	if countPath := os.Getenv(islandCountFileEnv); countPath != "" {
+		if f, err := os.OpenFile(countPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString("1\n")
+			_ = f.Close()
 		}
 	}
-	raw, err := json.Marshal(rep)
-	if err == nil {
-		err = os.WriteFile(path+".tmp", raw, 0o600)
+	if path != "" {
+		rep := islandLaunchReport{Args: os.Args[1:], Env: map[string]string{}}
+		for k, v := range envSliceToMap(os.Environ()) {
+			if strings.HasPrefix(k, "AGY_DART_ISLAND_") {
+				rep.Env[k] = v
+			}
+		}
+		raw, err := json.Marshal(rep)
+		if err == nil {
+			err = os.WriteFile(path+".tmp", raw, 0o600)
+		}
+		if err == nil {
+			err = os.Rename(path+".tmp", path)
+		}
+		if err != nil {
+			return 1
+		}
 	}
-	if err == nil {
-		err = os.Rename(path+".tmp", path)
+	if holdPath := os.Getenv(islandHoldFileEnv); holdPath != "" {
+		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+			if _, err := os.Stat(holdPath); os.IsNotExist(err) {
+				break
+			}
+		}
 	}
-	if err != nil {
+	if path == "" && os.Getenv(islandHoldFileEnv) == "" {
 		return 1
 	}
 	return 0
@@ -469,5 +488,116 @@ func TestPopoutCloseClearsSidecarAppStateAndUnknownActionNoMutation(t *testing.T
 	bad := pm.Handle(t.Context(), PopoutRequest{Action: "bogus", AlwaysOnTop: &tru})
 	if bad.OK || pm.Status().AlwaysOnTop {
 		t.Fatalf("unknown action must fail without mutating AlwaysOnTop: bad=%+v status=%+v", bad, pm.Status())
+	}
+}
+
+func TestPopoutSingletonLockExitCallbackAndLangSync(t *testing.T) {
+	if !nativeWindowsIslandSupported(runtime.GOOS, runtime.GOARCH) {
+		t.Skip("the built-in island supports only windows/amd64 and windows/arm64")
+	}
+	const base, token = "http://127.0.0.1:43210", "tok-singleton-123"
+	tmp := t.TempDir()
+	report := filepath.Join(tmp, "island.json")
+	holdFile := filepath.Join(tmp, "hold.lock")
+	countFile := filepath.Join(tmp, "count.txt")
+	if err := os.WriteFile(holdFile, []byte("hold"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(holdFile) })
+
+	t.Setenv(islandReportEnv, report)
+	t.Setenv(islandHoldFileEnv, holdFile)
+	t.Setenv(islandCountFileEnv, countFile)
+
+	home := t.TempDir()
+	m := NewPopoutManager(config.MapEnv{Vars: map[string]string{"HOME": home, "USERPROFILE": home}}, ModeStandalone, base, token, nil)
+	t.Cleanup(m.Close)
+
+	// Default status with no configured lang must NOT force "en".
+	initStatus := m.Status()
+	if initStatus.Lang == "en" {
+		t.Fatalf("unconfigured PopoutManager.Status().Lang = %q, must not force default 'en'", initStatus.Lang)
+	}
+
+	toMap := func(st PopoutStatus) map[string]any {
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1st open with explicit lang="zh": launches 1 child with AGY_DART_ISLAND_LANG=zh and reports open=true.
+	st1 := m.Handle(t.Context(), PopoutRequest{Action: "open", Lang: "zh"})
+	m1 := toMap(st1)
+	if !st1.OK || m1["open"] != true || st1.Lang != "zh" {
+		t.Fatalf("first open = %+v (json=%v), want ok=true open=true lang=zh", st1, m1)
+	}
+	var raw []byte
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var err error
+		if raw, err = os.ReadFile(report); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("launched island never reported: %v", err)
+		}
+	}
+	var rep islandLaunchReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Env["AGY_DART_ISLAND_LANG"] != "zh" {
+		t.Fatalf("AGY_DART_ISLAND_LANG = %q, want zh", rep.Env["AGY_DART_ISLAND_LANG"])
+	}
+
+	// 2nd open while child is alive: must NOT spawn a 2nd process; must bump focusSeq and report focusedExisting=true.
+	st2 := m.Handle(t.Context(), PopoutRequest{Action: "open", Lang: "zh"})
+	m2 := toMap(st2)
+	if !st2.OK || m2["open"] != true || m2["focusedExisting"] != true || st2.FocusSeq != 1 {
+		t.Fatalf("second open while running = %+v (json=%v), want open=true focusedExisting=true focusSeq=1", st2, m2)
+	}
+	time.Sleep(120 * time.Millisecond)
+	countBytes, _ := os.ReadFile(countFile)
+	if lines := strings.Fields(string(countBytes)); len(lines) != 1 {
+		t.Fatalf("second open spawned duplicate instance(s): launch count=%d (%q)", len(lines), string(countBytes))
+	}
+
+	// Release child to simulate user closing the island: exit callback must clear open/mode/browser.
+	if err := os.Remove(holdFile); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		cur := m.Status()
+		cm := toMap(cur)
+		if cm["open"] == false && cur.Mode == "" && cur.Browser == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit callback never cleared popout status: %+v (json=%v)", cur, cm)
+		}
+	}
+
+	// 3rd open after exit: spawns a fresh child cleanly (focusedExisting=false/omitted, launch count becomes 2).
+	if err := os.WriteFile(holdFile, []byte("hold2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st3 := m.Handle(t.Context(), PopoutRequest{Action: "open", Lang: "zh"})
+	m3 := toMap(st3)
+	if !st3.OK || m3["open"] != true || m3["focusedExisting"] == true {
+		t.Fatalf("reopen after close = %+v (json=%v), want open=true and not focusedExisting", st3, m3)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(countFile)
+		if len(strings.Fields(string(b))) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reopen did not launch second process, count=%q", string(b))
+		}
 	}
 }

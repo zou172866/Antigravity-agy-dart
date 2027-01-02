@@ -695,6 +695,14 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
     if (watchdogRes.status === 'fulfilled') {
       next.watchdog = watchdogRes.value;
+      if (typeof watchdogRes.value.desktopNotifyEnabled === 'boolean') {
+        next.watchdogDesktopNotify = watchdogRes.value.desktopNotifyEnabled;
+        writeBoolPref(storage, WD_DESKTOP_NOTIFY_KEY, watchdogRes.value.desktopNotifyEnabled);
+      }
+      if (typeof watchdogRes.value.ttlDesktopNotifyEnabled === 'boolean') {
+        next.ttlNotifyEnabled = watchdogRes.value.ttlDesktopNotifyEnabled;
+        writeBoolPref(storage, TTL_NOTIFY_KEY, watchdogRes.value.ttlDesktopNotifyEnabled);
+      }
       const rawGlobalMax = watchdogRes.value.globalTtlKeepaliveMaxCount;
       if (typeof rawGlobalMax === 'number' && Number.isFinite(rawGlobalMax)) {
         next.globalKeepaliveHydrated = true;
@@ -726,6 +734,10 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
 
     if (safetyRes.status === 'fulfilled') {
       next.safety = safetyRes.value;
+      if (typeof safetyRes.value.desktopNotifyEnabled === 'boolean') {
+        next.safetyBurnAlertEnabled = safetyRes.value.desktopNotifyEnabled;
+        writeBoolPref(storage, SAFETY_BURN_ALERT_KEY, safetyRes.value.desktopNotifyEnabled);
+      }
       anySuccess = true;
     } else {
       recordFailure('safety', safetyRes.reason);
@@ -784,6 +796,13 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     }
     const st = snap.status;
     if (st) {
+      if (typeof st.open === 'boolean' && !state.isPopoutWindow) {
+        if (!st.open && (state.popoutState === 'opened' || state.popoutState === 'focused')) {
+          patchState.popoutState = 'idle';
+        } else if (st.open && state.popoutState === 'idle') {
+          patchState.popoutState = 'opened';
+        }
+      }
       const nextPrefsSeq = Number.isFinite(st.prefsSeq) ? st.prefsSeq : -1;
       const firstSync = lastPrefsSeq < 0;
       if (firstSync || nextPrefsSeq !== lastPrefsSeq) {
@@ -1252,8 +1271,15 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
     openPopoutWindow: async () => {
       patch({ popoutState: 'opening' });
       try {
-        await api.request('/api/popout', { action: 'open' });
-        patch({ popoutState: 'opened' });
+        const res = await api.request('/api/popout', {
+          action: 'open',
+          theme: state.effectiveTheme,
+          palette: state.palette,
+          lang: state.locale,
+        });
+        patch({
+          popoutState: res.focusedExisting ? 'focused' : res.open === false ? 'idle' : 'opened',
+        });
       } catch {
         patch({ popoutState: 'failed' });
       }
@@ -1352,7 +1378,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       patch({ ttlNotifyEnabled: next });
       await Promise.allSettled([
         api.request('/api/watchdog/action', {
-          action: 'setDesktopNotify',
+          action: 'setTtlDesktopNotify',
           enabled: next,
         }),
       ]);
@@ -1450,7 +1476,12 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       patch({ safetyRefreshing: true });
       try {
         const res = await api.request('/api/safety-audit');
-        patch({ safety: res, safetyRefreshing: false });
+        const next: Partial<DashboardState> = { safety: res, safetyRefreshing: false };
+        if (typeof res.desktopNotifyEnabled === 'boolean') {
+          next.safetyBurnAlertEnabled = res.desktopNotifyEnabled;
+          writeBoolPref(storage, SAFETY_BURN_ALERT_KEY, res.desktopNotifyEnabled);
+        }
+        patch(next);
       } catch {
         patch({ safetyRefreshing: false });
       }
@@ -1464,7 +1495,7 @@ export function createDashboardStore(deps: DashboardStoreDeps = {}): DashboardSt
       patch({ safetyBurnAlertEnabled: next });
       await Promise.allSettled([
         api.request('/api/watchdog/action', {
-          action: 'setDesktopNotify',
+          action: 'setSafetyDesktopNotify',
           enabled: next,
         }),
       ]);

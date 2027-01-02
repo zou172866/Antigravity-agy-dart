@@ -86,6 +86,8 @@ func EnumValues() EnumRegistry {
 			string(watchdog.ActionResetTTLKeepaliveOverride),
 			string(watchdog.ActionSetGlobalKA),
 			string(watchdog.ActionSetDesktopNotify),
+			string(watchdog.ActionSetTTLDesktopNotify),
+			string(watchdog.ActionSetSafetyDesktopNotify),
 			string(watchdog.ActionSetUIAppearance),
 			string(watchdog.ActionSetUILang),
 			string(watchdog.ActionFocus),
@@ -616,6 +618,8 @@ type WatchdogResponse struct {
 	TaskLogAlert                  *TaskLogAlert            `json:"taskLogAlert,omitempty"`
 	OK                            bool                     `json:"ok"`
 	Enabled                       bool                     `json:"enabled"`
+	DesktopNotifyEnabled          *bool                    `json:"desktopNotifyEnabled,omitempty"`
+	TTLDesktopNotifyEnabled       *bool                    `json:"ttlDesktopNotifyEnabled,omitempty"`
 	LastTickTs                    *int64                   `json:"lastTickTs,omitempty"`
 	KeepaliveBusy                 *bool                    `json:"keepaliveBusy,omitempty"`
 	GlobalTtlKeepaliveMaxCount    *int                     `json:"globalTtlKeepaliveMaxCount,omitempty"`
@@ -668,9 +672,10 @@ func safetyAuditFromDomain(r transcript.SafetyAuditResult) SafetyAuditDTO {
 }
 
 type SafetyAuditResponse struct {
-	OK     bool           `json:"ok"`
-	Status string         `json:"status"`
-	Audit  SafetyAuditDTO `json:"audit"`
+	OK                   bool           `json:"ok"`
+	Status               string         `json:"status"`
+	DesktopNotifyEnabled *bool          `json:"desktopNotifyEnabled,omitempty"`
+	Audit                SafetyAuditDTO `json:"audit"`
 }
 
 type IslandKeepaliveDTO struct {
@@ -952,6 +957,8 @@ func ActionOverloadRegistry() []OverloadGroup {
 				{Key: string(watchdog.ActionResetTTLKeepaliveOverride), Request: WatchdogActionRequest{}, Variants: []any{WatchdogKeepaliveResponse{}}},
 				{Key: string(watchdog.ActionSetGlobalKA), Request: WatchdogActionRequest{}, Variants: []any{WatchdogGlobalKeepaliveResponse{}}},
 				{Key: string(watchdog.ActionSetDesktopNotify), Request: WatchdogActionRequest{}, Variants: []any{watchdog.ActionResult{}, WatchdogFallbackActionResponse{}}},
+				{Key: string(watchdog.ActionSetTTLDesktopNotify), Request: WatchdogActionRequest{}, Variants: []any{watchdog.ActionResult{}, WatchdogFallbackActionResponse{}}},
+				{Key: string(watchdog.ActionSetSafetyDesktopNotify), Request: WatchdogActionRequest{}, Variants: []any{watchdog.ActionResult{}, WatchdogFallbackActionResponse{}}},
 				{Key: string(watchdog.ActionSetUIAppearance), Request: WatchdogActionRequest{}, Variants: []any{WatchdogUIAppearanceResponse{}}},
 				{Key: string(watchdog.ActionSetUILang), Request: WatchdogActionRequest{}, Variants: []any{WatchdogUILangResponse{}}},
 				{Key: string(watchdog.ActionFocus), Request: WatchdogActionRequest{}, Variants: []any{watchdog.ActionResult{}, WatchdogFallbackActionResponse{}}},

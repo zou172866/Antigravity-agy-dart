@@ -30,7 +30,6 @@ interface OptionalWatchdogSessionFields {
 }
 
 interface OptionalWatchdogFields {
-  desktopNotifyEnabled?: boolean;
   sleepGuard?: { triggeredCount?: number };
 }
 
@@ -102,10 +101,7 @@ export function WatchdogBand({ state, store }: WatchdogBandProps): JSX.Element {
   const wd = state.watchdog;
   const wdExtra = wd as (typeof wd & OptionalWatchdogFields) | null;
   const guardEnabled = state.watchdogGuardOverride ?? (wd ? wd.enabled : true);
-  const desktopNotifyEnabled =
-    wdExtra?.desktopNotifyEnabled !== undefined
-      ? wdExtra.desktopNotifyEnabled
-      : state.watchdogDesktopNotify;
+  const desktopNotifyEnabled = state.watchdogDesktopNotify;
 
   const sessions = wd?.sessions ?? [];
   const activeConvId =

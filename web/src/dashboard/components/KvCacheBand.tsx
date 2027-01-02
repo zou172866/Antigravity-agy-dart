@@ -1,4 +1,5 @@
 import type { JSX } from 'preact';
+import { useRef } from 'preact/hooks';
 import type { CacheDiagTurnDTO } from '../../generated/api-contract';
 import { t, type Locale } from '../../shared/i18n';
 import {
@@ -18,7 +19,11 @@ import {
 import type { HandoffGreetingMode } from '../handoff-prompt';
 import type { DashboardState, DashboardStore } from '../store';
 import { CloseIcon, RefreshIcon, SparkleIcon } from './Icons';
-import { formatKeepaliveIntervalShort, KeepaliveControls } from './KeepaliveControls';
+import {
+  formatKeepaliveIntervalShort,
+  KeepaliveControls,
+  useClampPopoverToViewport,
+} from './KeepaliveControls';
 
 interface KvCacheBandProps {
   state: DashboardState;
@@ -61,6 +66,8 @@ function formatBustReason(
 
 export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
   const { locale } = state;
+  const globalKeepalivePopoverRef = useRef<HTMLDivElement | null>(null);
+  useClampPopoverToViewport(globalKeepalivePopoverRef, state.globalKeepaliveMenuOpen);
   const island = state.island;
   const stats = state.stats?.stats;
 
@@ -348,7 +355,7 @@ export function KvCacheBand({ state, store }: KvCacheBandProps): JSX.Element {
                 : '▾'}
             </button>
             {state.globalKeepaliveMenuOpen && (
-              <div class="fold-menu" id="kv-global-keepalive-popover" role="menu">
+              <div class="fold-menu" id="kv-global-keepalive-popover" ref={globalKeepalivePopoverRef} role="menu">
                 <KeepaliveControls
                   locale={locale}
                   idPrefix="kv-global-keepalive"

@@ -18,6 +18,7 @@ function makeIslandSnapshot(overrides: Partial<IslandSnapshotResponse> = {}): Is
     ok: true,
     status: {
       ok: true,
+      open: false,
       alwaysOnTop: false,
       alwaysOnTopSupported: false,
       popoutUrl: '',

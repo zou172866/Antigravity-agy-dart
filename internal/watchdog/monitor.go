@@ -90,6 +90,8 @@ type SessionStatus struct {
 
 type Status struct {
 	WatchdogEnabled            bool
+	DesktopNotifyEnabled       bool
+	TTLDesktopNotifyEnabled    bool
 	LastTickTs                 int64
 	SleepGuardCount            int
 	LastSleepJumpMs            int64
@@ -123,6 +125,8 @@ const (
 	ActionResetTTLKeepaliveOverride UserActionKind = "resetTtlKeepaliveOverride"
 	ActionSetGlobalKA               UserActionKind = "setGlobalKeepalive"
 	ActionSetDesktopNotify          UserActionKind = "setDesktopNotify"
+	ActionSetTTLDesktopNotify       UserActionKind = "setTtlDesktopNotify"
+	ActionSetSafetyDesktopNotify    UserActionKind = "setSafetyDesktopNotify"
 	ActionSetUIAppearance           UserActionKind = "setUiAppearance"
 	ActionSetUILang                 UserActionKind = "setUiLang"
 	ActionFocus                     UserActionKind = "focus"
@@ -186,6 +190,7 @@ type Monitor struct {
 	keepaliveBusy        atomic.Int32
 	hasPoller            atomic.Bool
 	desktopOver          *bool
+	ttlDesktopOver       *bool
 	globalKAMax          *int
 	globalKASet          bool
 	globalKAIntervalSec  *int
@@ -329,23 +334,46 @@ func (m *Monitor) resolveGlobalKeepaliveMax(cfg config.Snapshot) (int, bool) {
 	return clampGlobalKeepaliveMax(cfg.TTLKeepaliveMaxCount), false
 }
 
+func (m *Monitor) resolveDesktopNotifyPref(cfg config.Snapshot, cfgField string, cfgVal bool, memOver *bool, key store.MetaKey[string]) bool {
+	if m.deps.Config != nil {
+		if src := cfg.SourceOf(cfgField); src == config.SourceEnv || src == config.SourceEnvLegacy || src == config.SourceEnvDisable {
+			return cfgVal
+		}
+	}
+	if memOver != nil {
+		return *memOver
+	}
+	if m.deps.DB != nil {
+		if raw, ok, err := store.GetMeta(m.deps.DB.Q, key); err == nil && ok {
+			if parsed, valid := store.ParseMetaBool(raw); valid {
+				return parsed
+			}
+		}
+	}
+	return cfgVal
+}
+
 func (m *Monitor) Snapshot() Status {
 	cfg := m.currentConfig()
 	globalMax, _ := m.resolveGlobalKeepaliveMax(cfg)
 	globalInterval, _ := m.resolveGlobalKeepaliveIntervalSec(cfg)
 
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
+	desktopOver := m.desktopOver
+	ttlDesktopOver := m.ttlDesktopOver
 	cp := m.lastStatus
-	cp.StatCalls = m.statCalls.Load()
-	cp.KeepaliveBusy = m.KeepaliveBusy()
-	cp.GlobalKeepaliveMax = globalMax
-	cp.GlobalKeepaliveIntervalSec = globalInterval
 	cp.Sessions = make(map[identity.ConvID]SessionStatus, len(m.lastStatus.Sessions))
 	for k, v := range m.lastStatus.Sessions {
 		cp.Sessions[k] = v
 	}
+	m.mu.RUnlock()
+
+	cp.DesktopNotifyEnabled = m.resolveDesktopNotifyPref(cfg, "watchdogDesktopNotify", cfg.WatchdogDesktopNotify, desktopOver, store.KeyWatchdogDesktopNotify())
+	cp.TTLDesktopNotifyEnabled = m.resolveDesktopNotifyPref(cfg, "ttlDesktopNotify", cfg.TTLDesktopNotify, ttlDesktopOver, store.KeyTTLDesktopNotify())
+	cp.StatCalls = m.statCalls.Load()
+	cp.KeepaliveBusy = m.KeepaliveBusy()
+	cp.GlobalKeepaliveMax = globalMax
+	cp.GlobalKeepaliveIntervalSec = globalInterval
 	return cp
 }
 
@@ -506,13 +534,14 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 		cp := *st
 		memSnap[r.ConvID] = &cp
 	}
-	desktopEnabled := cfg.WatchdogDesktopNotify
-	if m.desktopOver != nil {
-		desktopEnabled = *m.desktopOver
-	}
+	desktopOver := m.desktopOver
+	ttlDesktopOver := m.ttlDesktopOver
 	sleepGuardCount := m.clock.sleepGuardCount
 	lastSleepJumpMs := m.clock.lastSleepJumpMs
 	m.mu.Unlock()
+
+	desktopEnabled := m.resolveDesktopNotifyPref(cfg, "watchdogDesktopNotify", cfg.WatchdogDesktopNotify, desktopOver, store.KeyWatchdogDesktopNotify())
+	ttlDesktopEnabled := m.resolveDesktopNotifyPref(cfg, "ttlDesktopNotify", cfg.TTLDesktopNotify, ttlDesktopOver, store.KeyTTLDesktopNotify())
 
 	var globalKAMax *int
 	if globalKASet {
@@ -547,6 +576,8 @@ func (m *Monitor) Tick(ctx context.Context) Status {
 
 	status := Status{
 		WatchdogEnabled:            cfg.StallWatchdog,
+		DesktopNotifyEnabled:       desktopEnabled,
+		TTLDesktopNotifyEnabled:    ttlDesktopEnabled,
 		LastTickTs:                 nowWall,
 		SleepGuardCount:            sleepGuardCount,
 		LastSleepJumpMs:            lastSleepJumpMs,
@@ -1458,10 +1489,13 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 		return ActionResult{OK: true}, nil
 
 	case ActionSetDesktopNotify:
-		m.mu.Lock()
-		m.desktopOver = a.Enabled
-		m.mu.Unlock()
-		return ActionResult{OK: true}, nil
+		return m.setDesktopNotifyPref(a.Enabled, store.KeyWatchdogDesktopNotify(), "true", "false", &m.desktopOver)
+
+	case ActionSetTTLDesktopNotify:
+		return m.setDesktopNotifyPref(a.Enabled, store.KeyTTLDesktopNotify(), "true", "false", &m.ttlDesktopOver)
+
+	case ActionSetSafetyDesktopNotify:
+		return m.setDesktopNotifyPref(a.Enabled, store.KeySafetyDesktopNotify(), "1", "0", nil)
 
 	case ActionSetUIAppearance:
 		if m.deps.DB == nil || a.UIAppearancePatch == nil {
@@ -1526,6 +1560,29 @@ func (m *Monitor) Act(ctx context.Context, a UserAction) (ActionResult, error) {
 	default:
 		return ActionResult{OK: false, Error: fmt.Sprintf("unknown action %q", a.Kind)}, fmt.Errorf("unknown action %q", a.Kind)
 	}
+}
+
+func (m *Monitor) setDesktopNotifyPref(enabled *bool, key store.MetaKey[string], trueVal, falseVal string, slot **bool) (ActionResult, error) {
+	var nextPtr *bool
+	if enabled != nil {
+		v := *enabled
+		nextPtr = &v
+		if m.deps.DB != nil {
+			val := falseVal
+			if v {
+				val = trueVal
+			}
+			if err := store.SetMeta(m.deps.DB.Q, key, val); err != nil {
+				return ActionResult{OK: false, Error: err.Error()}, err
+			}
+		}
+	}
+	if slot != nil {
+		m.mu.Lock()
+		*slot = nextPtr
+		m.mu.Unlock()
+	}
+	return ActionResult{OK: true}, nil
 }
 
 func (m *Monitor) deleteTTLKeepaliveOverride(convID identity.ConvID) (ActionResult, error) {

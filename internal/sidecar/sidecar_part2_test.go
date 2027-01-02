@@ -6,6 +6,7 @@ import (
 	"agy-dart/internal/identity"
 	"agy-dart/internal/lease"
 	"agy-dart/internal/pathutil"
+	"agy-dart/internal/sqlite"
 	"agy-dart/internal/store"
 	"agy-dart/internal/update"
 	"agy-dart/internal/watchdog"
@@ -1026,24 +1027,24 @@ func TestSidecarHardeningD1aToD1e(t *testing.T) {
 	if _, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "add", "ext": ".foo"}); err != nil {
 		t.Fatal(err)
 	}
-	togRes, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "images"})
+	togOff, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "images"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cats := togRes.(ExemptionsResponse).ActiveCategories; len(cats) != 1 || cats[0] != "images" {
-		t.Fatalf("toggleCategory on failed: %+v", togRes)
+	if cats := togOff.(ExemptionsResponse).ActiveCategories; len(cats) != 5 {
+		t.Fatalf("toggleCategory off failed: %+v", togOff)
 	}
-	togOff, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "images"})
-	if err != nil || len(togOff.(ExemptionsResponse).ActiveCategories) != 0 {
-		t.Fatalf("toggleCategory off failed: %+v err=%v", togOff, err)
+	togOn, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "images"})
+	if err != nil || len(togOn.(ExemptionsResponse).ActiveCategories) != 6 {
+		t.Fatalf("toggleCategory on failed: %+v err=%v", togOn, err)
 	}
-	_, _ = svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "media"})
+	_, _ = svc.handleExemptions(context.Background(), nil, map[string]any{"action": "toggleCategory", "ext": "code"})
 	resetRes, err := svc.handleExemptions(context.Background(), nil, map[string]any{"action": "reset"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rr := resetRes.(ExemptionsResponse)
-	if len(rr.Exemptions) != 0 || len(rr.ActiveCategories) != 0 {
+	if len(rr.Exemptions) != 0 || len(rr.ActiveCategories) != 6 {
 		t.Fatalf("reset failed: %+v", rr)
 	}
 
@@ -1188,5 +1189,96 @@ func TestKeepaliveSiblingActionsConvIDValidation(t *testing.T) {
 				t.Errorf("%s allowed conversationId %q: got %d (%s), want 200", tc.name, good, rec.Code, rec.Body.String())
 			}
 		}
+	}
+}
+
+func TestDesktopNotifyPersistenceAndEcho(t *testing.T) {
+	const tok = "desktop-notify-echo-token"
+	db := newTestDB(t)
+
+	// Seed v1-compatible SQLite meta keys directly to reproduce "DB has true, panel echoes Off".
+	rawDB, err := sqlite.Open(db.DBPath(), sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		"watchdog:desktop_notify":  "true",
+		"cache:ttl_desktop_notify": "true",
+		"safety_desktop_notify":    "1",
+	} {
+		if _, err := rawDB.Exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", k, v); err != nil {
+			_ = rawDB.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = rawDB.Close()
+
+	makeHandler := func() http.Handler {
+		env := config.MapEnv{Vars: map[string]string{"AGY_DART_DISABLE_POPOUT_SPAWN": "1"}}
+		cfg := config.NewProvider(env)
+		wd := watchdog.New(watchdog.Deps{DB: db, Config: cfg})
+		wd.Tick(t.Context())
+		svc := NewService(ServiceDeps{DB: db, Watchdog: wd, Config: cfg, Env: env})
+		assets := agydart.Dashboard()
+		page, err := NewPageRenderer(assets, "9.9.9-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewHandler(svc.Routes(), StandaloneFront(tok), assets, page, nil)
+	}
+
+	reqJSON := func(h http.Handler, method, path, body string) map[string]any {
+		t.Helper()
+		var req *http.Request
+		if body != "" {
+			req = httptest.NewRequest(method, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req = httptest.NewRequest(method, path, nil)
+		}
+		req.Host = "127.0.0.1:8765"
+		req.Header.Set("X-Agy-Dart-Token", tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s returned %d: %s", method, path, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode %s %s: %v", method, path, err)
+		}
+		return out
+	}
+
+	h1 := makeHandler()
+	wd1 := reqJSON(h1, http.MethodGet, "/api/watchdog", "")
+	if wd1["desktopNotifyEnabled"] != true {
+		t.Fatalf("/api/watchdog desktopNotifyEnabled = %v, want true (payload=%v)", wd1["desktopNotifyEnabled"], wd1)
+	}
+	if wd1["ttlDesktopNotifyEnabled"] != true {
+		t.Fatalf("/api/watchdog ttlDesktopNotifyEnabled = %v, want true (payload=%v)", wd1["ttlDesktopNotifyEnabled"], wd1)
+	}
+	sf1 := reqJSON(h1, http.MethodGet, "/api/safety-audit", "")
+	if sf1["desktopNotifyEnabled"] != true {
+		t.Fatalf("/api/safety-audit desktopNotifyEnabled = %v, want true (payload=%v)", sf1["desktopNotifyEnabled"], sf1)
+	}
+
+	// Toggle watchdog desktop notify OFF without clobbering TTL or safety notify.
+	_ = reqJSON(h1, http.MethodPost, "/api/watchdog/action", `{"action":"setDesktopNotify","enabled":false}`)
+	h2 := makeHandler() // fresh monitor+service must reload persisted state from SQLite
+	wd2 := reqJSON(h2, http.MethodGet, "/api/watchdog", "")
+	sf2 := reqJSON(h2, http.MethodGet, "/api/safety-audit", "")
+	if wd2["desktopNotifyEnabled"] != false || wd2["ttlDesktopNotifyEnabled"] != true || sf2["desktopNotifyEnabled"] != true {
+		t.Fatalf("after setDesktopNotify=false: wd=%v sf=%v", wd2, sf2)
+	}
+
+	// Toggle TTL and safety notify independently and verify persistence across restart.
+	_ = reqJSON(h2, http.MethodPost, "/api/watchdog/action", `{"action":"setTtlDesktopNotify","enabled":false}`)
+	_ = reqJSON(h2, http.MethodPost, "/api/watchdog/action", `{"action":"setSafetyDesktopNotify","enabled":false}`)
+	h3 := makeHandler()
+	wd3 := reqJSON(h3, http.MethodGet, "/api/watchdog", "")
+	sf3 := reqJSON(h3, http.MethodGet, "/api/safety-audit", "")
+	if wd3["desktopNotifyEnabled"] != false || wd3["ttlDesktopNotifyEnabled"] != false || sf3["desktopNotifyEnabled"] != false {
+		t.Fatalf("after toggling TTL & safety off: wd=%v sf=%v", wd3, sf3)
 	}
 }

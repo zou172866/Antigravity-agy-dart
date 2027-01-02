@@ -1340,6 +1340,7 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
         ok: true,
         status: {
           ok: true,
+          open: false,
           alwaysOnTop: false,
           alwaysOnTopSupported: false,
           popoutUrl: '',
@@ -3388,5 +3389,196 @@ describe('Dashboard v2 Shell & Core Telemetry Bands', () => {
     await flushUi();
     expect(mainStore.getState().locale).toBe('zh');
     expect(localStorage.getItem(LANG_STORAGE_KEY)).toBe('zh');
+  });
+
+  it('echoes all three desktop notify toggles, clamps narrow keepalive popover, passes lang on open, and resets popout button on close', async () => {
+    localStorage.clear();
+    Object.defineProperty(window, 'innerWidth', { value: 340, configurable: true, writable: true });
+    Object.defineProperty(navigator, 'language', { value: 'zh-CN', configurable: true });
+
+    const calls: CallRecord[] = [];
+    const encoder = new TextEncoder();
+    let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const pushSnap = (open: boolean, prefsSeq: number, lang = '') => {
+      const snap = {
+        ok: true,
+        status: {
+          ok: true,
+          open,
+          alwaysOnTop: false,
+          alwaysOnTopSupported: true,
+          popoutUrl: 'http://127.0.0.1:4242/?popout=1',
+          windowTitle: 'agy-dart Dynamic Island',
+          showQuota: true,
+          hostOnly: true,
+          autoLaunch: false,
+          theme: 'light',
+          palette: 'macaron',
+          ...(lang ? { lang } : {}),
+          prefsSeq,
+          focusSeq: 0,
+        },
+        autoFollow: true,
+        activeConversationId: 'conv-v2-bugs',
+        activeConversationTitle: 'Bug Repro',
+        activePhase: 'IDLE',
+        isBusy: false,
+        hasUsage: false,
+        contextTokens: 0,
+        windowTokens: 200000,
+        contextPct: 0,
+        watermark: 'ok',
+        ttlRemainingSec: -1,
+        ttlMaxSec: 300,
+        keepalive: { enabled: false, usedCount: 0, maxCount: 1, intervalSec: 0 },
+        quota: { available: false },
+        sessions: [],
+      };
+      streamCtrl?.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
+    };
+
+    const baseFetch = createMockBackend(calls);
+    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://127.0.0.1').pathname;
+      const body = init?.body && typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+      if (path === '/api/island-stream') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamCtrl = controller;
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (path === '/api/watchdog') {
+        calls.push({ path, body });
+        return jsonResp({
+          ok: true,
+          enabled: true,
+          desktopNotifyEnabled: true,
+          ttlDesktopNotifyEnabled: true,
+          globalTtlKeepaliveMaxCount: 0,
+          globalTtlKeepaliveIntervalSec: 0,
+          sessions: [],
+        });
+      }
+      if (path === '/api/safety-audit') {
+        calls.push({ path, body });
+        return jsonResp({
+          ok: true,
+          status: 'ok',
+          desktopNotifyEnabled: true,
+          audit: {
+            status: 'ok',
+            parseStatus: 'ok',
+            recognizedLines: 10,
+            oversizedLinesSkipped: 0,
+            bytesScanned: 1024,
+            truncatedRestart: false,
+            stage1Total: 0,
+            precheckCalls: 1,
+            heavyCalls: 0,
+            heavyCharsTotal: 0,
+            rateLimit429Count: 0,
+            fallbackEscalationCount: 0,
+            nextCursor: { offset: 0, size: 0, modTimeUnix: 0 },
+          },
+        });
+      }
+      if (path === '/api/popout') {
+        calls.push({ path, body });
+        return jsonResp({
+          ok: true,
+          open: true,
+          alwaysOnTop: false,
+          alwaysOnTopSupported: true,
+          popoutUrl: 'http://127.0.0.1:4242/?popout=1',
+          windowTitle: 'agy-dart Dynamic Island',
+          showQuota: true,
+          hostOnly: true,
+          autoLaunch: false,
+          theme: 'light',
+          palette: 'macaron',
+          lang: (body as { lang?: string } | undefined)?.lang ?? 'zh',
+          prefsSeq: 1,
+          focusSeq: 0,
+        });
+      }
+      if (path === '/api/watchdog/action') {
+        calls.push({ path, body });
+        return jsonResp({ ok: true });
+      }
+      return baseFetch(input, init);
+    };
+
+    const store = createDashboardStore({
+      api: new ApiClient({ fetchImpl, doc: document, locationSearch: '' }),
+      doc: document,
+      win: window,
+      storage: localStorage,
+      locationSearch: '',
+      pollIntervalMs: 60_000,
+    });
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    root = container;
+    activeStore = store;
+    render(<App store={store} />, container);
+    store.start();
+    await flushUi();
+
+    // Bug 2: All 3 desktop notify toggles echo true from backend even with empty localStorage.
+    expect(document.getElementById('wd-notify-btn')?.getAttribute('data-enabled')).toBe('1');
+    expect(document.getElementById('kv-ttl-notify-btn')?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.getElementById('safety-burn-alert-btn')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking each sends its own decoupled action (no cross-clobbering).
+    (document.getElementById('wd-notify-btn') as HTMLButtonElement).click();
+    (document.getElementById('kv-ttl-notify-btn') as HTMLButtonElement).click();
+    (document.getElementById('safety-burn-alert-btn') as HTMLButtonElement).click();
+    await flushUi();
+    expect(calls.some((c) => c.path === '/api/watchdog/action' && (c.body as { action?: string })?.action === 'setDesktopNotify')).toBe(true);
+    expect(calls.some((c) => c.path === '/api/watchdog/action' && (c.body as { action?: string })?.action === 'setTtlDesktopNotify')).toBe(true);
+    expect(calls.some((c) => c.path === '/api/watchdog/action' && (c.body as { action?: string })?.action === 'setSafetyDesktopNotify')).toBe(true);
+
+    // Bug 4a: Opening #kv-keepalive-popover near left edge in narrow sidebar clamps it inside viewport.
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.id === 'kv-keepalive-popover') {
+        if (this.style.left === '0px' || this.classList.contains('is-align-left')) {
+          return { left: 10, right: 220, top: 40, bottom: 200, width: 210, height: 160, x: 10, y: 40, toJSON: () => ({}) } as DOMRect;
+        }
+        return { left: -70, right: 140, top: 40, bottom: 200, width: 210, height: 160, x: -70, y: 40, toJSON: () => ({}) } as DOMRect;
+      }
+      return origGetRect.call(this);
+    };
+    try {
+      (document.getElementById('kv-keepalive-menu-btn') as HTMLButtonElement).click();
+      await flushUi();
+      const pop = document.getElementById('kv-keepalive-popover') as HTMLElement;
+      expect(pop).not.toBeNull();
+      const rect = pop.getBoundingClientRect();
+      expect(rect.left).toBeGreaterThanOrEqual(8);
+      expect(rect.right).toBeLessThanOrEqual(332);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+    }
+
+    // Bug 4b + Bug 6: Opening popout passes lang='zh', shows 已打开, then SSE status.open=false resets back to 悬浮小窗.
+    (document.getElementById('popout-window-btn') as HTMLButtonElement).click();
+    await flushUi();
+    const popoutCall = calls.find((c) => c.path === '/api/popout' && (c.body as { action?: string })?.action === 'open');
+    expect((popoutCall?.body as { lang?: string } | undefined)?.lang).toBe('zh');
+    expect(document.getElementById('popout-window-btn')?.textContent).toContain('已打开');
+
+    pushSnap(true, 1, 'zh');
+    await flushUi();
+    expect(document.getElementById('popout-window-btn')?.textContent).toContain('已打开');
+
+    pushSnap(false, 2, 'zh');
+    await flushUi();
+    expect(store.getState().popoutState).toBe('idle');
+    expect(document.getElementById('popout-window-btn')?.textContent).toContain('悬浮小窗');
   });
 });

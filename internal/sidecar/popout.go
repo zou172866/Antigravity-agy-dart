@@ -34,6 +34,8 @@ type PopoutRequest struct {
 
 type PopoutStatus struct {
 	OK                   bool   `json:"ok"`
+	Open                 bool   `json:"open"`
+	FocusedExisting      bool   `json:"focusedExisting,omitempty"`
 	AlwaysOnTop          bool   `json:"alwaysOnTop"`
 	AlwaysOnTopSupported bool   `json:"alwaysOnTopSupported"`
 	PopoutURL            string `json:"popoutUrl"`
@@ -59,6 +61,9 @@ type PopoutManager struct {
 	db          *store.DB
 	cfg         *config.Provider
 	mode        Mode
+	child       *exec.Cmd
+	open        bool
+	opening     bool
 	alwaysOnTop bool
 	showQuota   *bool
 	hostOnly    *bool
@@ -217,13 +222,13 @@ func (m *PopoutManager) resolveAppearanceLocked() (theme, palette, lang string) 
 			}
 		}
 		if !validUILocales[lang] && m.cfg != nil {
-			low := strings.ToLower(strings.TrimSpace(m.cfg.Current().UILang))
-			if validUILocales[low] {
-				lang = low
+			cfgSnap := m.cfg.Current()
+			if cfgSnap.SourceOf("uiLang") != config.SourceDefault {
+				low := strings.ToLower(strings.TrimSpace(cfgSnap.UILang))
+				if validUILocales[low] {
+					lang = low
+				}
 			}
-		}
-		if !validUILocales[lang] {
-			lang = "en"
 		}
 	}
 	return theme, palette, lang
@@ -243,6 +248,7 @@ func (m *PopoutManager) statusLocked() PopoutStatus {
 	theme, palette, lang := m.resolveAppearanceLocked()
 	return PopoutStatus{
 		OK:                   true,
+		Open:                 m.open,
 		AlwaysOnTop:          m.alwaysOnTop,
 		AlwaysOnTopSupported: runtime.GOOS == "windows" || runtime.GOOS == "darwin",
 		PopoutURL:            popURL,
@@ -294,6 +300,12 @@ func (m *PopoutManager) EnsureCompanion() (string, string, error) {
 
 func (m *PopoutManager) Close() {
 	m.mu.Lock()
+	child := m.child
+	m.child = nil
+	m.open = false
+	m.opening = false
+	m.popoutMode = ""
+	m.browser = ""
 	srv := m.companionSv
 	m.companionSv = nil
 	m.companionLn = nil
@@ -302,9 +314,27 @@ func (m *PopoutManager) Close() {
 		m.token = ""
 	}
 	m.mu.Unlock()
+	if child != nil && child.Process != nil {
+		_ = child.Process.Kill()
+	}
 	if srv != nil {
 		_ = srv.Close()
 	}
+}
+
+func (m *PopoutManager) watchChild(cmd *exec.Cmd, onExit func(error)) {
+	err := cmd.Wait()
+	if onExit != nil {
+		onExit(err)
+	}
+	m.mu.Lock()
+	if m.child == cmd {
+		m.child = nil
+		m.open = false
+		m.popoutMode = ""
+		m.browser = ""
+	}
+	m.mu.Unlock()
 }
 
 func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatus {
@@ -377,20 +407,50 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 		m.Close()
 		return m.Status()
 	case "open":
-		applyAlwaysOnTop()
+		m.mu.Lock()
+		if req.AlwaysOnTop != nil {
+			m.alwaysOnTop = *req.AlwaysOnTop
+		}
+		if t := strings.ToLower(strings.TrimSpace(req.Theme)); validEffectiveThemes[t] {
+			m.theme = t
+		}
+		if p := strings.ToLower(strings.TrimSpace(req.Palette)); validUIPalettes[p] {
+			m.palette = p
+		}
+		if l := strings.ToLower(strings.TrimSpace(req.Lang)); validUILocales[l] {
+			m.lang = l
+		}
+		if m.open || m.opening {
+			m.focusSeq++
+			st := m.statusLocked()
+			m.mu.Unlock()
+			st.FocusedExisting = true
+			return st
+		}
+		m.opening = true
+		m.mu.Unlock()
+
+		clearOpening := func() {
+			m.mu.Lock()
+			m.opening = false
+			m.mu.Unlock()
+		}
+
 		baseURL, token, err := m.EnsureCompanion()
 		if err != nil {
+			clearOpening()
 			return PopoutStatus{OK: false, Error: err.Error()}
 		}
 		popURL := strings.TrimRight(baseURL, "/") + "/?popout=1"
 		if !isLoopbackHTTPURL(popURL) {
+			clearOpening()
 			return PopoutStatus{OK: false, Error: "non_loopback_popout_url"}
 		}
 		if v, ok := m.env.Lookup("AGY_DART_DISABLE_POPOUT_SPAWN"); ok && v == "1" {
 			m.mu.Lock()
-			if m.popoutMode == "island" {
-				m.focusSeq++
-			} else if m.popoutMode == "" {
+			m.opening = false
+			m.open = true
+			if m.popoutMode == "" {
 				m.popoutMode = "island"
 			}
 			st := m.statusLocked()
@@ -399,17 +459,24 @@ func (m *PopoutManager) Handle(_ context.Context, req PopoutRequest) PopoutStatu
 			st.SuppressedInTest = true
 			return st
 		}
-		browserName, launchErr := m.launchCompanionProcess(baseURL, popURL, token, req)
+		browserName, child, onExit, launchErr := m.launchCompanionProcess(baseURL, popURL, token, req)
 		if launchErr != nil {
+			clearOpening()
 			return PopoutStatus{OK: false, PopoutURL: popURL, Error: launchErr.Error()}
 		}
 		m.mu.Lock()
+		m.opening = false
+		m.child = child
+		m.open = true
 		m.browser = browserName
 		if m.popoutMode == "" {
 			m.popoutMode = "island"
 		}
 		st := m.statusLocked()
 		m.mu.Unlock()
+		if child != nil {
+			go m.watchChild(child, onExit)
+		}
 		st.PopoutURL = popURL
 		return st
 	default:
@@ -622,7 +689,7 @@ func (b *boundedStderrBuffer) String() string {
 	return out
 }
 
-func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, req PopoutRequest) (string, error) {
+func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, req PopoutRequest) (string, *exec.Cmd, func(error), error) {
 	st := m.Status()
 	parentPID := os.Getpid()
 
@@ -630,8 +697,7 @@ func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, re
 		if exe, err := os.Executable(); err == nil {
 			cmd := windowsIslandCommand(exe, buildWindowsIslandEnv(baseURL, token, st, req, parentPID))
 			if err := cmd.Start(); err == nil {
-				_ = cmd.Process.Release() // the island watches the parent PID itself
-				return "native-island-win", nil
+				return "native-island-win", cmd, nil, nil
 			}
 		}
 	}
@@ -644,8 +710,8 @@ func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, re
 				stderrBuf := &boundedStderrBuffer{limit: maxIslandStderrBytes}
 				cmd.Stderr = stderrBuf
 				if err := cmd.Start(); err == nil {
-					go func() {
-						if wErr := cmd.Wait(); wErr != nil {
+					onExit := func(wErr error) {
+						if wErr != nil {
 							detail := ""
 							if msg := stderrBuf.String(); msg != "" {
 								detail = ": " + msg
@@ -653,8 +719,8 @@ func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, re
 							log.Printf("agy-dart popout: macOS island exited with error: %v%s", wErr, detail)
 						}
 						cleanup()
-					}()
-					return "macos-wkwebview", nil
+					}
+					return "macos-wkwebview", cmd, onExit, nil
 				}
 				cleanup()
 			}
@@ -669,9 +735,9 @@ func (m *PopoutManager) launchCompanionProcess(baseURL, popURL, token string, re
 			}
 			cmd := exec.Command(p, arg)
 			if err := cmd.Start(); err == nil {
-				return candidate, nil
+				return candidate, cmd, nil, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("no companion browser or native island binary available")
+	return "", nil, nil, fmt.Errorf("no companion browser or native island binary available")
 }

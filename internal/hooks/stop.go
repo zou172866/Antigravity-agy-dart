@@ -26,8 +26,9 @@ import (
 )
 
 var (
-	terminalCustomHookRE = lazyre.New(`(?i)^(?:EXECUTOR_TERMINATION_REASON_)?TERMINAL_CUSTOM_HOOK$`)
-	headlessPromptRE     = lazyre.New(`(?i)\b(?:invoke_subagent|send_message|subagent\b|headless\s+worker|you\s+are\s+a\s+(?:subagent|worker))\b`)
+	terminalCustomHookRE    = lazyre.New(`(?i)^(?:EXECUTOR_TERMINATION_REASON_)?TERMINAL_CUSTOM_HOOK$`)
+	headlessFinishPromptRE  = lazyre.New(`(?i)\bWhen you are done,\s*call the finish tool with your result\.`)
+	subagentGenesisSysMsgRE = lazyre.New(`(?i)\[Message\]\s+timestamp=\S+\s+sender=[0-9a-f-]{8,}|<original_task>|<subagent_reminder>|\brunning as a subagent,\s*invoked by a caller agent\b|<swarm_(?:brief|board|assignment)>|\[Swarm\s+(?:Brief|Assignment|Worker)\b|\bYou are a swarm worker\b|\bswarm_monitor\s+SKILL\.md\b`)
 )
 
 type stopHandler struct {
@@ -53,9 +54,10 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 	nowMs := rt.Now()
 
 	existing, hasExisting, _ := store.GetMeta(db.Q, store.KeyWatchdogLease(c.ID.Direct))
-	detectedSubagent := c.ID.Role != identity.Primary ||
-		(hasExisting && existing.IsSubagent) ||
-		headlessPromptRE.MatchString(c.Turn.LastUserInput)
+	explicitSubagent := c.ID.Role != identity.Primary ||
+		headlessFinishPromptRE.MatchString(c.Turn.LastUserInput)
+	detectedSubagent := explicitSubagent || (hasExisting && existing.IsSubagent)
+	healSubagent := false
 
 	resolvedParentConvID := identity.ConvID("")
 	if hasExisting {
@@ -77,21 +79,23 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 		sumDBEnv = os.Getenv("AGY_DART_SUMMARY_DB_PATH")
 	}
 	allowDefaultSummaryDB := strings.TrimSpace(sumDBEnv) != "" || rt.Config.SourceOf("dbPath") == config.SourceDefault
+	canHealExisting := hasExisting && existing.IsSubagent && !explicitSubagent && existing.ParentConversationID == ""
 
-	if txPath == "" && !detectedSubagent && allowDefaultSummaryDB {
+	if txPath == "" && (!detectedSubagent || canHealExisting) && allowDefaultSummaryDB {
 		if loc, err := transcript.LocateTranscript(c.ID.Direct); err == nil {
 			txPath = loc
 		}
 	}
 
-	if !detectedSubagent && (!hasExisting || existing.ConvTitle == "") && (allowDefaultSummaryDB || txPath != "") {
+	if ((!detectedSubagent && (!hasExisting || existing.ConvTitle == "")) || canHealExisting) && (allowDefaultSummaryDB || txPath != "") {
 		var hostOpts hostapi.Options
 		if strings.TrimSpace(sumDBEnv) != "" {
 			if abs, err := pathutil.Resolve("", strings.TrimSpace(sumDBEnv)); err == nil {
 				hostOpts.SummaryDBPath = abs
 			}
 		}
-		if sum, ok := hostapi.New(hostOpts).Summary(c.ID.Direct); ok {
+		sum, hasSum := hostapi.New(hostOpts).Summary(c.ID.Direct)
+		if hasSum {
 			if sum.IsSubagent {
 				detectedSubagent = true
 			}
@@ -102,6 +106,12 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 			if sum.Title != "" {
 				resolvedSummaryTitle = sum.Title
 			}
+			if canHealExisting && sum.Found && sum.IdentityKnown && !sum.IsSubagent && resolvedParentConvID == "" {
+				if txPath == "" || !detectSubagentFromTranscriptFile(txPath) {
+					detectedSubagent = false
+					healSubagent = true
+				}
+			}
 		}
 		if !detectedSubagent && resolvedSummaryTitle == "" && txPath != "" {
 			if detectSubagentFromTranscriptFile(txPath) {
@@ -110,8 +120,16 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 		}
 	}
 
+	ttlNotifyEnabled := rt.Config.TTLDesktopNotify
+	if rt.Config.SourceOf("ttlDesktopNotify") < config.SourceEnvLegacy {
+		if rawVal, ok, err := store.GetMeta(db.Q, store.KeyTTLDesktopNotify()); err == nil && ok {
+			if parsed, valid := store.ParseMetaBool(rawVal); valid {
+				ttlNotifyEnabled = parsed
+			}
+		}
+	}
 	watermarkNotifyActive := (rt.Config.WatermarkDesktopNotify != nil && *rt.Config.WatermarkDesktopNotify) ||
-		(rt.Config.WatermarkDesktopNotify == nil && rt.Config.TTLDesktopNotify)
+		(rt.Config.WatermarkDesktopNotify == nil && ttlNotifyEnabled)
 
 	var tail transcript.Tail
 	var hasTail bool
@@ -178,6 +196,8 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 			}
 			if detectedSubagent && !sw.IsSubagent {
 				sw.IsSubagent = true
+			} else if healSubagent && sw.IsSubagent {
+				sw.IsSubagent = false
 			}
 			if sw.RootSessionID == "" && c.ID.Root != "" {
 				sw.RootSessionID = c.ID.Root
@@ -209,6 +229,9 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 			}
 			if detectedSubagent && !next.IsSubagent {
 				next.IsSubagent = true
+				changed = true
+			} else if healSubagent && next.IsSubagent {
+				next.IsSubagent = false
 				changed = true
 			}
 			if resolvedParentConvID != "" && next.ParentConversationID == "" {
@@ -302,7 +325,7 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 	rt.Diag.Err("stop", err)
 
 	if !detectedSubagent && notifyWatermark != "" && (watermarkNotifyActive || rt.Config.RemoteNotifyEnabled) {
-		h.sendWatermarkNotification(rt, c, existing, resolvedSummaryTitle, notifyWatermark, notifyCtxTokens, notifyWindowTokens)
+		h.sendWatermarkNotification(rt, c, existing, resolvedSummaryTitle, notifyWatermark, notifyCtxTokens, notifyWindowTokens, watermarkNotifyActive)
 	}
 
 	if rt.Config.MemoryBank && rt.Config.MemoryAutoDistill && !detectedSubagent {
@@ -312,7 +335,7 @@ func (h stopHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[StopVerdict
 	return Emit(StopAllow)
 }
 
-func (h stopHandler) sendWatermarkNotification(rt *Runtime, c Call, existing lease.Lease, summaryTitle, wm string, ctxTokens, windowTokens int) {
+func (h stopHandler) sendWatermarkNotification(rt *Runtime, c Call, existing lease.Lease, summaryTitle, wm string, ctxTokens, windowTokens int, watermarkNotifyActive bool) {
 	title := summaryTitle
 	if title == "" {
 		title = existing.ConvTitle
@@ -342,8 +365,6 @@ func (h stopHandler) sendWatermarkNotification(rt *Runtime, c Call, existing lea
 	nCtx, cancel := context.WithTimeout(rt.Ctx, 2*time.Second)
 	defer cancel()
 
-	watermarkNotifyActive := (rt.Config.WatermarkDesktopNotify != nil && *rt.Config.WatermarkDesktopNotify) ||
-		(rt.Config.WatermarkDesktopNotify == nil && rt.Config.TTLDesktopNotify)
 	if watermarkNotifyActive {
 		d := h.desktop
 		if d == nil {
@@ -461,6 +482,15 @@ func (h stopHandler) runMemoryAutoDistill(rt *Runtime, c Call, db *store.DB, exi
 	rt.Diag.Err("stop_memory_sync", syncErr)
 }
 
+func extractGenesisStepText(step map[string]any) string {
+	for _, k := range []string{"content", "user_input", "userInput", "text"} {
+		if s, ok := step[k].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func detectSubagentFromTranscriptFile(txPath pathutil.Abs) bool {
 	f, err := os.Open(string(txPath))
 	if err != nil {
@@ -477,21 +507,23 @@ func detectSubagentFromTranscriptFile(txPath pathutil.Abs) bool {
 			var step map[string]any
 			if json.Unmarshal([]byte(trimmed), &step) == nil && step != nil {
 				parsed++
-				typ := strings.ToUpper(fmt.Sprint(step["type"]))
-				src := strings.ToUpper(fmt.Sprint(step["source"]))
+				typ := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(fmt.Sprint(step["type"]))), "CORTEX_STEP_TYPE_")
+				role := strings.ToLower(strings.TrimSpace(fmt.Sprint(step["role"])))
 				if b, _ := step["isSubagent"].(bool); b {
 					return true
 				}
 				if b, _ := step["is_subagent"].(bool); b {
 					return true
 				}
-				if typ == "USER_INPUT" {
-					content := fmt.Sprint(step["content"])
-					return headlessPromptRE.MatchString(content)
+				if typ == "PLANNER_RESPONSE" || role == "assistant" || role == "model" {
+					break
 				}
-				if typ == "SYSTEM_MESSAGE" && src == "SYSTEM" {
-					content := fmt.Sprint(step["content"])
-					if headlessPromptRE.MatchString(content) {
+				text := extractGenesisStepText(step)
+				if typ == "USER_INPUT" || role == "user" {
+					return headlessFinishPromptRE.MatchString(text)
+				}
+				if typ == "SYSTEM_MESSAGE" || role == "system" {
+					if subagentGenesisSysMsgRE.MatchString(text) || headlessFinishPromptRE.MatchString(text) {
 						return true
 					}
 				}
