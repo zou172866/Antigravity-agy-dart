@@ -21,13 +21,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      mac_island: ${{ steps.scope.outputs.mac_island }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2 # PR merge commit and both parents
       - name: Test CI path selection
         run: node --test scripts/ci-scope.test.mjs
-      - name: Identify documentation-only pull requests
+      - name: Identify CI scope for pull requests
         id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -110,13 +111,17 @@ jobs:
             Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Run verify-agy-dart desktope2e checks
+      - name: Run verify-agy-dart desktope2e tests
         shell: bash
-        run: |
-          CGO_ENABLED=0 go test -count=1 ./.agents/skills/verify-agy-dart/scripts/desktope2e/...
-          go run ./.agents/skills/verify-agy-dart/scripts/desktope2e --check-features
+        run: CGO_ENABLED=0 go test -count=1 ./.agents/skills/verify-agy-dart/scripts/desktope2e/...
+
+      - name: Check verify-agy-dart feature map
+        if: runner.os == 'Linux'
+        shell: bash
+        run: CGO_ENABLED=0 go run ./.agents/skills/verify-agy-dart/scripts/desktope2e --check-features
 
       - name: Test DSH session binding
+        if: runner.os == 'Linux'
         run: node --test dsh/plugin.test.mjs
 
       - name: Build and smoke-test the native release candidate in an isolated project
@@ -338,7 +343,7 @@ jobs:
 
   verify-island-mac:
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.mac_island != 'false'
     timeout-minutes: 10
     runs-on: macos-15-intel
 
