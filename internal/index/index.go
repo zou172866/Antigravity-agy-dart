@@ -826,12 +826,13 @@ func (ws *Workspace) LookupCandidates(needle string, caseSensitive bool) ([]uint
 		cur = intersectSorted(cur, lists[i])
 	}
 	if needFoldFallback {
-		cur = unionSorted(cur, ws.asciiFoldFids)
+		cur = UnionSorted(cur, ws.asciiFoldFids)
 	}
 	return cur, true
 }
 
-func unionSorted(a, b []uint32) []uint32 {
+// UnionSorted returns a new non-nil sorted slice containing the union of a and b.
+func UnionSorted(a, b []uint32) []uint32 {
 	out := make([]uint32, 0, len(a)+len(b))
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
@@ -852,13 +853,24 @@ func unionSorted(a, b []uint32) []uint32 {
 	return out
 }
 
+// IntersectSorted returns a new non-nil sorted slice containing the intersection of a and b.
+func IntersectSorted(a, b []uint32) []uint32 {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return intersectSortedInto(make([]uint32, 0, len(a)), a, b)
+}
+
 // intersectSorted computes the sorted intersection of a and b in-place into a[:0],
 // using 1976 Bentley-Yao galloping (exponential) search when len(b) >> len(a).
 func intersectSorted(a, b []uint32) []uint32 {
+	return intersectSortedInto(a[:0], a, b)
+}
+
+func intersectSortedInto(out, a, b []uint32) []uint32 {
 	if len(a) == 0 || len(b) == 0 {
-		return a[:0]
+		return out
 	}
-	out := a[:0]
 	if len(b) >= len(a)*4 {
 		j := 0
 		nb := len(b)

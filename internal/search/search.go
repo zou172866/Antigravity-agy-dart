@@ -1168,7 +1168,7 @@ func evalRegexCandidates(ws *index.Workspace, re *syntax.Regexp) ([]uint32, bool
 				acc = cands
 				hasConstraint = true
 			} else {
-				acc = intersectSortedU32(acc, cands)
+				acc = index.IntersectSorted(acc, cands)
 			}
 			if len(acc) == 0 {
 				return []uint32{}, true
@@ -1197,7 +1197,7 @@ func evalRegexCandidates(ws *index.Workspace, re *syntax.Regexp) ([]uint32, bool
 				acc = cands
 				hasConstraint = true
 			} else {
-				acc = intersectSortedU32(acc, cands)
+				acc = index.IntersectSorted(acc, cands)
 			}
 			if len(acc) == 0 {
 				return []uint32{}, true
@@ -1217,49 +1217,11 @@ func evalRegexCandidates(ws *index.Workspace, re *syntax.Regexp) ([]uint32, bool
 			if i == 0 {
 				acc = cands
 			} else {
-				acc = unionSortedU32(acc, cands)
+				acc = index.UnionSorted(acc, cands)
 			}
 		}
 		return acc, true
 	default:
 		return nil, false
 	}
-}
-
-func intersectSortedU32(a, b []uint32) []uint32 {
-	out := make([]uint32, 0, min(len(a), len(b)))
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		if a[i] == b[j] {
-			out = append(out, a[i])
-			i++
-			j++
-		} else if a[i] < b[j] {
-			i++
-		} else {
-			j++
-		}
-	}
-	return out
-}
-
-func unionSortedU32(a, b []uint32) []uint32 {
-	out := make([]uint32, 0, len(a)+len(b))
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		if a[i] == b[j] {
-			out = append(out, a[i])
-			i++
-			j++
-		} else if a[i] < b[j] {
-			out = append(out, a[i])
-			i++
-		} else {
-			out = append(out, b[j])
-			j++
-		}
-	}
-	out = append(out, a[i:]...)
-	out = append(out, b[j:]...)
-	return out
 }
