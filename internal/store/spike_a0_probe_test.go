@@ -14,11 +14,11 @@ import (
 )
 
 type corpusDoc struct {
-	id       string
-	label    string
-	isMD     bool
-	content  string
-	chunks   []Chunk
+	id      string
+	label   string
+	isMD    bool
+	content string
+	chunks  []Chunk
 }
 
 func loadMixedCorpus(t *testing.T) []corpusDoc {
