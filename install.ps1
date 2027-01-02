@@ -2,7 +2,7 @@
 .SYNOPSIS
   One-command pure-Go Windows installer for agy-dart (supports both clone-free `irm ... | iex` and local repo runs).
 .EXAMPLE
-  irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.13/install.ps1 | iex
+  irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.14/install.ps1 | iex
   .\install.ps1 -ToolLoading fast-eager
   .\install.ps1 -Command doctor
 #>
@@ -52,7 +52,7 @@ $Options = $PSBoundParameters
         Pop-Location
       }
     } else {
-      $Release = "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13"
+      $Release = "https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14"
       $Machine = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
       if ($Machine -notin @("AMD64", "ARM64")) { throw "This installer requires Windows amd64 or arm64." }
       $Asset = "agy-dart-windows-$($Machine.ToLowerInvariant()).exe"

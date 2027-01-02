@@ -1,16 +1,15 @@
-## agy-dart v2.0.13
+## agy-dart v2.0.14
 
 ### 本次更新了什么
 
-- **终端命令安全防线全面加固。** 命令审查改用标准 Bash/POSIX 语法树解析，补齐复合命令前缀、`$'...'` 引号与命令替换嵌套等绕过场景，并将钩子运行期异常策略调整为保守拦截，同时修复大文件读取判断在特殊语法下的误放行。
-- **架构深度瘦身与解析器统一。** 合并多处重复的轨迹解析、用户输入去重、索引切片、灵动岛快照解码与前端交接提示逻辑；DeepSeek Harness（DSH）配置验证改用纯 MIT 开源 YAML 解析库，全仓生产代码净减约 2,800 行，同时新增 4,200+ 行回归与黑盒验证测试。
-- **全仓架构与合规门禁生效。** 补齐跨包分层规则、静态链接依赖许可证白名单（严格限定 MIT / MIT-0 / BSD-3）及审计退出码校验，并将其接入六平台自动化构建流水线；MCP 启动器保持零加密依赖且内存占用零增长。
-- **新增可选的新一代 SQLite 157 索引引擎。** 引入外部内容 FTS5 结构与原子化离线迁移/回滚工具，在索引速度、分片窗口查询与磁盘占用上均显著优化；默认仍保持 156 格式以保障与旧版本完全兼容，支持平滑过渡。
-- **修复交接指令中的末尾文件名与未确认工作区保护。** 生成 `/compact` 指令时保留结尾文件名，并在工作区尚未确认时避免误引用不相关上下文。
+- **自动续温用满后可自动恢复（#66）。** 以前单会话续温次数达到上限后会一直停在已耗尽状态；现在你继续发送新一轮真实对话时，续温次数会自动清零并重新生效。后台任务等待期间仍保持保守跳过策略。
+- **恢复自定义加热次数与间隔（#65）。** 全局与单对话菜单现在都支持自定义次数（1–20 次）和自定义时间间隔（自动 / 4 / 9 / 15 分钟 / 自定义 1–60 分钟），切换会话时自动关掉旧弹窗防止误改，原有非整分钟间隔（如 90 秒）未修改时也不会被误改成整分钟。
+- **修复悬浮小窗语言不同步（#65）。** 打开悬浮小窗时会正确继承主面板保存的中英文设置，小窗置顶按钮也已接入中英文显示，点置顶不会再把主面板的中文覆盖成英文。
+- **减少无关 PR 的重复 CI 检查（#60）。** 仅在改动相关文件时运行独立 macOS 灵动岛检查，并将与操作系统无关的静态检查收敛到 Linux 执行，保留完整跨平台验证覆盖。
 
 ### 怎么更新
 
-**Antigravity**　请先备份插件目录和 `~/.agy-dart`。Go v2.0.7 至 v2.0.12 可在面板中点击「检查更新」和「立即更新」，或直接运行下方安装脚本升级到 v2.0.13，安装完成后重启 Antigravity。面板的自动安装设置和现有偏好保持原样。
+**Antigravity**　请先备份插件目录和 `~/.agy-dart`。Go v2.0.7 至 v2.0.13 可在面板中点击「检查更新」和「立即更新」，或直接运行下方安装脚本升级到 v2.0.14，安装完成后重启 Antigravity。面板的自动安装设置和现有偏好保持原样。
 
 **Codex 和 DeepSeek Harness（DSH）**　默认在后台检查更新。已开启自动更新的用户可以继续当前对话，等旧进程退出后重新打开宿主即可使用新版；已有的关闭设置继续生效，配置、技能和数据库保持原样。
 
@@ -26,9 +25,9 @@
 
 | 兼容面板 | x64 | ARM64 |
 | --- | --- | --- |
-| Windows | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-windows-amd64.exe) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-windows-arm64.exe) |
-| macOS | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-darwin-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-darwin-arm64) |
-| Linux | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-linux-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-linux-arm64) |
+| Windows | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-windows-amd64.exe) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-windows-arm64.exe) |
+| macOS | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-darwin-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-darwin-arm64) |
+| Linux | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-linux-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.14/agy-dart-upgrade-linux-arm64) |
 
 **安装脚本**
 
@@ -37,31 +36,30 @@
 Windows PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.13/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.14/install.ps1 | iex
 ```
 
 macOS / Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.13/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.14/install.sh | sh
 ```
 
 单项目手动安装请下载对应平台的主程序，在项目根目录运行 `install --project`。主程序的文件名以 `agy-dart-windows-`、`agy-dart-darwin-` 或 `agy-dart-linux-` 开头。
 
 ### English Summary
 
-- Hardened shell command security inspection using an AST-based POSIX/Bash parser, closing compound-command prefix, ANSI-C quoting, and command-substitution bypasses while switching hook panic recovery to fail-closed.
-- Consolidated duplicated parsers and helper layers across transcript analysis, handoff deduplication, outline/search indexing, Dynamic Island JSON decoding, frontend handoff prompt rendering, and DeepSeek Harness YAML verification (now backed by a pure-MIT YAML parser), reducing net production Go code by ~2,800 lines while adding 4,200+ lines of regression and black-box conformance tests.
-- Activated full-module architecture boundary checks, static-link MIT/BSD license allowlist enforcement, strict audit exit codes, and black-box P0 security gates in CI with zero writable memory growth in the zero-crypto MCP shim across all six targets.
-- Added an opt-in SQLite schema 157 external-content FTS5 engine with kernel-atomic offline migration and rollback tooling while keeping schema 156 as the default for full backwards compatibility.
-- Preserved trailing filenames and guarded unverified workspaces when generating `/compact` commands.
+- Automatically resets exhausted TTL keepalive counters and pending/cold-miss flags on genuine new user turns while preserving the conservative `stopped_bg_pending` guard (#66).
+- Restores custom keepalive count (1–20) and interval (Auto / 4m / 9m / 15m / custom 1–60m) controls across global and per-conversation menus, closes stale drafts on conversation switches, and preserves non-minute intervals when unchanged (#65).
+- Hydrates and syncs saved `ui:lang` preferences into popout windows (removing the default macOS `?lang=en` override), guards unrelated `prefsSeq` updates from overwriting dashboard locale, and localizes the pin toggle button (#65).
+- Path-gates the standalone macOS island smoke job on PRs and deduplicates OS-independent static checks onto Linux without reducing cross-OS coverage (#60).
 
 <details>
 <summary>技术细节与验证 / Technical Details & Verification</summary>
 
-- **安全与解析核心**：引入 BSD-3 许可的 `mvdan.cc/sh/v3` (`v3.15.0`) 统一替换手写 Shell 词法拆分，覆盖 `time;` / `coproc` 复合前置、`$'...'` 引用与 `$(...)` 命令替换；`internal/hooks/runner.go` 异常恢复切换为 fail-closed；`internal/security/regex.go` 清理死路径 `regex_part2.go` 并统一使用线性正则引擎 `coregex`。
-- **模块瘦身与 MIT YAML 迁移**：`internal/installer/target_dsh.go` 改用 MIT 许可的 `github.com/goccy/go-yaml` (`v1.19.2`，零传递依赖)，精简 716 行手写 YAML 解析逻辑并新增 56 组标量/Tab 一致性回归测试；合并 `internal/transcript`、`internal/handoff`、`internal/index`、`internal/outline`、`internal/islandwin/snapshot_json.go`、`internal/sidecar` 与 `web/src/dashboard/handoff-prompt.ts` 重复实现；`THIRD_PARTY_NOTICES.md` 与 `internal/archtest/licenses_test.go` 同步登记全部 10 个静态链接依赖。
-- **SQLite Schema 157-A2**：`internal/store/schema.go`、`internal/store/migrate157.go` 与 `internal/sqlite/backup.go` 实现外部内容 FTS5（`chunk_meta` + 批触发器 + 写保护触发器）与单快照原子迁移/回滚（基于 `os.Link` 无覆盖发布与全表内容校验）；默认保持 `defaultFreshSchema157 = false` 分阶段发布以保障旧版 156 进程完全兼容。实测 238 项作用域三方等价测试全过、18 组 6 阶段 `SIGKILL` 断电注入全过，索引提速 24.1%、窗口读取 P95 降低 49.8%、紧凑库体积缩小 19.9%。
-- **验证门禁**：通过全量 `CGO_ENABLED=0 go test -count=1 ./...`（含 `conformance/` 黑盒 Golden 与 `AGY_DART_REQUIRE_P0=1` 强测）、4 套形式化正反验模型（`index-coherence`、`compaction-recovery`、`handoff-island`、`watchdog-quota`）、前端 `bun run verify` 与 `gen-ui-types` 零漂移校验、六平台 `agy-dart-shim` 零可写段增长测量、`desktope2e --check-features`、DSH/宿主适配器/v1 迁移测试、多轮独立跨模型审查以及六平台隔离打包与安装冒烟检查。
+- **#66 自动续温清零**：复用 `lease.LastUserTurnTs` 单通道信号（不新增数据库键或跨进程写 `context.db.keepalive.json`）；在 `internal/watchdog/monitor.go` 的 `Tick` 与 `KeepaliveInfo` 中对比 `LastUserTurnTs > max(LastSentTs, LastAttemptTs, LastIdleAnchorTs)`，并在 `internal/hooks/pre_invocation.go` 补齐 `StallWatchdog=false && TTLKeepalive=true` 场景的时间戳推进。新增重启落盘直查测试与钩子测试。
+- **#65 自定义续温控件与小窗语言**：后端新增 `cache:ttl_keepalive_global_interval_sec`（`internal/store/metakeys.go`），在 `ActionSetGlobalKA` 中独立校验并持久化 `maxCount` / `intervalSec`，并更新 `internal/watchdog/plan.go` 优先级与 `api-contract.d.ts`；前端新增共享 `KeepaliveControls.tsx`，在 `Topbar.tsx` 绑定会话 ID 并在 `store.ts` 切换会话时收起弹窗；`exactMinutesDraft` + `intervalDirty` 防止非整分钟间隔被四舍五入误改；`page.go` 输出 `lang` 与 `data-saved-lang`，`popout.go` 仅在显式请求时附加 `?lang=`，`store.ts` 记录 `lastSyncedStatusLang` 防止置顶等无关偏好覆盖主面板语言，`#popout-pin-btn` 接入 `popoutPinLabel`/`popoutPinnedLabel`。
+- **#60 CI 优化**：`scripts/ci-scope.mjs` 输出 `mac_island` 并在 `.github/workflows/ci.yml` 门控 `verify-island-mac`（默认 fail-open）；将纯跨平台 `desktope2e --check-features` 与 `dsh/plugin.test.mjs` 收敛至 `runner.os == 'Linux'`。
+- **验证**：经独立 Codex 6.3 Ultra 只读复核与二轮修正；通过 `gofmt -l`、`CGO_ENABLED=0 go vet ./...`、`go test -count=1 ./internal/{watchdog,hooks,sidecar,store,keepalive,lease}/...`、前端 `bun run verify`（含 `tsc`、安全检查、68/68 Vitest 与产物重建）及 `ci-scope.test.mjs` / `dsh/plugin.test.mjs`。
 
 </details>
