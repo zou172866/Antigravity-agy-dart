@@ -10,12 +10,12 @@ import { downloadArchiveWithFallback } from './update-archive.mjs'
 const run = promisify(execFile)
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const read = async name => JSON.parse(await readFile(join(root, name), 'utf8'))
-const base = 'https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.1/'
+const base = 'https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/'
 const hashes = /* SHA256SUMS */ {}
 
 async function pending() {
   const plugin = await read('plugin.json')
-  return plugin.name === 'agy-dart' && plugin.version === '2.0.1' && plugin.displayName === 'agy-dart (Go migration)'
+  return plugin.name === 'agy-dart' && plugin.version === '2.0.12' && plugin.displayName === 'agy-dart (Go migration)'
 }
 
 export async function migrate() {
@@ -38,7 +38,7 @@ export async function migrate() {
   const bytes = await downloadArchiveWithFallback(base + name, {
     source: 'official', expectedSha256, maxBytes: 32 * 1024 * 1024, timeoutMs: 120_000
   })
-  const dir = await mkdtemp(join(tmpdir(), 'agy-dart-201-'))
+  const dir = await mkdtemp(join(tmpdir(), 'agy-dart-2012-'))
   try {
     const exe = join(dir, name)
     await writeFile(exe, bytes, { flag: 'wx', mode: 0o700 })
