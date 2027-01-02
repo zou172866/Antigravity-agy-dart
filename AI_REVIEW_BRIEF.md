@@ -12,7 +12,7 @@
 
 | # | 硬不变量 | 核心实现位置 |
 | :-: | :--- | :--- |
-| 1 | **纯 Go 静态单二进制（`CGO_ENABLED=0`）**：零 Node.js 运行期依赖，仅静态链接 9 个 MIT/MIT-0/BSD-3-Clause 模块（`ahocorasick`、`coregex`、`go-json`、`go-sqlite3`、`go-sqlite3-wasm/v6`、`julianday`、`mvdan.cc/sh/v3`、`golang.org/x/sys`、`golang.org/x/text`） | `go.mod`、`embed.go` |
+| 1 | **纯 Go 静态单二进制（`CGO_ENABLED=0`）**：零 Node.js 运行期依赖，仅静态链接 10 个 MIT/MIT-0/BSD-3-Clause 模块（`ahocorasick`、`coregex`、`go-json`、`go-yaml`、`go-sqlite3`、`go-sqlite3-wasm/v6`、`julianday`、`mvdan.cc/sh/v3`、`golang.org/x/sys`、`golang.org/x/text`） | `go.mod`、`embed.go` |
 | 2 | **MIT 净室实现**：核心逻辑全部原创或复用 MIT 上游设计，零 AGPL/BUSL/ELv2 源码 | `THIRD_PARTY_NOTICES.md` |
 | 3 | **MCP 单次响应严格 `<= 8.8 KB` UTF-8**：防止超过 Antigravity ~10 KB 落盘阈值，截断不劈裂 UTF-8 多字节字符 | `internal/utf8cap/`、`internal/fasttools/`、`internal/contexttools/` |
 | 4 | **JSON-RPC stdio 零污染（0 字节 stderr）**：`hook` 与 `mcp` 角色启动即静默 stderr，防止破坏宿主 JSON-RPC 管道 | `internal/cli/`、`internal/proc/` |

@@ -5,6 +5,7 @@ go 1.27.1
 require (
 	github.com/coregx/coregex v0.12.30
 	github.com/goccy/go-json v0.12.0
+	github.com/goccy/go-yaml v1.19.2
 	github.com/ncruces/go-sqlite3 v0.38.2
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.45.0

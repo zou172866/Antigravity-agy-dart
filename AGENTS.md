@@ -14,7 +14,7 @@
 - `docs/`: Local-only Git archive (`.gitignore`d).
 
 ## Hard Constraints
-- Read [AI_REVIEW_BRIEF.md](./AI_REVIEW_BRIEF.md) for the non-negotiable invariants (`CGO_ENABLED=0` pure Go + 9 linked MIT/MIT-0/BSD-3-Clause Go modules, MIT clean-room, `<= 8.8 KB` UTF-8 MCP inline cap, 0B stderr stdio on `hook`/`mcp`, Turn-0 prefix budget, zero mid-turn hook prefix pollution, fail-open + 0-SQLite fast path, SSRF/ReDoS/CSRF/XSS boundaries).
+- Read [AI_REVIEW_BRIEF.md](./AI_REVIEW_BRIEF.md) for the non-negotiable invariants (`CGO_ENABLED=0` pure Go + 10 linked MIT/MIT-0/BSD-3-Clause Go modules, MIT clean-room, `<= 8.8 KB` UTF-8 MCP inline cap, 0B stderr stdio on `hook`/`mcp`, Turn-0 prefix budget, zero mid-turn hook prefix pollution, fail-open + 0-SQLite fast path, SSRF/ReDoS/CSRF/XSS boundaries).
 - MCP schema sync: whenever adding, removing, or changing MCP tools or input parameters, update `internal/fasttools` / `internal/contexttools` and verify `agy-dart audit prefix-budget --json` and `internal/mcp` schema tests stay green.
 - UI and native text strictly use `'Source Han Sans CN', sans-serif`.
 
