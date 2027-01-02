@@ -35,19 +35,30 @@ test('only pull requests consisting entirely of documentation can skip the platf
     writeFileSync(join(cwd, file), 'homepage')
   }
   const docs = commit()
-  assert.equal(scope(base), 'docs_only=true')
-  assert.equal(scope(base, 'push'), 'docs_only=false')
-  assert.equal(scope(base, 'workflow_dispatch'), 'docs_only=false')
-  assert.equal(scope('0'.repeat(40)), 'docs_only=false')
-  assert.equal(scope(docs), 'docs_only=false')
+  assert.equal(scope(base), 'docs_only=true\nmac_island=false')
+  assert.equal(scope(base, 'push'), 'docs_only=false\nmac_island=true')
+  assert.equal(scope(base, 'workflow_dispatch'), 'docs_only=false\nmac_island=true')
+  assert.equal(scope('0'.repeat(40)), 'docs_only=false\nmac_island=true')
+  assert.equal(scope(docs), 'docs_only=false\nmac_island=true')
 
   writeFileSync(join(cwd, 'README.md'), 'updated')
   writeFileSync(join(cwd, 'main.go'), 'package main')
   const mixed = commit()
-  assert.equal(scope(docs), 'docs_only=false')
+  assert.equal(scope(docs), 'docs_only=false\nmac_island=false')
 
   // The removed name must count even if Git recognizes a rename into a docs path.
   renameSync(join(cwd, 'assets/logo.svg'), join(cwd, 'CHANGELOG.md'))
+  const renamed = commit()
+  assert.equal(scope(mixed), 'docs_only=false\nmac_island=false')
+
+  // Direct edits or renames involving the standalone macOS island script trigger verify-island-mac.
+  mkdirSync(join(cwd, 'sidecars/dashboard'), { recursive: true })
+  writeFileSync(join(cwd, 'sidecars/dashboard/popout-island-mac.js'), '// island')
+  const macEdit = commit()
+  assert.equal(scope(renamed), 'docs_only=false\nmac_island=true')
+
+  mkdirSync(join(cwd, 'docs'), { recursive: true })
+  renameSync(join(cwd, 'sidecars/dashboard/popout-island-mac.js'), join(cwd, 'docs/moved.md'))
   commit()
-  assert.equal(scope(mixed), 'docs_only=false')
+  assert.equal(scope(macEdit), 'docs_only=false\nmac_island=true')
 })
