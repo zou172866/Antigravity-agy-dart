@@ -281,3 +281,68 @@ func TestPreInvocationKeepaliveMarkerAndBackgroundWakeupFollowSafety(t *testing.
 		t.Fatalf("background wakeup overwrote KeyLastPrimaryTurn: %+v", pt)
 	}
 }
+
+func TestPreInvocationRecordsUserTurnTsWhenOnlyTTLKeepaliveEnabled(t *testing.T) {
+	wsDir := t.TempDir()
+	dbPath := pathutil.Abs(filepath.Join(t.TempDir(), "state.db"))
+	nowMs := int64(1_798_700_000_000)
+	env := config.MapEnv{
+		Vars: map[string]string{
+			"AGY_DART_DB_PATH":       string(dbPath),
+			"AGY_DART_STALL_WATCHDOG": "0",
+			"AGY_DART_TTL_KEEPALIVE": "1",
+		},
+		HomeDir: t.TempDir(),
+		CwdDir:  wsDir,
+	}
+	rt := &Runtime{
+		Ctx:    context.Background(),
+		Env:    env,
+		Config: config.Load(env),
+		Now:    func() int64 { return nowMs },
+	}
+	if rt.Config.StallWatchdog || !rt.Config.TTLKeepalive {
+		t.Fatalf("expected StallWatchdog=false TTLKeepalive=true, got %+v", rt.Config)
+	}
+	db, err := store.Open(dbPath, store.CreateIfMissing, store.HookProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const cid identity.ConvID = "conv-ka-only"
+	if err := store.SetMeta(db.Q, store.KeyWatchdogLease(cid), lease.Lease{
+		V: 1, ConversationID: cid, Phase: lease.Idle, Subphase: "stopped",
+		StartedTs: nowMs - 60_000, LastUserTurnTs: nowMs - 60_000,
+		LastTurnSynthetic: true, LastUserInput: "old prompt", UpdatedTs: nowMs - 10_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	txPath := filepath.Join(t.TempDir(), "tx.jsonl")
+	if err := os.WriteFile(txPath, []byte("{\"type\":\"USER_INPUT\",\"content\":\"new prompt\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	one := 1
+	// Mid-turn continuation must NOT update LastUserTurnTs.
+	(preInvocationHandler{}).Slow(rt, Call{
+		CwdRaw: wsDir, Cwd: pathutil.Abs(wsDir), Transcript: pathutil.Abs(txPath),
+		ID:   identity.Identity{Direct: cid, Root: cid, Role: identity.Primary},
+		Turn: TurnInfo{InvocationNum: one, HasInvocationNum: true, LastUserInput: "new prompt"},
+	}, db)
+	if l, _, _ := store.GetMeta(db.Q, store.KeyWatchdogLease(cid)); l.LastUserTurnTs != nowMs-60_000 {
+		t.Fatalf("mid-turn continuation updated LastUserTurnTs: %+v", l)
+	}
+
+	// Real new user turn MUST update LastUserTurnTs and clear LastTurnSynthetic.
+	rt.Now = func() int64 { return nowMs + 5_000 }
+	(preInvocationHandler{}).Slow(rt, Call{
+		CwdRaw: wsDir, Cwd: pathutil.Abs(wsDir), Transcript: pathutil.Abs(txPath),
+		ID:   identity.Identity{Direct: cid, Root: cid, Role: identity.Primary},
+		Turn: TurnInfo{InvocationNum: zero, HasInvocationNum: true, LastUserInput: "new prompt"},
+	}, db)
+	if l, _, _ := store.GetMeta(db.Q, store.KeyWatchdogLease(cid)); l.LastUserTurnTs != nowMs+5_000 || l.LastTurnSynthetic || l.Phase != lease.Idle {
+		t.Fatalf("expected LastUserTurnTs updated without flipping Phase, got %+v", l)
+	}
+}

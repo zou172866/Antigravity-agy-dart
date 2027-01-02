@@ -315,6 +315,11 @@ func (preInvocationHandler) Slow(rt *Runtime, c Call, db *store.DB) Outcome[PreI
 			} else {
 				_ = store.UpdateLease(tx, convID, applyLease)
 			}
+		} else if isPrimaryConv && !isMidTurnContinuation && !syntheticTurn && rt.Config.TTLKeepalive && loadedOldLease && oldLease.UpdatedTs > 0 && !oldLease.IsSubagent {
+			oldLease.LastUserTurnTs = nowMs
+			oldLease.LastTurnSynthetic = false
+			oldLease.UpdatedTs = nowMs
+			_ = store.SetMeta(tx.Q, store.KeyWatchdogLease(convID), oldLease)
 		}
 		return nil
 	})

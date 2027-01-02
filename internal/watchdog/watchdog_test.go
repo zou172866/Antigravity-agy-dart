@@ -1125,3 +1125,145 @@ func TestApplyKeepalivePersistsAndCleansSentMarker(t *testing.T) {
 		t.Fatal("PurgeAll must remove KeyKeepaliveSentTs")
 	}
 }
+
+func TestKeepaliveResetsOnRealUserTurnOnly(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := int64(1_700_000_000_000)
+	mono := time.Second
+	cid := identity.ConvID("conv-ka-reset-user-turn")
+	cfg := newTestConfigProvider(t, map[string]string{
+		"AGY_DART_TTL_KEEPALIVE":           "1",
+		"AGY_DART_TTL_KEEPALIVE_MAX_COUNT": "2",
+		"AGY_DART_TTL_KEEPALIVE_LEAD_SEC":  "60",
+	})
+	host := &fakeHost{}
+	m := New(Deps{
+		DB:        db,
+		Config:    cfg,
+		Host:      host,
+		NowWallMs: func() int64 { return now },
+		NowMono:   func() time.Duration { return mono },
+	})
+
+	putLease := func(l lease.Lease) {
+		t.Helper()
+		if err := db.Update(ctx, func(tx *store.Tx) error {
+			return store.SetMeta(tx.Q, store.KeyWatchdogLease(cid), l)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	advance := func(ms int64) {
+		now += ms
+		mono += time.Duration(ms) * time.Millisecond
+	}
+
+	// Real user turn 1 -> stops and expires twice, exhausting maxCount=2.
+	l := lease.Lease{
+		V: 1, ConversationID: cid, Phase: lease.Idle, Subphase: "stopped",
+		StopReason: "end_turn", CacheTtlSec: 300, ContextTokens: 20_000,
+		LastUserTurnTs: now - 300_000, IdleAnchorTs: now - 260_000,
+		CacheOriginTs: now - 260_000, UpdatedTs: now - 260_000,
+	}
+	putLease(l)
+	m.Tick(ctx)
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 1 || len(host.sends) != 1 {
+		t.Fatalf("expected first keepalive ping, got info=%+v sends=%d", info, len(host.sends))
+	}
+
+	// 2nd keepalive on a fresh idle anchor -> Exhausted (2/2).
+	advance(65_000)
+	l, _ = lease.Transition(l, lease.PreInvocation{Synthetic: true}, now-265_000)
+	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-260_000)
+	putLease(l)
+	m.Tick(ctx)
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 || len(host.sends) != 2 {
+		t.Fatalf("expected second keepalive ping (exhausted), got info=%+v sends=%d", info, len(host.sends))
+	}
+
+	// Another keepalive turn (synthetic) must NOT reset UsedCount.
+	advance(10_000)
+	l, _ = lease.Transition(l, lease.PreInvocation{Synthetic: true}, now-2_000)
+	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-1_000)
+	putLease(l)
+	m.Tick(ctx)
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 {
+		t.Fatalf("synthetic keepalive turn must not reset UsedCount, got %+v", info)
+	}
+
+	// Background wakeup (synthetic) must NOT reset UsedCount.
+	advance(10_000)
+	fullyIdleFalse := false
+	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn", FullyIdle: &fullyIdleFalse}, now-3_000)
+	l, _ = lease.Transition(l, lease.PreInvocation{Synthetic: true}, now-2_000)
+	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-1_000)
+	putLease(l)
+	m.Tick(ctx)
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 {
+		t.Fatalf("background wakeup must not reset UsedCount, got %+v", info)
+	}
+
+	// Mid-turn continuation (invocationNum >= 1) must NOT reset UsedCount.
+	advance(10_000)
+	one := 1
+	l, _ = lease.Transition(l, lease.PreInvocation{InvocationNum: &one}, now-2_000)
+	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-1_000)
+	putLease(l)
+	m.Tick(ctx)
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 {
+		t.Fatalf("mid-turn continuation must not reset UsedCount, got %+v", info)
+	}
+
+	// Even with a fresh expiring anchor, still exhausted before a real user turn.
+	advance(260_000)
+	m.Tick(ctx)
+	if len(host.sends) != 2 {
+		t.Fatalf("expected exhausted keepalive to skip firing before real user turn, got %d sends", len(host.sends))
+	}
+
+	// Trip ColdMissTripped as well, and verify InFlight blocks reset.
+	m.mu.Lock()
+	m.getOrCreateMemLocked(cid).Keepalive.ColdMissTripped = true
+	m.getOrCreateMemLocked(cid).Keepalive.InFlight = true
+	m.mu.Unlock()
+
+	zero := 0
+	advance(10_000)
+	l, _ = lease.Transition(l, lease.PreInvocation{InvocationNum: &zero, Synthetic: false}, now-2_000)
+	l, _ = lease.Transition(l, lease.Stop{Reason: "end_turn"}, now-1_000)
+	putLease(l)
+	m.Tick(ctx)
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 2 || !info.ColdMissTripped {
+		t.Fatalf("in-flight keepalive must not reset on user turn tick, got %+v", info)
+	}
+
+	// Clear InFlight: KeepaliveInfo immediately reflects reset, and Tick persists it.
+	m.mu.Lock()
+	m.getOrCreateMemLocked(cid).Keepalive.InFlight = false
+	m.mu.Unlock()
+	if info := m.KeepaliveInfo(cid); info.UsedCount != 0 || info.ColdMissTripped {
+		t.Fatalf("expected KeepaliveInfo to immediately reflect reset after real user turn, got %+v", info)
+	}
+	m.Tick(ctx)
+
+	// Restart sidecar: reset must be persisted in keepalive.json.
+	host2 := &fakeHost{}
+	m2 := New(Deps{
+		DB:        db,
+		Config:    cfg,
+		Host:      host2,
+		NowWallMs: func() int64 { return now },
+		NowMono:   func() time.Duration { return mono },
+	})
+	if info := m2.KeepaliveInfo(cid); info.UsedCount != 0 || info.ColdMissTripped {
+		t.Fatalf("expected reset persisted across restart, got %+v", info)
+	}
+
+	// Next expiring idle anchor fires automatically again!
+	advance(260_000)
+	m2.Tick(ctx)
+	if len(host2.sends) != 1 || m2.KeepaliveInfo(cid).UsedCount != 1 {
+		t.Fatalf("expected keepalive to fire again after real user turn reset, got sends=%d info=%+v", len(host2.sends), m2.KeepaliveInfo(cid))
+	}
+}
