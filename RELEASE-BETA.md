@@ -1,15 +1,16 @@
-## agy-dart v2.0.12
+## agy-dart v2.0.13
 
 ### 本次更新了什么
 
-- **右侧面板 KV 缓存指标恢复完整显示（#62）。** 补齐命中率、失效次数、重算浪费、最近失效原因、上下文结构占比与近 24 轮明细；修正灵动岛剩余时间未知时的倒计时计算，手动锁定会话时不再被旧快照冲掉。
-- **单会话上下文省流统计不再长期显示 0%（#62）。** 补齐工具完成后的记账同步与安全回放归属，多目录工作区也能准确记到当前对话下；当前对话尚无记录时，面板可直接一键切到「应用」或「历史总计」。
-- **交接称呼设置重启不再丢失（#61）。** 称呼偏好现在统一持久化到本机数据库，并兼容读取旧版配置，快速切换或关闭页面时也不会被旧请求覆盖。
-- **网页端与 Windows 灵动岛复制的 `/compact` 指令完全一致（#61）。** 侧边面板与弹出窗现在统一优先使用服务端生成的 `/compact` 文案。
+- **终端命令安全防线全面加固。** 命令审查改用标准 Bash/POSIX 语法树解析，补齐复合命令前缀、`$'...'` 引号与命令替换嵌套等绕过场景，并将钩子运行期异常策略调整为保守拦截，同时修复大文件读取判断在特殊语法下的误放行。
+- **架构深度瘦身与解析器统一。** 合并多处重复的轨迹解析、用户输入去重、索引切片、灵动岛快照解码与前端交接提示逻辑；DeepSeek Harness（DSH）配置验证改用纯 MIT 开源 YAML 解析库，全仓生产代码净减约 2,800 行，同时新增 4,200+ 行回归与黑盒验证测试。
+- **全仓架构与合规门禁生效。** 补齐跨包分层规则、静态链接依赖许可证白名单（严格限定 MIT / MIT-0 / BSD-3）及审计退出码校验，并将其接入六平台自动化构建流水线；MCP 启动器保持零加密依赖且内存占用零增长。
+- **新增可选的新一代 SQLite 157 索引引擎。** 引入外部内容 FTS5 结构与原子化离线迁移/回滚工具，在索引速度、分片窗口查询与磁盘占用上均显著优化；默认仍保持 156 格式以保障与旧版本完全兼容，支持平滑过渡。
+- **修复交接指令中的末尾文件名与未确认工作区保护。** 生成 `/compact` 指令时保留结尾文件名，并在工作区尚未确认时避免误引用不相关上下文。
 
 ### 怎么更新
 
-**Antigravity**　请先备份插件目录和 `~/.agy-dart`。Go v2.0.7 至 v2.0.11 可在面板中点击「检查更新」和「立即更新」，安装完成后重启 Antigravity。面板的自动安装设置和现有偏好保持原样。
+**Antigravity**　请先备份插件目录和 `~/.agy-dart`。Go v2.0.7 至 v2.0.12 可在面板中点击「检查更新」和「立即更新」，或直接运行下方安装脚本升级到 v2.0.13，安装完成后重启 Antigravity。面板的自动安装设置和现有偏好保持原样。
 
 **Codex 和 DeepSeek Harness（DSH）**　默认在后台检查更新。已开启自动更新的用户可以继续当前对话，等旧进程退出后重新打开宿主即可使用新版；已有的关闭设置继续生效，配置、技能和数据库保持原样。
 
@@ -25,9 +26,9 @@
 
 | 兼容面板 | x64 | ARM64 |
 | --- | --- | --- |
-| Windows | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-upgrade-windows-amd64.exe) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-upgrade-windows-arm64.exe) |
-| macOS | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-upgrade-darwin-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-upgrade-darwin-arm64) |
-| Linux | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-upgrade-linux-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.12/agy-dart-upgrade-linux-arm64) |
+| Windows | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-windows-amd64.exe) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-windows-arm64.exe) |
+| macOS | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-darwin-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-darwin-arm64) |
+| Linux | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-linux-amd64) | [下载](https://github.com/zou172866/Antigravity-agy-dart/releases/download/v2.0.13/agy-dart-upgrade-linux-arm64) |
 
 **安装脚本**
 
@@ -36,29 +37,31 @@
 Windows PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.12/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.13/install.ps1 | iex
 ```
 
 macOS / Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.12/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v2.0.13/install.sh | sh
 ```
 
 单项目手动安装请下载对应平台的主程序，在项目根目录运行 `install --project`。主程序的文件名以 `agy-dart-windows-`、`agy-dart-darwin-` 或 `agy-dart-linux-` 开头。
 
 ### English Summary
 
-- Restored all seven missing KV-cache KPI fields on the dashboard, kept TTL fallback paired with the same data source, and prevented stale island snapshots from clearing an explicit session lock (#62).
-- Fixed per-conversation context savings attribution by eliminating MCP event flush races, expanding multi-root hook claiming, adding replay-safe transcript reconciliation, and surfacing scope switch buttons when a chat has no savings yet (#62).
-- Persisted handoff greeting preferences transactionally in SQLite with legacy Node key compatibility, SSR hydration, and serialized keepalive-safe frontend syncing, and unified copied `/compact` commands across the web dashboard, popout, and Windows Dynamic Island (#61).
+- Hardened shell command security inspection using an AST-based POSIX/Bash parser, closing compound-command prefix, ANSI-C quoting, and command-substitution bypasses while switching hook panic recovery to fail-closed.
+- Consolidated duplicated parsers and helper layers across transcript analysis, handoff deduplication, outline/search indexing, Dynamic Island JSON decoding, frontend handoff prompt rendering, and DeepSeek Harness YAML verification (now backed by a pure-MIT YAML parser), reducing net production Go code by ~2,800 lines while adding 4,200+ lines of regression and black-box conformance tests.
+- Activated full-module architecture boundary checks, static-link MIT/BSD license allowlist enforcement, strict audit exit codes, and black-box P0 security gates in CI with zero writable memory growth in the zero-crypto MCP shim across all six targets.
+- Added an opt-in SQLite schema 157 external-content FTS5 engine with kernel-atomic offline migration and rollback tooling while keeping schema 156 as the default for full backwards compatibility.
+- Preserved trailing filenames and guarded unverified workspaces when generating `/compact` commands.
 
 <details>
 <summary>技术细节与验证 / Technical Details & Verification</summary>
 
-- `/api/cache-diag` 补齐 `idleSec`、`cacheHitRatePct`、`bustCount`、`rePrefillWasteTokens`、`latestBustReason`、`recentTurns`（近 24 轮）与 `compositionBreakdown`，前端将近轮次计数移至柱状图标题栏以免与全轮次加权命中率混淆。
-- MCP `recordEventAsync` 对带认领指纹的事件增加 600ms 有界落库等待；`PostToolUse` 扩展输出容器提取与多根目录校验；`PreInvocation` 新增基于 32 位 `executionReceipt` 与跨目录/时间超集窗口（`[-2m, +2s]`）上限保护的幂等补认领，防止并发会话串账或清理后重认领。
-- `ui:appearance` 采用事务局部合并并兼容读取旧版 `ui:handoff_greeting` 与 `themeMode`；前端称呼同步改用单一状态泵、`AbortController` 与串行 `keepalive`，避免离页或恢复时的过时覆盖。
-- 回归验证覆盖全套 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...` 含二进制 E2E）、前端 `bun run verify`（66/66）、`audit prefix-budget`/`cache`/`harness`、六平台打包预检与独立跨模型复审。
+- **安全与解析核心**：引入 BSD-3 许可的 `mvdan.cc/sh/v3` (`v3.15.0`) 统一替换手写 Shell 词法拆分，覆盖 `time;` / `coproc` 复合前置、`$'...'` 引用与 `$(...)` 命令替换；`internal/hooks/runner.go` 异常恢复切换为 fail-closed；`internal/security/regex.go` 清理死路径 `regex_part2.go` 并统一使用线性正则引擎 `coregex`。
+- **模块瘦身与 MIT YAML 迁移**：`internal/installer/target_dsh.go` 改用 MIT 许可的 `github.com/goccy/go-yaml` (`v1.19.2`，零传递依赖)，精简 716 行手写 YAML 解析逻辑并新增 56 组标量/Tab 一致性回归测试；合并 `internal/transcript`、`internal/handoff`、`internal/index`、`internal/outline`、`internal/islandwin/snapshot_json.go`、`internal/sidecar` 与 `web/src/dashboard/handoff-prompt.ts` 重复实现；`THIRD_PARTY_NOTICES.md` 与 `internal/archtest/licenses_test.go` 同步登记全部 10 个静态链接依赖。
+- **SQLite Schema 157-A2**：`internal/store/schema.go`、`internal/store/migrate157.go` 与 `internal/sqlite/backup.go` 实现外部内容 FTS5（`chunk_meta` + 批触发器 + 写保护触发器）与单快照原子迁移/回滚（基于 `os.Link` 无覆盖发布与全表内容校验）；默认保持 `defaultFreshSchema157 = false` 分阶段发布以保障旧版 156 进程完全兼容。实测 238 项作用域三方等价测试全过、18 组 6 阶段 `SIGKILL` 断电注入全过，索引提速 24.1%、窗口读取 P95 降低 49.8%、紧凑库体积缩小 19.9%。
+- **验证门禁**：通过全量 `CGO_ENABLED=0 go test -count=1 ./...`（含 `conformance/` 黑盒 Golden 与 `AGY_DART_REQUIRE_P0=1` 强测）、4 套形式化正反验模型（`index-coherence`、`compaction-recovery`、`handoff-island`、`watchdog-quota`）、前端 `bun run verify` 与 `gen-ui-types` 零漂移校验、六平台 `agy-dart-shim` 零可写段增长测量、`desktope2e --check-features`、DSH/宿主适配器/v1 迁移测试、多轮独立跨模型审查以及六平台隔离打包与安装冒烟检查。
 
 </details>
