@@ -1210,3 +1210,126 @@ func TestSpikeAFullGoLayerEquivalenceAndHookP99(t *testing.T) {
 		f157[int(float64(len(f157)-1)*0.99)], (f157[int(float64(len(f157)-1)*0.99)]-f156[int(float64(len(f156)-1)*0.99)])/f156[int(float64(len(f156)-1)*0.99)]*100,
 	)
 }
+
+func TestMigrate156CodexRound2EdgeCases(t *testing.T) {
+	now := time.Now().UnixMilli()
+
+	// 1. Bidirectional EXCEPT must catch session_id mismatch between chunks and chunks_tri.
+	t.Run("session_id_mismatch", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := pathutil.Abs(filepath.Join(tmp, "s156.db"))
+		dst := pathutil.Abs(filepath.Join(tmp, "d157.db"))
+		db := openFresh156TestDB(t, src, ServerProfile)
+		_, err := db.raw.Exec(
+			`INSERT INTO sources(id, session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts)
+			 VALUES ('s1', 'sess-1', '/repo', 'claude', 'file', 'a.go', 16, 1, ?, '2026-12-10T00:00:00Z', ?)`, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec(`INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES ('s1', 'sess-1', '/repo', 'claude', 0, 'same body', 'a.go')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec(`INSERT INTO chunks_tri(source_id, session_id, ord, body) VALUES ('s1', 'sess-2', 0, 'same body')`); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if err := Migrate156To157(src, dst, ""); err == nil || !strings.Contains(err.Error(), "session_id") {
+			t.Fatalf("expected session_id mismatch error, got %v", err)
+		}
+	})
+
+	// 2. Orphan chunk_meta rows with no matching chunk in legacy 156 must be rejected.
+	t.Run("orphan_chunk_meta", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := pathutil.Abs(filepath.Join(tmp, "s156.db"))
+		dst := pathutil.Abs(filepath.Join(tmp, "d157.db"))
+		db := openFresh156TestDB(t, src, ServerProfile)
+		if _, err := db.IndexContent(IndexInput{
+			SessionID: "s1", Worktree: "/repo", Agent: "claude", Kind: "file",
+			Label: "a.go", Content: "package a\nfunc Alpha() {}\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec(`INSERT INTO chunk_meta(source_id, ord, start_line, end_line, scope) VALUES ('ghost-src', 9, 1, 2, 'ghost')`); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if err := Migrate156To157(src, dst, ""); err == nil || !strings.Contains(err.Error(), "orphan chunk_meta") {
+			t.Fatalf("expected orphan chunk_meta error, got %v", err)
+		}
+	})
+
+	// 3. Duplicate ord differing only by SQLite storage class (integer 0 vs text '0') must be caught in precheck.
+	t.Run("int_vs_text_ord_duplicate", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := pathutil.Abs(filepath.Join(tmp, "s156.db"))
+		dst := pathutil.Abs(filepath.Join(tmp, "d157.db"))
+		db := openFresh156TestDB(t, src, ServerProfile)
+		_, err := db.raw.Exec(
+			`INSERT INTO sources(id, session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts)
+			 VALUES ('sdup', 'sess-1', '/repo', 'claude', 'file', 'dup.go', 32, 2, ?, '2026-12-10T00:00:00Z', ?)`, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec(`INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES ('sdup', 'sess-1', '/repo', 'claude', 0, 'b0', 'dup'), ('sdup', 'sess-1', '/repo', 'claude', '0', 'b1', 'dup')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec(`INSERT INTO chunks_tri(source_id, session_id, ord, body) VALUES ('sdup', 'sess-1', 0, 'b0'), ('sdup', 'sess-1', '0', 'b1')`); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if err := Migrate156To157(src, dst, ""); err == nil || !strings.Contains(err.Error(), "duplicate (source_id, ord)") {
+			t.Fatalf("expected duplicate (source_id, ord) precheck error, got %v", err)
+		}
+	})
+
+	// 4. Existing 157 DB with stale weak WHEN(...) source_index_fts trigger must be rejected.
+	t.Run("reject_stale_weak_when_trigger", func(t *testing.T) {
+		tmp := t.TempDir()
+		p := pathutil.Abs(filepath.Join(tmp, "weak157.db"))
+		db, err := Open157(p, CreateIfMissing, ServerProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec(`
+			DROP TRIGGER source_index_fts;
+			CREATE TRIGGER source_index_fts AFTER INSERT ON sources
+			WHEN (SELECT count(*) FROM chunk_meta WHERE source_id = NEW.id) > 0
+			BEGIN
+				SELECT CASE WHEN (SELECT count(*) FROM chunk_meta WHERE source_id = NEW.id) != NEW.chunk_count
+				THEN RAISE(ABORT, 'chunk count mismatch') END;
+			END;
+		`); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if _, err := Open(p, MustExist, ServerProfile); err == nil || !strings.Contains(err.Error(), "source_index_fts(strict)") {
+			t.Fatalf("expected stale weak WHEN trigger rejection, got %v", err)
+		}
+	})
+
+	// 5. Rollback157To156 must reject corrupted 157 DB whose sources.chunk_count disagrees with chunk_meta.
+	t.Run("rollback_rejects_bad_chunk_count", func(t *testing.T) {
+		tmp := t.TempDir()
+		p157 := pathutil.Abs(filepath.Join(tmp, "bad157.db"))
+		p156 := pathutil.Abs(filepath.Join(tmp, "out156.db"))
+		db, err := Open157(p157, CreateIfMissing, ServerProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := db.IndexContent(IndexInput{
+			SessionID: "s1", Worktree: "/repo", Agent: "claude", Kind: "file",
+			Label: "a.go", Content: "package a\nfunc Beta() {}\n",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.raw.Exec("UPDATE sources SET chunk_count = 99 WHERE id = ?", ref.SourceID); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if err := Rollback157To156(p157, p156); err == nil || !strings.Contains(err.Error(), "disagree with chunk_meta count") {
+			t.Fatalf("expected rollback chunk_count consistency error, got %v", err)
+		}
+	})
+}

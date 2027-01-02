@@ -135,9 +135,10 @@ func BackupTo(srcPath, dstPath string, busyTimeout time.Duration) error {
 	if err := ensureNoExistingBackupTarget(dstAbs); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dstAbs); err != nil {
-		return fmt.Errorf("sqlite: backup: rename %q -> %q: %w", tmpPath, dstAbs, err)
+	if err := os.Link(tmpPath, dstAbs); err != nil {
+		return fmt.Errorf("sqlite: backup: publish %q -> %q: %w", tmpPath, dstAbs, err)
 	}
+	_ = os.Remove(tmpPath)
 	cleanupTemp = false
 
 	if _, err := os.Stat(dstAbs); err != nil {

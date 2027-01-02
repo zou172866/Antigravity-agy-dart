@@ -426,9 +426,9 @@ func validateLegacy156Consistency(qe queryExecer) error {
 	var dupChunks, dupTri int64
 	if err := qe.QueryRow(`
 		SELECT COUNT(*) FROM (
-			SELECT COALESCE(source_id, '') AS sid, CAST(COALESCE(ord, 0) AS INTEGER) AS ord
+			SELECT COALESCE(source_id, '') AS sid, CAST(COALESCE(ord, 0) AS INTEGER) AS ord_int
 			FROM chunks
-			GROUP BY sid, ord
+			GROUP BY COALESCE(source_id, ''), CAST(COALESCE(ord, 0) AS INTEGER)
 			HAVING COUNT(*) > 1
 		)
 	`).Scan(&dupChunks); err != nil {
@@ -440,9 +440,9 @@ func validateLegacy156Consistency(qe queryExecer) error {
 
 	if err := qe.QueryRow(`
 		SELECT COUNT(*) FROM (
-			SELECT COALESCE(source_id, '') AS sid, CAST(COALESCE(ord, 0) AS INTEGER) AS ord
+			SELECT COALESCE(source_id, '') AS sid, CAST(COALESCE(ord, 0) AS INTEGER) AS ord_int
 			FROM chunks_tri
-			GROUP BY sid, ord
+			GROUP BY COALESCE(source_id, ''), CAST(COALESCE(ord, 0) AS INTEGER)
 			HAVING COUNT(*) > 1
 		)
 	`).Scan(&dupTri); err != nil {
@@ -456,12 +456,14 @@ func validateLegacy156Consistency(qe queryExecer) error {
 	if err := qe.QueryRow(`
 		SELECT COUNT(*) FROM (
 			SELECT COALESCE(source_id, '') AS source_id,
-			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(session_id, '') AS session_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord_int,
 			       COALESCE(body, '') AS body
 			FROM chunks
 			EXCEPT
 			SELECT COALESCE(source_id, '') AS source_id,
-			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(session_id, '') AS session_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord_int,
 			       COALESCE(body, '') AS body
 			FROM chunks_tri
 		)
@@ -471,12 +473,14 @@ func validateLegacy156Consistency(qe queryExecer) error {
 	if err := qe.QueryRow(`
 		SELECT COUNT(*) FROM (
 			SELECT COALESCE(source_id, '') AS source_id,
-			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(session_id, '') AS session_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord_int,
 			       COALESCE(body, '') AS body
 			FROM chunks_tri
 			EXCEPT
 			SELECT COALESCE(source_id, '') AS source_id,
-			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord,
+			       COALESCE(session_id, '') AS session_id,
+			       CAST(COALESCE(ord, 0) AS INTEGER) AS ord_int,
 			       COALESCE(body, '') AS body
 			FROM chunks
 		)
@@ -484,7 +488,22 @@ func validateLegacy156Consistency(qe queryExecer) error {
 		return fmt.Errorf("store: migrate156->157: diff legacy chunks_tri vs chunks: %w", err)
 	}
 	if chunksOnly > 0 || triOnly > 0 {
-		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: chunks_only=%d tri_only=%d on (source_id, ord, body)", chunksOnly, triOnly)
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: chunks_only=%d tri_only=%d on (source_id, session_id, ord, body)", chunksOnly, triOnly)
+	}
+
+	var orphanMeta int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*)
+		FROM chunk_meta cm
+		LEFT JOIN chunks c
+		  ON COALESCE(c.source_id, '') = cm.source_id
+		 AND CAST(COALESCE(c.ord, 0) AS INTEGER) = cm.ord
+		WHERE c.rowid IS NULL
+	`).Scan(&orphanMeta); err != nil {
+		return fmt.Errorf("store: migrate156->157: check orphan legacy chunk_meta: %w", err)
+	}
+	if orphanMeta > 0 {
+		return fmt.Errorf("store: migrate156->157: legacy consistency mismatch: %d orphan chunk_meta rows missing parent chunk", orphanMeta)
 	}
 
 	var orphanChunks int64
@@ -527,6 +546,34 @@ func validateRollbackSource157(qe queryExecer) error {
 	}
 	if !is157 {
 		return fmt.Errorf("store: rollback157->156: source user_version=%d, want %d", uv, Schema157UserVersion)
+	}
+	var orphanMeta int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*)
+		FROM chunk_meta cm
+		LEFT JOIN sources s ON s.id = cm.source_id
+		WHERE s.id IS NULL
+	`).Scan(&orphanMeta); err != nil {
+		return fmt.Errorf("store: rollback157->156: check orphan chunk_meta: %w", err)
+	}
+	if orphanMeta > 0 {
+		return fmt.Errorf("store: rollback157->156: source consistency mismatch: %d orphan chunk_meta rows missing parent source", orphanMeta)
+	}
+	var countMismatches int64
+	if err := qe.QueryRow(`
+		SELECT COUNT(*)
+		FROM sources s
+		LEFT JOIN (
+			SELECT source_id, COUNT(*) AS cnt
+			FROM chunk_meta
+			GROUP BY source_id
+		) cm ON cm.source_id = s.id
+		WHERE COALESCE(cm.cnt, 0) != s.chunk_count
+	`).Scan(&countMismatches); err != nil {
+		return fmt.Errorf("store: rollback157->156: check sources.chunk_count consistency: %w", err)
+	}
+	if countMismatches > 0 {
+		return fmt.Errorf("store: rollback157->156: source consistency mismatch: %d sources rows disagree with chunk_meta count", countMismatches)
 	}
 	return nil
 }
@@ -670,9 +717,10 @@ func copyFileAtomicNoOverwrite(srcPath, dstPath, op string) error {
 	if err := ensureNoExistingDBTarget(dstPath, "backup", op); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	if err := os.Link(tmpPath, dstPath); err != nil {
 		return fmt.Errorf("store: %s: publish backup %q -> %q: %w", op, tmpPath, dstPath, err)
 	}
+	_ = os.Remove(tmpPath)
 	cleanupTmp = false
 	return nil
 }
@@ -711,9 +759,10 @@ func finalizeShadowPublish(shadowDBPtr **sql.DB, shadowPath, dstPath, op string,
 		return err
 	}
 
-	if err := os.Rename(shadowPath, dstPath); err != nil {
-		return fmt.Errorf("store: %s: rename %q -> %q: %w", op, shadowPath, dstPath, err)
+	if err := os.Link(shadowPath, dstPath); err != nil {
+		return fmt.Errorf("store: %s: publish %q -> %q: %w", op, shadowPath, dstPath, err)
 	}
+	_ = os.Remove(shadowPath)
 	return nil
 }
 

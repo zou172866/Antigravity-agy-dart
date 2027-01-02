@@ -287,8 +287,17 @@ func missingSchema157Parts(info schemaMasterInfo) []string {
 		missing = append(missing, "chunk_meta(chunk_id,body)")
 	}
 	for _, trig := range []string{"source_index_fts", "chunk_meta_ad", "chunk_meta_au", "v157_guard"} {
-		if _, ok := info.triggers[trig]; !ok {
+		trigSQL, ok := info.triggers[trig]
+		if !ok {
 			missing = append(missing, "trigger:"+trig)
+			continue
+		}
+		if trig == "source_index_fts" {
+			compact := compactLowerSQL(trigSQL)
+			header, body, hasBegin := strings.Cut(compact, "begin")
+			if !hasBegin || strings.Contains(header, "when") || !strings.Contains(body, "raise(abort") {
+				missing = append(missing, "trigger:source_index_fts(strict)")
+			}
 		}
 	}
 	return missing
